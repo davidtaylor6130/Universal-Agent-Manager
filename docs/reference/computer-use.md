@@ -125,6 +125,9 @@ card. Saved application rules count as an Allow. Anything that writes the
 `stopped` state clears the answers: Stop, turning Computer Use off, the
 companion releasing a closed window, and the UAM startup reset. A new user
 message clears the denials.
+When the companion itself ends control it saves why as `reason` beside the
+`stopped` state, and repeats it on later calls instead of blaming the user. A
+stop written by UAM has no reason. Turning Computer Use on again removes it.
 Every later observation and action checks again that the window's application is
 allowed. Typed content stays redacted from local history.
 
@@ -150,6 +153,20 @@ The companion checks that state around observations and actions and at safe
 checkpoints. Pause or Stop prevents subsequent work, but it cannot retract input
 already delivered to the operating system. UAM does not claim a global Escape
 key or global emergency hotkey.
+
+Pause and Resume in the composer's Computer use tab send `setComputerUseControl` with `paused` or
+`running`. Resuming a chat whose control file has no window writes `armed`.
+UAM refuses both when Computer Use is off or the file already says `stopped`.
+While paused, `computer_action` is refused and `computer_observe` waits up to 45
+seconds for the user to resume, or for the pause to end another way; a provider
+that exits meanwhile leaves its companion running until then. Each pause raises
+`pauseCount` in the control file, and the companion refuses a frame taken before
+the latest pause, so resuming always needs a new observation.
+
+While the companion's on-screen cursor is shown, `CursorTimer` watches the same
+state and hides the cursor as soon as control is not `running`, or five seconds
+after the last action. On Windows the cursor window has its own thread, so it
+keeps answering messages between tool calls.
 
 The provider child inherits UAM's data-root location and can access the
 per-chat control directory, so the JSON state, the user's answers included, is
@@ -214,7 +231,9 @@ The UAM companion appends local action metadata and results to:
 Control-file reads are capped at 64 KiB; an unreadable, oversized, malformed, or
 unknown control value fails closed as `stopped`. History reads and writes are
 bounded to 512 KiB, and UAM exposes at most the most recent 50 valid entries.
-Typed text is recorded only as redacted metadata, not as its contents. These
+Computer use history in the composer shows those entries, except the companion's
+own start. Input is recorded as soon as it was sent, before the check that may
+find control paused. Typed text is recorded only as redacted metadata, not as its contents. These
 files are local diagnostics, not a centralized or tamper-evident compliance
 audit. Apply the same host access controls, backup policy, retention policy, and
 secure-deletion policy used for the rest of the UAM data root.
@@ -315,6 +334,12 @@ packaged app.
 
 ### Windows
 
+`computer_use_input.h` converts the shared scroll convention (pixels, positive
+down and right) to each system's wheel and builds Windows key chords, including
+the modifiers `VkKeyScanW` reports and `KEYEVENTF_EXTENDEDKEY` for navigation
+keys. The element walk stops at 200 named elements or 12 levels and then sets
+`elementsTruncated`, as it does when the application does not answer.
+
 Windows does not use the macOS Screen Recording and Accessibility permission
 pair. Capture and input run in the signed-in interactive desktop session. The
 selected window must be available on the foreground desktop; UAC secure desktop,
@@ -399,6 +424,8 @@ apply to Windows.
       history.
 - [ ] Confirm a wait returns no observation, invalidates its prior frame, and
       requires another observation before more input.
+- [ ] Pause and resume from the composer, with and without a selected window,
+      and confirm the agent waits and the history lists every action.
 - [ ] Pause and stop between calls and during longer work; verify the documented
       cooperative boundary and that provider shutdown ends its companion.
 - [ ] Crash and restart with a stale `running` control file; confirm startup

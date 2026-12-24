@@ -613,3 +613,21 @@ UAM_TEST(CommandRulesNeverHoldOrDenyUnderYolo)
 	UAM_ASSERT(rules::Evaluate({}, CommandContext("git push", false)).remote_commit);
 	UAM_ASSERT(rules::Evaluate({}, CommandContext("$TOOL x", false)).outcome == rules::Outcome::AskUser);
 }
+
+UAM_TEST(CommandRulesTurnAWholeCommandGroupOffForEveryChat)
+{
+	const std::vector<rules::Rule> no_writes = {MakeRule("command-group-git-write", rules::Action::Deny, rules::Tool::Command, "@git-write"),
+	                                            MakeRule("allow-git", rules::Action::Allow, rules::Tool::Command, "git **")};
+	for (const std::string_view command : {"git commit -m x", "git push", "\"git\" -C sub commit", "env X=1 git add .", "cd a && git merge topic", "git branch -D old"})
+		if (OutcomeFor(no_writes, command) != rules::Outcome::Deny) throw TestFailure("Git write was not refused: " + std::string(command));
+	for (const std::string_view command : {"git status", "git log --oneline", "git diff HEAD~1", "svn commit -m x", "npm test"})
+		if (OutcomeFor(no_writes, command) == rules::Outcome::Deny) throw TestFailure("Refused outside the group: " + std::string(command));
+	UAM_ASSERT_EQ(rules::Evaluate(no_writes, CommandContext("git push")).reason, std::string("Git write commands are turned off in Settings."));
+	rules::Context yolo = CommandContext("git push");
+	yolo.yolo = true;
+	UAM_ASSERT(rules::Evaluate(no_writes, yolo).outcome == rules::Outcome::NoMatch);
+
+	UAM_ASSERT(rules::ValidationError(no_writes.front()).empty());
+	for (const std::string_view pattern : {"@git", "@git-write push", "@everything"})
+		UAM_ASSERT(!rules::ValidationError(MakeRule("bad", rules::Action::Deny, rules::Tool::Command, std::string(pattern))).empty());
+}

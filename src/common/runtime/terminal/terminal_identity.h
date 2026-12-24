@@ -36,24 +36,6 @@ CliTerminalState* FindCliTerminalForRoutingKey(AppState& app, std::string_view c
 int FindCliTerminalIndexForChat(const AppState& app, const ChatSession& chat);
 
 template <typename AppStateType>
-inline auto FindChatIteratorForCliTerminal(AppStateType& app, const CliTerminalState& terminal)
-{
-	auto best = app.chats.end();
-	int best_priority = 4;
-	for (auto it = app.chats.begin(); it != app.chats.end(); ++it)
-	{
-		const int priority = CliTerminalMatchPriority(app, terminal, *it);
-		if (priority >= 0 && (priority < best_priority || (priority == best_priority && (best == app.chats.end() || ChatIsBetterCliTerminalMatch(*it, *best)))))
-		{
-			best = it;
-			best_priority = priority;
-		}
-	}
-
-	return best;
-}
-
-template <typename AppStateType>
 inline auto FindCliTerminalIteratorForChat(AppStateType& app, const ChatSession& chat)
 {
 	auto best = app.cli_terminals.end();

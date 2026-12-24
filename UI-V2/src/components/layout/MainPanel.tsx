@@ -1,3 +1,5 @@
+import { sessionById } from '../../utils/sessionIndex'
+import { listedSessions } from '../../utils/listedSessions'
 import { NativeConversation, SubagentPaneContent } from '../chat/SubagentPaneContent'
 import { SubagentHeader } from '../chat/SubagentTranscript'
 import { SubagentRouteStage, subagentStageKey } from './SubagentRouteStage'
@@ -119,7 +121,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
   // Display-only access to this already executable, actually linked child; never a runtime grant.
   const nativeFollowupAllowed = useAppStore(state => {
     if (!lineage) return false
-    const live = state.sessions.find(candidate => candidate.id === session.id)
+    const live = sessionById(state.sessions, session.id)
     if (!live || live.createdAt.getTime() !== session.createdAt.getTime() || !canExecuteNativeSubagent(live)) return false
     const parent = subagentParentFor(live, state.sessions)
     const renderedParent = subagentParentFor(session, state.sessions)
@@ -395,7 +397,7 @@ function SubagentPane({ parent, route, leafId, paneIndex, active, multiPane, onA
   parent: Session; route: SubagentRoute; leafId: string; paneIndex: number; active: boolean; multiPane: boolean
   onActivate: (leafId: string, sessionId?: string) => void; onBack: () => void
 }) {
-  const child = useAppStore(state => route.kind === 'native' ? state.sessions.find(candidate => candidate.id === route.chatId) : undefined)
+  const child = useAppStore(state => route.kind === 'native' ? sessionById(state.sessions, route.chatId) : undefined)
   const executable = child && canExecuteNativeSubagent(child) && subagentParentFor(child, useAppStore.getState().sessions)?.id === parent.id
   const selectedId = useAppStore(state => state.activeSessionId)
   useEffect(() => {
@@ -458,11 +460,12 @@ const EmptyPane = memo(function EmptyPane({ active, leafId, paneIndex, multiPane
 
 export function MainPanel() {
   const subagentNavigationVersion = useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
-  const sessions = useAppStore(useShallow((s) => s.sessions))
+  // Panes, routes and branch families follow the chat list; only the chats on screen follow every state patch.
+  const sessions = useAppStore((s) => listedSessions(s.sessions))
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const previousActiveSessionId = useRef<string | null>(activeSessionId)
   const [glideSessionId, setGlideSessionId] = useState<string | null>(null)
-  const lastAppliedStateRevision = useAppStore((s) => s.lastAppliedStateRevision)
+  const hydrated = useAppStore((s) => !isCefContext() || s.lastAppliedStateRevision >= 0)
   const setActiveSession = useAppStore((s) => s.setActiveSession)
   const loadSessionMessages = useAppStore((s) => s.loadSessionMessages)
   const unloadSessionMessages = useAppStore((s) => s.unloadSessionMessages)
@@ -471,10 +474,11 @@ export function MainPanel() {
   const panelRef = useRef<HTMLDivElement>(null)
   const [dropTargetPane, setDropTargetPane] = useState<string | null>(null)
   const leaves = chatGridLeaves(layout.root)
+  const paneSessions = useAppStore(useShallow((s) => leaves.map((leaf) => sessionById(s.sessions, leaf.sessionId))))
   const visibleIds = [...new Set(leaves.flatMap(leaf => {
-    const parent = sessions.find(session => session.id === leaf.sessionId)
+    const parent = sessionById(sessions, leaf.sessionId)
     const route = parent && subagentRouteFor(leaf.id, parent)
-    return route?.kind === 'native' && sessions.some(session => session.id === route.chatId) ? [leaf.sessionId, route.chatId] : [leaf.sessionId]
+    return route?.kind === 'native' && sessionById(sessions, route.chatId) ? [leaf.sessionId, route.chatId] : [leaf.sessionId]
   }))]
   useLayoutEffect(() => {
     const selected = sessions.find(session => session.id === activeSessionId)
@@ -511,7 +515,7 @@ export function MainPanel() {
   }, [activeSessionId])
   const visibleAcpSignatures = useAppStore(useShallow((s) => visibleIds.map((id) => {
     const binding = id ? s.acpBindingBySessionId[id] : undefined
-    const messageCount = id ? s.sessions.find((session) => session.id === id)?.messageCount ?? 0 : 0
+    const messageCount = sessionById(s.sessions, id)?.messageCount ?? 0
     return `${binding?.processing ? 1 : 0}:${binding?.turnSerial ?? 0}:${messageCount}`
   })))
   const previousVisibleAcp = useRef(new Map<string, { processing: boolean; turnSerial: number; messageCount: number }>())
@@ -546,9 +550,9 @@ export function MainPanel() {
   }), [])
 
   useEffect(() => {
-    if (isCefContext() && lastAppliedStateRevision < 0) return
+    if (!hydrated) return
     setLayout((current) => clearMissingChats(current, sessions.map((session) => session.id)))
-  }, [lastAppliedStateRevision, sessions])
+  }, [hydrated, sessions])
 
   useEffect(() => {
     if (!activeSessionId) return
@@ -593,7 +597,7 @@ export function MainPanel() {
 
   // Restored pane IDs can exist before their session summaries arrive.
   const visibleHistoryOwners = visibleIds.map((id) => {
-    const birth = sessions.find((session) => session.id === id)?.createdAt.getTime()
+    const birth = sessionById(sessions, id)?.createdAt.getTime()
     return [id, Number.isFinite(birth) ? birth! : null] as const
   })
   const visibleHistoryOwnerKey = JSON.stringify(visibleHistoryOwners)
@@ -681,8 +685,8 @@ export function MainPanel() {
     })
   }, [setActiveSession])
 
-  const pane = (leafId: string, index: number, sessionId: string) => {
-    const session = sessions.find((candidate) => candidate.id === sessionId)
+  const pane = (leafId: string, index: number) => {
+    const session = paneSessions[index]
     const route = session && subagentRouteFor(leafId, session)
     // An orphan can still own a valid child route; its unavailable-parent view is the return destination.
     if (session && !route && hasNativeSubagentLineage(session) && !subagentParentFor(session, sessions)) return <OrphanSubagentPane key={`orphan:${session.id}`} child={session} leafId={leafId} paneIndex={index} active={layout.activeLeafId === leafId} multiPane={leaves.length > 1} onActivate={() => selectPane(leafId, session.id)} onClose={() => clearChat(leafId, session.id)} />
@@ -702,7 +706,7 @@ export function MainPanel() {
   }
 
   const stageKey = (leafId: string, sessionId: string) => {
-    const session = sessions.find((candidate) => candidate.id === sessionId)
+    const session = sessionById(sessions, sessionId)
     const route = session && subagentRouteFor(leafId, session)
     return route ? subagentStageKey(sessionId, route.kind === 'native' ? route.chatId : route.runId) : sessionId
   }
@@ -734,7 +738,7 @@ export function MainPanel() {
         setActiveSession(sessionId)
       }}
     >
-      <SubagentRouteStage routeKey={stageKey(leafId, sessionId)}>{pane(leafId, index, sessionId)}</SubagentRouteStage>
+      <SubagentRouteStage routeKey={stageKey(leafId, sessionId)}>{pane(leafId, index)}</SubagentRouteStage>
     </div>
   )
 

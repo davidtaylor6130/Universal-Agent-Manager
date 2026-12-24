@@ -97,6 +97,7 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	CefRefPtr<CefThread> m_svnMirrorStateReads;
 	CefRefPtr<CefThread> m_vcsMerges;
 	CefRefPtr<CefThread> m_snoozeQueries;
+	CefRefPtr<CefThread> m_deletionWork;
 	CefRefPtr<CefThread> m_instructionQueries;
 	// Subprocess and network workers run here, off CEF's shared file lanes. One key always maps to one thread, so a chat's or host's work stays in order.
 	std::array<CefRefPtr<CefThread>, 4> m_slowQueries;
@@ -150,6 +151,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void PersistGoalMutation(CefRefPtr<CefBrowser> browser, const std::string& chat_id,
 	    std::function<void()> rollback, std::function<bool(std::string*, std::function<bool()>, std::function<bool()>, std::function<void(bool, std::string)>)> execute,
 	    CefRefPtr<Callback> callback, std::string success = "{}");
+	// The combined Memory Store read of every SSH host; a newer request or shutdown stops it.
+	std::stop_source m_memoryListStop;
 	std::shared_ptr<std::atomic<std::uint64_t>> m_searchGeneration = std::make_shared<std::atomic<std::uint64_t>>(0);
 	std::int64_t m_searchQueryId = -1;
 	// Cancelling a native history query withdraws delivery only (David, 2026-10-25):
@@ -204,6 +207,15 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	};
 	std::unordered_map<std::string, UnconfirmedNativeMediaHistory> m_unconfirmedNativeMediaHistory;
 	bool m_workspaceDeletionPending = false;
+	/// Deletions confirmed while another one runs. Each starts when the one before it ends.
+	struct QueuedDeletion
+	{
+		std::string action;
+		nlohmann::json payload;
+		CefRefPtr<CefBrowser> browser;
+		CefRefPtr<Callback> reply;
+	};
+	std::vector<QueuedDeletion> m_queuedDeletions;
 	// Chats whose last-opened value could not be written to a stale summary: an ordinary background save is queued
 	// for each once the history read started by the same selection has finished with the file.
 	std::unordered_set<std::string> m_recencySaveAfterRead;
@@ -215,6 +227,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	using ActionHandler = void (UamQueryHandler::*)(CefRefPtr<CefBrowser>, const nlohmann::json&, CefRefPtr<Callback>);
 	bool DispatchAction(std::string_view action, CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	bool HasActiveDeletionHistoryLoad() const;
+	/// True when createSession names an existing workspace that the running deletion keeps, so it adds no workspace.
+	bool CreatesChatInKeptWorkspace(const nlohmann::json& payload) const;
 
 	// ---- action handlers -------------------------------------------------
 	void RefreshUsageTargets();
@@ -416,6 +430,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void HandleSetHostAdmission(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleRunHeldWorkAnyway(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleApplyShellActions(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleGetLeftoverShellActions(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleResolveLeftoverShellAction(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleDismissShellActionNotification(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleManagePullRequestWatch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleRefreshCliProviderVersion(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
@@ -448,7 +464,12 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void HandleRetryPendingDeletion(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void StartWorkspaceDeletion(CefRefPtr<CefBrowser> browser, const std::vector<std::string>& folder_ids, CefRefPtr<Callback> cb);
 	void StartChatDeletion(CefRefPtr<CefBrowser> browser, const std::vector<std::string>& chat_ids, bool single_chat, CefRefPtr<Callback> cb);
-	void StartPreparedDeletion(CefRefPtr<CefBrowser> browser, std::shared_ptr<uam::WorkspaceDeletionTask> task, bool single_chat, CefRefPtr<Callback> cb);
+	/// False, with the reply already refused, when another deletion or an unfinished read is in the way. No callback means no visible progress.
+	bool StartPreparedDeletion(CefRefPtr<CefBrowser> browser, std::shared_ptr<uam::WorkspaceDeletionTask> task, bool single_chat, CefRefPtr<Callback> cb);
+	struct DeletionRun;
+	void RunDeletionStep(const std::shared_ptr<DeletionRun>& run, std::function<uam::query_handler_async::AsyncCefResult()> work);
+	void AdvanceDeletion(const std::shared_ptr<DeletionRun>& run, const uam::query_handler_async::AsyncCefResult& worked);
+	void EndDeletion(const std::shared_ptr<DeletionRun>& run, int status = 500, const std::string& error = {});
 	void HandleDeleteFolder(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleToggleFolder(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleReorderFolders(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
@@ -484,6 +505,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	bool ApplyPendingChatBranch(CefRefPtr<CefBrowser> browser, ChatSession& chat, CefRefPtr<Callback> cb, std::function<void()> resume);
 	void HandleCreateChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleDiscardChatWorktreeChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleAnswerWorktreeCleanup(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleRestoreChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandlePreviewChatTurnRollback(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);

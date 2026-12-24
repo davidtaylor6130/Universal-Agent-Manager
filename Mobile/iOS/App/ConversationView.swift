@@ -29,7 +29,7 @@ struct ConversationView: View
             Rectangle().fill(UAMTheme.line).frame(height: 0.5)
             if !model.connected
             {
-                Label("Reconnecting · Your draft is saved on this phone", systemImage: "wifi.slash")
+                Label(model.connectionRequiresPairing ? "Go back to your chats to pair again · Your draft is saved on this phone" : "Reconnecting · Your draft is saved on this phone", systemImage: "wifi.slash")
                     .font(.caption).foregroundStyle(.secondary).padding(10)
             }
             if let error = model.error { ErrorStrip(message: error) { model.error = nil } }

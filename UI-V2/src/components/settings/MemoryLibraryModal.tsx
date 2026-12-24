@@ -224,7 +224,7 @@ export interface MemoryLibraryHandle { requestLeave(next: () => void): void }
 const LOCATION_ROW_CLASS = 'relative z-[1] flex w-full min-w-0 items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs text-[var(--text-2)] transition-colors duration-[var(--dur-fast)] data-[active=true]:text-[var(--text)]'
 
 /** One location in the rail. The root path is the tooltip, so the pane never repeats it. */
-function LocationRow({ location, active, icon: Icon, onChoose }: { location: MemoryLocationGroup; active: boolean; icon: LucideIcon; onChoose: () => void }) {
+function LocationRow({ location, countUnknown, active, icon: Icon, onChoose }: { location: MemoryLocationGroup; countUnknown: boolean; active: boolean; icon: LucideIcon; onChoose: () => void }) {
   return (
     <Tooltip label={location.rootPath}>
       <RowButton
@@ -236,7 +236,7 @@ function LocationRow({ location, active, icon: Icon, onChoose }: { location: Mem
       >
         <Icon size={14} aria-hidden style={{ color: active ? 'var(--accent)' : 'var(--text-3)', flexShrink: 0 }} />
         <span className="min-w-0 flex-1 truncate text-xs">{location.label}</span>
-        <span className="text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>{location.count}</span>
+        <span className="text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>{countUnknown ? <><span aria-hidden>?</span><span className="sr-only">number of memories unknown</span></> : location.count}</span>
       </RowButton>
     </Tooltip>
   )
@@ -254,6 +254,8 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
   const memoryLibraryEntries = closing ? lastLibrary.current.entries : liveEntries
   const memoryLibraryLoading = useAppStore((s) => s.memoryLibraryLoading)
   const memoryLibraryError = useAppStore((s) => s.memoryLibraryError)
+  const memoryLibraryFailures = useAppStore((s) => s.memoryLibraryFailures)
+  const memoryLibraryRemoteLoading = useAppStore((s) => s.memoryLibraryRemoteLoading)
   const closeMemoryLibrary = useAppStore((s) => s.closeMemoryLibrary)
   const refreshMemoryLibrary = useAppStore((s) => s.refreshMemoryLibrary)
   const createMemoryEntry = useAppStore((s) => s.createMemoryEntry)
@@ -510,8 +512,12 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     : !draft.memory.trim() ? 'Add the memory text to save' : undefined
   const pendingCountLabel = `${pendingMassDeleteCount} ${pendingMassDeleteCount === 1 ? 'memory' : 'memories'}`
 
+  // A location that could not be read, or has not answered yet, must not claim to be empty.
+  const failureOf = (location?: MemoryLocationGroup) => memoryLibraryFailures.find((failure) => location?.key === (failure.scopeType === 'global' ? 'global' : `folder:${failure.folderId}`))
+  const isPending = (location?: MemoryLocationGroup) => memoryLibraryRemoteLoading &&
+    (folders.find((folder) => location?.key === `folder:${folder.id}`)?.executionHostId || 'local') !== 'local'
   const listNavItem = (location: MemoryLocationGroup, icon: LucideIcon) => (
-    <LocationRow key={location.key} location={location} active={location.key === selectedLocation?.key} icon={icon} onChoose={() => chooseLocation(location.key)} />
+    <LocationRow key={location.key} location={location} countUnknown={location.count === 0 && Boolean(failureOf(location) || isPending(location))} active={location.key === selectedLocation?.key} icon={icon} onChoose={() => chooseLocation(location.key)} />
   )
 
   const addForm = (
@@ -660,6 +666,12 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     </div>
   )
 
+  const unreadableView = (
+    <div className="flex h-full min-h-[200px] items-center justify-center text-center">
+      <p className="text-sm" style={{ color: 'var(--text-3)' }}>The memory saved here could not be read. Nothing was deleted.</p>
+    </div>
+  )
+
   const listView = selectedLocation && (
     <div key={selectedLocation.key} className="grid gap-5">
       {selectedLocation.categories.map(({ label, entries }) => (
@@ -695,16 +707,19 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     </div>
   )
 
+  const selectedFailure = failureOf(selectedLocation)
+  const loadingView = memoryLibraryLoading || (isPending(selectedLocation) && !selectedFailure)
   const hasEntries = Boolean(selectedLocation && selectedLocation.entries.length > 0)
   const renderBody = (): ReactNode => {
     if (isAdding) return addForm
     if (viewingEntry) return detailView
     // A refresh keeps the shown list in place; the skeleton is only for a list not read yet.
-    if (memoryLibraryLoading && !hasEntries) return <SettingsLoading label="Loading memory library" rows={4} />
+    if (loadingView && !hasEntries) return <SettingsLoading label="Loading memory library" rows={4} />
+    if (!hasEntries && selectedFailure) return unreadableView
     if (!hasEntries) return memoryLibraryError ? null : emptyView
     return listView
   }
-  const bodyKey = isAdding ? 'add' : viewingEntry ? `entry:${viewingEntry.id}` : !hasEntries ? (memoryLibraryLoading ? 'loading' : 'empty') : `list:${selectedLocation!.key}`
+  const bodyKey = isAdding ? 'add' : viewingEntry ? `entry:${viewingEntry.id}` : !hasEntries ? (loadingView ? 'loading' : selectedFailure ? 'unreadable' : 'empty') : `list:${selectedLocation!.key}`
   const toolbarKey = isAdding ? 'add' : viewingEntry ? 'entry' : 'list'
 
   const toolbar = isAdding ? (
@@ -822,6 +837,16 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                   <Notice tone="error" dismissLabel="Dismiss memory error" onDismiss={() => useAppStore.setState({ memoryLibraryError: '' })}
                     actions={<Button size="sm" variant="ghost" disabled={memoryLibraryLoading} onClick={() => void refreshMemoryLibrary()}>Try again</Button>}>
                     {lastError.current}
+                  </Notice>
+                </div>
+              )}
+              {memoryLibraryFailures.length > 0 && !isAdding && !viewingEntry && (
+                <div className="mb-4">
+                  <Notice tone="warning" dismissible={false}
+                    title={memoryLibraryFailures.length === 1 ? `Memory in ${memoryLibraryFailures[0].label} could not be read.` : `Memory in ${memoryLibraryFailures.length} locations could not be read.`}
+                    actions={<Button size="sm" variant="ghost" disabled={memoryLibraryLoading || memoryLibraryRemoteLoading} onClick={() => void refreshMemoryLibrary()}>Try again</Button>}
+                    details={memoryLibraryFailures.map((failure) => <div key={`${failure.scopeType}:${failure.folderId}`}>{failure.label}: {failure.error}</div>)}>
+                    All other memories are shown.
                   </Notice>
                 </div>
               )}

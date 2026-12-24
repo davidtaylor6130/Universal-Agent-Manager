@@ -2,6 +2,7 @@
 #include "common/config/compute_pools.h"
 #include "common/config/host_admission_config.h"
 #include "common/runtime/acp/acp_session_runtime.h"
+#include "common/runtime/acp/compute_pool_gate.h"
 #include "common/utils/diagnostic_log.h"
 #include "app/data_folder_settings_service.h"
 #include "app/central_instruction_file_service.h"
@@ -10,6 +11,7 @@
 #include "app/host_load_integration.h"
 #include "common/config/settings_store.h"
 #include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/config/host_scoped_settings.h"
 #include "common/config/provider_availability.h"
@@ -573,26 +575,12 @@ void UamQueryHandler::HandleSetHostAdmission(CefRefPtr<CefBrowser> browser, cons
 	uam::PushStateUpdateIfChanged(browser, m_app);
 }
 
-/// Run anyway for a chat turn or CLI View that host admission holds because its computer is full or overloaded.
+/// Run anyway for a chat turn or CLI View that waits for its computer or for the repository check before a routed start.
 /// It applies to the start held now only, and only where the hold offered it.
 void UamQueryHandler::HandleRunHeldWorkAnyway(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const std::string chat_id = payload.value("chatId", std::string());
-	bool applied = false;
-	if (uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id); session != nullptr && session->compute_pool_wait_run_anyway)
-	{
-		session->host_admission_run_anyway = true;
-		session->reconnect_not_before_time_s = 0.0;
-		applied = true;
-	}
-	for (const std::unique_ptr<uam::CliTerminalState>& terminal : m_app.cli_terminals)
-		if (terminal && (terminal->attached_chat_id == chat_id || terminal->frontend_chat_id == chat_id) && terminal->host_admission_run_anyway_offered)
-		{
-			terminal->host_admission_run_anyway = true;
-			terminal->host_admission_retry_at_s = 0.0; // The next poll tries once more, now.
-			applied = true;
-		}
-	if (!applied)
+	if (!uam::compute_pools::RunHeldWorkAnyway(m_app, chat_id))
 	{
 		cb->Failure(409, "This chat is no longer waiting for its computer.");
 		return;
@@ -838,10 +826,22 @@ void UamQueryHandler::HandleSetPermissionCommandRules(CefRefPtr<CefBrowser> brow
 		const std::optional<bool> enabled = uam::nlohmann_json::BoolFieldStrict(payload, "aiReviewEnabled");
 		if (!enabled)
 		{
+			m_app.settings = previous;
 			cb->Failure(400, "aiReviewEnabled must be a boolean.");
 			return;
 		}
 		m_app.settings.permission_ai_review_enabled = *enabled;
+	}
+	if (payload.contains("aiReviewOutsideReads"))
+	{
+		const std::optional<bool> enabled = uam::nlohmann_json::BoolFieldStrict(payload, "aiReviewOutsideReads");
+		if (!enabled)
+		{
+			m_app.settings = previous;
+			cb->Failure(400, "aiReviewOutsideReads must be a boolean.");
+			return;
+		}
+		m_app.settings.permission_ai_review_outside_reads = *enabled;
 	}
 	if (!PersistenceCoordinator().SaveSettings(m_app))
 	{
@@ -1049,7 +1049,7 @@ void UamQueryHandler::HandleApplyCliProviderVersion(CefRefPtr<CefBrowser> browse
 
 	const std::string version = uam::strings::Trim(payload.value("version", ""));
 	std::string error;
-	if (!ProviderCliCompatibilityService().StartInstallProviderVersion(m_app, provider_id, version, &error, execution_host_id, payload.value("stopSessions", false), false, payload.value("allowInteractiveElevation", false)))
+	if (!ProviderCliCompatibilityService().StartInstallProviderVersion(m_app, provider_id, version, &error, execution_host_id, payload.value("stopSessions", false), false, payload.value("allowInteractiveElevation", false), payload.value("useOwnUpdater", false)))
 	{
 		m_app.status_line = FailureDetailOrFallback(error, "Failed to start provider CLI install.");
 		uam::PushStateUpdateIfChanged(browser, m_app);
@@ -1755,6 +1755,12 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	{
 		cb->Failure(400, "SVN through Git takes at most 64 absolute workspace folders."); return;
 	}
+	std::vector<VcsWorkspaceChoice> workspace_choices;
+	const bool has_workspace_choices = payload.contains("vcsWorkspaceChoices");
+	if (has_workspace_choices && !uam::vcs_choice::ParseChoices(payload["vcsWorkspaceChoices"], workspace_choices))
+	{
+		cb->Failure(400, "Each remembered choice needs an absolute workspace folder and either Git or SVN."); return;
+	}
 	const nlohmann::json* port_value = uam::nlohmann_json::FindStringField(payload, "gitPortMethod");
 	const std::string port_method = port_value ? port_value->get<std::string>() : std::string();
 	if (payload.contains("gitPortMethod") && (!port_value || (port_method != "patch" && port_method != "merge" && port_method != "squash")))
@@ -1767,6 +1773,11 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	    (payload.contains("gitSnapshotPlainFolders") && !snapshot_plain_folders))
 	{
 		cb->Failure(400, "Managed Git snapshot settings must be booleans."); return;
+	}
+	const std::optional<bool> rollback_undo_commits = uam::nlohmann_json::BoolFieldStrict(payload, "gitRollbackUndoCommits");
+	if (payload.contains("gitRollbackUndoCommits") && !rollback_undo_commits)
+	{
+		cb->Failure(400, "Undoing commits on rollback must be a boolean."); return;
 	}
 	const std::optional<bool> automatic_worktree = uam::nlohmann_json::BoolFieldStrict(payload, "gitAutoWorktree");
 	const nlohmann::json* base_value = uam::nlohmann_json::FindStringField(payload, "gitDefaultBaseBranch");
@@ -1781,12 +1792,13 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	const bool has_cleanup = payload.contains("worktreeCleanupEnabled");
 	const bool has_days = payload.contains("worktreeRetentionDays");
 	const std::optional<bool> cleanup_enabled = uam::nlohmann_json::BoolFieldStrict(payload, "worktreeCleanupEnabled");
-	const std::optional<int> retention_days = uam::nlohmann_json::IntFieldStrict(payload, "worktreeRetentionDays");
+	std::optional<int> retention_days = uam::nlohmann_json::IntFieldStrict(payload, "worktreeRetentionDays");
 	if ((has_cleanup && !cleanup_enabled) || (has_days && (!retention_days || *retention_days < 1 || *retention_days > 3650)))
 	{
-		cb->Failure(400, "Worktree cleanup requires a boolean and retention from 1 to 3650 days.");
+		cb->Failure(400, "Automatic cleanup requires a boolean and retention from 1 to 3650 days.");
 		return;
 	}
+	if (retention_days) retention_days = uam::settings::CleanupRetentionDays(*retention_days);
 	// Accepted policy changes cannot race an exclusive background removal.
 	const bool policy_changed = m_app.settings.git_enabled != *git_enabled ||
 	    (cleanup_enabled && m_app.settings.worktree_cleanup_enabled != *cleanup_enabled) ||
@@ -1795,7 +1807,7 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (policy_changed)
 	{
 		lease = m_app.worktree_retention_gate.TryAcquireMutation();
-		if (!lease) { cb->Failure(409, "Worktree cleanup is finishing; change the setting again shortly."); return; }
+		if (!lease) { cb->Failure(409, "Automatic cleanup is finishing; change the setting again shortly."); return; }
 	}
 	const AppSettings previous = m_app.settings;
 	m_app.settings.git_enabled = *git_enabled;
@@ -1803,10 +1815,12 @@ void UamQueryHandler::HandleSetVcsSettings(CefRefPtr<CefBrowser> browser, const 
 	if (automatic_worktree) m_app.settings.git_auto_worktree = *automatic_worktree;
 	if (snapshot_svn) m_app.settings.git_snapshot_svn = *snapshot_svn;
 	if (snapshot_plain_folders) m_app.settings.git_snapshot_plain_folders = *snapshot_plain_folders;
+	if (rollback_undo_commits) m_app.settings.git_rollback_undo_commits = *rollback_undo_commits;
 	if (pull_before_chat) m_app.settings.git_pull_before_chat = *pull_before_chat;
 	if (svn_update_before_chat) m_app.settings.svn_update_before_chat = *svn_update_before_chat;
 	if (has_svn_layouts) m_app.settings.svn_repository_layouts = std::move(svn_layouts);
 	if (has_mirror_workspaces) m_app.settings.svn_git_mirror_workspaces = std::move(mirror_workspaces);
+	if (has_workspace_choices) m_app.settings.vcs_workspace_choices = std::move(workspace_choices);
 	if (port_value) m_app.settings.git_port_method = port_method == "merge" ? GitPortMethod::Merge : port_method == "squash" ? GitPortMethod::Squash : GitPortMethod::Patch;
 	if (base_value) m_app.settings.git_default_base_branch = base_branch;
 	if (cleanup_enabled) m_app.settings.worktree_cleanup_enabled = *cleanup_enabled;

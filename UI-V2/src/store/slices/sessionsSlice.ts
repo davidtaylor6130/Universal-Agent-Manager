@@ -17,25 +17,22 @@ import { defaultsForExecutionHost, withSettingsScope } from '../../utils/setting
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
-import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
+import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, WorktreeCleanupAnswer, WorktreeCleanupQuestion, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import {
-  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
+  BUILT_IN_PROVIDERS,
   DEFAULT_PROVIDER_ID,
-  GEMINI_CLI_PROVIDER_ID,
-  OPENCODE_CLI_PROVIDER_ID,
-  SUPPORTED_CLI_PROVIDER_IDS,
-  fallbackProviderForId,
   normalizeCliProviderIdAlias,
   permissionTierForProvider,
   providerCapabilities,
   providerMetadataForId,
 } from '../../utils/providerMetadata'
-import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, sanitizeSvnMirrorPublishResult, sanitizeSvnMirrorPullResult, sanitizeSvnMirrorState, stringOr } from '../cpp/sanitizers'
+import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, sanitizeSvnMirrorPublishResult, sanitizeSvnMirrorPullResult, sanitizeSvnMirrorState, stringList, stringOr } from '../cpp/sanitizers'
+import { agentPermissionSummary } from '../../types/permissionRules'
 import {
   acpBindingsEquivalent,
   attachmentsEquivalent,
@@ -118,18 +115,6 @@ const initialSessions: Session[] = [
     updatedAt: new Date(),
   },
 ]
-
-function initialProvider(providerId: string, color: string): Provider {
-  return { ...fallbackProviderForId(providerId), color }
-}
-
-const initialProviders: Provider[] = [
-  initialProvider(GEMINI_CLI_PROVIDER_ID, '#f97316'),
-  initialProvider(CODEX_CLI_PROVIDER_ID, '#0ea5e9'),
-  initialProvider(CLAUDE_CLI_PROVIDER_ID, '#7c3aed'),
-  initialProvider(OPENCODE_CLI_PROVIDER_ID, '#14b8a6'),
-  initialProvider(COPILOT_CLI_PROVIDER_ID, '#22c55e'),
-].filter((provider) => SUPPORTED_CLI_PROVIDER_IDS.includes(provider.id))
 
 let sessionCounter = 10
 
@@ -632,7 +617,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     chatHistoryErrorWasRefreshBySessionId: {} as Record<string, boolean>,
     chatHistoryReadBySessionId: {} as Record<string, { requestId: string; birth: number; refreshNative?: boolean }>,
     chatHistoryPageBySessionId: {} as Record<string, AcceptedHistoryPage>,
-    providers: inCef ? [] : initialProviders,
+    providers: inCef ? [] : BUILT_IN_PROVIDERS,
     cliBindingBySessionId: {} as Record<string, CliBinding>,
     acpBindingBySessionId: {} as Record<string, AcpBinding>,
     providerModelCatalogs: [] as ProviderModelCatalog[],
@@ -673,16 +658,19 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     gitAutoWorktree: true,
     gitSnapshotSvn: true,
     gitSnapshotPlainFolders: true,
+    gitRollbackUndoCommits: true,
     gitDefaultBaseBranch: '',
     gitPullBeforeChat: false,
     svnUpdateBeforeChat: false,
     svnRepositoryLayouts: [],
     svnGitMirrorWorkspaces: [],
+    vcsWorkspaceChoices: [],
     gitPortMethod: 'patch' as VcsStorageSettings['gitPortMethod'],
     worktreeCleanupEnabled: true,
     worktreeRetentionDays: 14,
     backupLogRetentionDays: 14,
     httpCacheClearIntervalDays: 0,
+    worktreeCleanup: { questions: [], saved: [] },
     centralProviderConfiguration: DEFAULT_CENTRAL_PROVIDER_CONFIGURATION,
     mcpServers: [] as McpServerConfiguration[],
     hostScopedSettingsValues: {},
@@ -1559,6 +1547,18 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return failedGitWorktreeResult('Git worktree actions require the desktop runtime.')
     },
 
+    answerWorktreeCleanup: async (question: Pick<WorktreeCleanupQuestion, 'id' | 'state'>, answer: WorktreeCleanupAnswer) => {
+      if (!isCefContext()) return 'Worktree cleanup requires the desktop runtime.'
+      const response = await sendToCEF({ action: 'answerWorktreeCleanup', payload: { id: question.id, state: question.state, answer } })
+      return response.ok ? '' : response.error || 'UAM could not carry out your answer.'
+    },
+
+    restoreChatWorktree: async (id: string) => {
+      if (!isCefContext()) return 'Worktree cleanup requires the desktop runtime.'
+      const response = await sendToCEF({ action: 'restoreChatWorktree', payload: { chatId: id } })
+      return response.ok ? '' : response.error || 'UAM could not restore the worktree.'
+    },
+
     portChatWorktreeChanges: async (id: string): Promise<GitWorktreeResult> => {
       if (isCefContext()) {
         const response = await sendToCEF<GitWorktreeResult>({
@@ -1588,11 +1588,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return response.data ?? null
     },
 
-    rollbackChatTurn: async (id: string, messageIndex: number): Promise<GitTurnCheckpointResult | null> => {
+    rollbackChatTurn: async (id: string, messageIndex: number, undoCommits: boolean): Promise<GitTurnCheckpointResult | null> => {
       if (!isCefContext()) return null
       const response = await sendToCEF<GitTurnCheckpointResult>({
         action: 'rollbackChatTurn',
-        payload: { chatId: id, messageIndex },
+        payload: { chatId: id, messageIndex, undoCommits },
       })
       if (!response.ok) {
         console.error('[CEF] rollbackChatTurn failed:', response.error)
@@ -1790,6 +1790,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return {
         ok: true,
         conflicts: data.conflicts === true,
+        ...(data.upToDate === true ? { upToDate: true } : {}),
         conflictedFiles: Array.isArray(data.conflictedFiles) ? data.conflictedFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         remainingFiles: Array.isArray(data.remainingFiles) ? data.remainingFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         revision: stringOr(data.revision),
@@ -1805,6 +1806,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
           : [],
         skipped: Array.isArray(data.skipped) ? data.skipped.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        revisionsLeft: data.revisionsLeft === true,
       }
     },
 
@@ -2469,7 +2471,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
             if (!isRecord(entry)) return []
             const agentId = stringOr(entry.id).trim().toLowerCase()
             if (!agentId) return []
-            const agent: UamAgentSummary = { id: agentId, description: stringOr(entry.description), builtIn: Boolean(entry.builtIn) }
+            const permissions = entry.builtIn ? '' : agentPermissionSummary({
+              workspaceAccess: stringOr(entry.workspaceAccess, 'write'), allowCommands: stringList(entry.allowCommands), denyCommands: stringList(entry.denyCommands),
+            })
+            const agent: UamAgentSummary = { id: agentId, description: stringOr(entry.description), builtIn: Boolean(entry.builtIn), ...(permissions ? { permissions } : {}) }
             // Listed so an imported helper is visible; the picker shows it as unselectable and the backend refuses it as a chat agent.
             return [stringOr(entry.mode) === 'subagent' ? { ...agent, delegateOnly: true } : agent]
           })
@@ -2614,9 +2619,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         if (!response.ok) return computerUseFailure(response.error)
       }
       set((state) => ({
-        sessions: state.sessions.map((candidate) => candidate.id === id ? {
+        // Control may have ended while this was sent; a resumed chat without a window goes back to waiting for one.
+        sessions: state.sessions.map((candidate) => candidate.id === id && candidate.computerUseEnabled ? {
           ...candidate,
-          computerUse: { enabled: true, state: controlState, history: candidate.computerUse?.history ?? [] },
+          computerUse: { enabled: true, state: controlState === 'running' && !candidate.computerUseTargetId ? 'armed' : controlState, history: candidate.computerUse?.history ?? [] },
         } : candidate),
       }))
       return computerUseSuccess
@@ -2990,7 +2996,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return false
     },
 
-    applyCliProviderVersion: async (providerId: string, version: string, executionHostId?: string): Promise<boolean> => {
+    applyCliProviderVersion: async (providerId: string, version: string, executionHostId?: string, useOwnUpdater?: boolean): Promise<boolean> => {
       const targetProviderId = normalizeCliProviderIdAlias(providerId)
       const targetVersion = version.trim()
       if (!targetProviderId || !targetVersion) return false
@@ -2998,7 +3004,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       if (isCefContext()) {
         const response = await sendToCEF({
           action: 'applyCliProviderVersion',
-          payload: { providerId: targetProviderId, version: targetVersion, allowInteractiveElevation: true, ...(executionHostId?.trim() ? { executionHostId: executionHostId.trim() } : {}) },
+          payload: { providerId: targetProviderId, version: targetVersion, allowInteractiveElevation: true, ...(executionHostId?.trim() ? { executionHostId: executionHostId.trim() } : {}), ...(useOwnUpdater ? { useOwnUpdater } : {}) },
           requestId: createRequestId('applyCliProviderVersion'),
         })
         return response.ok
@@ -3053,6 +3059,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const existingBinding = state.cliBindingBySessionId[sessionId]
         const resolvedTerminalId = binding.terminalId ?? existingBinding?.terminalId ?? ''
         const startupTime = binding.startupTime ?? (resolvedTerminalId === existingBinding?.terminalId ? existingBinding?.startupTime : undefined)
+        const sameLaunch = resolvedTerminalId === existingBinding?.terminalId && startupTime === existingBinding?.startupTime
         const running = binding.running ?? existingBinding?.running ?? false
         const turnState = binding.turnState ?? existingBinding?.turnState ?? 'idle'
         const processing = binding.processing ?? existingBinding?.processing ?? false
@@ -3089,6 +3096,9 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           cliBindingBySessionId: {
             ...state.cliBindingBySessionId,
             [sessionId]: {
+              // An answer about the same launch keeps what native state already reported, such as a wait for a free slot.
+              ...(sameLaunch ? existingBinding : {}),
+              hostAdmissionWait: running ? undefined : 'hostAdmissionWait' in binding ? binding.hostAdmissionWait : sameLaunch ? existingBinding?.hostAdmissionWait : undefined,
               terminalId: resolvedTerminalId,
               startupTime,
               boundChatId: binding.boundChatId ?? existingBinding?.boundChatId ?? sessionId,
@@ -3530,14 +3540,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return Boolean(response.data?.started || response.data?.pending || response.data?.current)
     },
 
-    setAcpConfigOption: async (sessionId: string, configId: string, value: string): Promise<boolean> => {
+    setAcpConfigOption: async (sessionId: string, configId: string, value: string, onFailure?: (reason: string) => void): Promise<boolean> => {
       const option = get().acpBindingBySessionId[sessionId]?.configOptions?.find((candidate) => candidate.id === configId)
-      if (!option || !option.options.some((choice) => choice.value === value)) return false
-      if (!isCefContext()) return false
+      const title = `${option?.name || configId} was not changed`
+      if (!option || !option.options.some((choice) => choice.value === value)) {
+        reportRefusal(title, 'The provider no longer offers that choice.', onFailure)
+        return false
+      }
+      if (!isCefContext()) {
+        set((state) => ({ sessions: state.sessions.map((session) => session.id === sessionId ? { ...session, providerOptionChoices: { ...session.providerOptionChoices, [configId]: value } } : session) }))
+        return true
+      }
       const response = await sendToCEF({
         action: 'setAcpConfigOption',
         payload: { chatId: sessionId, configId, value },
       })
+      if (!response.ok) reportRefusal(title, response.error, onFailure)
       return response.ok
     },
 

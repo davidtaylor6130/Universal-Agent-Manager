@@ -85,12 +85,27 @@ void UamQueryHandler::HandleListMemoryEntries(CefRefPtr<CefBrowser> /*browser*/,
 		return;
 	}
 	const std::string request_id = payload.value("requestId", "");
+	const std::size_t remote_workspace_count = scope.remote_scopes.size() + scope.unavailable.size();
+	// The combined view asks for this computer's memories first, so they never wait for an SSH host.
+	if (payload.value("localOnly", false)) { scope.remote_scopes.clear(); scope.unavailable.clear(); }
+	CefRefPtr<CefTaskRunner> runner;
+	if (scope.remote_host) runner = SlowQueryRunner(scope.remote_host->id);
+	else if (!scope.remote_scopes.empty()) runner = SlowQueryRunner("memory");
+	std::stop_token stop_token;
+	if (!scope.remote_scopes.empty())
+	{
+		m_memoryListStop.request_stop();
+		m_memoryListStop = std::stop_source{};
+		stop_token = m_memoryListStop.get_token();
+	}
 
-	RunAsyncCefQuery(m_asyncLifetime, cb,
-	                 [scope, request_id]()
+	RunAsyncCefQuery(runner, m_asyncLifetime, cb,
+	                 [scope, request_id, remote_workspace_count, stop_token]()
 	                 {
 		                 std::string error;
-		                 const std::vector<MemoryLibraryService::Entry> entries = MemoryLibraryService::ListEntries(scope, &error);
+		                 std::vector<MemoryLibraryService::Failure> failures;
+		                 const std::vector<MemoryLibraryService::Entry> entries = MemoryLibraryService::ListEntries(scope, &error, &failures, stop_token);
+		                 if (stop_token.stop_requested()) return AsyncFailure(409, "A newer memory request replaced this one.");
 		                 if (!error.empty())
 		                 {
 			                 return AsyncFailure(500, error);
@@ -105,6 +120,10 @@ void UamQueryHandler::HandleListMemoryEntries(CefRefPtr<CefBrowser> /*browser*/,
 
 		                 nlohmann::json response;
 		                 response["scope"] = std::move(scope_json);
+		                 response["remoteWorkspaceCount"] = remote_workspace_count;
+		                 response["failures"] = nlohmann::json::array();
+		                 for (const MemoryLibraryService::Failure& failure : failures)
+			                 response["failures"].push_back({{"scopeType", failure.scope_type}, {"folderId", failure.folder_id}, {"label", failure.label}, {"error", failure.error}});
 		                 response["entries"] = nlohmann::json::array();
 		                 for (const MemoryLibraryService::Entry& entry : entries)
 		                 {
@@ -145,7 +164,9 @@ void UamQueryHandler::HandleReadMemoryEntry(CefRefPtr<CefBrowser> /*browser*/, c
 		return;
 	}
 	const std::string request_id = payload.value("requestId", "");
-	RunAsyncCefQuery(m_asyncLifetime, cb,
+	// An SSH host that does not answer must not hold up the saved-file reads that share the default lane.
+	const bool remote = scope.remote_host || entry_id.starts_with("remote:");
+	RunAsyncCefQuery(remote ? SlowQueryRunner(scope.remote_host ? scope.remote_host->id : std::string("memory-entry")) : nullptr, m_asyncLifetime, cb,
 	    [scope, entry_id, request_id]()
 	    {
 		    std::string content;
@@ -253,14 +274,9 @@ void UamQueryHandler::HandleDeleteMemoryEntry(CefRefPtr<CefBrowser> browser, con
 		MemoryService::RefreshMemoryActivityAsync(m_app);
 		uam::PushStateUpdateIfChanged(browser, m_app);
 	};
-	// An SSH entry is deleted on its host, which may not answer for 45 seconds: never on the UI thread (#870).
-	if (scope.remote_host || (scope.scope_type == "all" && entry_id.starts_with("remote:")))
-	{
-		RunAsyncCefQuery(SlowQueryRunner(scope.remote_host ? scope.remote_host->id : std::string("memory")), m_asyncLifetime, cb, remove, changed);
-		return;
-	}
-	AsyncCefResult result = remove();
-	CompleteAsyncCefQuery(cb, result, changed);
+	// An SSH entry is deleted on its host, which may not answer for 45 seconds (#870), and a local one also leaves every
+	// installed setup copy, which may wait for a launch being prepared: neither runs on the UI thread or a shared file lane.
+	RunAsyncCefQuery(SlowQueryRunner(scope.remote_host ? scope.remote_host->id : std::string("memory-entry")), m_asyncLifetime, cb, remove, changed);
 }
 
 void UamQueryHandler::HandleOpenMemoryRoot(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)

@@ -1,5 +1,7 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
 import { VcsAdapterSettings } from './VcsAdapterSettings'
+import { AutomaticCleanupSettingsSection } from './AutomaticCleanupSettingsSection'
+import { UnusedWorktreesSettingsSection } from './UnusedWorktreesSettingsSection'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -24,6 +26,7 @@ import { ComputerUseSettingRow } from './ComputerUseSettingRow'
 import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
+import { useLeaveGuard, type SettingsDraftHandle } from './useLeaveGuard'
 import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
@@ -72,6 +75,7 @@ import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSet
 import { ComputePoolsSettings } from './ComputePoolsSettings'
 import { MemoryLibraryModal, type MemoryLibraryHandle } from './MemoryLibraryModal'
 import { MarkdownStoreModal, type MarkdownStoreHandle } from './MarkdownStoreModal'
+import { OwnInstallerDialog, type OwnInstallerChoice } from '../shared/OwnInstallerDialog'
 import { StatusIndicator } from '../shared/StatusIndicator'
 import {
   CLAUDE_CLI_PROVIDER_ID,
@@ -87,6 +91,7 @@ import {
   providerMetadataForId,
   providerSupportsTextWorkers,
   providerShortName,
+  cliFromOwnInstaller,
 } from '../../utils/providerMetadata'
 import { buildProviderReasoningOptions, buildCodexSpeedOptions, buildModelOptions, modelCatalogForDefaults, reasoningEffortForModel, titleFromModelId } from '../chat/modelOptions'
 import './settings-motion.css'
@@ -143,8 +148,6 @@ function StatusMessage({ message, className = 'text-xs' }: { message: StatusMess
     {message.text}
   </div>
 }
-
-interface SettingsDraftHandle { requestLeave: (next: () => void) => void }
 
 const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputControls(_props, ref) {
   const saved = useAppStore(useShallow((state) => ({
@@ -429,6 +432,150 @@ function memoryModelOptions(provider?: Provider, providerId = '', selectedModelI
   ]
 }
 
+/** Memory defaults and workers share one draft, so one Save or Discard covers the page. */
+const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Provider[] }>(function MemorySettingsControls({ providers }, ref) {
+  const saved = useAppStore(useShallow((state) => ({
+    memoryLevelDefault: state.memoryLevelDefault,
+    memoryIdleDelaySeconds: state.memoryIdleDelaySeconds,
+    memoryRecallBudgetBytes: state.memoryRecallBudgetBytes,
+  })))
+  const savedBindings = useAppStore(useShallow((state) => state.memoryWorkerBindings))
+  const sessions = useAppStore(useShallow((state) => state.sessions))
+  const folders = useAppStore(useShallow((state) => state.folders))
+  const acpBindings = useAppStore(useShallow((state) => state.acpBindingBySessionId))
+  const providerModelCatalogs = useAppStore(useShallow((state) => state.providerModelCatalogs))
+  const activeSessionId = useAppStore((state) => state.activeSessionId)
+  const setMemorySettings = useAppStore((state) => state.setMemorySettings)
+  const setSessionMemoryLevel = useAppStore((state) => state.setSessionMemoryLevel)
+  const openMemoryScanModal = useAppStore((state) => state.openMemoryScanModal)
+  const [edits, setEdits] = useState<Partial<typeof saved>>({})
+  const [bindingEdits, setBindingEdits] = useState<Record<string, MemoryWorkerBinding>>({})
+  // A chat choice belongs to the chat it was made for, even if another chat becomes the current one meanwhile.
+  const [chatEdits, setChatEdits] = useState<Record<string, MemoryLevel>>({})
+  const [saving, setSaving] = useState(false)
+  const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
+  const draft = { ...saved, ...edits }
+  const savedBinding = (providerId: string): MemoryWorkerBinding => savedBindings[providerId] ?? { workerProviderId: providerId, workerModelId: '' }
+  const changedSettings = Object.fromEntries(Object.entries(edits).filter(([key, value]) => value !== saved[key as keyof typeof saved])) as Partial<typeof saved>
+  const changedBindings = Object.fromEntries(Object.entries(bindingEdits).filter(([providerId, binding]) => {
+    const current = savedBinding(providerId)
+    return binding.workerProviderId !== current.workerProviderId || binding.workerModelId !== current.workerModelId
+  }))
+  const activeSession = sessions.find((session) => session.id === activeSessionId)
+  const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, saved.memoryLevelDefault)
+  const changedChats = Object.entries(chatEdits).filter(([id, level]) => {
+    const session = sessions.find((candidate) => candidate.id === id)
+    return session && level !== (session.memoryLevel ?? 'default')
+  })
+  const chatChanged = changedChats.some(([id]) => id === activeSessionId)
+  const settingsChanged = Object.keys(changedSettings).length > 0 || Object.keys(changedBindings).length > 0
+  const dirty = settingsChanged || changedChats.length > 0
+  const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
+  const edit = (patch: Partial<typeof saved>) => setEdits((current) => ({ ...current, ...patch }))
+  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdits({}) }
+  const save = async (next?: () => void) => {
+    if (saving || !dirty) return
+    setSaving(true)
+    try {
+      // The memory settings save reports its own failure; a part that did not save stays in the draft.
+      if (settingsChanged && !await setMemorySettings({
+        ...changedSettings,
+        ...(Object.keys(changedBindings).length > 0 ? { memoryWorkerBindings: { ...savedBindings, ...changedBindings } } : {}),
+      })) return
+      for (const [id, level] of changedChats) if (!await setSessionMemoryLevel(id, level)) {
+        reportAppFailure('Could not save the chat memory setting.', 'Try again.')
+        return
+      }
+      // Anything edited again while the save ran is still unsaved.
+      setEdits((current) => current === edits ? {} : current)
+      setBindingEdits((current) => current === bindingEdits ? {} : current)
+      setChatEdits((current) => current === chatEdits ? {} : current)
+      if (next) { setExit(null); next() }
+    } catch { reportAppFailure('Could not save the memory settings.', 'Try again.') }
+    finally { setSaving(false) }
+  }
+  return <>
+    <SettingsSection title="Memory defaults" actions={<>
+        <Button size="sm" disabled={saving || !dirty} onClick={discard}>Discard</Button>
+        <SaveButton saving={saving} disabled={saving || !dirty} onClick={() => void save()}>Save memory settings</SaveButton>
+      </>}>
+      <SettingRow
+        title="Default memory level"
+        description={MEMORY_POLICY_CHOICES.find((option) => option.id === draft.memoryLevelDefault)?.detail}
+        control={
+          <MenuSelect
+            label="Default memory level"
+            value={draft.memoryLevelDefault}
+            disabled={saving}
+            options={MEMORY_POLICY_CHOICES.filter((option) => option.id !== 'default').map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+            onChange={(level) => edit({ memoryLevelDefault: level as MemoryLevel })}
+          />
+        }
+      />
+      <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
+        status={!chatChanged && activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
+          ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
+        control={<MenuSelect label="Current chat memory policy" value={(activeSessionId && chatEdits[activeSessionId]) || (activeSession?.memoryLevel ?? 'default')} disabled={saving}
+          options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+          onChange={(level) => { if (activeSessionId) setChatEdits((current) => ({ ...current, [activeSessionId]: level as MemoryLevel })) }} />} /></Reveal>
+      <SettingRow
+        title="Idle delay"
+        description="Idle time before a chat's memory is processed."
+        control={
+          <NumberField label="Idle delay (seconds)" value={draft.memoryIdleDelaySeconds} min={MIN_MEMORY_IDLE_DELAY_SECONDS} max={MAX_MEMORY_IDLE_DELAY_SECONDS} unit="seconds"
+            onCommit={(value) => edit({ memoryIdleDelaySeconds: value })} />
+        }
+      />
+      <SettingRow
+        title="Recall budget"
+        description="Most saved memory added to each prompt."
+        control={
+          <NumberField label="Recall budget (bytes)" value={draft.memoryRecallBudgetBytes} min={MIN_MEMORY_RECALL_BUDGET_BYTES} max={MAX_MEMORY_RECALL_BUDGET_BYTES} step={256} unit="bytes"
+            onCommit={(value) => edit({ memoryRecallBudgetBytes: value })} />
+        }
+      />
+      <SettingRow
+        title="Scan current chats"
+        description="Choose chats to extract memories from older history."
+        control={<Button size="sm" variant="secondary" leadingIcon={<Search size={14} />} onClick={() => void openMemoryScanModal()}>Scan chats</Button>}
+      />
+    </SettingsSection>
+
+    <SettingsSection title="Memory workers">
+      <div>
+        {providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => {
+          const binding = bindingEdits[provider.id] ?? savedBinding(provider.id)
+          const workerProvider = providers.find((candidate) => candidate.id === binding.workerProviderId) ?? provider
+          const workerSession = latestLocalProviderSession(sessions, binding.workerProviderId)
+          const workerWorkspace = workerSession?.workspaceDirectory || localWorkspace
+          const workerAcp = (workerSession ? acpBindings[workerSession.id] : undefined)
+            ?? providerModelCatalogs.find((catalog) => (catalog.executionHostId || 'local') === 'local' && catalog.providerId === binding.workerProviderId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(workerWorkspace))
+          const modelOptions = memoryModelOptions(workerProvider, binding.workerProviderId, binding.workerModelId, workerAcp?.availableModels)
+          return (
+            <SettingRow
+              key={provider.id}
+              icon={<ProviderLogo providerId={provider.id} />}
+              title={`${providerDisplayName(provider, provider.id)} chats`}
+              control={
+              <div className="grid grid-cols-2 gap-2" style={{ width: 380 }}>
+                <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker provider`} value={binding.workerProviderId} disabled={saving}
+                  options={providers.filter((candidate) => providerSupportsTextWorkers(candidate.id)).map((candidate) => ({ value: candidate.id, label: providerDisplayName(candidate, candidate.id), icon: <ProviderLogo providerId={candidate.id} /> }))}
+                  onChange={(workerProviderId) => setBindingEdits((current) => ({ ...current, [provider.id]: { workerProviderId, workerModelId: '' } }))} />
+                <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker model`} value={binding.workerModelId} disabled={saving}
+                  options={modelOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+                  onChange={(workerModelId) => setBindingEdits((current) => ({ ...current, [provider.id]: { ...binding, workerModelId } }))} />
+              </div>
+              }
+            />
+          )
+        })}
+      </div>
+    </SettingsSection>
+    <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved memory settings" busy={saving} onStay={() => setExit(null)}
+      onDiscard={() => { discard(); setExit(null); exit() }} onSave={() => void save(exit)} />}</Presence>
+  </>
+})
+
 type SettingsSectionId = `provider:${string}` | 'provider-summary' | 'permissions' | 'permission-rules' | 'central-configuration' | 'appearance' | 'typography' | 'defaults' | 'agents' | 'cli-version' | 'remote-hosts' | 'routing' | 'phone' | 'automation' | 'voice-input' | 'memory-settings' | 'memory-store' | 'markdown-store' | 'goal-loops' | 'mcp-servers' | 'vcs' | 'editors' | 'shell-actions' | 'compute-pools' | 'chat-data' | 'storage-cleanup' | 'computer-use' | 'about'
 
 interface LocalChatBundleResult {
@@ -515,7 +662,7 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   permissions: 'privacy local network microphone speech recording accessibility authorization',
   'permission-rules': `command rules${CODEX_ENABLED ? ' saved codex' : ''} allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test`,
   vcs: 'git svn source control version control worktrees checkpoints commits revisions base branch merge squash patch pull',
-  'storage-cleanup': 'data folder directory storage migration restart cleanup retention worktrees backup logs cache days',
+  'storage-cleanup': 'data folder directory storage migration restart cleanup retention backup logs cache days',
   appearance: 'themes colours colors palettes dark light import export sidebar icons worktree paths compact working activity typography font fonts size text code monospace terminal message input',
   defaults: `models reasoning providers permissions safety approval yolo memory defaults ${PROVIDER_SEARCH_TERMS} reviewer`,
   agents: `agents agent store create edit delete helpers subagents instructions import providers ${PROVIDER_SEARCH_TERMS}`,
@@ -533,7 +680,7 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   editors: 'editors extensions associations groups default vscode clion file types file explorer finder open powershell pwsh terminal shell',
   'shell-actions': 'finder explorer context menus shell actions groups save',
   'compute-pools': 'compute pools limit concurrency slots queue gpu models local inference',
-  'chat-data': 'chat data native provider history discovery storage import export backup',
+  'chat-data': 'chat data native provider history discovery storage import export backup automatic cleanup retention unused worktrees setup copies patches weeks',
   about: 'version build release updates app information getting started guide first run onboarding help',
 }
 
@@ -775,11 +922,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
   const discoverProviderModels = useAppStore((s) => s.discoverProviderModels)
   const memoryEnabledDefault = useAppStore((s) => s.memoryEnabledDefault)
-  const memoryLevelDefault = useAppStore((s) => s.memoryLevelDefault)
   const memorySettingsUnconfirmedFields = useAppStore(useShallow((state) => state.memorySettingsUnconfirmedFields ?? []))
   const unconfirmedSettingsLabels = Array.from(new Set(memorySettingsUnconfirmedFields)).flatMap((field) =>
     Object.prototype.hasOwnProperty.call(MEMORY_SETTINGS_FIELD_LABELS, field) ? [MEMORY_SETTINGS_FIELD_LABELS[field]] : [])
-  const setSessionMemoryLevel = useAppStore((s) => s.setSessionMemoryLevel)
   const [memoryPolicySaving, setMemoryPolicySaving] = useState<Record<string, boolean>>({})
   const saveMemoryPolicy = async (key: string, save: () => Promise<boolean>) => {
     if (memoryPolicySaving[key]) return
@@ -791,8 +936,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     } catch { if (ownsFeedback()) reportAppFailure('Could not save the memory policy.', 'Try again.') }
     finally { if (ownsFeedback()) setMemoryPolicySaving((current) => ({ ...current, [key]: false })) }
   }
-  const memoryIdleDelaySeconds = useAppStore((s) => s.memoryIdleDelaySeconds)
-  const memoryRecallBudgetBytes = useAppStore((s) => s.memoryRecallBudgetBytes)
   const goalMaxLoopIterations = useAppStore((s) => s.goalMaxLoopIterations)
   const goalTokenBudget = useAppStore((s) => s.goalTokenBudget)
   const acpSetupInactivityTimeoutSeconds = useAppStore((s) => s.acpSetupInactivityTimeoutSeconds)
@@ -821,7 +964,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const customThemes = useAppStore(useShallow((s) => s.customThemes))
   const saveCustomTheme = useAppStore((s) => s.saveCustomTheme)
   const deleteCustomTheme = useAppStore((s) => s.deleteCustomTheme)
-  const memoryWorkerBindings = useAppStore(useShallow((s) => s.memoryWorkerBindings))
   const permissionReviewerProviderId = useAppStore((s) => s.permissionReviewerProviderId)
   const permissionReviewerModelId = useAppStore((s) => s.permissionReviewerModelId)
   const memoryLastStatus = useAppStore((s) => s.memoryLastStatus)
@@ -846,7 +988,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const computerUseAllowedApplications = useAppStore(useShallow((s) => s.computerUseAllowedApplications))
   const activeUamAgents = useAppStore(useShallow((s) => activeSessionId ? s.uamAgentsBySessionId[activeSessionId] ?? [] : []))
   const setMemorySettings = useAppStore((s) => s.setMemorySettings)
-  const openMemoryScanModal = useAppStore((s) => s.openMemoryScanModal)
   const setProviderChatDefaults = useAppStore((s) => s.setProviderChatDefaults)
   const setEditorSettings = useAppStore((s) => s.setEditorSettings)
   const setSessionComputerUseBackend = useAppStore((s) => s.setSessionComputerUseBackend)
@@ -874,6 +1015,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   })})).filter(group => group.sections.length > 0)
   const [openMemoryMenu, setOpenMemoryMenu] = useState<string | null>(null)
   const [openCliVersionMenu, setOpenCliVersionMenu] = useState<string | null>(null)
+  const [ownInstallerCli, setOwnInstallerCli] = useState<(OwnInstallerChoice & { providerId: string }) | null>(null)
   const [pendingCliInstall, setPendingCliInstall] = useState<{ providerId: string; providerName: string; version: string } | null>(null)
   const [pendingDefaultYolo, setPendingDefaultYolo] = useState<{ providerId: string; providerName: string; defaults: ProviderChatDefaults } | null>(null)
   const [expandedEditorGroups, setExpandedEditorGroups] = useState<Record<string, boolean>>({})
@@ -975,9 +1117,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const shellRef = useRef<ShellActionsHandle>(null)
   const centralRef = useRef<CentralProviderSettingsHandle>(null)
   const voiceRef = useRef<SettingsDraftHandle>(null)
+  const typographyRef = useRef<SettingsDraftHandle>(null)
+  const memorySettingsRef = useRef<SettingsDraftHandle>(null)
+  const computePoolsRef = useRef<SettingsDraftHandle>(null)
   const vcsRef = useRef<SettingsDraftHandle>(null)
   const routingRef = useRef<ExecutionRoutingSettingsHandle>(null)
   const cleanupRef = useRef<SettingsDraftHandle>(null)
+  const automaticCleanupRef = useRef<SettingsDraftHandle>(null)
   const dataFolderRef = useRef<DataFolderSettingsHandle>(null)
   const providerAvailabilityRef = useRef<SettingsDraftHandle>(null)
   const customAcpRef = useRef<CustomAcpAgentSettingsHandle>(null)
@@ -1023,7 +1169,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [pendingDelete, setPendingDelete] = useState<{ kind: 'theme' | 'editor'; id: string; name: string } | null>(null)
   // An imported theme whose id matches a saved custom theme waits for Replace or Keep both.
   const [pendingThemeImport, setPendingThemeImport] = useState<{ theme: CustomTheme; existing: CustomTheme } | null>(null)
-  const memoryMenuRef = useRef<HTMLDivElement>(null)
   const editorMenuRef = useRef<HTMLDivElement>(null)
   const cliVersionMenuRef = useRef<HTMLDivElement>(null)
   const popupAnchorsRef = useRef(new Map<string, HTMLButtonElement>())
@@ -1048,6 +1193,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       else leaveCleanup()
     }
     else if (selectedSection === 'routing' && routingRef.current) routingRef.current.requestLeave(next)
+    else if (selectedSection === 'appearance' && typographyRef.current) typographyRef.current.requestLeave(next)
+    else if (selectedSection === 'memory-settings' && memorySettingsRef.current) memorySettingsRef.current.requestLeave(next)
+    else if (selectedSection === 'compute-pools' && computePoolsRef.current) computePoolsRef.current.requestLeave(next)
     else if (selectedSection === 'voice-input' && voiceRef.current) voiceRef.current.requestLeave(next)
     else if (CUSTOM_ACP_ENABLED && selectedSection === `provider:${CUSTOM_ACP_PROVIDER_ID}` && customAcpRef.current) {
       const leaveAvailability = () => providerAvailabilityRef.current ? providerAvailabilityRef.current.requestLeave(next) : next()
@@ -1058,7 +1206,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     else if (selectedSection === 'markdown-store' && markdownStoreRef.current) markdownStoreRef.current.requestLeave(next)
     else if (selectedSection === 'shell-actions' && shellRef.current) shellRef.current.requestLeave(next)
     else if ((selectedSection === 'central-configuration' || selectedSection === 'agents') && centralRef.current) centralRef.current.requestLeave(next)
-    else if ((selectedSection === 'mcp-servers' && mcpDraftDirty) || (selectedSection === 'chat-data' && importFiltersDirty) || (SSH_ENABLED && selectedSection === 'remote-hosts' && remoteHostOptionsDirty)) { setDiscardExit(() => next); setConfirmDiscard(true) }
+    else if (selectedSection === 'chat-data') {
+      const leaveFilters = () => { if (importFiltersDirty) { setDiscardExit(() => next); setConfirmDiscard(true) } else next() }
+      if (automaticCleanupRef.current) automaticCleanupRef.current.requestLeave(leaveFilters)
+      else leaveFilters()
+    }
+    else if ((selectedSection === 'mcp-servers' && mcpDraftDirty) || (SSH_ENABLED && selectedSection === 'remote-hosts' && remoteHostOptionsDirty)) { setDiscardExit(() => next); setConfirmDiscard(true) }
     else next()
   }
   const editorDirty = editorAssociationsDraft.some(item => {
@@ -1124,16 +1277,16 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const detail = [...result.errors, ...result.warnings][0]
     if (operation === 'export') {
       const text = result.status === 'complete'
-        ? `Exported ${result.exportedCount ?? 0} chats.`
+        ? `Exported ${result.exportedCount ?? 0} chats${detail ? ' with a warning' : ''}.`
         : `Exported ${result.exportedCount ?? 0} of ${result.totalCount} chats.`
-      if (result.status === 'complete') reportAppNotice(text, 'success', { detail: result.folder })
+      if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail: detail ? `${detail} Saved in ${result.folder}` : result.folder })
       else reportAppFailure(text, failureDetail(detail || 'The bundle is incomplete.', 'Check the chat data folder and try again.'))
       return
     }
     const text = result.status === 'complete'
-      ? `Imported ${result.importedCount ?? 0} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
+      ? `Imported ${result.importedCount ?? 0} chats${detail ? ' with a warning' : ''}${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
       : `Imported ${result.importedCount ?? 0} of ${result.totalCount} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
-    if (result.status === 'complete') reportAppNotice(text, 'success')
+    if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail })
     else reportAppFailure(text, failureDetail(detail || 'Some chats could not be imported.', 'Check the chat data folder and try again.'))
   }
 
@@ -1238,7 +1391,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     return () => openerRef.current?.focus()
   }, [])
 
-  // A link from another surface (the getting started guide) moves an open Settings through the usual unsaved-changes checks.
+  // A link from another surface (the getting started guide, a notice) moves an open Settings through the usual unsaved-changes checks.
   const requestedSection = useAppStore((s) => s.requestedSettingsSection)
   useEffect(() => {
     if (!requestedSection) return
@@ -1255,7 +1408,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
+      // While text is being composed, Escape cancels the composition; that keypress belongs to the field.
+      if (e.defaultPrevented || e.isComposing) return
       const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
       const top = dialogs.item(dialogs.length - 1)
       if (top && top !== dialogRef.current && !top.hasAttribute('data-settings-owned-overlay')) return
@@ -1290,14 +1444,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [isMarkdownStoreOpen, mcpDraftDirty, openCliVersionMenu, openMemoryMenu, remotePreview, selectedSection, themeDraft, themeDirty, themeSaving, themeExit, pendingDelete, editorSaving, editorExit, editorDirty, confirmDiscard, setSettingsOpen])
+  }, [isMarkdownStoreOpen, mcpDraftDirty, openCliVersionMenu, openMemoryMenu, remotePreview, selectedSection, themeDraft, themeDirty, themeSaving, themeExit, pendingDelete, editorSaving, editorExit, editorDirty, importFiltersDirty, remoteHostOptionsDirty, mcpSaving, remoteBusy, confirmDiscard, setSettingsOpen])
 
   useEffect(() => {
     const handler = (event: MouseEvent) => {
       const target = event.target
       if (!(target instanceof Node)) return
       if (target instanceof Element && target.closest('[data-viewport-menu]')) return
-      if (!memoryMenuRef.current?.contains(target)) setOpenMemoryMenu(null)
       if (!cliVersionMenuRef.current?.contains(target)) setOpenCliVersionMenu(null)
     }
     document.addEventListener('mousedown', handler)
@@ -1315,15 +1468,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   useEffect(() => {
     if (activeSessionId) void refreshUamAgents(activeSessionId)
   }, [activeSessionId, refreshUamAgents])
-
-  const updateMemoryBinding = (providerId: string, binding: MemoryWorkerBinding) => {
-    void setMemorySettings({
-      memoryWorkerBindings: {
-        ...memoryWorkerBindings,
-        [providerId]: binding,
-      },
-    })
-  }
 
   const defaultsForProvider = (provider: Provider): ProviderChatDefaults => {
     const saved = providerChatDefaults[provider.id]
@@ -2047,9 +2191,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               title="Manage themes"
               control={
                 <div className="flex flex-wrap justify-end gap-1">
-                  <IconButton icon={<Plus size={15}/>} label="Add theme" onClick={() => startNewTheme()}/>
-                  <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={cloneCurrentTheme}/>
-                  <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() }}/>
+                  <IconButton icon={<Plus size={15}/>} label="Add theme" onClick={() => requestSectionExit(() => startNewTheme())}/>
+                  <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={() => requestSectionExit(cloneCurrentTheme)}/>
+                  <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => requestSectionExit(() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() })}/>
                   <IconButton icon={<Trash2 size={15}/>} label="Delete theme" variant="danger" disabled={!selectedCustomTheme} onClick={() => selectedCustomTheme && setPendingDelete({kind:'theme',id:selectedCustomTheme.id,name:selectedCustomTheme.name})}/>
                   <IconButton icon={<Upload size={15}/>} label="Import theme" onClick={() => themeImportRef.current?.click()}/>
                   <IconButton icon={<Download size={15}/>} label="Export theme" disabled={!selectedCustomTheme} onClick={exportSelectedTheme}/>
@@ -2108,7 +2252,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               control={<Switch hideLabel label="Allow work sections to collapse" checked={collapsibleWorkSections} onChange={(event) => setCollapsibleWorkSections(event.target.checked)} />}
             />
           </SettingsSection>
-          <TypographySettings />
+          <TypographySettings ref={typographyRef} />
           <AppearanceDisplaySettings />
         </div>
       )
@@ -2732,6 +2876,11 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               ? manager.executionHostName || executionHosts.find((host) => host.id === manager.executionHostId)?.label || manager.executionHostId
               : 'this computer'
             const issues = cliVersionIssues(manager)
+            const remote = Boolean(manager.executionHostId && manager.executionHostId !== 'local')
+            const ownInstaller = manager.canInstall !== false && cliFromOwnInstaller(manager)
+            // Native reports a confirmed-missing CLI as unavailable with no checkError.
+            const missing = !manager.running && manager.status === 'unavailable' && !manager.checkError
+            const downloadable = manager.canInstall !== false && manager.installMethod !== 'unknown'
             const requestInstall = (version: string) => {
               setOpenCliVersionMenu(null)
               setPendingCliInstall({providerId:manager.providerId,providerName,version})
@@ -2740,8 +2889,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               <>
                 <Reveal open={issues.length > 0}>{issues.map(issue => <SettingRow key={issue} title="Version" status={<span className="inline-flex items-center gap-1.5"><TriangleAlert size={13} aria-hidden style={{ color: 'var(--warning)' }} />{issue}</span>} />)}</Reveal>
                 {/* The installed-version row is what the running task changes, so it alone is the progress track. */}
-                <ProgressFill label={`${providerName} CLI task running`} indeterminate active={manager.running}><SettingRow title="Installed" control={<span>{manager.installedVersion || 'Not detected'}</span>} /></ProgressFill>
+                <ProgressFill label={`${providerName} CLI task running`} indeterminate active={manager.running}><SettingRow title="Installed" status={ownInstaller ? 'Did not come from npm, so UAM asks before updating it.' : undefined} control={<span>{manager.installedVersion || 'Not detected'}</span>} /></ProgressFill>
                 <SettingRow title="Recommended" control={<span>{manager.preferredVersion || 'Unavailable'}</span>} />
+                <Reveal open={missing}><SettingRow
+                  title="Only have a desktop app?"
+                  description={downloadable ? 'UAM needs the CLI. A desktop app alone is not enough.' : `UAM needs the CLI. Install it on ${installHostName}, then check again.`}
+                  control={downloadable ? <Button size="sm" leadingIcon={<Download size={14} aria-hidden />} onClick={() => requestInstall(manager.preferredVersion || 'latest')}>Download CLI</Button> : undefined}
+                /></Reveal>
                 <Reveal open={pendingCliInstall?.providerId === manager.providerId}>{pendingCliInstall?.providerId === manager.providerId && <div role="group" aria-label="Confirm CLI installation">
                   <SettingRow
                     title={`Install ${pendingCliInstall.providerName} ${pendingCliInstall.version} on ${installHostName} using ${manager.installMethod || 'npm'}?`}
@@ -2798,7 +2952,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                       try { if (!await (manager.executionHostId && manager.executionHostId !== 'local' ? refreshCliProviderVersion(manager.providerId, manager.executionHostId) : refreshCliProviderVersion(manager.providerId))) reportAppFailure('Version check could not start.', 'Try again.') }
                       catch { reportAppFailure('Version check could not start.', 'Try again.') }
                     }}/>
-                    <Reveal open={manager.canInstall !== false}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
+                    <Reveal open={ownInstaller}><IconButton icon={<Download size={15}/>} label={`Update ${providerName} CLI`} disabled={manager.running} onClick={() => setOwnInstallerCli({ providerId: manager.providerId, name: providerName, version: manager.installedVersion, hostName: remote ? installHostName : undefined, command: manager.ownUpdateCommand })}/></Reveal>
+                    <Reveal open={downloadable}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
                     {openCliVersionMenu === `${manager.providerId}:download` && <ViewportMenu anchorRef={{current:popupAnchorsRef.current.get(`${manager.providerId}:download`) ?? null}} role="menu" aria-label={`${providerName} download choices`} className="uam-settings-scope grid gap-1 p-2" style={{background:'var(--surface)',border:'1px solid var(--border)',borderRadius:'var(--r-md)'}}>
                       <MenuItem label={`Download recommended${manager.preferredVersion ? ` ${manager.preferredVersion}` : ''}`} disabled={!manager.preferredVersion} onSelect={() => requestInstall(manager.preferredVersion)} />
                       <MenuItem label="Download latest" onSelect={() => requestInstall('latest')} />
@@ -2810,6 +2965,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               </SettingsSection>
             )
           })}
+          <OwnInstallerDialog settingsOwned choice={ownInstallerCli} onLeave={() => setOwnInstallerCli(null)} onUpdate={async () => {
+            const pending = ownInstallerCli
+            setOwnInstallerCli(null)
+            if (!pending) return
+            try { if (!await applyCliProviderVersion(pending.providerId, 'latest', undefined, true)) reportAppFailure('Update could not start.', 'Stop this provider’s sessions or check its CLI version, then try again.') }
+            catch { reportAppFailure('Update could not start.', 'Check provider output.') }
+          }} />
           {!scopedProviderId && <SettingRow title="Install provider updates automatically" description="Active sessions delay installation." control={<Switch hideLabel label="Install provider updates automatically" checked={automaticProviderUpdates} onChange={(event) => { void setUpdateSettings({ automaticProviderUpdates: event.target.checked }) }} />} />}
         </div>
       )
@@ -2926,86 +3088,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (selectedSection === 'memory-settings') {
-      const activeSession = sessions.find((session) => session.id === activeSessionId)
-      const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, memoryLevelDefault)
       return (
         <div className="grid gap-0">
-          <SettingsSection title="Memory defaults">
-            <SettingRow
-              title="Default memory level"
-              description={MEMORY_POLICY_CHOICES.find((option) => option.id === memoryLevelDefault)?.detail}
-              control={
-                <MenuSelect
-                  label="Default memory level"
-                  value={memoryLevelDefault}
-                  disabled={memoryPolicySaving.app}
-                  options={MEMORY_POLICY_CHOICES.filter((option) => option.id !== 'default').map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                  onChange={(level) => void saveMemoryPolicy('app', () => setMemorySettings({ memoryLevelDefault: level as MemoryLevel }))}
-                />
-              }
-            />
-            
-            <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
-              status={memoryPolicySaving.chat ? 'Saving…' : activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
-                ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
-              control={<MenuSelect label="Current chat memory policy" value={activeSession?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
-                options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                onChange={(level) => { if (activeSessionId) void saveMemoryPolicy('chat', () => setSessionMemoryLevel(activeSessionId, level as MemoryLevel)) }} />}>
-
-            </SettingRow></Reveal>
-            <SettingRow
-              title="Idle delay"
-              description="Idle time before a chat's memory is processed."
-              control={
-                <NumberField label="Idle delay (seconds)" value={memoryIdleDelaySeconds} min={MIN_MEMORY_IDLE_DELAY_SECONDS} max={MAX_MEMORY_IDLE_DELAY_SECONDS} unit="seconds"
-                  onCommit={(value) => void setMemorySettings({ memoryIdleDelaySeconds: value })} />
-              }
-            />
-            <SettingRow
-              title="Recall budget"
-              description="Most saved memory added to each prompt."
-              control={
-                <NumberField label="Recall budget (bytes)" value={memoryRecallBudgetBytes} min={MIN_MEMORY_RECALL_BUDGET_BYTES} max={MAX_MEMORY_RECALL_BUDGET_BYTES} step={256} unit="bytes"
-                  onCommit={(value) => void setMemorySettings({ memoryRecallBudgetBytes: value })} />
-              }
-            />
-            <SettingRow
-              title="Scan current chats"
-              description="Choose chats to extract memories from older history."
-              control={<Button size="sm" variant="secondary" leadingIcon={<Search size={14} />} onClick={() => void openMemoryScanModal()}>Scan chats</Button>}
-            />
-          </SettingsSection>
-
-          <SettingsSection title="Memory workers">
-            <div ref={memoryMenuRef}>
-              {providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => {
-                const binding = memoryWorkerBindings[provider.id] ?? { workerProviderId: provider.id, workerModelId: '' }
-                const workerProvider = providers.find((candidate) => candidate.id === binding.workerProviderId) ?? provider
-                const workerSession = latestLocalProviderSession(sessions, binding.workerProviderId)
-                const workerWorkspace = workerSession?.workspaceDirectory || localWorkspace
-                const workerAcp = (workerSession ? acpBindings[workerSession.id] : undefined)
-                  ?? providerModelCatalogs.find((catalog) => (catalog.executionHostId || 'local') === 'local' && catalog.providerId === binding.workerProviderId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(workerWorkspace))
-                const modelOptions = memoryModelOptions(workerProvider, binding.workerProviderId, binding.workerModelId, workerAcp?.availableModels)
-                return (
-                  <SettingRow
-                    key={provider.id}
-                    icon={<ProviderLogo providerId={provider.id} />}
-                    title={`${providerDisplayName(provider, provider.id)} chats`}
-                    control={
-                    <div className="grid grid-cols-2 gap-2" style={{ width: 380 }}>
-                      <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker provider`} value={binding.workerProviderId}
-                        options={providers.filter((candidate) => providerSupportsTextWorkers(candidate.id)).map((candidate) => ({ value: candidate.id, label: providerDisplayName(candidate, candidate.id), icon: <ProviderLogo providerId={candidate.id} /> }))}
-                        onChange={(workerProviderId) => updateMemoryBinding(provider.id, { workerProviderId, workerModelId: '' })} />
-                      <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker model`} value={binding.workerModelId}
-                        options={modelOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                        onChange={(workerModelId) => updateMemoryBinding(provider.id, { ...binding, workerModelId })} />
-                    </div>
-                    }
-                  />
-                )
-              })}
-            </div>
-          </SettingsSection>
+          <MemorySettingsControls ref={memorySettingsRef} providers={providers} />
 
           {/* The last run and its log are their own card after the workers, so a failure is a row status, not inline text. */}
           <Reveal open={Boolean(memoryLastStatus) || hasWorkerLog}><SettingsSection title="Last worker log">
@@ -3224,7 +3309,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
     }
 
-    if (selectedSection === 'compute-pools') return <ComputePoolsSettings />
+    if (selectedSection === 'compute-pools') return <ComputePoolsSettings ref={computePoolsRef} />
     if (selectedSection === 'shell-actions') {
       return <ShellActionsSettings ref={shellRef}/>
     }
@@ -3271,6 +3356,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               }
             />
           </SettingsSection>
+          <AutomaticCleanupSettingsSection ref={automaticCleanupRef} />
+          <UnusedWorktreesSettingsSection />
         </div>
       )
     }

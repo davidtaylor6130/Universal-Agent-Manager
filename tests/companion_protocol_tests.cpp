@@ -821,7 +821,40 @@ namespace
 		Require(answers("uam-control:cap:req", {{"userQuestion", "yes"}, {"computerUse", "Allow"}}), "Mixing it with another answer is refused too");
 		Require(!answers("uam-control:cap:req", {{"goalCreate", "Allow"}}) && !answers("uam-control:cap:req", {{"userQuestion", "computerUse"}}), "Other UAM cards stay answerable");
 		Require(!answers("acp-request-7", {{"computerUse", "Allow"}}) && !AnswersComputerUse("sendAcpPrompt", {{"requestId", "uam-control:app-access:17"}}), "Provider questions and other actions are untouched");
+		for (const char* action : {"resolveAcpPermission", "resolveAcpUserInput"})
+		{
+			Require(!AnswersDesktopOnlyRequest(action, {{"requestId", "7"}}, "", "") && !AnswersDesktopOnlyRequest(action, {{"requestId", ""}}, "", ""), "The phone answers ordinary provider requests");
+			Require(AnswersDesktopOnlyRequest(action, {{"requestId", "7"}}, "7", "") && AnswersDesktopOnlyRequest(action, {{"requestId", "7"}}, "", "7"), "A provider's own Computer Use request is answered on the desktop");
+		}
+		Require(!AnswersDesktopOnlyRequest("cancelAcpTurn", {{"requestId", "7"}}, "7", ""), "The phone can still stop the turn");
 		Require(!AnswersComputerUse("resolveAcpUserInput", Json::array()) && !AnswersComputerUse("resolveAcpUserInput", {{"requestId", 7}}), "Malformed requests fail in the handler instead");
+	}
+
+	void PolicySecretEntryTakesOnlyATypedValue()
+	{
+		const Json request = {{"chatId", "chat-one"}, {"requestId", "uam-control:cap:req"}, {"value", " typed value "}};
+		Json payload = request;
+		Require(PrepareRequest("submitSecretRequest", payload).Ok() && payload == request, "A typed secret must reach the handler exactly as entered");
+		for (const char* desktop_only : {"save", "useSaved", "other"})
+		{
+			payload = request; payload[desktop_only] = true;
+			Require(PrepareRequest("submitSecretRequest", payload).status == 403, "Saved secrets stay on the desktop");
+		}
+		for (const char* field : {"chatId", "requestId", "value"})
+			for (const Json& bad : {Json(), Json(7)})
+			{
+				payload = request; payload[field] = bad;
+				Require(PrepareRequest("submitSecretRequest", payload).status == 400, "A secret needs its chat, request and text value");
+			}
+		payload = {{"chatId", "chat-one"}, {"label", "GitHub token"}};
+		Require(PrepareRequest("forgetSavedSecret", payload).status == 403, "Forgetting a saved secret stays on the desktop");
+		const Json state = {{"chats", {{{"id", "chat-one"}, {"importedReadOnly", true}}}}};
+		Require(AuthorizeChat("submitSecretRequest", request, state).status == 403, "An imported chat takes no secret");
+		bool advertised = false;
+		const Json capabilities = Capabilities(Json::object());
+		for (const Json& action : capabilities["actions"])
+			advertised = advertised || (action["action"] == "submitSecretRequest" && action["chatScoped"] == true && action["readOnly"] == false);
+		Require(advertised, "The phone offers secret entry only when the computer advertises it");
 	}
 
 	void DesktopConfirmationQueueBoundsAndExpiry()
@@ -879,6 +912,7 @@ int main(int argc, char** argv)
 	    {"DesktopConfirmationGatesOnlyLoosening", DesktopConfirmationGatesOnlyLoosening},
 	    {"PhoneApprovalsApplyExceptComputerUse", PhoneApprovalsApplyExceptComputerUse},
 	    {"ComputerUseIsAnsweredOnlyOnTheDesktop", ComputerUseIsAnsweredOnlyOnTheDesktop},
+	    {"PolicySecretEntryTakesOnlyATypedValue", PolicySecretEntryTakesOnlyATypedValue},
 	    {"DesktopConfirmationQueueBoundsAndExpiry", DesktopConfirmationQueueBoundsAndExpiry},
 	};
 	// clang-format on

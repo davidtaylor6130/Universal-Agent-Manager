@@ -2279,6 +2279,8 @@ button.uam-commit-check { cursor: pointer; }
 .uam-field--select { height: 34px; padding-right: 6px; cursor: pointer; }
 
 .uam-field--area { height: auto; padding: 8px 9px; line-height: 1.5; resize: vertical; }
+/* Starts at four lines (12px × 1.5 leading × 4, plus padding and border) and grows with its text. */
+.uam-field--grow { field-sizing: content; width: 100%; min-height: calc(var(--fs-sm) * 6 + 18px); }
 
 /* ── Composer "+" menu ──────────────────────────────────────── */
 .uam-composer-plus svg { transition: transform var(--dur-base) var(--ease-out-soft); }
@@ -2461,7 +2463,8 @@ button.uam-commit-check { cursor: pointer; }
   min-width: 0;
   max-width: 100%;
   margin-left: auto;
-  padding-bottom: 2px;
+  /* The composer covers this last pixel, so a tab on it reads as open; a tab wrapped onto a higher row keeps its whole outline. */
+  margin-bottom: -1px;
 }
 /* Side-chat tab docked on top of the composer, same shape as the workspace tab but warning-tinted. */
 .uam-composer-side-controls {
@@ -2471,11 +2474,12 @@ button.uam-commit-check { cursor: pointer; }
   gap: 4px;
   min-width: 0;
   max-width: 100%;
-  padding: 2px 6px 2px 10px;
+  height: 31px;
+  padding: 0 6px 0 10px;
   border: 1px solid var(--warning);
-  border-bottom: 0;
-  border-radius: 8px 8px 0 0;
-  background: var(--warning-dim);
+  border-radius: var(--r-md) var(--r-md) 0 0;
+  /* Opaque: the transcript scrolls behind the tab. */
+  background: color-mix(in srgb, var(--warning) 12%, var(--surface));
   color: var(--text);
 }
 .uam-composer-side-controls > button { color: var(--text); }
@@ -2493,6 +2497,23 @@ button.uam-commit-check { cursor: pointer; }
   color: var(--text);
 }
 .uam-composer-side-controls__pill svg { color: var(--warning); }
+/* A tab that only reports and controls ongoing work, such as Computer Use, uses the workspace tab's quiet colours. */
+.uam-composer-side-controls.uam-composer-side-controls--neutral {
+  border-color: var(--composer-border, color-mix(in srgb, var(--text) 16%, transparent));
+  background: var(--surface);
+}
+.uam-composer-side-controls.uam-composer-side-controls--neutral svg { color: var(--text-2); }
+.uam-composer-side-controls--neutral .uam-composer-side-controls__pill { min-width: 0; }
+.uam-composer-pause { font-size: var(--fs-xs); }
+/* In a narrow pane Pause keeps only its icon, named by its tooltip. */
+@container (max-width: 520px) { .uam-composer-pause .uam-btn__label { display: none; } }
+/* In the narrowest panes the workspace tab gives way first, then the tab's own text, so nothing leaves the composer's edge. */
+@container (max-width: 360px) {
+  .uam-composer-workspace-tab { flex-shrink: 100; }
+  .uam-composer-tabs__end { min-width: 0; }
+  .uam-composer-side-controls.uam-composer-side-controls--neutral { gap: 0; padding: 0 2px 0 8px; }
+  .uam-composer-side-controls--neutral .uam-composer-side-controls__pill svg { display: none; }
+}
 
 /* Workspace / worktree tab docked on top of the composer */
 .uam-composer-workspace-tab {
@@ -2510,6 +2531,9 @@ button.uam-commit-check { cursor: pointer; }
 }
 /* Tab and composer read as one piece: square the corner the tab sits on. */
 .uam-composer-tabs[data-workspace="true"] + .uam-composer-surface { border-top-left-radius: 0 !important; }
+.uam-composer-tabs:has(.uam-composer-tabs__end > *) + .uam-composer-surface { border-top-right-radius: 0 !important; }
+/* In a narrow pane the branch gives way first, so the workspace name stays readable. */
+.uam-composer-workspace-name ~ * { flex-shrink: 100; }
 .uam-composer-workspace-tab__badge {
   margin-left: 4px;
   padding: 0 6px;
@@ -2549,8 +2573,8 @@ button.uam-commit-check { cursor: pointer; }
 @keyframes uam-copy-pop { 0% { transform: scale(.6); opacity: 0; } 60% { transform: scale(1.18); opacity: 1; } 100% { transform: scale(1); } }
 .uam-copy-pop { animation: uam-copy-pop var(--dur-enter) var(--ease) both; }
 @media (prefers-reduced-motion: reduce) { .uam-copy-pop { animation: none; } }
-/* UAM checkbox: one style for every native checkbox instead of the OS default. */
-input[type="checkbox"] {
+/* UAM checkbox: one style for every native checkbox instead of the OS default. A choice row's radio shares it. */
+input[type="checkbox"], .uam-choice > input[type="radio"] {
   appearance: none;
   flex-shrink: 0;
   width: 15px;
@@ -2564,7 +2588,7 @@ input[type="checkbox"] {
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
-input[type="checkbox"]::after {
+input[type="checkbox"]::after, .uam-choice > input[type="radio"]::after {
   content: "";
   width: 9px;
   height: 9px;
@@ -2573,11 +2597,16 @@ input[type="checkbox"]::after {
   transform: scale(0);
   transition: transform var(--dur-fast) var(--ease);
 }
-input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
-input[type="checkbox"]:checked::after { transform: scale(1); }
-input[type="checkbox"]:hover:not(:disabled) { border-color: var(--accent); }
+input[type="checkbox"]:checked, .uam-choice > input[type="radio"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after, .uam-choice > input[type="radio"]:checked::after { transform: scale(1); }
+input[type="checkbox"]:hover:not(:disabled), .uam-choice > input[type="radio"]:hover:not(:disabled) { border-color: var(--accent); }
 input[type="checkbox"]:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; }
+.uam-choice > input[type="radio"]:disabled { opacity: .45; cursor: not-allowed; }
+/* Forced colours repaint every fill as Canvas, which would hide the tick. */
+@media (forced-colors: active) {
+  input[type="checkbox"]::after, .uam-choice > input[type="radio"]::after { background: Highlight; forced-color-adjust: none; }
+}
 
 /* Custom icon library grid (components/shared/LucideIcons.tsx): tokens only, calm state changes. */
 .uam-icon-cell { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-md); transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }

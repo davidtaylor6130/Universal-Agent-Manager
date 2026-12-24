@@ -874,7 +874,7 @@ UAM_TEST(PrWatchEndsOnMergeStopSettleAndDeletedChat)
 	UAM_ASSERT(fixture.service->SerializeForFrontend().empty());
 	fixture.Watch();
 	fixture.AddChat("chat-2");
-	std::erase_if(fixture.app.chats, [](const ChatSession& chat) { return chat.id == "chat-1"; });
+	fixture.app.chats.erase_if([](const ChatSession& chat) { return chat.id == "chat-1"; });
 	fixture.service->Poll(fixture.app, fixture.now);
 	UAM_ASSERT(fixture.service->SerializeForFrontend().empty());
 	fixture.Restart();

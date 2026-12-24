@@ -1,6 +1,7 @@
 #include "app/timer_service.h"
 
 #include "app/chat_domain_service.h"
+#include "app/git_worktree_service.h"
 #if UAM_ENABLE_WEBHOOKS
 #include "common/platform/credential_store.h"
 #endif
@@ -47,9 +48,12 @@ namespace uam
 		}
 
 #endif
-		bool SendWake(AppState& app, const std::string& chat_id, const std::string& text, std::string* error)
+		bool SendWake(AppState& app, const std::string& chat_id, const std::string& text, std::string* error, std::string* input_id)
 		{
-			return uam::SendAcpPrompt(app, chat_id, text, error);
+			std::optional<AcpInputAdmission> admission;
+			if (!uam::SendAcpPrompt(app, chat_id, text, {}, {}, false, error, {}, false, std::nullopt, &admission)) return false;
+			if (admission && input_id != nullptr) *input_id = admission->native_input_id;
+			return true;
 		}
 
 		std::string RandomId(std::string_view prefix)
@@ -120,7 +124,20 @@ namespace uam
 			if (chat->AwaitsAutomationApproval()) return "The chat this schedule sends to is waiting for approval, so it cannot receive messages yet.";
 			// Its token's iteration cap and Git limit hold only for goals, so a plain message could step around them.
 			if (!chat->automation_token_id.empty()) return "The chat this schedule sends to was started by an automation token or schedule, so a schedule cannot send to it.";
-			return {};
+			return GitWorktreeService::PendingBranchSendRefusal(*chat);
+		}
+
+		/// True while the schedule's last prompt is still queued in its chat, so another run would only add a copy. A chat
+		/// that can no longer take messages is left to the run, which reports why.
+		bool LastPromptStillWaiting(const AppState& app, const TimerService::Schedule& schedule)
+		{
+			if (schedule.target_chat_id.empty() || schedule.sent_input_id.empty()) return false;
+			const ChatSession* chat = ChatDomainService().FindChatById(app, schedule.target_chat_id);
+			if (!ExistingChatRefusal(chat).empty()) return false;
+			// A prompt already handed to the provider stays in the saved list for a while; it no longer waits.
+			const std::size_t dispatched = std::min(chat->acp_dispatched_queued_prompt_count, chat->acp_queued_prompts.size());
+			return std::any_of(chat->acp_queued_prompts.begin() + static_cast<std::ptrdiff_t>(dispatched), chat->acp_queued_prompts.end(),
+			    [&](const AcpQueuedUserPromptState& prompt) { return prompt.native_input_id == schedule.sent_input_id; });
 		}
 
 #if UAM_ENABLE_WEBHOOKS
@@ -214,6 +231,7 @@ namespace uam
 			    .next_run_ms = Field<std::int64_t>(item, "nextRunMs", 0), .last_run_ms = Field<std::int64_t>(item, "lastRunMs", 0),
 			    .last_result = Field<std::string>(item, "lastResult", {}), .last_error = Field<std::string>(item, "lastError", {}),
 			    .last_chat_id = Field<std::string>(item, "lastChatId", {}), .last_skipped = Field(item, "lastSkipped", 0),
+			    .sent_input_id = Field<std::string>(item, "sentInputId", {}), .waiting_skipped = Field(item, "waitingSkipped", 0),
 			    .recent_deliveries = Field<std::vector<std::string>>(item, "recentDeliveries", {}), .last_delivery_ms = Field<std::int64_t>(item, "lastDeliveryMs", 0),
 			    .last_delivery_status = Field(item, "lastDeliveryStatus", 0), .last_delivery_error = Field<std::string>(item, "lastDeliveryError", {})};
 			schedule.target_chat_id = Field<std::string>(item.value("action", nlohmann::json::object()), "chatId", {});
@@ -264,6 +282,7 @@ namespace uam
 		    {"request", schedule.request}, {"createdAt", schedule.created_at}, {"anchorMs", schedule.anchor_ms}, {"nextRunMs", schedule.next_run_ms},
 		    {"lastRunMs", schedule.last_run_ms}, {"lastResult", schedule.last_result}, {"lastError", schedule.last_error},
 		    {"lastChatId", schedule.last_chat_id}, {"lastSkipped", schedule.last_skipped},
+		    {"sentInputId", schedule.sent_input_id}, {"waitingSkipped", schedule.waiting_skipped},
 		    {"action", schedule.target_chat_id.empty() ? nlohmann::json{{"kind", "newChat"}} : nlohmann::json{{"kind", "existingChat"}, {"chatId", schedule.target_chat_id}}},
 		    {"recentDeliveries", schedule.recent_deliveries}, {"lastDeliveryMs", schedule.last_delivery_ms}, {"lastDeliveryStatus", schedule.last_delivery_status},
 		    {"lastDeliveryError", schedule.last_delivery_error}};
@@ -410,7 +429,7 @@ namespace uam
 			std::string error;
 			const std::string chat_id = wake.chat_id;
 			const std::string wake_id = wake.id;
-			const bool sent = m_sender(app, chat_id, text, &error);
+			const bool sent = m_sender(app, chat_id, text, &error, nullptr);
 			// Found again by its ID: the list is not assumed unchanged across the send.
 			const auto found = std::ranges::find(m_wakes, wake_id, &ChatWake::id);
 			if (found == m_wakes.end())
@@ -587,6 +606,12 @@ namespace uam
 		existing->missed_policy = edited->missed_policy;
 		existing->request = edited->request;
 		existing->target_chat_id = edited->target_chat_id;
+		// The last prompt waits in the earlier chat, so it says nothing about the new one.
+		if (before.target_chat_id != existing->target_chat_id)
+		{
+			existing->sent_input_id.clear();
+			existing->waiting_skipped = 0;
+		}
 		// A changed trigger starts its timing again from now, so an edit never runs it at once for times it missed. An edit
 		// that keeps the trigger keeps the schedule's timing, so saving a renamed or reworded schedule does not move it.
 		existing->unavailable_trigger = nullptr;
@@ -690,9 +715,9 @@ namespace uam
 			RecordRunFailure(schedule, std::move(refusal), previous_error);
 			return;
 		}
-		std::string error;
+		std::string error, input_id;
 		// The sender queues the message behind a turn that is still running, as a follow-up is.
-		if (!m_sender(app, schedule.target_chat_id, prompt, &error))
+		if (!m_sender(app, schedule.target_chat_id, prompt, &error, &input_id))
 		{
 			uam::diagnostics::Write("Automation schedule: " + schedule.id + " chat " + schedule.target_chat_id + " did not accept its message.");
 			RecordRunFailure(schedule, error.empty() ? "The chat did not accept the message." : error, previous_error);
@@ -702,6 +727,8 @@ namespace uam
 		schedule.last_error.clear();
 		schedule.last_chat_id = schedule.target_chat_id;
 		schedule.last_result = "sent";
+		schedule.sent_input_id = std::move(input_id);
+		schedule.waiting_skipped = 0;
 	}
 
 	void TimerService::RunSchedule(AppState& app, Schedule& schedule, const nlohmann::json& request)
@@ -802,6 +829,8 @@ namespace uam
 		if (schedule->paused) return record(refuse(409, "This webhook's schedule is paused."));
 		if (std::ranges::find(schedule->recent_deliveries, delivery.delivery_id) != schedule->recent_deliveries.end())
 			return record({.body = {{"status", "duplicate"}}});
+		// Refused rather than dropped: the ID is not recorded, so the sender can deliver it again once the chat has caught up.
+		if (LastPromptStillWaiting(app, *schedule)) return record(refuse(409, "The last message from this webhook is still waiting in its chat, so this one was not sent."));
 		std::vector<std::int64_t>& runs = m_webhook_runs[id];
 		if (within_minute(runs) >= kMaxWebhookRunsPerMinute) return record(refuse(429, "This webhook already ran 10 times in the last minute; try again shortly."));
 		std::string error;
@@ -911,7 +940,10 @@ namespace uam
 			const Schedule before = schedule;
 			schedule.next_run_ms = decision.next_run_ms;
 			schedule.last_skipped = decision.skipped;
-			if (decision.run)
+			const bool waiting = decision.run && LastPromptStillWaiting(app, schedule);
+			const bool run = decision.run && !waiting;
+			if (waiting) ++schedule.waiting_skipped;
+			if (run)
 			{
 				schedule.last_run_ms = now_ms;
 				schedule.last_result = "starting";
@@ -926,7 +958,16 @@ namespace uam
 			changed = true;
 			if (decision.skipped > 0 && !decision.run)
 				uam::diagnostics::Write("Timers: schedule " + schedule.id + " skipped " + std::to_string(decision.skipped) + " missed run(s).");
-			if (!decision.run) continue;
+			// Logged once per waiting prompt, not for every run it holds back.
+			if (waiting && schedule.waiting_skipped == 1)
+				uam::diagnostics::Write("Timers: schedule " + schedule.id + " skips its runs while its last message waits in chat " + schedule.target_chat_id + ".");
+			// A held queue sends nothing until the user acts, so the skip is reported instead of only counted.
+			if (waiting && ChatDomainService().FindChatById(app, schedule.target_chat_id)->acp_queue_held)
+			{
+				RecordRunFailure(schedule, "Its last message is held in the chat's queue; resume the queue or remove that message.", before.last_error);
+				SaveSchedules();
+			}
+			if (!run) continue;
 			RunSchedule(app, m_schedules[index], m_schedules[index].request);
 			SaveSchedules();
 		}

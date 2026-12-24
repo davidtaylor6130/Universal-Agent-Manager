@@ -80,6 +80,7 @@ namespace uam::companion
 	    {"sendAcpPrompt", true, false},
 	    {"resolveAcpPermission", true, false},
 	    {"resolveAcpUserInput", true, false},
+	    {"submitSecretRequest", true, false},
 	    {"cancelAcpTurn", true, false},
 	    {"stopAcpSession", true, false},
 	};
@@ -453,6 +454,15 @@ namespace uam::companion
 				if (*size > 25 * 1024 * 1024)
 					return {413, "Attachment exceeds 25 MiB."};
 			}
+		}
+		if (action == "submitSecretRequest")
+		{
+			// The phone types a value for one waiting request; saved secrets and their Keychain items stay on the desktop.
+			for (const auto& [key, value] : payload.items())
+				if (key != "chatId" && key != "requestId" && key != "value")
+					return {403, "Saved secrets are used and kept only on the computer."};
+			if (!NonBlankString(payload, "requestId") || !payload.contains("value") || !payload["value"].is_string())
+				return {400, "A secret needs its requestId and value."};
 		}
 		if (action == "sendAcpPrompt")
 		{

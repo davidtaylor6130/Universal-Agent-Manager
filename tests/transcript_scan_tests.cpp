@@ -162,6 +162,13 @@ UAM_TEST(UsageOpenCodeDatabaseReadsBothSchemasWithoutWritingOrDuplicateBilling)
 	UAM_ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE); sqlite3_finalize(statement);
 	UAM_ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO session_message SELECT id,session_id,time_created,'assistant',data FROM message", nullptr, nullptr, nullptr), SQLITE_OK);
 	UAM_ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO message VALUES('broken','session',101,'bad json')", nullptr, nullptr, nullptr), SQLITE_OK);
+	// Stopped and failed replies are saved with every count at zero; they are read history, not damage.
+	nlohmann::json stopped = message;
+	stopped["tokens"] = {{"input", 0}, {"output", 0}, {"reasoning", 0}, {"cache", {{"read", 0}, {"write", 0}}}};
+	const std::string stopped_json = stopped.dump();
+	UAM_ASSERT_EQ(sqlite3_prepare_v2(raw, "INSERT INTO message VALUES('stopped','session',102,?1)", -1, &statement, nullptr), SQLITE_OK);
+	UAM_ASSERT_EQ(sqlite3_bind_text(statement, 1, stopped_json.c_str(), -1, SQLITE_TRANSIENT), SQLITE_OK);
+	UAM_ASSERT_EQ(sqlite3_step(statement), SQLITE_DONE); sqlite3_finalize(statement);
 	UAM_ASSERT_EQ(sqlite3_exec(raw, "INSERT INTO message SELECT 'fork-copy','fork',100,data FROM message WHERE id='msg'; INSERT INTO message SELECT 'fork-new','fork',160,data FROM message WHERE id='msg'", nullptr, nullptr, nullptr), SQLITE_OK);
 	database.reset();
 	const fs::file_time_type before = fs::last_write_time(path);

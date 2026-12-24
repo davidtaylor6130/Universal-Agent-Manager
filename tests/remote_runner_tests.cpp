@@ -29,6 +29,7 @@
 #include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/attachment_payload.h"
 #include "common/chat/staged_attachment_discard.h"
+#include "remote/last_stderr_line.h"
 #include "remote/runner_service_posix.h"
 #include "injected_acp_input.h"
 
@@ -36,7 +37,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iostream>
+#include <map>
 #include <set>
+#include <sstream>
 
 #if defined(__APPLE__)
 #include <signal.h>
@@ -209,6 +213,11 @@ std::optional<int> RunBridgeFixture(int argc, char** argv)
 		{
 			std::this_thread::sleep_for(std::chrono::seconds(30));
 			return 0;
+		}
+		else if (behaviour == "slowread" && (type.starts_with("provider.history.") || type == "usage.accounting"))
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(600));
+			refuse("history_unavailable", "The slow read finished.");
 		}
 		else if (behaviour == "dropstart" && type == "process.start") return 0;
 		else if (behaviour == "rejectstart" && type == "process.start") refuse("invalid_request", "The working directory does not exist.");
@@ -1157,6 +1166,52 @@ UAM_TEST(WindowsRemoteRunnerStartsWhenTemporaryDirectoryIsUnavailable)
 	    "test-version", &state);
 	UAM_ASSERT(removed.value("ok", false));
 #endif
+}
+
+UAM_TEST(RemoteProxyErrorLinesStayWholeWhenTwoThreadsWriteThem)
+{
+	std::ostringstream written;
+	struct Restore
+	{
+		std::streambuf* previous;
+		~Restore() { std::cerr.rdbuf(previous); }
+	} restore{std::cerr.rdbuf(written.rdbuf())};
+	constexpr int kLines = 2000;
+	std::string last;
+	std::string unfinished;
+	{
+		uam::remote::LastStderrLine line;
+		const auto write = [](std::string_view name)
+		{
+			for (int index = 0; index < kLines; ++index)
+				std::cerr << name << " line " << index << " ends " << name << '\n';
+		};
+		std::thread relay(write, "relay");
+		write("proxy");
+		relay.join();
+
+		// An unfinished line shows on a flush, as provider output must; another thread then starts on its own line.
+		std::cerr << "half" << std::flush;
+		unfinished = written.str().substr(written.str().rfind('\n') + 1);
+		std::thread([] { std::cerr << "relay " << "stopped" << '\n'; }).join();
+		last = line.Line();
+		std::cerr << " done" << '\n';
+		UAM_ASSERT_EQ(line.Line(), "half done");
+		std::cerr << "no end";
+	}
+	UAM_ASSERT_EQ(unfinished, "half");
+	UAM_ASSERT_EQ(last, "relay stopped");
+	UAM_ASSERT(written.str().ends_with("\nhalf\nrelay stopped\n done\nno end"));
+	std::map<std::string, int> next;
+	std::istringstream lines(written.str());
+	std::string text;
+	for (int index = 0; index < 2 * kLines; ++index)
+	{
+		UAM_ASSERT(static_cast<bool>(std::getline(lines, text)));
+		const std::string name = text.substr(0, text.find(' '));
+		UAM_ASSERT(name == "relay" || name == "proxy");
+		UAM_ASSERT_EQ(text, name + " line " + std::to_string(next[name]++) + " ends " + name);
+	}
 }
 
 UAM_TEST(RemoteRunnerReplaysPolledOutputUntilItIsAcknowledged)
@@ -3054,6 +3109,22 @@ UAM_TEST(RemoteMcpShimAnswersForADesktopThatIsNotConnected)
 			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
 		}
 	}
+	{
+		// So does any other call once the desktop says that a permission rule or the permission mode holds it.
+		int id = 40;
+		for (const char* tool : {"agent_delegate", "agent_cancel", "pr_watch", "pr_unwatch", "schedule"})
+		{
+			uam::remote::RemoteMcpShimFilter filter;
+			replies.clear();
+			(void)filter.FromProvider(call(++id, tool), true, replies);
+			filter.Sent("server-1");
+			const std::string notice = nlohmann::json{{"jsonrpc", "2.0"}, {"method", "notifications/uam_held"}, {"params", {{"requestId", id}}}}.dump() + "\n";
+			UAM_ASSERT_EQ(filter.FromDesktop(notice), std::string()); // The provider never sees it.
+			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
+			const std::string answer = nlohmann::json{{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"content", nlohmann::json::array()}}}}.dump() + "\n";
+			UAM_ASSERT_EQ(filter.FromDesktop(answer), answer);
+		}
+	}
 }
 
 UAM_TEST(RemoteRunnerChannelsRelayBoundedBytesInBothDirections)
@@ -4062,6 +4133,54 @@ UAM_TEST(RemoteStreamedUploadCutOffByADroppedConnectionLeavesNothingOnTheHost)
 }
 #endif
 
+UAM_TEST(RemoteGitCommitWorksInAFolderWithANonAsciiName)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-vcs-folder-name");
+	const ProxyTestHost service(temp.root);
+	const ScopedEnvVar path("PATH", service.environment.front().second);
+	// A Windows controller reads a narrow path in its own code page, so the folder name must be handed over as UTF-8.
+	const fs::path repository = temp.root / uam::paths::PathFromUtf8("d\xC3\xA9p\xC3\xB4t \xE6\x97\xA5\xE6\x9C\xAC");
+	fs::create_directories(repository);
+	UAM_ASSERT(RunGitForTest(repository, "init"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v1\n"));
+	UAM_ASSERT(RunGitForTest(repository, "add tracked.txt"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -m baseline"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v2\n"));
+
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ExecutionHost host;
+	host.id = "folder-name-host";
+	host.label = "Folder name host";
+	host.transport = "ssh";
+	host.ssh_alias = "test-host";
+#if defined(_WIN32)
+	host.platform = "windows";
+#else
+	host.platform = "linux";
+#endif
+	host.architecture = "arm64";
+	host.runner_version = service.version;
+	host.runner_protocol_version = uam::remote::kRunnerProtocolVersion;
+	host.runner_status = "ready";
+	app.settings.execution_hosts.push_back(host);
+	ChatSession chat;
+	chat.id = "folder-name-chat";
+	chat.execution_host_id = host.id;
+	chat.workspace_directory = uam::paths::Utf8PathString(repository);
+
+	// The commit copies and removes the staging area by path as well as running Git in the folder.
+	const uam::VcsCommitResult committed = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, "from a named folder", {"tracked.txt"});
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(committed.status.changed_files.empty());
+	UAM_ASSERT(RunGitForTest(repository, "diff --quiet HEAD"));
+	for (const fs::directory_entry& entry : fs::directory_iterator(repository / ".git"))
+		UAM_ASSERT(uam::paths::Utf8PathString(entry.path().filename()).find("uam-backup") == std::string::npos);
+}
+
 UAM_TEST(RemoteRunnerProxyUsesTheConfiguredVersionAndAttachOnlyNeverStartsOrDuplicates)
 {
 	TempDir temp("uam-runner-proxy-reattach");
@@ -4354,9 +4473,16 @@ UAM_TEST(RemoteHelperCheckScriptRunsAgainstAProcessTableAndFailsClosed)
 	{
 		const std::string script = uam::remote::RemoteProcessCheckCommand("linux", "1.2.3", "session-1", folder.string(), check_helper, root.string());
 		UAM_ASSERT(!script.empty());
-		int syntax = -1;
-		(void)RunShellForTest({"/bin/sh", "-n", "-c", script}, syntax);
-		UAM_ASSERT_EQ(syntax, 0);
+		if (fs::exists("/bin/zsh"))
+		{
+			// The account's login shell only starts sh, so what it makes of the script's patterns cannot change the answer.
+			int zsh_exit = -1;
+			const std::string through_zsh = RunShellForTest({"/bin/zsh", "-c", script}, zsh_exit);
+			const std::string through_sh = RunShellForTest({"/bin/sh", "-c", script}, exit_code);
+			UAM_ASSERT_EQ(through_zsh, through_sh);
+			UAM_ASSERT_EQ(zsh_exit, exit_code);
+			return through_sh;
+		}
 		return RunShellForTest({"/bin/sh", "-c", script}, exit_code);
 	};
 	const auto expect_in = [&](const fs::path& folder, const fs::path& process, const std::string& output, int expected_exit = 0, bool check_helper = true)
@@ -5585,7 +5711,8 @@ import os,sys
 if sys.argv[-1]=='uname -s && uname -m':
  print('Linux\nx86_64'); sys.exit(0)
 with open(os.environ['UAM_TEST_LOCK_PID'],'w') as output: output.write(str(os.getpid()))
-os.execv('/bin/sh',['sh','-c',sys.argv[-1]])
+shell=os.environ.get('UAM_TEST_LOGIN_SHELL') or '/bin/sh'
+os.execv(shell,[os.path.basename(shell),'-c',sys.argv[-1]])
 )"));
 		UAM_ASSERT(uam::io::WriteTextFile(root / "flock", "#!" + interpreter + R"(
 import fcntl,sys
@@ -5689,7 +5816,20 @@ exec /bin/mv "$@"
 			}
 			else UAM_ASSERT(uam::remote::FinalizeBootstrapPlan(plan, result, mode == "commit", &error));
 		}
-		if (mode != "commit")
+		if (mode == "commit")
+		{
+			// The next update fails before it touches the helper: the committed install must not look interrupted.
+			UAM_ASSERT(uam::io::WriteTextFile(temp.root / "scp", "#!/bin/sh\nexit 1\n"));
+			fs::permissions(temp.root / "scp", fs::perms::owner_all);
+			uam::remote::BootstrapPlan next;
+			UAM_ASSERT(uam::remote::BuildBootstrapPlan("fixture", "4.5.7", "next", {{"linux", "x86_64", runner, digest}}, next, &error, "r"));
+			result = ExecuteTestBootstrapPlan(next);
+			UAM_ASSERT(!result.ok);
+			UAM_ASSERT(!result.recovery_required);
+			UAM_ASSERT(result.PreviousInstallationConfirmed());
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(installed), bytes);
+		}
+		else
 		{
 			if (first_install) { UAM_ASSERT(!fs::exists(installed)); UAM_ASSERT(!fs::exists(manifest)); }
 			else
@@ -5707,6 +5847,12 @@ exec /bin/mv "$@"
 
 UAM_TEST(RemoteBootstrapPublishesVerifiedLinuxMetadataUnderInstallLease)
 {
+	CheckBootstrapMetadataTransaction("commit");
+}
+
+UAM_TEST(RemoteBootstrapInstallsThroughAZshLoginShell)
+{
+	ScopedEnvVar shell("UAM_TEST_LOGIN_SHELL", "/bin/zsh");
 	CheckBootstrapMetadataTransaction("commit");
 }
 
@@ -6067,6 +6213,7 @@ UAM_TEST(RemoteLinuxStartupIsReversibleIdempotentAndRollsBackFailedRegistration)
 		ScopedEnvVar broken("UAM_STARTUP_FAIL", "yes");
 		UAM_ASSERT(!uam::remote::ConfigureLinuxRunnerStartup(service, home, executable, socket, true, error));
 		UAM_ASSERT(error.find("systemd user session") != std::string::npos);
+		UAM_ASSERT(error.find("Fixture user session unavailable") != std::string::npos);
 		UAM_ASSERT(!fs::exists(unit));
 	}
 	UAM_ASSERT(uam::io::WriteTextFile(unit, "foreign entry"));
@@ -9937,7 +10084,7 @@ UAM_TEST(AcpRemoteUnwrittenGoalTurnWithNoRowKeepsNoCopy)
 	session.queued_prompt = "Private goal wire text";
 	session.turn_serial = 1;
 	app.acp_sessions.push_back(std::move(owned));
-	uam::acp_detail::ReturnUnwrittenRemotePromptAsUnsent(app, session, app.chats.front(), "The remote runner bridge closed.");
+	uam::acp_detail::ReturnUnwrittenPromptAsUnsent(app, session, app.chats.front(), "The remote runner bridge closed.");
 	const ChatSession& ended = app.chats.front();
 	// No copy of the prompt remains and no row was invented or marked; the error is what the goal is blocked with.
 	UAM_ASSERT(ended.acp_queued_prompts.empty() && ended.acp_dispatched_queued_prompt_count == 0 && !ended.acp_queue_held);
@@ -11846,6 +11993,38 @@ UAM_TEST(RemoteRunnerHandshakeDeadlineIsSeparateFromRequestDeadline)
 	UAM_ASSERT(ElapsedSince(started) < std::chrono::seconds(3));
 	UAM_ASSERT_EQ(error, kTimeout);
 	UAM_ASSERT(!client.IsConnected());
+}
+
+UAM_TEST(RemoteHistoryAndUsageReadsMayOutlastTheOrdinaryRequestDeadline)
+{
+	TempDir temp("uam-runner-slow-read");
+	IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
+	uam::remote::RunnerClient client(service, TestBridge(temp.root / "slow", "slowread"));
+	client.SetDeadlines(std::chrono::seconds(20), std::chrono::milliseconds(200));
+	std::string error;
+	UAM_ASSERT(client.Connect(&error));
+	// The helper answers each of these after the ordinary deadline; its own answer arrives and the connection stays open.
+	const std::string session = "11111111-1111-4111-8111-111111111111", workspace = uam::paths::Utf8PathString(kBridgeWorkspace);
+	const auto answered = [&](bool succeeded)
+	{
+		UAM_ASSERT(!succeeded);
+		UAM_ASSERT_EQ(error, std::string("The slow read finished."));
+		UAM_ASSERT(client.IsConnected());
+	};
+	nlohmann::json value;
+	answered(client.ListNativeHistorySessions("claude-cli", workspace, value, nullptr, &error));
+	answered(client.ReadNativeHistory("claude-cli", session, workspace, value, &error));
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+	answered(client.ListGeminiChildren(session, workspace, value, &error));
+#endif
+	answered(client.ReadUsageAccounting(value, &error));
+	answered(client.ReadUsageAccountingFile(temp.root / "usage" / "host.jsonl", value, &error));
+	// Cancelling still ends such a wait at once.
+	std::stop_source stop;
+	const std::jthread cancel = StopAfter(stop, std::chrono::milliseconds(100));
+	const auto started = std::chrono::steady_clock::now();
+	UAM_ASSERT(!client.ListNativeHistorySessions("claude-cli", workspace, value, nullptr, &error, stop.get_token()));
+	UAM_ASSERT(ElapsedSince(started) < std::chrono::milliseconds(500));
 }
 
 UAM_TEST(RemoteCommandCancelInterruptsConnectAndInFlightRequests)

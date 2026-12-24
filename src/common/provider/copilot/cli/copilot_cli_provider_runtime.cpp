@@ -427,6 +427,7 @@ const ProviderCliPolicy* CopilotCliProviderRuntime::CliVersionPolicy() const
 		.version_probe_command = "copilot --version",
 		.homebrew_package = "copilot-cli",
 		.winget_package = "GitHub.Copilot",
+		.self_update_command = "copilot update",
 		.homebrew_cask = true,
 		.preferred_version = "latest",
 		.fallback_version = "1.0.98",

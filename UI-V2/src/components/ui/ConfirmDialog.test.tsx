@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
@@ -45,6 +46,27 @@ describe('ConfirmDialog keyboard ownership', () => {
     key('Tab')
     expect(document.activeElement).toBe(dialog)
     view.close()
+  })
+
+  it('scrolls a long message in a short window and lets the keyboard reach it, keeping the title and buttons still', () => {
+    const measure: Array<() => void> = []
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { measure.push(callback) } observe() {} unobserve() {} disconnect() {} })
+    const style = document.createElement('style')
+    style.textContent = readFileSync('src/components/ui/dialog.css', 'utf8')
+    document.head.append(style)
+    const view = mount()
+    try {
+      const message = document.querySelector<HTMLElement>('[role="alertdialog"] .uam-dialog__description')!
+      expect(getComputedStyle(message).overflowY).toBe('auto')
+      expect(getComputedStyle(message.closest('.uam-dialog__header')!).flexShrink).toBe('1')
+      expect(getComputedStyle(document.querySelector('[role="alertdialog"] .uam-dialog__title')!).flexShrink).toBe('0')
+      act(() => measure.forEach((run) => run()))
+      expect(message.hasAttribute('tabindex')).toBe(false)
+      Object.defineProperty(message, 'scrollHeight', { configurable: true, value: 600 })
+      Object.defineProperty(message, 'clientHeight', { configurable: true, value: 120 })
+      act(() => measure.forEach((run) => run()))
+      expect(message.tabIndex).toBe(0)
+    } finally { view.close(); style.remove(); vi.unstubAllGlobals() }
   })
 
   it('cancels idle dialogs and restores the opener on close', () => {

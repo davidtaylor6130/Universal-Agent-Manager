@@ -183,6 +183,7 @@ namespace uam::platform
 		if (std::find(arguments.begin(), arguments.end(), "--uam-data-folder-normal-exit") != arguments.end())
 			return 1;
 		bool stopped_handoff = false;
+		bool restarted = false;
 		int restart_count = 0;
 		for (;;)
 		{
@@ -195,6 +196,8 @@ namespace uam::platform
 			command_line += L" --uam-supervised-gui --uam-supervisor-pid=" + std::to_wstring(GetCurrentProcessId());
 			if (stopped_handoff)
 				command_line += L" --uam-data-folder-normal-exit";
+			if (restarted)
+				command_line += L" " + std::wstring(kSupervisorRestartArgument.begin(), kSupervisorRestartArgument.end());
 			// Explorer started this process, so it holds foreground rights the windowless supervisor never uses. Pass them on,
 			// so a shell-action launch forwarded to an already running instance can bring that window to the front.
 			AllowSetForegroundWindow(ASFW_ANY);
@@ -218,6 +221,8 @@ namespace uam::platform
 			child_arguments.push_back("--uam-supervisor-pid=" + std::to_string(getpid()));
 			if (stopped_handoff)
 				child_arguments.emplace_back("--uam-data-folder-normal-exit");
+			if (restarted)
+				child_arguments.emplace_back(kSupervisorRestartArgument);
 			std::vector<char*> argv;
 			for (std::string& argument : child_arguments) argv.push_back(argument.data());
 			argv.push_back(nullptr);
@@ -236,6 +241,7 @@ namespace uam::platform
 				          signal == SIGILL || signal == SIGFPE || signal == SIGTRAP;
 			}
 #endif
+			restarted = true;
 			// The wait above observes full process exit, including normal GUI teardown.
 			// Explicit requests neither consume nor reset the fatal-crash retry budget.
 			stopped_handoff = !crashed && result == kDataFolderRestartExitCode;

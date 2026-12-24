@@ -1,10 +1,15 @@
+import { useListedSessions } from '../../hooks/useListedSessions'
+import { listedSessions } from '../../utils/listedSessions'
+import { shallow } from 'zustand/shallow'
 import { SettingsLoading } from '../settings/SettingsPrimitives'
 import { StartupNativeImportChooser } from '../modals/StartupNativeImportChooser'
 import { GettingStartedGuide, isFirstRunGuideOpen } from '../modals/GettingStartedGuide'
 import { LegacyChatImportPrompt } from '../modals/LegacyChatImportPrompt'
+import { LeftoverShellActionPrompt } from '../modals/LeftoverShellActionPrompt'
 import { CompanionConfirmationPrompt } from '../modals/CompanionConfirmationPrompt'
 import { ProviderMcpWarning } from '../shared/ProviderMcpWarning'
 import { nextAttentionSession } from '../../utils/nextAttention'
+import { worktreeCleanupName, worktreeCleanupReason } from '../../utils/worktreeCleanup'
 import { useShallow } from 'zustand/react/shallow'
 import { subscribeChatGridLayout } from '../../utils/chatGridStorage'
 import { subscribeSubagentNavigation } from '../../utils/subagentNavigation'
@@ -41,6 +46,7 @@ import { MainPanel } from './MainPanel'
 import { WindowChrome, useWindowChrome } from './WindowChrome'
 import { UpdatesPanel } from './UpdatesPanel'
 import type { SettingsHandle } from '../settings/SettingsModal'
+import { useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore } from '../../store/useAppStore'
 import { Logo } from '../shared/Logo'
 import { ThemeToggle } from '../shared/ThemeToggle'
@@ -366,7 +372,14 @@ function matchingRemoteConnectionError(...errors: Array<string | undefined>): st
   return errors.find((error) => error && REMOTE_CONNECTION_ERROR.test(error)) ?? ''
 }
 
+let remoteIssues: { inputs: unknown[]; signature: string } = { inputs: [], signature: '' }
 function remoteConnectionIssueSignature(state: ReturnType<typeof useAppStore.getState>): string {
+  const inputs = [state.executionHosts, listedSessions(state.sessions), state.acpBindingBySessionId, state.cliBindingBySessionId]
+  if (!shallow(remoteIssues.inputs, inputs)) remoteIssues = { inputs, signature: readRemoteConnectionIssues(state) }
+  return remoteIssues.signature
+}
+
+function readRemoteConnectionIssues(state: ReturnType<typeof useAppStore.getState>): string {
   const hosts = new Map(state.executionHosts.map((host) => [host.id, host]))
   const signature: string[] = []
   for (const host of state.executionHosts) {
@@ -513,12 +526,12 @@ function NotificationsPanel({
   const missingFolders = useAppStore(useShallow((s) => s.folders.filter((folder) => folder.missing)))
   const shellActionNotification = useAppStore((s) => s.shellActionNotification)
   const statusLine = useAppStore((s) => s.statusLine)
-  const sessions = useAppStore((s) => s.sessions)
   const browseFolderDirectory = useAppStore((s) => s.browseFolderDirectory)
   const renameFolder = useAppStore((s) => s.renameFolder)
   const deleteFolder = useAppStore((s) => s.deleteFolder)
   const [busyAction, setBusyAction] = useState('')
   const [confirmingFolderId, setConfirmingFolderId] = useState('')
+  const confirmingChatCount = useListedSessions((sessions) => confirmingFolderId ? sessions.filter((session) => session.folderId === confirmingFolderId).length : 0, [confirmingFolderId])
   const headingRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const rows = useRowLeave()
@@ -609,7 +622,6 @@ function NotificationsPanel({
     time: notificationTimes.get(notification.id) ?? now,
   })).sort((a, b) => b.time - a.time)
   const confirmingFolder = missingFolders.find((folder) => folder.id === confirmingFolderId)
-  const confirmingChatCount = confirmingFolder ? sessions.filter((session) => session.folderId === confirmingFolder.id).length : 0
   const confirmingChats = confirmingChatCount === 1 ? '1 chat' : `${confirmingChatCount} chats`
 
   const runAction = async (notificationId: string, action: NotificationAction) => {
@@ -668,13 +680,14 @@ function NotificationsPanel({
               title="Remove workspace folder?"
               confirmLabel="Confirm removal"
               busy={busyAction === 'remove-folder'}
+              background
               onCancel={() => setConfirmingFolderId('')}
               onConfirm={() => {
                 if (!confirmingFolder) return
                 setBusyAction('remove-folder')
                 void deleteFolder(confirmingFolder.id).then((deleted) => {
                   if (deleted) setConfirmingFolderId('')
-                  else { setConfirmingFolderId(''); reportAppFailure('The workspace could not be removed.', 'Finish active work and try again.') }
+                  else { setConfirmingFolderId(''); reportAppFailure('The workspace could not be removed.', useAppStore.getState().workspaceDeletionError || 'Finish active work and try again.') }
                 }).catch(() => {
                   setConfirmingFolderId('')
                   reportAppFailure('The workspace could not be removed.', 'Finish active work and try again.')
@@ -784,6 +797,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
   const commitPanelOpen = useAppStore((s) => s.commitPanelOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const getChatWorktreeStatus = useAppStore((s) => s.getChatWorktreeStatus)
+  const vcsFollowKey = useVcsFollowKey()
   const [vcsKind, setVcsKind] = useState<'git' | 'svn' | null>(null)
 
   // Detect the active chat's VCS so the toggle shows the matching logo.
@@ -795,7 +809,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
       setVcsKind(status?.isSvnWorkspace ? 'svn' : status?.isGitRepository ? 'git' : null)
     })
     return () => { cancelled = true }
-  }, [activeSessionId, getChatWorktreeStatus])
+  }, [activeSessionId, getChatWorktreeStatus, vcsFollowKey])
 
   const vcsLabelKind = vcsKind === 'svn' ? 'SVN' : vcsKind === 'git' ? 'Git' : 'Git/SVN'
   const vcsIcon = vcsKind === 'svn' ? <SvnLogo size={17} /> : vcsKind === 'git' ? <GithubLogo size={16} /> : <GitBranch size={17} />
@@ -934,6 +948,7 @@ export function AppShell() {
     reportTimerNotices(timerNotices, (chatId) => useAppStore.getState().sessions.find((candidate) => candidate.id === chatId)?.name)
   }, [timerNotices])
   // Files a deletion could not remove. Each failed try is a new notice, so an earlier dismissal does not hide it.
+  const toldWorktrees = useRef(new Set<string>())
   const pendingDeletionNoticeId = useAppStore((s) => s.pendingDeletion ? `pending-deletion-${s.pendingDeletion.attempt}` : '')
   const pendingDeletionDetail = useAppStore((s) => s.pendingDeletion?.detail ?? '')
   const retryPendingDeletion = useAppStore((s) => s.retryPendingDeletion)
@@ -948,6 +963,20 @@ export function AppShell() {
   useEffect(() => {
     if (pendingDeletionNoticeId) return () => resolveAppNotice(pendingDeletionNoticeId)
   }, [pendingDeletionNoticeId])
+
+  // Unused worktrees that hold work: said once, without a dialog. The questions stay in Settings until they are answered.
+  const worktreeQuestions = useAppStore((s) => s.worktreeCleanup.questions)
+  useEffect(() => {
+    const { sessions: chats, openSettingsSection, answerWorktreeCleanup } = useAppStore.getState()
+    const untold = worktreeQuestions.filter((question) => !question.told && !toldWorktrees.current.has(question.id + question.state))
+    if (untold.length === 0) return
+    for (const question of untold) toldWorktrees.current.add(question.id + question.state)
+    reportAppNotice(untold.length === 1 ? 'An unused worktree still holds work' : `${untold.length} unused worktrees still hold work`, 'info', {
+      detail: `${untold.map((question) => `${worktreeCleanupName(question, chats.find((chat) => chat.id === question.chatId)?.name)}: ${worktreeCleanupReason(question)}`).join('\n')}\nThey stay until you choose.`,
+      actions: [{ label: 'Review', run: () => openSettingsSection('chat-data') }],
+    })
+    for (const question of untold) void answerWorktreeCleanup(question, 'told').catch(() => {})
+  }, [worktreeQuestions])
 
   const [dismissedNotificationIds, setDismissedNotificationIds] = useState<Set<string>>(() => new Set())
   const [updatesOpen, setUpdatesOpen] = useState(false)
@@ -1313,6 +1342,7 @@ export function AppShell() {
       {/* The startup questions about existing history wait for the first-run guide and the Settings page it opened. */}
       {(!startupQuestionsHeld.current || historyReviewRequested) && <StartupNativeImportChooser />}
       {!startupQuestionsHeld.current && <LegacyChatImportPrompt />}
+      <LeftoverShellActionPrompt />
       {MOBILE_COMPANION_ENABLED && <CompanionConfirmationPrompt />}
       <TransientAlertSurface alerts={alertSuppressed ? [] : transientAlerts} notice={alertNotice} fallbackId={alertFallbackId} onFallbackChange={setAlertFallback} onAction={(action) => action === 'updates' ? openUpdates() : openNotifications()} onDismiss={dismissTransientAlert} />
 
