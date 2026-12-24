@@ -372,11 +372,13 @@ namespace uam::remote
 			return 2;
 		}
 
-		RunnerState state;
+		// Beside the socket, in UAM's own private folder: the system cleans its temporary folder while this helper still runs.
+		RunnerState state(kMaxSpoolBytesPerStream, {}, socket_path.parent_path());
 		state.RemoveOrphanedSpools(); // This helper holds the endpoint lock from here on.
 		std::atomic<bool> shutdown_requested{false};
 		std::mutex dispatch_mutex;
 		std::vector<ClientThread> clients;
+		bool shortage_logged = false;
 		while (!shutdown_requested.load(std::memory_order_acquire))
 		{
 			const int descriptor = accept(listener.Get(), nullptr, nullptr);
@@ -384,6 +386,14 @@ namespace uam::remote
 			{
 				if (shutdown_requested.load(std::memory_order_acquire)) break;
 				if (errno == EINTR || errno == ECONNABORTED) continue; // A bridge that left before it was accepted is not a service failure.
+				if (errno == EMFILE || errno == ENFILE || errno == ENOBUFS || errno == ENOMEM)
+				{
+					// Out of handles or memory for now: the bridge stays queued, and ending here would end every session this helper owns.
+					if (!shortage_logged) std::cerr << "Runner service is short of handles or memory: " << std::strerror(errno) << ". New bridges wait.\n";
+					shortage_logged = true;
+					std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					continue;
+				}
 				std::cerr << "Runner service could not accept a bridge.\n";
 				return 2;
 			}

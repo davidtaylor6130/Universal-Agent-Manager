@@ -184,7 +184,9 @@ UAM_TEST(DeletionRemovesChatsThatAreTooLargeOrDamagedToOpen)
 			UAM_ASSERT(uam::PrepareChatDeletion(app, {victim.id}, task));
 			UAM_ASSERT(uam::StageWorkspaceDeletion(task));
 			const fs::path staging = app.data_root / ".deletion-transaction";
-			if (kind != "missing") UAM_ASSERT_EQ(ReadFile(staging / "originals" / primary.filename()), saved);
+			// A readable file of any size is its own recovery copy; a damaged one is kept beside a record without messages.
+			const fs::path kept_copy = kind == "oversized" ? AppPaths::UamChatFilePath(staging, victim.id) : staging / "originals" / primary.filename();
+			if (kind != "missing") UAM_ASSERT_EQ(ReadFile(kept_copy), saved);
 			if (restart)
 			{
 				// UAM stopped right after staging: the next start finishes the deletion and still knows the provider session.

@@ -20,6 +20,7 @@ namespace uam::io
 // Opaque opt-in storage preparation; no legacy preparation conversion or accessor.
 class PreparedChatPublication;
 namespace uam::platform { class PublishedFileChangeWitness; }
+namespace uam { struct SavedTranscript; struct ReusedTranscriptRows; }
 
 enum class ChatPublicationMode
 {
@@ -178,6 +179,10 @@ struct PreparedChatSave
 	std::optional<PreparedChatHistoryMetadata> history_metadata;
 	// Only the explicit worker preparation entry point enables bounded legacy archive migration.
 	bool passive_archive_worker_migration = false;
+	/// Where the staged primary holds each message; reusable once it is published.
+	std::shared_ptr<const uam::SavedTranscript> saved_transcript;
+	/// Bytes the staged primary added to the disk; less than its size when the volume shares the unchanged start.
+	std::uint64_t primary_bytes_written = 0;
 	~PreparedChatSave();
 };
 
@@ -224,6 +229,10 @@ class ChatRepository
 	static std::size_t MaxChatReadBytes();
 	/// Test seam: lowers the chat read limit for the whole process; zero restores the default.
 	static void SetMaxChatReadBytesForTests(std::size_t max_bytes);
+	/// Bytes of saved transcripts this process has read from start to end, so a test can count work instead of time.
+	static std::uint64_t TranscriptBytesReadForTests();
+	/// Bytes of message JSON this process has produced for saved chats.
+	static std::uint64_t TranscriptBytesSerializedForTests();
 	/// Conditional durable full-primary storage only; does not admit execution or mint identities.
 	static std::shared_ptr<PreparedChatPublication> PrepareChatPublication(
 	    const std::filesystem::path& data_root, const ChatSession& candidate,
@@ -238,7 +247,16 @@ class ChatRepository
 	    const std::function<bool()>& still_owned, ChatSession* committed_chat,
 	    const std::function<bool(ChatPublicationFile, uam::io::AtomicWriteStage)>& stage_hook_for_tests);
 	/// <summary>Serializes and syncs temporary files on a worker without changing saved chat files.</summary>
-	static std::shared_ptr<PreparedChatSave> PrepareChatSave(const std::filesystem::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision = {}, ChatSaveFailure* failure = nullptr);
+	/// With captured rows the chat may carry only the messages from their first_row on; the rest comes from the saved file.
+	static std::shared_ptr<PreparedChatSave> PrepareChatSave(const std::filesystem::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision = {}, ChatSaveFailure* failure = nullptr, const uam::ReusedTranscriptRows* captured_rows = nullptr);
+	/// <summary>The newest messages of a staged chat file, for a summary that shows them before the transcript is read.</summary>
+	/// Stops at the first message that keep refuses, so a caller's budget bounds the work; ChatMessagePage::chat carries only the ID and messages.
+	static std::optional<ChatMessagePage> ReadPreparedMessageTail(const PreparedChatSave& prepared, std::string_view chat_id, std::size_t limit,
+	    const std::function<bool(const Message&)>& keep);
+	/// Whether saves of this chat reuse rows of its saved file; a smaller transcript is simply written again.
+	static bool KeepsSavedTranscriptRows(const ChatSession& chat);
+	/// <summary>The rows this process knows the saved chat to hold, or nothing when it is small, was not read or saved here, or has changed since.</summary>
+	static std::shared_ptr<const uam::SavedTranscript> CurrentSavedTranscriptRows(const std::filesystem::path& data_root, std::string_view chat_id);
 	using ImportMessageProducer = std::function<bool(const std::function<bool(const Message&)>&, ChatSession&)>;
 	/// <summary>Stages complete imported messages one at a time without a whole-transcript JSON allocation.</summary>
 	static std::shared_ptr<PreparedChatSave> PrepareImportedChatSave(const std::filesystem::path& data_root,
@@ -363,7 +381,7 @@ class ChatRepository
 
   private:
 	static bool SaveChatRecorded(const std::filesystem::path& data_root, const ChatSession& chat, bool skip_unchanged);
-	static std::shared_ptr<PreparedChatSave> PrepareChatSaveRecorded(const std::filesystem::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision);
+	static std::shared_ptr<PreparedChatSave> PrepareChatSaveRecorded(const std::filesystem::path& data_root, const ChatSession& chat, std::string_view expected_storage_revision, const uam::ReusedTranscriptRows* captured_rows);
 	static std::shared_ptr<PreparedChatSave> PrepareLoadedChatBindingSaveRecorded(const std::filesystem::path& data_root, const ChatSession& chat, const SavedChatPrimaryWitness& expected);
-	static bool SaveChatImpl(const std::filesystem::path& data_root, const ChatSession& chat, bool fail_if_exists, bool skip_unchanged = false, PreparedChatSave* prepared = nullptr, std::string* fingerprint = nullptr, std::string* saved_revision = nullptr, PreparedChatPublication* publication = nullptr, SavedChatPrimaryWitness* primary_witness = nullptr);
+	static bool SaveChatImpl(const std::filesystem::path& data_root, const ChatSession& chat, bool fail_if_exists, bool skip_unchanged = false, PreparedChatSave* prepared = nullptr, std::string* fingerprint = nullptr, std::string* saved_revision = nullptr, PreparedChatPublication* publication = nullptr, SavedChatPrimaryWitness* primary_witness = nullptr, const uam::ReusedTranscriptRows* captured_rows = nullptr);
 };

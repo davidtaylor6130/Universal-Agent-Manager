@@ -1874,7 +1874,7 @@ namespace uam
 					const bool clean = chat == nullptr || (chat->messages.empty() && FindAcpSessionForChat(app, launch.chat_id) == nullptr);
 					if (clean)
 					{
-						std::erase_if(app.chats, [&](const ChatSession& value) { return value.id == launch.chat_id; });
+						app.chats.erase_if([&](const ChatSession& value) { return value.id == launch.chat_id; });
 						(void)ChatRepository::DeleteChatStorageFiles(app.data_root, launch.chat_id, "create_rollback");
 						result.error = "The new chat's first prompt could not be sent, so the chat was removed: " + cause;
 					}

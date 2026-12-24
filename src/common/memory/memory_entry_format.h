@@ -70,7 +70,7 @@ namespace uam::memory
 	/// <summary>A saved entry's title: its first `# ` line, or empty.</summary>
 	inline std::string ReadEntryTitle(const std::filesystem::path& path)
 	{
-		std::ifstream in;
+		io::ReadFileStream in;
 		if (!io::OpenReadFile(path, in)) return "";
 		std::string line;
 		while (std::getline(in, line))

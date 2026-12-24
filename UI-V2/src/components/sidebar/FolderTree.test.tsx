@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { APP_FAILURE_EVENT } from '../../utils/appFailure'
+import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
 import type { Folder, Session } from '../../types/session'
 import { FolderTree } from './FolderTree'
 import { cancelNewChatComposerFocus, startNewChatInFolder } from './startNewChatInFolder'
@@ -2812,7 +2812,10 @@ describe('FolderTree', () => {
     host.remove()
   })
 
-  it('prevents duplicate workspace delete requests and dismissal while a batch is pending', async () => {
+  it('prevents duplicate workspace delete requests, and reports a refusal after the pending dialog was closed', async () => {
+    const failures: AppFailure[] = []
+    const collect = (event: Event) => failures.push((event as CustomEvent<AppFailure>).detail)
+    window.addEventListener(APP_FAILURE_EVENT, collect)
     let finish!: (deleted: boolean) => void
     const deleteFolders = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
     useAppStore.setState({ deleteFolders })
@@ -2823,20 +2826,20 @@ describe('FolderTree', () => {
     act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-project"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
     act(() => host.querySelector<HTMLButtonElement>('[aria-label="Delete 1 selected workspace"]')!.click())
     const confirm = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')).find((button) => button.textContent === 'Delete workspace')!
-    const dialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]')!
     confirm.focus()
     await act(async () => { confirm.click(); await Promise.resolve() })
     expect(confirm.disabled).toBe(true)
-    expect(document.activeElement).toBe(dialog)
-    expect(document.body.querySelector('[role="alertdialog"] [role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats…')
-    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
-    act(() => { confirm.click(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(tab) })
-    expect(tab.defaultPrevented).toBe(true)
-    expect(document.activeElement).toBe(dialog)
+    expect(document.activeElement?.textContent).toBe('Close')
+    expect(document.body.querySelector('[role="alertdialog"] [role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats… You can close this; it continues in the background.')
+    act(() => confirm.click())
     expect(deleteFolders).toHaveBeenCalledTimes(1)
-    expect(document.body.querySelector('[role="alertdialog"]')).toBeTruthy()
-    await act(async () => finish(true))
+    act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull()
+    useAppStore.setState({ workspaceDeletionError: 'Remote stop could not be confirmed.' })
+    await act(async () => finish(false))
+    window.removeEventListener(APP_FAILURE_EVENT, collect)
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull()
+    expect(failures.map(({ message, detail }) => [message, detail])).toEqual([['The workspace could not be deleted.', 'Remote stop could not be confirmed.']])
     act(() => root.unmount())
     host.remove()
   })

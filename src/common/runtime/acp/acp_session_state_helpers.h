@@ -90,6 +90,14 @@ inline AcpTurnInactivityRecoveryAction AcpTurnInactivityRecovery(const AcpSessio
 	return now_seconds >= AcpOpenToolCallDeadlineFor(session, timeout_seconds, tool_call_limit_seconds).time_s ? AcpTurnInactivityRecoveryAction::Cancel : AcpTurnInactivityRecoveryAction::None;
 }
 
+/// Forgets the child work of a provider process that is confirmed gone, so nothing keeps waiting for it.
+inline void ClearExitedProcessChildren(AcpSessionState& session)
+{
+	session.codex_known_child_thread_ids.clear();
+	session.codex_live_background_thread_ids.clear();
+	if (session.copilot_native_state.is_object()) session.copilot_native_state.erase("liveAgents");
+}
+
 inline bool AcpSessionHasActiveTurn(const AcpSessionState& session)
 {
 	return session.processing ||

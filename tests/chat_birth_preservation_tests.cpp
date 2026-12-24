@@ -125,7 +125,7 @@ namespace
 	{
 		UAM_ASSERT(fs::is_regular_file(path) && !fs::is_symlink(path));
 		BirthFileWitness result{fs::file_size(path), fs::last_write_time(path), {}};
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		UAM_ASSERT(uam::io::OpenReadFile(path, input));
 		uam::platform::IncrementalSha256 hash;
 		std::array<char, 65536> buffer{};
@@ -146,7 +146,7 @@ namespace
 	std::string BirthFileEnd(const fs::path& path, bool tail)
 	{
 		UAM_ASSERT(fs::file_size(path) >= 65536);
-		std::ifstream input;
+		uam::io::ReadFileStream input;
 		UAM_ASSERT(uam::io::OpenReadFile(path, input));
 		if (tail) input.seekg(-static_cast<std::streamoff>(65536), std::ios::end);
 		std::string bytes(65536, '\0');
