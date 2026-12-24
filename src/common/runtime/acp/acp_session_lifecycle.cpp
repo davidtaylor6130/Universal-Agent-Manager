@@ -3542,8 +3542,33 @@ bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, Ch
 		chat.remote_prompt_delivery_payload.clear();
 		chat.remote_prompt_delivery_input_ids.clear();
 	}
+	std::string replacement;
+	std::optional<AcpQueuedUserPromptState> saved_copy;
+	if (session.processing)
+	{
+		if (session.active_uam_agent_execution_capability == "uam-prompt-injected" && !session.active_uam_agent_instructions.empty() &&
+		    !prompt.starts_with("--- BEGIN UAM AGENT: "))
+			replacement = "--- BEGIN UAM AGENT: " + session.active_uam_agent_id + " ---\n" + session.active_uam_agent_instructions + "\n--- END UAM AGENT ---\n\n";
+		if (!context.empty()) replacement += std::string(kPriorConversationHeading) + context + "\n\n";
+		attached_skills::Shift(spans, replacement.size());
+		replacement += prompt;
+		// An SSH chat keeps a saved copy of a message until it is written, and delivery finds that copy by its text.
+		// Both change before the save below; a copy left with the old text would be sent a second time.
+		if (chat.acp_dispatched_queued_prompt_count == 1 && !chat.acp_queued_prompts.empty() &&
+		    chat.acp_queued_prompts.front().prepared_for_delivery && chat.acp_queued_prompts.front().text == prompt)
+		{
+			AcpQueuedUserPromptState& head = chat.acp_queued_prompts.front();
+			saved_copy = head;
+			head.text = replacement;
+			if (!previous_quota_delivery.empty()) head.claude_quota_continuation_id.clear();
+		}
+		if (!session.queued_prompt.empty()) session.queued_prompt = replacement;
+	}
 	if (!ClearSavedAcpResumeId(app, session, chat))
 	{
+		if (!replacement.empty() && session.queued_prompt == replacement) session.queued_prompt = prompt;
+		if (saved_copy && !chat.acp_queued_prompts.empty() && chat.acp_queued_prompts.front().text == replacement)
+			chat.acp_queued_prompts.front() = std::move(*saved_copy);
 		chat.provider_handoff_context = previous_context;
 		chat.provider_handoff_session_id = previous_handoff_session;
 		chat.last_prompt_agent_definition_hash = previous_agent_hash;
@@ -3560,14 +3585,7 @@ bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, Ch
 	AppendAcpDiagnostic(session, "session", "conversation_missing_new_session", "", "", false, 0,
 	    std::string(RuntimeDisplayName(session)) + " no longer has this conversation. Continuing in a new session from the saved transcript.");
 	if (!session.processing) return true;
-
-	std::string prefix;
-	if (session.active_uam_agent_execution_capability == "uam-prompt-injected" && !session.active_uam_agent_instructions.empty() &&
-	    !prompt.starts_with("--- BEGIN UAM AGENT: "))
-		prefix = "--- BEGIN UAM AGENT: " + session.active_uam_agent_id + " ---\n" + session.active_uam_agent_instructions + "\n--- END UAM AGENT ---\n\n";
-	if (!context.empty()) prefix += std::string(kPriorConversationHeading) + context + "\n\n";
-	attached_skills::Shift(spans, prefix.size());
-	session.queued_prompt = prefix + prompt;
+	session.queued_prompt = std::move(replacement);
 	session.queued_skill_spans = std::move(spans);
 	session.prompt_request_id = 0;
 	return true;
