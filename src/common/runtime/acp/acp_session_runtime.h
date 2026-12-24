@@ -10,6 +10,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <utility>
 
@@ -37,6 +38,13 @@ namespace uam
 		std::optional<QueueCoordinate> queued;
 		std::optional<RowCoordinate> recorded_row;
 	};
+
+	/// Shown to the user as they are, for a turn and for a live mode change.
+	inline constexpr std::string_view kAgentHasNoPlanMode = "This agent has no Plan mode, so UAM cannot keep it read-only and sent nothing. "
+	    "Leave Plan or the read-only agent to use it in this chat.";
+	inline constexpr std::string_view kAgentStaysInAutopilot = "This agent is in a mode that skips approvals and UAM knows no safe mode to move it to, so UAM sent nothing.";
+	inline constexpr std::string_view kAgentStaysInAcceptEdits = "This agent is in a mode that accepts edits without asking and UAM knows no mode that asks, so UAM sent nothing. "
+	    "Choose Accept edits, or start a new chat.";
 
 	bool HasPendingAgentInputForWorkspace(const AppState&, const ChatSession&);
 	AcpSessionState* FindAcpSessionForChat(AppState& app, const std::string& chat_id);

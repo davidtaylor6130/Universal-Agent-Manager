@@ -2712,7 +2712,7 @@ UAM_TEST(CodexOwnedParentResultImportPreservesHumanRowsAndDeliveryData)
 UAM_TEST(CodexParentInputReceiptsSurviveOriginsLedgerDeletionAndAmbiguousImports)
 {
 #if UAM_ENABLE_RUNTIME_CODEX_CLI
-	for (int mode = 0; mode < 14; ++mode)
+	for (int mode = 0; mode < 15; ++mode)
 	{
 		TempDir temp("uam-parent-input-history-" + std::to_string(mode));
 		const auto workspace = temp.root / "workspace";
@@ -2780,6 +2780,8 @@ UAM_TEST(CodexParentInputReceiptsSurviveOriginsLedgerDeletionAndAmbiguousImports
 		}
 		UAM_ASSERT(uam::AgentRunLedger::LoadAllReadOnly(app.data_root).runs.empty());
 		std::string rollout = nlohmann::json{{"type", "session_meta"}, {"payload", {{"id", parent.native_session_id}, {"cwd", parent.workspace_directory}}}}.dump() + "\n";
+		// Another thread's session record copied into this rollout does not change whose rollout it is.
+		if (mode == 14) rollout += nlohmann::json{{"type", "session_meta"}, {"payload", {{"id", "99999999-2222-4333-8444-555555555555"}, {"cwd", parent.workspace_directory}}}}.dump() + "\n";
 		unsigned tick = 0;
 		const auto line = [&](const nlohmann::json& value) { rollout += value.dump() + "\n"; };
 		const auto begin = [&](const std::string& turn, bool mismatch = false)
@@ -2817,7 +2819,7 @@ UAM_TEST(CodexParentInputReceiptsSurviveOriginsLedgerDeletionAndAmbiguousImports
 		begin("unbound-heading"); row("user", "UAM managed-child result data for your original request.\nPRIVATE-UNBOUND"); end("unbound-heading");
 		UAM_ASSERT(uam::io::WriteTextFile(home / "sessions" / ("rollout-" + parent.native_session_id + ".jsonl"), rollout));
 		const auto primary = app.data_root / "chats" / (parent.id + ".json");
-		if (mode == 5 || mode >= 8)
+		if (mode == 5 || (mode >= 8 && mode < 14))
 		{
 			auto raw = nlohmann::json::parse(ReadFile(primary));
 			if (mode == 5) raw["managedParentInputReceipts"] = nlohmann::json{{"malformed", true}};

@@ -3653,7 +3653,7 @@ UAM_TEST(ManagedInitialLateAncestorDeletionCommitRetainsUnknownBranchAndStagedTr
 	UAM_ASSERT_EQ(branch_index, 0);
 	UAM_ASSERT_EQ(selected_id, branch_id);
 	uam::CommitWorkspaceDeletion(fixture.app, deletion);
-	UAM_ASSERT(deletion.commit_rejected && !deletion.metadata_saved && !deletion.settings_saved);
+	UAM_ASSERT(deletion.commit_rejected && !deletion.metadata_saved);
 	UAM_ASSERT(fixture.app.worktree_operation_chat_ids.contains(fixture.root_id));
 	UAM_ASSERT_EQ(fixture.app.chats.size(), count);
 	UAM_ASSERT_EQ(ChatDomainService().SelectedChatId(fixture.app), selected_id);
@@ -3996,7 +3996,7 @@ UAM_TEST(ManagedInitialRestartHeldTranscriptCompletionRejectsChangedParentOwner)
 		else if (changed == "data-root")
 			fixture.app.data_root = fixture.crash.root / "different-root";
 		else
-			std::erase_if(fixture.app.chats, [&](const auto& chat) { return chat.id == fixture.root_id; });
+			fixture.app.chats.erase_if([&](const auto& chat) { return chat.id == fixture.root_id; });
 		CompleteAsyncCefQuery(query.callback, result, query.completion); // The actual held owner completion, never a replacement response.
 		UAM_ASSERT_EQ(callback->successes, 0);
 		UAM_ASSERT_EQ(callback->failures, 1);

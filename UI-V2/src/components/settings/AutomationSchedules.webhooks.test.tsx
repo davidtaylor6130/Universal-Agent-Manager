@@ -97,6 +97,58 @@ describe('Automation schedule webhooks', () => {
     expect(host.textContent).toContain('When its webhook is called · Parser · Waits for approval')
   })
 
+  const saveSignedWebhook = async () => {
+    send.mockImplementation(async ({ action, payload }: { action: string; payload?: Record<string, unknown> }) => {
+      if (action === 'getAutomationSchedules') return { ok: true, data: { schedules: [schedule] } }
+      if (action === 'saveAutomationSchedule') return { ok: true, data: { schedule: { ...schedule, id: 'as_2', ...(payload?.schedule as object), webhookSecret: 'uamwh_once' } } }
+      return { ok: true, data: {} }
+    })
+    await render('https://mac.local:8443')
+    act(() => button('New schedule').click())
+    setValue(document.querySelector<HTMLInputElement>('[aria-label="Schedule name"]')!, 'Issue hook')
+    setValue(document.querySelector<HTMLTextAreaElement>('[aria-label="Schedule prompt"]')!, 'Triage {{body.issue.title}}.')
+    choose('Repeat', 'When its webhook is called')
+    await act(async () => { button('Save schedule').click(); await Promise.resolve() })
+    await flush()
+  }
+  const secretField = () => document.querySelector<HTMLInputElement>('[aria-label="Webhook secret"]')
+  const question = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
+  const escape = () => act(() => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+
+  it('never drops an uncopied secret without asking', async () => {
+    await saveSignedWebhook()
+    act(() => { secretField()!.closest('[role="dialog"]')!.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
+    expect(secretField()?.value).toBe('uamwh_once')
+    expect(question()).toBeNull()
+    for (const leave of [escape, () => act(() => button('Close schedule dialog').click())]) {
+      leave()
+      expect(question()?.textContent).toContain('You cannot see it again.')
+      act(() => button('Keep open').click())
+      expect(secretField()?.value).toBe('uamwh_once')
+    }
+    escape()
+    act(() => button('Close anyway').click())
+    expect(secretField()).toBeNull()
+  })
+
+  it('closes a copied secret without asking', async () => {
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText: vi.fn(async () => {}) } })
+    try {
+      await saveSignedWebhook()
+      await act(async () => { button('Copy secret').click(); await Promise.resolve() })
+      await flush()
+      escape()
+      expect(secretField()).toBeNull()
+      expect(question()).toBeNull()
+    } finally { vi.unstubAllGlobals() }
+  })
+
+  it('names the signed text and every header a sender needs', async () => {
+    await saveSignedWebhook()
+    const text = document.querySelector('[role="dialog"]')!.textContent
+    for (const part of ['<new ID>.<Unix seconds>.<raw body>', 'HMAC-SHA256', 'X-UAM-Delivery: <new ID>', 'X-UAM-Timestamp: <Unix seconds>', 'X-UAM-Signature: sha256=<hex>']) expect(text).toContain(part)
+  })
+
   it('shows a refused webhook request on its row', async () => {
     send.mockImplementation(async ({ action }: { action: string }) => action === 'getAutomationSchedules'
       ? { ok: true, data: { schedules: [{ ...schedule, trigger: { kind: 'webhook', allowUnsigned: false }, nextRunMs: 0, lastRunMs: 0, lastResult: '', lastDeliveryMs: Date.UTC(2026, 10, 23, 9, 0), lastDeliveryStatus: 401, lastDeliveryError: 'Invalid webhook signature.' }] } }

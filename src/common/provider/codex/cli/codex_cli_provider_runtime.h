@@ -76,6 +76,11 @@ class CodexCliProviderRuntime final : public IProviderRuntime
 	ProviderPermissionChoice AcpPermissionChoice(const uam::AcpPendingPermissionState&, const uam::AcpPermissionOptionState&) const override;
 	using IProviderRuntime::OnAcpBuildPermissionResponse;
 	nlohmann::json OnAcpBuildPermissionResponse(const uam::AcpSessionState& session, const uam::AcpPendingPermissionState& pending, const std::string& option_id, bool cancelled) const override;
+	bool AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState& pending) const override;
+	bool AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const override;
+	nlohmann::json OnAcpBuildUserInputResponse(const uam::AcpSessionState& session, const std::map<std::string, std::vector<std::string>>& answers) const override;
+	bool PrepareAcpUserInputResponse(uam::AppState& app, uam::AcpSessionState& session, ChatSession& chat,
+	    const std::map<std::string, std::vector<std::string>>& answers, nlohmann::json& response, std::string* error_out) const override;
 	bool OnAcpTryAutoApprove(uam::AcpSessionState& session, const ChatSession& chat, std::string* error_out) const override;
 	std::string OnAcpMapApprovalModeId(const std::string& mode_id) const override;
 };

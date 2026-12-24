@@ -24,7 +24,14 @@ class ShellActionService
 	static std::vector<ShellAction> MergeInterfaceList(const std::vector<ShellAction>& current, std::vector<ShellAction> submitted);
 	static bool Apply(const uam::AppState& app, const std::filesystem::path& executable, std::string* error_out = nullptr);
 	static bool QueueLaunchRequest(const std::filesystem::path& data_root, const std::vector<std::string>& args, bool* recognized_out, std::string* error_out = nullptr);
+	/// Runs requests that arrived while this process was running; leftovers wait for ResolveLeftoverRequest.
 	static bool ProcessPendingRequests(uam::AppState& app);
+	/// File names of the requests waiting in this data folder. Read before QueueLaunchRequest, they are an earlier run's leftovers.
+	static std::vector<std::string> PendingRequestNames(const std::filesystem::path& data_root);
+	/// Holds these requests for the user's answer, so none runs unattended at launch. Their files stay on disk until then.
+	static void HoldLeftoverRequests(uam::AppState& app, const std::vector<std::string>& names);
+	/// Removes one leftover and, when `run`, starts it. False leaves it waiting, with the reason in `error_out`.
+	static bool ResolveLeftoverRequest(uam::AppState& app, const std::string& id, bool run, std::string* error_out = nullptr);
 
 	/// Finder lists Quick Actions in one flat menu, so the installed name carries the group path ("Group › Sub › Label").
 	static std::string FinderMenuTitle(const ShellAction& action);

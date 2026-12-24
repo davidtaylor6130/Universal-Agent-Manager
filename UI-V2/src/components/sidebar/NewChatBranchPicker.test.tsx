@@ -57,6 +57,40 @@ describe('NewChatBranchPicker', () => {
     expect(send).toHaveBeenCalledTimes(1)
   })
 
+  it('asks Git or SVN before offering branches and lists them once Git is chosen', async () => {
+    const conflict = { directory: '/work/game', gitPath: '/work/game/.git', svnPath: '/work/game/.svn', follow: '' }
+    useAppStore.setState({ vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [] })
+    send.mockResolvedValue({ ok: true, data: { vcs: '', conflict } })
+    await act(async () => render())
+    expect(host.textContent).toContain('both Git (/work/game/.git) and SVN (/work/game/.svn) files')
+    expect(host.textContent).toContain('Branches are listed once you choose Git or SVN.')
+    expect(trigger().disabled).toBe(true)
+    send.mockResolvedValue({ ok: true, data: { ...context, conflict: { ...conflict, follow: 'git' } } })
+    await act(async () => useAppStore.setState({ vcsWorkspaceChoices: [{ executionHostId: 'local', directory: '/work/game', vcsType: 'git' }] }))
+    expect(host.textContent).not.toContain('does not know which to follow')
+    expect(trigger().disabled).toBe(false)
+    useAppStore.setState({ vcsWorkspaceChoices: [] })
+  })
+
+  it('asks Git or SVN even where Git offers no branch, and lists SVN branches only once SVN is followed', async () => {
+    const conflict = { directory: '/work/game', gitPath: '/work/game/.git', svnPath: '/work/game/.svn', follow: '' }
+    const listed = () => send.mock.calls.filter(([request]) => request.action === 'listChatBranches').length
+    useAppStore.setState({ vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [] })
+    send.mockResolvedValue({ ok: true, data: { vcs: '', conflict } })
+    await act(async () => render({ unavailableReason: 'Automatic worktrees are off.', localFolder: true, svnAvailable: true }))
+    expect(host.textContent).toContain('both Git (/work/game/.git) and SVN (/work/game/.svn) files')
+    expect(listed()).toBe(0)
+    const follow = async (vcsType: 'git' | 'svn') => {
+      send.mockResolvedValue({ ok: true, data: { vcs: vcsType, conflict: { ...conflict, follow: vcsType } } })
+      await act(async () => useAppStore.setState({ vcsWorkspaceChoices: [{ executionHostId: 'local', directory: '/work/game', vcsType }] }))
+    }
+    await follow('git')
+    expect(listed()).toBe(0)
+    await follow('svn')
+    expect(listed()).toBe(1)
+    useAppStore.setState({ vcsWorkspaceChoices: [] })
+  })
+
   it('preselects the furthest-ahead branch once, never another chat\'s worktree, keeping the default on an exact tie', async () => {
     const options = () => { act(() => trigger().click()); const labels = Array.from(document.body.querySelectorAll('[role="option"]')).map((entry) => entry.textContent); act(() => trigger().click()); return labels }
     const reason = 'Preselected: furthest ahead (newest commit).'
@@ -330,6 +364,36 @@ describe('NewChatBranchPicker', () => {
       expect(send).not.toHaveBeenCalledWith({ action: 'getWorkspaceVcsContext', payload: { folderId: 'project' } }, false)
       expect(trigger().disabled).toBe(false)
       expect(labels()).toHaveLength(3)
+    })
+
+    it('hands over the refreshed list\'s context for a branch chosen before the refresh', async () => {
+      const onSvnChange = vi.fn()
+      send.mockImplementation(reply() as never)
+      const props = { svnAvailable: true, onSvnChange, svnValue: '^/branches/newest' }
+      await act(async () => render({ svnAvailable: true, onSvnChange }))
+      choose('newest')
+      await act(async () => render(props))
+      expect(onSvnChange).toHaveBeenCalledTimes(1)
+      // Someone commits elsewhere in the repository, so the switch is only accepted with the newer revision.
+      const newer = { ...listed, repositoryRevision: '10' }
+      const refreshed = reply()
+      send.mockImplementation(((request: Parameters<typeof refreshed>[0]) => refreshed(request).then((response) =>
+        'svnContext' in response.data && response.data.svnContext === listed ? { ...response, data: { ...response.data, svnContext: newer } } : response)) as never)
+      const refresh = () => act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Refresh branches')!.click())
+      await refresh()
+      expect(onSvnChange).toHaveBeenCalledTimes(2)
+      expect(onSvnChange).toHaveBeenLastCalledWith({ path: '^/branches/newest', context: newer })
+      // A refresh that fails keeps both the list and the choice.
+      send.mockResolvedValue({ ok: false, error: 'Unreachable.' })
+      await refresh()
+      expect(onSvnChange).toHaveBeenCalledTimes(2)
+    })
+
+    it('says why the branches could not be listed', async () => {
+      const reason = 'Could not verify the full SVN working-copy root. This working copy has more files and folders than UAM can check.'
+      send.mockImplementation(((request: { action: string }) => Promise.resolve(request.action === 'getWorkspaceVcsContext' ? { ok: true, data: { vcs: 'svn' } } : { ok: false, error: reason })) as never)
+      await act(async () => render({ svnAvailable: true }))
+      expect(host.textContent).toContain(`SVN branches could not be listed; the chat starts on the working copy's current branch. ${reason}`)
     })
 
     it('greys the other branches with the reason when another chat uses the working copy', async () => {

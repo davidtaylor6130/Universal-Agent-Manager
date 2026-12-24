@@ -8,6 +8,7 @@
 #include "app/vcs_commit_service.h"
 #include "app/vcs_provider.h"
 #include "common/chat/chat_repository.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
 #include "common/runtime/acp/acp_session_internal.h"
@@ -24,6 +25,7 @@
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <thread>
 #include <sstream>
 
@@ -33,6 +35,13 @@ namespace uam
 	{
 		// ponytail: one bound for the whole remote worker; every helper request is already bounded, this stops their sum.
 		constexpr std::chrono::minutes kRemotePreparationDeadline{5};
+
+		/// What a local chat's workspace is prepared from: `git`, `svn`, `svn-git` or, with one system and no mirror, empty.
+		std::string LaunchFollows(const AppSettings& settings, const std::filesystem::path& source)
+		{
+			const vcs_choice::Follow follow = vcs_choice::Decide(settings, source).follow;
+			return std::string(follow == vcs_choice::Follow::NoConflict && vcs_choice::UsesSvnThroughGit(settings, source) ? vcs_choice::kSvnThroughGit : vcs_choice::FollowId(follow));
+		}
 
 		bool PhysicalWorkspaceFieldsMatch(const ChatSession& a, const ChatSession& b)
 		{
@@ -44,6 +53,20 @@ namespace uam
 		bool WorkspaceFieldsMatch(const ChatSession& a, const ChatSession& b)
 		{
 			return PhysicalWorkspaceFieldsMatch(a, b) && a.git_base_branch_override == b.git_base_branch_override && a.svn_update_pending == b.svn_update_pending;
+		}
+
+		void CaptureFollows(const AppSettings& settings, WorktreeLaunchPreparationTask& task)
+		{
+			task.vcs_workspace_choices = settings.vcs_workspace_choices;
+			task.svn_git_mirror_workspaces = settings.svn_git_mirror_workspaces;
+			task.follows = LaunchFollows(settings, paths::PathFromUtf8(task.resolved_source));
+		}
+
+		/// Asked on every poll, so the folders are read again only after a remembered choice changed.
+		bool FollowsChanged(const AppSettings& settings, const WorktreeLaunchPreparationTask& task)
+		{
+			return (settings.vcs_workspace_choices != task.vcs_workspace_choices || settings.svn_git_mirror_workspaces != task.svn_git_mirror_workspaces) &&
+			    LaunchFollows(settings, paths::PathFromUtf8(task.resolved_source)) != task.follows;
 		}
 
 		bool Owns(const AppState& app, const ChatSession& chat, const WorktreeLaunchPreparationTask& task)
@@ -60,7 +83,8 @@ namespace uam
 			    chat.agent_run_id != task.original.agent_run_id || chat.goal_owner_chat_id != task.original.goal_owner_chat_id ||
 			    chat.temporary_parent_chat_id != task.original.temporary_parent_chat_id ||
 			    chat.workspace_directory != task.original.workspace_directory || chat.folder_id != task.original.folder_id) return false;
-			if ((!task.remote_host && (app.settings.git_snapshot_svn != task.snapshot_svn || app.settings.git_snapshot_plain_folders != task.snapshot_plain_folders)) ||
+			if ((!task.remote_host && (app.settings.git_snapshot_svn != task.snapshot_svn || app.settings.git_snapshot_plain_folders != task.snapshot_plain_folders ||
+			        FollowsChanged(app.settings, task))) ||
 			    app.settings.git_enabled != task.git_enabled || app.settings.git_auto_worktree != task.automatic_worktree ||
 			    app.settings.git_default_base_branch != task.base_branch || app.settings.git_pull_before_chat != task.pull_before_chat ||
 			    app.settings.svn_enabled != task.svn_enabled || app.settings.svn_update_before_chat != task.svn_update_before_chat) return false;
@@ -79,6 +103,12 @@ namespace uam
 			}
 			return WorkspaceFieldsMatch(chat, task.original) && (task.update_only || (app.settings.git_enabled && (app.settings.git_auto_worktree || task.explicit_create))) &&
 			    paths::Utf8PathString(paths::ResolveWorkspaceRootPath(app, chat)) == task.resolved_source;
+		}
+
+		/// Update before new chat runs only where SVN is followed; a workspace that follows Git leaves its working copy alone.
+		bool UpdatesSvnFirst(const AppSettings& settings, const ChatSession& chat, const std::filesystem::path& source)
+		{
+			return chat.svn_update_pending && settings.svn_enabled && settings.svn_update_before_chat && vcs_choice::Decide(settings, source).follow != vcs_choice::Follow::Git;
 		}
 
 		std::filesystem::path SvnCheckoutRoot(const std::filesystem::path& source)
@@ -310,12 +340,18 @@ namespace uam
 			{
 				if (!saved.contains("snapshotSvn")) saved["snapshotSvn"] = true;
 				if (!saved.contains("snapshotPlainFolders")) saved["snapshotPlainFolders"] = true;
+				// Git was always used where both Git and SVN files were found, and SVN through Git was not.
+				if (!saved.contains("follows"))
+				{
+					const std::string follows = expected.at("follows").get<std::string>();
+					saved["follows"] = follows == vcs_choice::kGit || follows == vcs_choice::kSvn ? std::string(vcs_choice::kGit) : std::string();
+				}
 			}
 			if (saved == expected) return {};
 			std::string names;
 			for (const auto& [key, label] : std::initializer_list<std::pair<const char*, const char*>>{{"requestedSource", "workspace folder"},
 			    {"baseBranch", "default base branch"}, {"baseOverride", "starting branch"}, {"pullBeforeChat", "Pull before first chat"}, {"gitEnabled", "Git"},
-			    {"automaticWorktree", "automatic worktrees"}, {"snapshotSvn", "SVN snapshots"}, {"snapshotPlainFolders", "plain-folder snapshots"}})
+			    {"automaticWorktree", "automatic worktrees"}, {"snapshotSvn", "SVN snapshots"}, {"snapshotPlainFolders", "plain-folder snapshots"}, {"follows", "version control system"}})
 			{
 				if (saved.is_object() && saved.contains(key) && expected.contains(key) && saved.at(key) == expected.at(key)) continue;
 				std::string was;
@@ -619,7 +655,7 @@ namespace uam
 			task->saved.reset();
 			PreparedLaunchWorktree prepared = *task->prepared;
 			if (!task->merged) task->prepared.reset();
-			std::packaged_task<PreparedLaunchWorktree()> validation([root = task->data_root, receipt = task->receipt_file, prepared = std::move(prepared), cancellation = task->cancellation, update_only = task->update_only, svn_update = task->svn_enabled && task->svn_update_before_chat && task->original.svn_update_pending, lease = lease, host = task->remote_host]() mutable
+			std::packaged_task<PreparedLaunchWorktree()> validation([root = task->data_root, receipt = task->receipt_file, prepared = std::move(prepared), cancellation = task->cancellation, update_only = task->update_only, svn_update = !task->remote_host && UpdatesSvnFirst(app.settings, task->original, paths::PathFromUtf8(task->resolved_source)), lease = lease, host = task->remote_host]() mutable
 			{
 				// The packaged_task keeps its captures until thread exit, after the future is ready; release the lease when the body returns (#647).
 				const std::shared_ptr<WorkspaceLeaseGate::Lease> held_lease = std::move(lease);
@@ -655,6 +691,16 @@ namespace uam
 		const std::unordered_map<std::string, std::shared_ptr<WorktreeLaunchPreparationTask>>::const_iterator found = app.worktree_launch_preparations.find(chat_id);
 		return found != app.worktree_launch_preparations.end() &&
 		    !(found->second->saved.value_or(false) && found->second->error.empty() && !found->second->cancellation->stop_requested());
+	}
+
+	bool HasRemoteWorktreeRecord(const std::filesystem::path& data_root, const ChatSession& chat)
+	{
+		const std::string prefix = hashing::Hex64(hashing::Fnv1a64(chat.id)) + "-";
+		std::error_code error;
+		// A failed attempt's record is renamed and holds nothing.
+		for (std::filesystem::directory_iterator entry(data_root / ".worktree-launch", error), end; !error && entry != end; entry.increment(error))
+			if (entry->path().extension() == ".json" && uam::paths::Utf8PathString(entry->path().filename()).starts_with(prefix)) return true;
+		return false;
 	}
 
 	bool IsWorktreeLaunchPreparationRunning(const AppState& app, const std::string& chat_id)
@@ -849,6 +895,8 @@ namespace uam
 					task->pull_before_chat = app.settings.git_pull_before_chat;
 					task->svn_enabled = app.settings.svn_enabled;
 					task->svn_update_before_chat = app.settings.svn_update_before_chat;
+					// A chat keeps the copy it already has, whatever is chosen afterwards.
+					if (!task->remote_host) CaptureFollows(app.settings, *task);
 					task->original.provider_id = chat.provider_id;
 					task->original.execution_host_id = chat.execution_host_id;
 					task->original.native_session_id = chat.native_session_id;
@@ -889,6 +937,11 @@ namespace uam
 			if (chat.workspace_isolation_kind == paths::kPendingGitWorktreeIsolationKind) chat.workspace_isolation_kind.clear();
 			return {};
 		}
+		const bool local_source = !remote_workspace && !paths::IsGitWorktreeIsolated(chat);
+		const std::filesystem::path local_directory = local_source ? paths::ResolveWorkspaceRootPath(app, chat) : std::filesystem::path{};
+		if (local_source && (UpdatesSvnFirst(app.settings, chat, local_directory) || (app.settings.git_auto_worktree && chat.workspace_isolation_kind == paths::kPendingGitWorktreeIsolationKind)))
+			if (const vcs_choice::Decision decision = vcs_choice::Decide(app.settings, local_directory); decision.follow == vcs_choice::Follow::Undecided)
+				return {WorktreeLaunchPreparationState::Failed, vcs_choice::UndecidedRefusal(vcs_choice::UndecidedMessage(*decision.conflict)), {}};
 		if (app.worktree_operation_chat_ids.contains(chat.id)) return {WorktreeLaunchPreparationState::Failed, "Wait for the chat's workspace operation to finish.", {}};
 		if (app.data_root.empty()) return {WorktreeLaunchPreparationState::Failed, "Chat storage is unavailable.", {}};
 		const ExecutionHost* remote_host = remote_workspace ? execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id) : nullptr;
@@ -904,12 +957,12 @@ namespace uam
 		}
 		if (remote_workspace && chat.svn_update_pending)
 			return {WorktreeLaunchPreparationState::Failed, "SSH worktree preparation does not support SVN.", {}};
-		if (chat.svn_update_pending && app.settings.svn_enabled && app.settings.svn_update_before_chat)
+		if (UpdatesSvnFirst(app.settings, chat, local_directory))
 		{
 			const std::filesystem::path checkout = SvnCheckoutRoot(paths::NormalizeExistingOrAbsolutePath(paths::ResolveWorkspaceRootPath(app, chat)));
 			if (!checkout.empty())
 				for (const auto& [id, operation] : app.worktree_launch_preparations)
-					if (id != chat.id && operation->lease && operation->svn_enabled && operation->svn_update_before_chat && operation->original.svn_update_pending &&
+					if (id != chat.id && operation->lease && operation->follows != vcs_choice::kGit && operation->svn_enabled && operation->svn_update_before_chat && operation->original.svn_update_pending &&
 					    SvnCheckoutRoot(paths::PathFromUtf8(operation->resolved_source)) == checkout)
 						return {WorktreeLaunchPreparationState::Pending, {}, {}};
 		}
@@ -936,6 +989,7 @@ namespace uam
 		task->snapshot_plain_folders = app.settings.git_snapshot_plain_folders;
 		task->svn_enabled = app.settings.svn_enabled;
 		task->svn_update_before_chat = app.settings.svn_update_before_chat;
+		if (!remote_workspace) CaptureFollows(app.settings, *task);
 		task->update_only = snapshot_disabled || chat.workspace_isolation_kind != paths::kPendingGitWorktreeIsolationKind || !task->git_enabled || !task->automatic_worktree;
 		task->explicit_create = remote_workspace && explicit_create;
 		if (remote_host)
@@ -955,6 +1009,8 @@ namespace uam
 		settings.git_snapshot_plain_folders = app.settings.git_snapshot_plain_folders;
 		settings.git_default_base_branch = app.settings.git_default_base_branch;
 		settings.git_pull_before_chat = app.settings.git_pull_before_chat;
+		settings.svn_git_mirror_workspaces = app.settings.svn_git_mirror_workspaces;
+		settings.vcs_workspace_choices = app.settings.vcs_workspace_choices;
 		if (remote_host) settings.execution_hosts = {*remote_host};
 		ChatSession metadata = task->original;
 		metadata.workspace_directory = task->resolved_source;
@@ -981,10 +1037,12 @@ namespace uam
 				if (!operation.ok) return PreparedLaunchWorktree{std::move(operation), std::move(metadata)};
 				// Reference admission runs on the owner, which alone sees live runtimes, queues and saves.
 				auto ledger = AgentRunLedger::LoadAllReadOnly(root);
+				// An orphaned record still names a chat that may use this folder.
+				std::ranges::move(ledger.orphans, std::back_inserter(ledger.runs));
 				return PreparedLaunchWorktree{std::move(operation), std::move(metadata), ChatRepository::LoadLocalChatSummariesReadOnly(root), std::move(ledger.runs), ledger.errors.empty()};
 			}
 			std::string update_error;
-			if (metadata.svn_update_pending && snapshot.settings.svn_enabled && snapshot.settings.svn_update_before_chat &&
+			if (UpdatesSvnFirst(snapshot.settings, metadata, paths::PathFromUtf8(metadata.workspace_directory)) &&
 			    !PrepareSvnUpdate(root, metadata, false, update_error, cancellation->get_token()))
 				return PreparedLaunchWorktree{GitWorktreeOperationResult{.message = update_error}, std::move(metadata)};
 			metadata.svn_update_pending = false;
@@ -996,7 +1054,7 @@ namespace uam
 			const nlohmann::json policy = {{"version", 1}, {"requestedSource", metadata.workspace_directory}, {"baseBranch", snapshot.settings.git_default_base_branch},
 			    {"pullBeforeChat", snapshot.settings.git_pull_before_chat}, {"gitEnabled", snapshot.settings.git_enabled},
 			    {"automaticWorktree", snapshot.settings.git_auto_worktree},
-			    {"snapshotSvn", snapshot.settings.git_snapshot_svn}, {"snapshotPlainFolders", snapshot.settings.git_snapshot_plain_folders},
+			    {"snapshotSvn", snapshot.settings.git_snapshot_svn}, {"snapshotPlainFolders", snapshot.settings.git_snapshot_plain_folders}, {"follows", task->follows},
 			    {"baseOverride", metadata.git_base_branch_override ? nlohmann::json(*metadata.git_base_branch_override) : nlohmann::json(nullptr)}};
 			bool recovered = false;
 			std::shared_ptr<const platform::PublishedFileChangeWitness> resumed_intent;

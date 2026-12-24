@@ -1166,13 +1166,23 @@ void StopPermissionReviewTasks(AppState& app, std::string_view chat_id, std::str
 			++it;
 			continue;
 		}
-		StopAsyncPermissionReviewTask(*it);
+		// Ending the reviewer's process can take seconds, so this thread only asks for it; the poll joins the finished worker.
+		if (it->worker != nullptr && it->state != nullptr && !it->state->completed.load())
+		{
+			it->worker->request_stop();
+			app.retiring_permission_review_tasks.push_back(std::move(*it));
+		}
+		else
+		{
+			StopAsyncPermissionReviewTask(*it);
+		}
 		it = app.permission_review_tasks.erase(it);
 	}
 }
 
 bool PollPermissionReviewTasks(AppState& app)
 {
+	std::erase_if(app.retiring_permission_review_tasks, [](const AsyncPermissionReviewTask& task) { return task.state->completed.load(); });
 	bool changed = false;
 	std::size_t index = 0;
 	for (std::size_t remaining = app.permission_review_tasks.size(); remaining > 0; --remaining)

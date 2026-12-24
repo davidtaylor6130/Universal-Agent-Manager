@@ -36,6 +36,17 @@ namespace uam::companion
 		       (answers != payload.end() && answers->is_object() && answers->contains("computerUse"));
 	}
 
+	/// Whether a companion request answers a provider's own Computer Use request. The IDs are the chat's open permission
+	/// request and question when they are desktop only, else empty.
+	inline bool AnswersDesktopOnlyRequest(std::string_view action, const nlohmann::json& payload, std::string_view permission_id, std::string_view question_id)
+	{
+		if ((action != "resolveAcpPermission" && action != "resolveAcpUserInput") || !payload.is_object()) return false;
+		const auto request = payload.find("requestId");
+		if (request == payload.end() || !request->is_string()) return false;
+		const std::string& id = request->get_ref<const std::string&>();
+		return !id.empty() && (id == permission_id || id == question_id);
+	}
+
 	/// What a companion request would loosen, or empty when it may apply without desktop confirmation.
 	/// Invalid values stay ungated: the handler rejects them without changing anything.
 	inline std::string LooseningRequest(std::string_view action, const nlohmann::json& payload, const ConfirmationChatState* chat)

@@ -183,6 +183,30 @@ UAM_TEST(TemporarySideChatCreationDoesNotWaitForUnrelatedPublication)
 
 }
 
+UAM_TEST(SideChatOfACustomAcpChatKeepsItsAgent)
+{
+	TempDir temp("side-context-custom-acp-agent");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession parent;
+	parent.id = "side-custom-acp-parent";
+	parent.provider_id = "custom-acp";
+	parent.custom_acp_agent_id = "agent-2";
+	parent.messages_loaded = true;
+	app.chats.push_back(parent);
+	const std::optional<ChatSession> candidate = uam::BuildTemporarySideChatCandidate(app, parent.id);
+	UAM_ASSERT(candidate.has_value());
+	UAM_ASSERT_EQ(candidate->custom_acp_agent_id, std::string("agent-2"));
+	std::string revision;
+	UAM_ASSERT(ChatRepository::SaveChatIfAbsent(temp.root, *candidate, &revision));
+	// The main chat chose another agent while the side chat was being saved.
+	app.chats.front().custom_acp_agent_id = "agent-3";
+	UAM_ASSERT(!uam::AdoptTemporarySideChat(app, *candidate, temp.root, revision, parent.metadata_incarnation));
+	app.chats.front().custom_acp_agent_id = "agent-2";
+	UAM_ASSERT(uam::AdoptTemporarySideChat(app, *candidate, temp.root, revision, parent.metadata_incarnation));
+	UAM_ASSERT_EQ(app.chats.back().custom_acp_agent_id, std::string("agent-2"));
+}
+
 UAM_TEST(TemporarySideChatStaleCleanupCannotDeleteReplacement)
 {
 	TempDir temp("side-context-guarded-cleanup");
@@ -446,14 +470,12 @@ UAM_TEST(TemporarySideChatDeletionStagesOwnedSnapshotAndKeepsSurvivor)
 		UAM_ASSERT(uam::PrepareChatDeletion(app, {child_id}, task));
 		const bool staged = uam::StageWorkspaceDeletion(task);
 		const std::optional<ChatSession> rollback = ChatRepository::LoadLocalChat(temp.root / ".deletion-transaction", child_id, true);
-		UAM_ASSERT(rollback.has_value());
-		UAM_ASSERT(rollback->temporary_storage_owner_token == token);
-		UAM_ASSERT(rollback->messages.size() == 1);
-		UAM_ASSERT(rollback->messages.front().content == "Owned rollback content");
 		if (mode >= 2)
 		{
+			// Two chats with one ID cannot both be recovered: the deletion is refused and leaves no copy that shares the kept file.
 			UAM_ASSERT(!staged);
-			UAM_ASSERT(rollback->title != "Conflicting rollback generation");
+			UAM_ASSERT(!rollback && !std::filesystem::exists(temp.root / ".deletion-transaction"));
+			UAM_ASSERT(!std::filesystem::exists(temp.root / "deletion-transaction.json"));
 			std::string retained_child;
 			UAM_ASSERT(uam::io::TryReadTextFile(child_primary, retained_child));
 			UAM_ASSERT(retained_child == child_bytes);
@@ -462,6 +484,10 @@ UAM_TEST(TemporarySideChatDeletionStagesOwnedSnapshotAndKeepsSurvivor)
 		else
 		{
 			UAM_ASSERT(staged);
+			UAM_ASSERT(rollback.has_value());
+			UAM_ASSERT(rollback->temporary_storage_owner_token == token);
+			UAM_ASSERT(rollback->messages.size() == 1);
+			UAM_ASSERT(rollback->messages.front().content == "Owned rollback content");
 			UAM_ASSERT(uam::RecoverPendingDeletionTransaction(app));
 			UAM_ASSERT(!ChatRepository::LoadLocalChat(temp.root, child_id));
 		}

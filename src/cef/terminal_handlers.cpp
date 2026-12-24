@@ -6,6 +6,7 @@
 
 #include "app/computer_use_service.h"
 #include "app/provider_resolution_service.h"
+#include "app/uam_control_service.h"
 #include "cef/cef_push.h"
 #include "common/config/build_features.h"
 #include "common/chat/chat_repository.h"
@@ -95,6 +96,8 @@ namespace
 		data["turnState"] = uam::CliTurnStateLabel(terminal);
 		data["lastError"] = terminal.last_error;
 		data["pendingSteer"] = !terminal.pending_steer_prompt.empty();
+		if (!terminal.host_admission_wait.empty())
+			data["hostAdmissionWait"] = {{"message", terminal.host_admission_wait}, {"runAnyway", terminal.host_admission_run_anyway_offered}};
 
 		if (!terminal.recent_output_bytes.empty())
 		{
@@ -103,6 +106,15 @@ namespace
 		}
 
 		return data;
+	}
+
+	/// <summary>The start request for the view open now. It may have closed and reopened, or changed size, while the start waited.</summary>
+	nlohmann::json PayloadForCurrentView(nlohmann::json payload, const uam::CliTerminalState& terminal)
+	{
+		payload["attachmentId"] = terminal.ui_attachment_id;
+		payload["rows"] = terminal.rows;
+		payload["cols"] = terminal.cols;
+		return payload;
 	}
 } // namespace
 
@@ -180,7 +192,12 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 		cb->Success(BuildCliBindingResponse(terminal).dump());
 		return;
 	}
-	if (ApplyPendingChatBranch(browser, *chat, cb, [this, browser, payload, cb]() { HandleStartCli(browser, payload, cb); }))
+	if (ApplyPendingChatBranch(browser, *chat, cb, [this, browser, payload, cb, chat_id]()
+	    {
+		    const uam::CliTerminalState* target = uam::FindCliTerminalForChat(m_app, chat_id);
+		    if (target == nullptr || !target->ui_attached) { cb->Failure(409, "Terminal start was canceled."); return; }
+		    HandleStartCli(browser, PayloadForCurrentView(payload, *target), cb);
+	    }))
 		return;
 	const uam::WorktreeLaunchPreparationResult workspace = uam::PrepareWorktreeForLaunch(m_app, *chat);
 	if (workspace.state == uam::WorktreeLaunchPreparationState::Failed)
@@ -191,6 +208,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 		terminal.worktree_launch_pending = false;
 		terminal.worktree_launch_cancellation.reset();
 		terminal.should_launch = false;
+		uam::PushStateUpdateIfChanged(browser, m_app);
 		cb->Success(BuildCliBindingResponse(terminal).dump());
 		return;
 	}
@@ -234,6 +252,9 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 					target->native_session_setup_cancel.reset();
 					target->worktree_launch_pending = false;
 					target->worktree_launch_cancellation.reset();
+					// A view that reopened meanwhile already has its answer, so the reason reaches it through state.
+					if (target->ui_attached) target->last_error = "Terminal start was canceled because the chat changed.";
+					uam::PushStateUpdateIfChanged(browser, m_app);
 				}
 				cb->Failure(409, "Terminal start was canceled.");
 				return true;
@@ -261,11 +282,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 				cb->Success(BuildCliBindingResponse(*target).dump());
 				return true;
 			}
-			nlohmann::json resumed_payload = payload;
-			resumed_payload["attachmentId"] = target->ui_attachment_id;
-			resumed_payload["rows"] = target->rows;
-			resumed_payload["cols"] = target->cols;
-			HandleStartCli(browser, resumed_payload, cb);
+			HandleStartCli(browser, PayloadForCurrentView(payload, *target), cb);
 			return true;
 		    });
 		uam::PushStateUpdateIfChanged(browser, m_app);
@@ -285,6 +302,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 	if (baseline == uam::ChatBaselineReadiness::Failed)
 	{
 		terminal.last_error = baseline_error;
+		uam::PushStateUpdateIfChanged(browser, m_app);
 		cb->Success(BuildCliBindingResponse(terminal).dump());
 		return;
 	}
@@ -294,7 +312,6 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 		const std::shared_ptr<uam::ChatBaselinePreparation> task = m_app.repository_baseline_preparations.at(chat_id);
 		const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(m_app, *chat);
 		const std::string host_id = chat->execution_host_id;
-		const std::string attachment_id = terminal.ui_attachment_id;
 		if (!RunAsyncCefQuery(m_asyncLifetime, cb,
 		    [task, baseline_cancel]
 		    {
@@ -302,26 +319,34 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 			    const uam::ChatBaselineReadiness ready = uam::WaitForChatRepositoryBaseline(task, baseline_cancel->get_token(), &error);
 			    return ready == uam::ChatBaselineReadiness::Failed ? AsyncFailure(409, error) : AsyncSuccess({});
 		    },
-		    [this, browser, payload, cb, chat_id, workspace, host_id, attachment_id, baseline_cancel](AsyncCefResult& result)
+		    [this, browser, payload, cb, chat_id, workspace, host_id, baseline_cancel](AsyncCefResult& result)
 		    {
 			    ChatSession* current = ChatDomainService().FindChatById(m_app, chat_id);
 			    uam::CliTerminalState* target = FindCliTerminalByRoutingKey(m_app, chat_id, "");
 			    if (target == nullptr || target->native_session_setup_cancel != baseline_cancel || baseline_cancel->stop_requested() ||
 			        current == nullptr || current->execution_host_id != host_id || uam::paths::ResolveWorkspaceRootPath(m_app, *current) != workspace ||
-			        target->ui_attachment_id != attachment_id || !target->ui_attached)
+			        !target->ui_attached)
 			    {
 				    if (target != nullptr && target->native_session_setup_cancel == baseline_cancel)
 				    {
 					    target->should_launch = false;
 					    target->native_session_setup_cancel.reset();
+					    if (target->ui_attached) target->last_error = "The chat changed while its repository baseline was being saved.";
 				    }
+				    uam::PushStateUpdateIfChanged(browser, m_app);
 				    result = AsyncFailure(409, "The chat changed while its repository baseline was being saved.");
 				    return;
 			    }
 			    target->native_session_setup_cancel.reset();
-			    if (!result.ok) { target->last_error = result.error; return; }
+			    if (!result.ok)
+			    {
+				    // A view that reopened meanwhile already has its answer, so the reason reaches it through state.
+				    target->last_error = result.error;
+				    uam::PushStateUpdateIfChanged(browser, m_app);
+				    return;
+			    }
 			    result.callback_deferred = true;
-			    HandleStartCli(browser, payload, cb);
+			    HandleStartCli(browser, PayloadForCurrentView(payload, *target), cb);
 		    })) terminal.native_session_setup_cancel.reset();
 		return;
 	}
@@ -389,11 +414,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 					    cb->Success(BuildCliBindingResponse(*target).dump());
 					    return true;
 				    }
-				    nlohmann::json resumed_payload = payload;
-				    resumed_payload["attachmentId"] = target->ui_attachment_id;
-				    resumed_payload["rows"] = target->rows;
-				    resumed_payload["cols"] = target->cols;
-				    HandleStartCli(browser, resumed_payload, cb);
+				    HandleStartCli(browser, PayloadForCurrentView(payload, *target), cb);
 				    return true;
 			    });
 			uam::PushStateUpdateIfChanged(browser, m_app);
@@ -415,6 +436,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 			    host->runner_protocol_version < 3)
 			{
 				terminal.last_error = "The remote runner is not ready; recheck it in Settings.";
+				uam::PushStateUpdateIfChanged(browser, m_app);
 				cb->Success(BuildCliBindingResponse(terminal).dump());
 				return;
 			}
@@ -424,6 +446,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 		if (!uam::PrepareAcpSessionForCliTerminalLaunch(m_app, *chat, &handoff_error))
 		{
 			terminal.last_error = handoff_error;
+			uam::PushStateUpdateIfChanged(browser, m_app);
 			cb->Success(BuildCliBindingResponse(terminal).dump());
 			return;
 		}
@@ -514,6 +537,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 		{
 			terminal.native_session_setup_cancel.reset();
 			terminal.last_error = "The background task queue is unavailable.";
+			uam::PushStateUpdateIfChanged(browser, m_app);
 			cb->Success(BuildCliBindingResponse(terminal).dump());
 		}
 		return;
@@ -524,6 +548,7 @@ void UamQueryHandler::HandleStartCli(CefRefPtr<CefBrowser> browser, const nlohma
 		if (!uam::StartCliTerminalForChat(m_app, terminal, *chat, rows, cols))
 		{
 			uam::LogCliDiagnosticEvent(m_app, "handle_start_cli", "start_failed", &terminal, terminal.last_error);
+			uam::PushStateUpdateIfChanged(browser, m_app);
 			cb->Success(BuildCliBindingResponse(terminal).dump());
 			return;
 		}
@@ -615,6 +640,8 @@ void UamQueryHandler::HandleWriteCliInput(CefRefPtr<CefBrowser> browser, const n
 			}
 			if (CliInputLooksLikeTurnSubmit(data))
 			{
+				// Only a submitted line counts: the terminal answers a program's own queries through this path too, without one.
+				uam::UamControlService::RenewForUserActivity(m_app, term->uam_control_session != nullptr ? term->uam_control_session->chat_id : chat_id);
 #if UAM_ENABLE_COMPUTER_USE
 				// Input during a running turn answers that turn; otherwise it is the user's next message.
 				if (!uam::IsCliTerminalTurnBusy(*term)) (void)uam::ComputerUseService::ForgetDeniedApplications(m_app, chat_id);
