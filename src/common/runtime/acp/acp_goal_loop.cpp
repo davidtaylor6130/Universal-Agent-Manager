@@ -1154,6 +1154,8 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 				session->turn_start_head_sha = same_turn_waiting ? task.state->head_sha : std::string();
 				if (same_turn_waiting && chat != nullptr)
 				{
+					// On the message at once, saved as it is sent: a turn that is stopped, or cut off by quitting, never reaches its end.
+					session->turn_start_head_sha = RecordTurnStartHead(*session, *chat);
 					(void)SendQueuedPromptIfReady(app, *session, *chat);
 				}
 			}

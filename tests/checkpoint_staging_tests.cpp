@@ -385,6 +385,64 @@ UAM_TEST(TurnRollbackKeepsAFileTheTurnStoppedTracking)
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / "local.env"), std::string("private value\n"));
 }
 
+UAM_TEST(BranchFromAStoppedOrInterruptedMessageKeepsTheCommitsBeforeIt)
+{
+	if (!GitAvailableForTests()) return;
+	enum class Ending { Stopped, Interrupted, StoppedBeforeTheCheck };
+	for (const Ending ending : {Ending::Stopped, Ending::Interrupted, Ending::StoppedBeforeTheCheck})
+	{
+		TurnFixture fixture;
+		fixture.Turn([&] { fixture.Commit("first.txt", "Add first"); });
+		fixture.Commit("between.txt", "Add between");
+		uam::AcpSessionState& session = *fixture.app.acp_sessions.front();
+		fixture.Chat().messages.push_back(Message{MessageRole::User, "Never finished"});
+		const int message = static_cast<int>(fixture.Chat().messages.size()) - 1;
+		session.turn_user_message_index = session.turn_first_user_message_index = message;
+		session.processing = true;
+		session.queued_prompt = "Never finished";
+		++session.turn_serial;
+		UAM_ASSERT(uam::acp_detail::ScheduleTurnCheckpointPreflight(fixture.app, session, fixture.Chat()));
+		// What Stop leaves behind while the provider still has to confirm it.
+		const auto stop = [&]
+		{
+			uam::acp_detail::CancelTurnCheckpointTasksForChat(fixture.app, "turn-commits");
+			session.queued_prompt.clear();
+			session.processing = false;
+			session.cancel_requested = true;
+		};
+		if (ending == Ending::StoppedBeforeTheCheck) stop();
+		fixture.Settle();
+		if (ending == Ending::Stopped)
+		{
+			fixture.Chat().provider_id = session.provider_id = "gemini-cli";
+			session.protocol_kind = "gemini-acp";
+			session.session_ready = true;
+			session.session_id = "stopped-turn";
+			session.prompt_request_id = 7;
+			session.pending_request_methods[7] = "session/prompt";
+			stop();
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, session, fixture.Chat(), R"({"jsonrpc":"2.0","id":7,"result":{"stopReason":"cancelled"}})"));
+			UAM_ASSERT(!session.cancel_requested);
+		}
+		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+		if (ending == Ending::Interrupted)
+		{
+			const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, "turn-commits", true);
+			UAM_ASSERT(saved.has_value());
+			fixture.app.acp_sessions.clear();
+			fixture.Chat() = *saved;
+		}
+
+		UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(fixture.app, "turn-commits", message));
+		const fs::path folder = ChatDomainService().SelectedChat(fixture.app)->workspace_worktree_directory;
+		UAM_ASSERT(folder != fixture.worktree && fs::exists(folder / "first.txt"));
+		// Stopped before UAM could read the commit, the branch says that some may be missing.
+		const bool recorded = ending != Ending::StoppedBeforeTheCheck;
+		UAM_ASSERT_EQ(fs::exists(folder / "between.txt"), recorded);
+		UAM_ASSERT_EQ(fixture.app.status_line.find("UAM has no record of the exact commit") == std::string::npos, recorded);
+	}
+}
+
 UAM_TEST(BranchFromAMessageKeepsTheAgentsOwnCommits)
 {
 	if (!GitAvailableForTests()) return;
