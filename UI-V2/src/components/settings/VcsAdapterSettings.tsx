@@ -1,6 +1,6 @@
-import { Fragment, useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useState } from 'react'
 import { Plus, Puzzle, TriangleAlert, X } from 'lucide-react'
-import { Button, ConfirmDialog, IconButton, Reveal, Tooltip } from '../ui'
+import { Button, ConfirmDialog, IconButton, pathText, Reveal, Tooltip } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { SettingRow, SettingsField, SettingsLoading, SettingsSection, StatusMark } from './SettingsPrimitives'
@@ -32,11 +32,6 @@ const emptyDraft: Draft = { name: '', executable: '', argumentsText: '' }
 const field = 'uam-field w-full'
 /** Monospace, wrapping between words and after path separators; only a single over-long token breaks inside itself. */
 const commandStyle = { whiteSpace: 'pre-wrap', overflowWrap: 'break-word', fontFamily: 'var(--font-mono)', fontSize: 'var(--fs-sm)', unicodeBidi: 'isolate', margin: 0 } as const
-
-/** Text with a line-break opportunity after each `/` or `\\`, so a path wraps at its separators rather than mid-name. */
-function pathText(text: string): ReactNode {
-  return text.split(/(?<=[/\\])/).map((part, index) => <Fragment key={index}>{index > 0 && <wbr />}{part}</Fragment>)
-}
 
 function isRegistryView(value: unknown): value is RegistryView {
   const view = value as RegistryView

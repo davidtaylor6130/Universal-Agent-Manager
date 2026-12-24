@@ -1,6 +1,7 @@
 #include "app/vcs_provider.h"
 #include "app/host_admission_integration.h"
 #include "common/utils/uuid.h"
+#include "common/runtime/acp/claude_quota_continuation.h"
 #include "common/runtime/acp/compute_pool_gate.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/chat_message_page_index.h"
@@ -10,6 +11,7 @@
 #include "app/worktree_launch_preparation_service.h"
 #include "app/execution_routing_integration.h"
 #include "app/host_load_integration.h"
+#include "cef/chat_digest_table.h"
 #include "cef/state_serializer.h"
 #include "common/config/custom_icon.h"
 
@@ -62,7 +64,9 @@
 #include <cctype>
 #include <cstring>
 #include <filesystem>
+#include <array>
 #include <functional>
+#include <limits>
 #include <map>
 #include <optional>
 #include <utility>
@@ -184,6 +188,8 @@ namespace uam
 			bool attention_known = false;
 			std::string attention_chat_id;
 			std::string attention_revision;
+			// Set while a push digests a live session: receives its large lists by digest instead of having them written.
+			std::vector<StateSerializer::LiveChatSummary::Field>* live_fields = nullptr;
 		};
 
 		/// <summary>The chat's attention revision, computed once per chat within one serialization.</summary>
@@ -206,21 +212,42 @@ namespace uam
 			return uam::memory_policy::Resolve(app.settings, chat, *cache.chat_lookup);
 		}
 
+		/// A verifying pass compares some remembered catalogue scopes with their source, once, before anything reads them.
+		struct CatalogCheck
+		{
+			bool finished = true;
+			bool repaired = false;
+		};
+
 		/// <summary>Results that stay valid while AppState is unchanged; shared by every serialization inside one StablePass.</summary>
 		struct StablePassState
 		{
 			CatalogSnapshotCache cache;
 			// Everything a catalogue snapshot reads other than workspace paths resolved on disk; computed once per pass.
 			std::optional<std::string> catalog_inputs;
+			std::optional<CatalogCheck> catalog_check;
+			// Entries of state slices this verifying pass has rebuilt, and whether it left slices for the next one.
+			std::size_t verified_slice_entries = 0;
+			bool slices_verified = true;
 		};
 
-		// Catalogue values a push reuses while the inputs above are unchanged: the digest of the providerModelCatalogs
-		// slice it last compared with the pushed baseline, and each scope's compact fingerprint.
+		// Catalogue values a push reuses while the inputs above are unchanged: what the providerModelCatalogs slice it last
+		// compared with the pushed baseline was made of, and each scope's compact fingerprint.
 		struct CatalogMemo
 		{
+			struct Fingerprint
+			{
+				nlohmann::json value;
+				// The verifying cycle that last compared it with its source.
+				std::uint64_t checked_cycle = 0;
+			};
 			std::string inputs;
-			std::optional<std::uint64_t> slice_digest;
-			std::unordered_map<std::string, nlohmann::json> fingerprints;
+			// The slice is known to equal the one with compared_signature for these inputs, as of this verifying cycle.
+			bool slice_known = false;
+			std::uint64_t slice_checked_cycle = 0;
+			std::unordered_map<std::string, Fingerprint> fingerprints;
+			// What the slice last compared with the pushed baseline was made of; outlives the inputs, as other inputs often give the same slice.
+			std::optional<std::uint64_t> compared_signature;
 		};
 		thread_local CatalogMemo g_catalog_memo;
 
@@ -256,13 +283,54 @@ namespace uam
 			if (g_unreported_divergences.size() < 5) g_unreported_divergences.push_back(std::string(what) + " of " + std::string(owner));
 		}
 
-		struct StampedTranscriptDigest
+		/// <summary>A loaded transcript's digest, kept so that only messages opened for writing since are hashed again.</summary>
+		struct TranscriptDigest
 		{
-			std::uint64_t revision = 0;
+			uam::RevisionedVector<Message>::Position position;
+			// The running hash after each message. The digest format continues it, so an append hashes only what it added.
+			std::vector<std::uint64_t> prefix_hashes;
 			std::string digest;
+			// The verifying cycle that is rechecking it, and how many leading messages that cycle has rechecked.
+			std::uint64_t checked_cycle = 0;
+			std::size_t checked_messages = 0;
+
+			bool Holds(const uam::RevisionedVector<Message>& messages) const
+			{
+				return !digest.empty() && position.revision == messages.revision() && position.lineage == messages.position().lineage && prefix_hashes.size() == messages.size();
+			}
+			/// <summary>Leading messages whose hash is still valid.</summary>
+			std::size_t KeptMessages(const uam::RevisionedVector<Message>& messages) const { return std::min(messages.UnchangedPrefix(position), prefix_hashes.size()); }
 		};
-		// Loaded transcript digests by chat id, valid while the transcript's stamp is unchanged.
-		thread_local std::unordered_map<std::string, StampedTranscriptDigest> g_transcript_digests;
+		// Loaded transcripts' digests by chat id, for state pushes on this thread.
+		thread_local std::unordered_map<std::string, TranscriptDigest> g_transcript_digests;
+
+		// One check of everything stamps vouch for. A large list is checked over several passes, so that no pass holds up the window.
+		struct VerifyCycle
+		{
+			std::uint64_t id = 0;
+			bool finished = true;
+		};
+		thread_local VerifyCycle g_verify_cycle;
+		// What one verifying pass may recompute; the rest of the cycle continues in the next pass.
+		struct VerifyBudget
+		{
+			std::size_t chats = 256;
+			std::size_t catalog_scopes = 8;
+			std::size_t transcript_bytes = 4 * 1024 * 1024;
+			// Entries of the lists in the state's other slices: folders, provider installations and so on.
+			std::size_t slice_entries = 64;
+			// Text of live sessions' tool calls and turn events. It is serialized to be compared, which costs more than hashing a transcript.
+			std::size_t live_entry_bytes = 1024 * 1024;
+		};
+		constexpr std::size_t kUnlimited = std::numeric_limits<std::size_t>::max();
+		thread_local VerifyBudget g_verify_budget;
+
+		/// <summary>The cycle a verifying pass belongs to: the unfinished one, or a new one.</summary>
+		std::uint64_t CurrentVerifyCycle()
+		{
+			if (std::exchange(g_verify_cycle.finished, false)) ++g_verify_cycle.id;
+			return g_verify_cycle.id;
+		}
 
 		/// <summary>The pass's catalog cache, or a private one outside a pass, with this call's catalog compaction.</summary>
 		class ScopedCatalogCache
@@ -328,27 +396,32 @@ namespace uam
 			return uam::strings::IsBlank(chat.model_id) ? std::string{} : chat.model_id;
 		}
 
-		const nlohmann::json& CatalogSnapshotForChat(const AppState& app, const ChatSession& chat,
-		                                             CatalogSnapshotCache& cache, bool include_models = true, bool include_config_options = true)
+		const nlohmann::json& CatalogSnapshotForScope(const AppState& app, const std::string& provider_id, const std::string& workspace, std::string_view execution_host_id,
+		                                              CatalogSnapshotCache& cache, bool include_models = true, bool include_config_options = true)
 		{
-			const std::string workspace = uam::paths::PortablePathString(WorkspaceSnapshotForChat(app, chat, cache));
 			// A partial snapshot must never satisfy a full scope/fingerprint read or another session's fallback.
 			const std::string key = std::string(include_models ? "1" : "0") + (include_config_options ? "1\n" : "0\n") +
-			    CatalogSnapshotKey(chat.provider_id, workspace, chat.execution_host_id);
+			    CatalogSnapshotKey(provider_id, workspace, execution_host_id);
 			if (const auto found = cache.catalogs.find(key); found != cache.catalogs.end()) return found->second;
 			if (app.provider_model_catalog != nullptr)
 			{
-				auto snapshot = app.provider_model_catalog->GetCatalogSnapshot(chat.provider_id, workspace, chat.execution_host_id, include_models, include_config_options);
+				auto snapshot = app.provider_model_catalog->GetCatalogSnapshot(provider_id, workspace, execution_host_id, include_models, include_config_options);
 				if (include_models)
 				{
 					// The same trimmed host the key uses: an untrimmed id must not decorate one scope two ways.
-					const auto* host = execution_hosts::Find(app.settings.execution_hosts, CatalogSnapshotHost(chat.execution_host_id));
-					ProviderModelCatalogService::ApplyLaunchOptionMetadata(snapshot["availableModels"], chat.provider_id, host != nullptr ? CheckedProviderConfigurationVersion(app, chat.provider_id, *host) : std::string{});
+					const auto* host = execution_hosts::Find(app.settings.execution_hosts, CatalogSnapshotHost(execution_host_id));
+					ProviderModelCatalogService::ApplyLaunchOptionMetadata(snapshot["availableModels"], provider_id, host != nullptr ? CheckedProviderConfigurationVersion(app, provider_id, *host) : std::string{});
 				}
 				return cache.catalogs.emplace(key, std::move(snapshot)).first->second;
 			}
 			return cache.catalogs.emplace(key, nlohmann::json{{"availableModels", nlohmann::json::array()}, {"configOptions", nlohmann::json::array()},
 			        {"modelsLoading", false}, {"modelRefreshError", ""}}).first->second;
+		}
+
+		const nlohmann::json& CatalogSnapshotForChat(const AppState& app, const ChatSession& chat,
+		                                             CatalogSnapshotCache& cache, bool include_models = true, bool include_config_options = true)
+		{
+			return CatalogSnapshotForScope(app, chat.provider_id, uam::paths::PortablePathString(WorkspaceSnapshotForChat(app, chat, cache)), chat.execution_host_id, cache, include_models, include_config_options);
 		}
 
 		std::uint64_t JsonDigest(const nlohmann::json& value);
@@ -414,13 +487,42 @@ namespace uam
 			if (!g_stable_pass->catalog_inputs) g_stable_pass->catalog_inputs = CatalogInputs(app);
 			if (g_catalog_memo.inputs != *g_stable_pass->catalog_inputs)
 			{
+				const std::optional<std::uint64_t> compared_signature = g_catalog_memo.compared_signature;
 				g_catalog_memo = CatalogMemo{};
 				g_catalog_memo.inputs = *g_stable_pass->catalog_inputs;
+				g_catalog_memo.compared_signature = compared_signature;
 			}
 			return &g_catalog_memo;
 		}
 
-		const nlohmann::json& CatalogFingerprintForScope(const AppState& app, const ChatSession& chat, CatalogSnapshotCache& cache, const std::string& workspace);
+		nlohmann::json CatalogFingerprint(const nlohmann::json& snapshot)
+		{
+			// The token never leaves this process (patches hydrate the full catalog), so it is hashed without dumping the catalog to text.
+			return {
+			    {"catalogDigest", std::to_string(JsonDigest(snapshot))},
+			    {"modelsLoading", snapshot.value("modelsLoading", false)},
+			    {"modelRefreshError", snapshot.value("modelRefreshError", "")},
+			};
+		}
+
+		const nlohmann::json& CatalogFingerprintForScope(const AppState& app, const std::string& provider_id, const std::string& workspace, std::string_view execution_host_id, CatalogSnapshotCache& cache)
+		{
+			const std::string key = CatalogSnapshotKey(provider_id, workspace, execution_host_id);
+			if (const std::unordered_map<std::string, nlohmann::json>::const_iterator found = cache.fingerprints.find(key); found != cache.fingerprints.end()) return found->second;
+			CatalogMemo* memo = CurrentCatalogMemo(app);
+			if (memo != nullptr)
+			{
+				// Trusted by verifying passes too: CheckCatalogScopes compares it with its source, a few scopes each pass.
+				if (const auto remembered = memo->fingerprints.find(key); remembered != memo->fingerprints.end())
+				{
+					++g_trusted_cache_reads;
+					return cache.fingerprints.emplace(key, remembered->second.value).first->second;
+				}
+			}
+			nlohmann::json fingerprint = CatalogFingerprint(CatalogSnapshotForScope(app, provider_id, workspace, execution_host_id, cache));
+			if (memo != nullptr) memo->fingerprints[key] = {fingerprint, g_verify_cycle.id};
+			return cache.fingerprints.emplace(key, std::move(fingerprint)).first->second;
+		}
 
 		const nlohmann::json& CatalogFingerprintForChat(const AppState& app, const ChatSession& chat,
 		                                               CatalogSnapshotCache& cache)
@@ -429,35 +531,45 @@ namespace uam
 			const std::filesystem::path& workspace_root = WorkspaceSnapshotForChat(app, chat, cache);
 			const std::tuple<std::string_view, const std::filesystem::path*, std::string_view> chat_key{chat.provider_id, &workspace_root, chat.execution_host_id};
 			if (const auto known = cache.chat_fingerprints.find(chat_key); known != cache.chat_fingerprints.end()) return *known->second;
-			const nlohmann::json& fingerprint = CatalogFingerprintForScope(app, chat, cache, uam::paths::PortablePathString(workspace_root));
+			const nlohmann::json& fingerprint = CatalogFingerprintForScope(app, chat.provider_id, uam::paths::PortablePathString(workspace_root), chat.execution_host_id, cache);
 			cache.chat_fingerprints.emplace(chat_key, &fingerprint);
 			return fingerprint;
 		}
 
-		const nlohmann::json& CatalogFingerprintForScope(const AppState& app, const ChatSession& chat, CatalogSnapshotCache& cache, const std::string& workspace)
+		/// <summary>
+		/// In a verifying pass, compares a few remembered scope fingerprints with their source and repairs those that differ:
+		/// reading a scope copies its whole model list, so all of them at once would hold up the window. Runs once per pass.
+		/// </summary>
+		CatalogCheck CheckCatalogScopes(const AppState& app, CatalogSnapshotCache& cache)
 		{
-			const std::string key = CatalogSnapshotKey(chat.provider_id, workspace, chat.execution_host_id);
-			if (const std::unordered_map<std::string, nlohmann::json>::const_iterator found = cache.fingerprints.find(key); found != cache.fingerprints.end()) return found->second;
-			CatalogMemo* memo = CurrentCatalogMemo(app);
-			const auto remembered = memo != nullptr ? memo->fingerprints.find(key) : std::unordered_map<std::string, nlohmann::json>::iterator{};
-			if (memo != nullptr && remembered != memo->fingerprints.end() && g_stamped_cache_mode == StateSerializer::StampedCacheMode::Trust)
+			CatalogMemo* const memo = CurrentCatalogMemo(app);
+			if (memo == nullptr || g_stamped_cache_mode != StateSerializer::StampedCacheMode::Verify) return {};
+			if (g_stable_pass->catalog_check) return *g_stable_pass->catalog_check;
+			CatalogCheck& check = g_stable_pass->catalog_check.emplace();
+			const std::uint64_t cycle = CurrentVerifyCycle();
+			std::size_t left = g_verify_budget.catalog_scopes;
+			for (auto& [key, remembered] : memo->fingerprints)
 			{
-				++g_trusted_cache_reads;
-				return cache.fingerprints.emplace(key, remembered->second).first->second;
+				if (remembered.checked_cycle == cycle) continue;
+				if (left == 0)
+				{
+					check.finished = false;
+					break;
+				}
+				--left;
+				remembered.checked_cycle = cycle;
+				// CatalogSnapshotKey: provider, workspace and host on a line each; only the workspace could contain a line break.
+				const std::size_t provider_end = key.find('\n');
+				const std::size_t workspace_end = key.rfind('\n');
+				nlohmann::json fingerprint = CatalogFingerprint(CatalogSnapshotForScope(app, key.substr(0, provider_end),
+				    key.substr(provider_end + 1, workspace_end - provider_end - 1), std::string_view(key).substr(workspace_end + 1), cache));
+				if (fingerprint == remembered.value) continue;
+				ReportCacheDivergence("model catalogue", key);
+				remembered.value = std::move(fingerprint);
+				check.repaired = true;
 			}
-			const nlohmann::json& snapshot = CatalogSnapshotForChat(app, chat, cache);
-			// The token never leaves this process (patches hydrate the full catalog), so it is hashed without dumping the catalog to text.
-			nlohmann::json fingerprint{
-			    {"catalogDigest", std::to_string(JsonDigest(snapshot))},
-			    {"modelsLoading", snapshot.value("modelsLoading", false)},
-			    {"modelRefreshError", snapshot.value("modelRefreshError", "")},
-			};
-			if (memo != nullptr)
-			{
-				if (remembered != memo->fingerprints.end() && remembered->second != fingerprint) ReportCacheDivergence("model catalogue", key);
-				memo->fingerprints[key] = fingerprint;
-			}
-			return cache.fingerprints.emplace(key, std::move(fingerprint)).first->second;
+			if (check.repaired) memo->slice_known = false;
+			return check;
 		}
 
 		/// <summary>Adds a catalogue to the table under its content digest and returns that id.</summary>
@@ -482,22 +594,24 @@ namespace uam
 		}
 
 		thread_local std::size_t g_catalog_slice_builds = 0;
+		thread_local std::size_t g_pushed_slice_builds = 0;
+		thread_local std::size_t g_scanned_chat_summaries = 0;
 
-		nlohmann::json SerializeProviderModelCatalogs(const AppState& app, CatalogSnapshotCache& cache)
+		/// <summary>Visits each scope the providerModelCatalogs slice lists, in its order: visit(provider id, workspace, trimmed host id).</summary>
+		template <class Visit>
+		void VisitProviderModelCatalogScopes(const AppState& app, CatalogSnapshotCache& cache, Visit&& visit)
 		{
 			++g_catalog_slice_builds;
-			nlohmann::json catalogs = nlohmann::json::array();
-			if (app.provider_model_catalog == nullptr) return catalogs;
+			if (app.provider_model_catalog == nullptr) return;
 			std::unordered_set<std::string> seen;
 			// Every provider revisits each folder; normalising a local path probes the filesystem, so do it once per scan.
 			std::map<std::pair<std::string, std::string>, std::string> scope_keys;
-			const auto append_catalog = [&](const std::string& provider_id,
-			                                const std::string& workspace,
-			                                const std::string& execution_host_id)
+			const auto visit_scope = [&](const std::string& provider_id,
+			                             const std::string& workspace,
+			                             const std::string& execution_host_id)
 			{
 				if (provider_id.empty() || workspace.empty()) return;
-				const std::string host = uam::strings::NonEmptyOrFallback(
-				    uam::strings::Trim(execution_host_id), std::string(uam::execution_hosts::kLocalHostId));
+				const std::string host = CatalogSnapshotHost(execution_host_id);
 				const bool remote = host != uam::execution_hosts::kLocalHostId;
 				auto scope_key_it = scope_keys.find({host, workspace});
 				if (scope_key_it == scope_keys.end())
@@ -508,16 +622,7 @@ namespace uam
 				}
 				const std::string& scope_key = scope_key_it->second;
 				if (!seen.insert(provider_id + "\n" + scope_key).second) return;
-				ChatSession scope;
-				scope.provider_id = provider_id;
-				scope.workspace_directory = workspace;
-				scope.execution_host_id = host;
-				nlohmann::json catalog = CatalogSnapshotForChat(app, scope, cache);
-				catalog["providerId"] = provider_id;
-				catalog["workspaceDirectory"] = workspace;
-				catalog["executionHostId"] = host;
-				catalog["currentModelId"] = remote ? std::string{} : app.provider_model_catalog->FallbackAcpCurrentModelForChat(provider_id, "");
-				catalogs.push_back(std::move(catalog));
+				visit(provider_id, workspace, host);
 			};
 			for (const ProviderProfile& provider : app.provider_profiles)
 			{
@@ -528,28 +633,71 @@ namespace uam
 					scope.workspace_directory = folder.directory;
 					scope.execution_host_id = folder.execution_host_id;
 					const std::string workspace = uam::paths::PortablePathString(WorkspaceSnapshotForChat(app, scope, cache));
-					append_catalog(provider.id, workspace, folder.execution_host_id);
+					visit_scope(provider.id, workspace, folder.execution_host_id);
 				}
 			}
 			for (const nlohmann::json& scope : app.provider_model_catalog->GetCatalogScopes(true))
 			{
 				if (!scope.is_object() || uam::excluded_provider_data::IsExcluded(scope.value("providerId", ""))) continue;
 				const std::string host = scope.value("executionHostId", "local");
-				append_catalog(scope.value("providerId", ""),
+				visit_scope(scope.value("providerId", ""),
 				    scope.value("workspaceDirectory", ""), host);
+			}
+		}
+
+		struct ProviderModelCatalogScope
+		{
+			std::string provider_id;
+			std::string workspace;
+			std::string host;
+
+			std::string CurrentModel(const AppState& app) const
+			{
+				return host != uam::execution_hosts::kLocalHostId ? std::string{} : app.provider_model_catalog->FallbackAcpCurrentModelForChat(provider_id, "");
+			}
+		};
+
+		std::vector<ProviderModelCatalogScope> ProviderModelCatalogScopes(const AppState& app, CatalogSnapshotCache& cache)
+		{
+			std::vector<ProviderModelCatalogScope> scopes;
+			VisitProviderModelCatalogScopes(app, cache, [&scopes](const std::string& provider_id, const std::string& workspace, const std::string& host)
+			{
+				scopes.push_back({provider_id, workspace, host});
+			});
+			return scopes;
+		}
+
+		nlohmann::json SerializeProviderModelCatalogs(const AppState& app, CatalogSnapshotCache& cache, const std::vector<ProviderModelCatalogScope>& scopes)
+		{
+			nlohmann::json catalogs = JsonArrayWithCapacity(scopes.size());
+			for (const ProviderModelCatalogScope& scope : scopes)
+			{
+				// The slice writes a workspace as the scope list names it; the snapshot is read for its resolved path.
+				ChatSession chat;
+				chat.provider_id = scope.provider_id;
+				chat.workspace_directory = scope.workspace;
+				chat.execution_host_id = scope.host;
+				nlohmann::json catalog = CatalogSnapshotForChat(app, chat, cache);
+				catalog["providerId"] = scope.provider_id;
+				catalog["workspaceDirectory"] = scope.workspace;
+				catalog["executionHostId"] = scope.host;
+				catalog["currentModelId"] = scope.CurrentModel(app);
+				catalogs.push_back(std::move(catalog));
 			}
 			return catalogs;
 		}
 
+		/// <summary>Digest of everything the providerModelCatalogs slice is made of, without building it: equal signatures mean an equal slice.</summary>
+		std::uint64_t ProviderModelCatalogsSignature(const AppState& app, CatalogSnapshotCache& cache, const std::vector<ProviderModelCatalogScope>& scopes);
+
 		struct SelectedHistoryDigestCache
 		{
 			std::string chat_id;
-			std::vector<Message> messages;
-			std::vector<std::uint64_t> prefix_hashes;
+			TranscriptDigest transcript;
 			std::size_t rehashed_message_count = 0;
 		};
 
-		// Retain only the selected transcript on this serialization thread; workers never share mutable cache state.
+		// Only the selected transcript, for readers outside a push on this thread; workers never share mutable cache state.
 		thread_local SelectedHistoryDigestCache g_selected_history_digest;
 
 		void SelectHistoryDigestCache(const std::string& chat_id)
@@ -714,6 +862,25 @@ namespace uam
 			return writer.Digest();
 		}
 
+		std::uint64_t ProviderModelCatalogsSignature(const AppState& app, CatalogSnapshotCache& cache, const std::vector<ProviderModelCatalogScope>& scopes)
+		{
+			SummaryDigestWriter writer;
+			for (const ProviderModelCatalogScope& scope : scopes)
+			{
+				ChatSession chat;
+				chat.provider_id = scope.provider_id;
+				chat.workspace_directory = scope.workspace;
+				chat.execution_host_id = scope.host;
+				writer.Set("providerId", scope.provider_id);
+				writer.Set("workspaceDirectory", scope.workspace);
+				writer.Set("executionHostId", scope.host);
+				writer.Set("currentModelId", scope.CurrentModel(app));
+				// Not CatalogFingerprintForChat: that one keeps views into the chat, and this chat ends here.
+				writer.Merge(CatalogFingerprintForScope(app, scope.provider_id, uam::paths::PortablePathString(WorkspaceSnapshotForChat(app, chat, cache)), scope.host, cache));
+			}
+			return writer.Digest();
+		}
+
 		template <class Writer>
 		void WriteWorkspaceIsolationFields(Writer& w, const ChatSession& chat)
 		{
@@ -763,6 +930,7 @@ namespace uam
 			w.Set("modelId", session.model_id);
 			w.Set("reviewerModelId", session.reviewer_model_id);
 			w.Set("reasoningEffort", session.reasoning_effort);
+			if (!session.provider_option_choices.empty()) w.Set("providerOptionChoices", nlohmann::json(session.provider_option_choices));
 			w.Set("serviceTier", session.service_tier);
 			w.Set("serviceTierExplicit", session.service_tier_explicit);
 			w.Set("approvalMode", session.approval_mode);
@@ -802,12 +970,6 @@ namespace uam
 			w.Set("messageCount", MessageCountForFrontend(session));
 			w.Set("messagesDigest", MessageDigestForFingerprint(session, cache_selected));
 			w.Set("activeGoalId", session.active_goal_id.empty() ? nullptr : nlohmann::json(session.active_goal_id));
-		}
-
-		void AddWorkspaceIsolationFields(nlohmann::json& chat_json, const ChatSession& chat)
-		{
-			SummaryJsonWriter w(chat_json);
-			WriteWorkspaceIsolationFields(w, chat);
 		}
 
 		void AddSessionSummaryFields(nlohmann::json& session_json, const ChatSession& session, std::string_view workspace_directory, bool cache_selected = false)
@@ -1290,78 +1452,34 @@ namespace uam
 			return message_json;
 		}
 
-		std::string MessageDigestForFingerprint(const ChatSession& session, bool cache_selected)
+		/// <summary>Roughly what hashing the message costs: its text and its tools' input and output.</summary>
+		std::size_t ApproximateMessageBytes(const Message& message)
 		{
-			SelectedHistoryDigestCache* cache = cache_selected ? &g_selected_history_digest : nullptr;
-			if (cache != nullptr)
-			{
-				SelectHistoryDigestCache(session.id);
-				cache->rehashed_message_count = 0;
-				if (!session.messages_loaded)
-				{
-					cache->messages.clear();
-					cache->prefix_hashes.clear();
-				}
-			}
+			std::size_t bytes = sizeof(Message) + message.content.size() + message.thoughts.size() + message.plan_summary.size();
+			for (const ToolCall& tool : message.tool_calls) bytes += tool.args_json.size() + tool.result_text.size();
+			for (const MessageBlock& block : message.blocks) bytes += block.text.size();
+			return bytes;
+		}
 
-			if (!session.messages_loaded)
-			{
-				if (!session.persisted_messages_digest.empty())
-				{
-					return session.persisted_messages_digest;
-				}
-				return session.updated_at + ":" + std::to_string(session.persisted_message_count);
-			}
-
-			// An unchanged stamp means an unchanged transcript: nothing is hashed, compared or copied.
-			const std::uint64_t revision = session.messages.revision();
-			if (const auto known = g_transcript_digests.find(session.id); g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact &&
-			    revision != 0 && known != g_transcript_digests.end() && known->second.revision == revision)
-			{
-				if (g_stamped_cache_mode == StateSerializer::StampedCacheMode::Trust)
-				{
-					++g_trusted_cache_reads;
-					return known->second.digest;
-				}
-				std::uint64_t truth_hash = uam::hashing::kFnv1a64OffsetBasis;
-				for (const Message& message : session.messages.items()) chat_pages::AppendMessageDigest(truth_hash, message);
-				g_hashed_transcript_messages += session.messages.size();
-				std::string truth = chat_pages::FinishMessageDigest(truth_hash, session.messages.size());
-				if (truth != known->second.digest)
-				{
-					ReportCacheDivergence("transcript digest", session.id);
-					known->second.digest = truth;
-				}
-				return truth;
-			}
-
+		/// <summary>Hashes the messages a remembered digest does not cover yet and returns how many there were.</summary>
+		std::size_t ContinueTranscriptDigest(TranscriptDigest& known, const uam::RevisionedVector<Message>& messages)
+		{
 			const auto started = std::chrono::steady_clock::now();
-			std::uint64_t hash = uam::hashing::kFnv1a64OffsetBasis;
-
-			std::size_t prefix = 0;
-			if (cache != nullptr)
+			const std::size_t kept = known.KeptMessages(messages);
+			std::uint64_t hash = kept == 0 ? uam::hashing::kFnv1a64OffsetBasis : known.prefix_hashes[kept - 1];
+			known.prefix_hashes.resize(kept);
+			known.prefix_hashes.reserve(messages.size());
+			for (std::size_t index = kept; index < messages.size(); ++index)
 			{
-				while (prefix < cache->messages.size() && prefix < session.messages.size() &&
-				       cache->messages[prefix] == session.messages[prefix]) ++prefix;
-				if (prefix != 0) hash = cache->prefix_hashes[prefix - 1];
-				cache->messages.resize(prefix);
-				cache->prefix_hashes.resize(prefix);
-				cache->rehashed_message_count = session.messages.size() - prefix;
+				chat_pages::AppendMessageDigest(hash, messages[index]);
+				known.prefix_hashes.push_back(hash);
 			}
-			for (std::size_t index = prefix; index < session.messages.size(); ++index)
-			{
-				const Message& message = session.messages[index];
-				chat_pages::AppendMessageDigest(hash, message);
-				++g_hashed_transcript_messages;
-				if (cache != nullptr)
-				{
-					cache->messages.push_back(message);
-					cache->prefix_hashes.push_back(hash);
-				}
-
-			}
-
+			const std::size_t hashed = messages.size() - kept;
+			g_hashed_transcript_messages += hashed;
+			known.position = messages.position();
+			known.checked_messages = std::min(known.checked_messages, kept);
 			// Count belongs after the cached body prefixes so appends do not invalidate settled history.
+			known.digest = chat_pages::FinishMessageDigest(hash, messages.size());
 
 			const auto finished = std::chrono::steady_clock::now();
 			const auto elapsed = finished - started;
@@ -1372,21 +1490,63 @@ namespace uam
 			{
 				uam::diagnostics::Write("[performance] Loaded transcript digest took " +
 					std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(elapsed).count()) +
-					" ms across " + std::to_string(session.messages.size()) + " messages.");
+					" ms across " + std::to_string(hashed) + " messages.");
 				last_slow_digest_report = finished;
 			}
-			std::string digest = chat_pages::FinishMessageDigest(hash, session.messages.size());
-			// Only a push stores: its Verify pass is what makes a stored digest safe to trust later. A digest stored by
-			// any other caller could be pinned by a write through a reference taken before that caller ran.
-			if (revision != 0 && g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact)
+			return hashed;
+		}
+
+		std::string MessageDigestForFingerprint(const ChatSession& session, bool cache_selected)
+		{
+			SelectedHistoryDigestCache* selected = cache_selected ? &g_selected_history_digest : nullptr;
+			if (selected != nullptr)
 			{
-				const auto previous = g_transcript_digests.find(session.id);
-				if (previous != g_transcript_digests.end() && previous->second.digest == digest) ++g_restamped_unchanged_transcripts;
-				// Entries of deleted chats are bounded by evicting one, not by clearing: a clear would rehash every loaded chat.
-				if (previous == g_transcript_digests.end() && g_transcript_digests.size() >= 8192) g_transcript_digests.erase(g_transcript_digests.begin());
-				g_transcript_digests[session.id] = StampedTranscriptDigest{revision, digest};
+				SelectHistoryDigestCache(session.id);
+				selected->rehashed_message_count = 0;
+				if (!session.messages_loaded) selected->transcript = {};
 			}
-			return digest;
+			const bool in_push = g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact;
+
+			if (!session.messages_loaded)
+			{
+				if (in_push && !g_transcript_digests.empty()) g_transcript_digests.erase(session.id);
+				if (!session.persisted_messages_digest.empty())
+				{
+					return session.persisted_messages_digest;
+				}
+				return session.updated_at + ":" + std::to_string(session.persisted_message_count);
+			}
+
+			// Only a push, and the selected chat's readers on the same thread, reuse what a stamp vouches for: each reuse is
+			// counted, and any reuse has the next pushes check it. Every other caller computes from the source and stores nothing.
+			if (!in_push && selected == nullptr)
+			{
+				TranscriptDigest exact;
+				(void)ContinueTranscriptDigest(exact, session.messages);
+				return exact.digest;
+			}
+
+			TranscriptDigest* known = nullptr;
+			if (in_push)
+			{
+				const auto found = g_transcript_digests.find(session.id);
+				// Entries of deleted chats are bounded by evicting one, not by clearing: a clear would rehash every loaded chat.
+				if (found == g_transcript_digests.end() && g_transcript_digests.size() >= 8192) g_transcript_digests.erase(g_transcript_digests.begin());
+				known = found != g_transcript_digests.end() ? &found->second : &g_transcript_digests[session.id];
+			}
+			else known = &selected->transcript;
+
+			if (known->Holds(session.messages))
+			{
+				++g_trusted_cache_reads;
+				return known->digest;
+			}
+			if (known->KeptMessages(session.messages) != 0) ++g_trusted_cache_reads;
+			const std::string previous = std::exchange(known->digest, {});
+			const std::size_t hashed = ContinueTranscriptDigest(*known, session.messages);
+			if (selected != nullptr) selected->rehashed_message_count = hashed;
+			if (in_push && hashed != 0 && previous == known->digest) ++g_restamped_unchanged_transcripts;
+			return known->digest;
 		}
 
 		std::size_t MessageCountForFrontend(const ChatSession& session)
@@ -1458,125 +1618,229 @@ namespace uam
 			return terminal_json;
 		}
 
-		nlohmann::json SerializeAcpDiagnostics(const std::vector<AcpDiagnosticEntryState>& diagnostics)
+		nlohmann::json SerializeAcpDiagnostic(const AcpDiagnosticEntryState& diagnostic)
 		{
-			nlohmann::json diagnostics_json = JsonArrayWithCapacity(diagnostics.size());
-			for (const AcpDiagnosticEntryState& diagnostic : diagnostics)
-			{
-				nlohmann::json diagnostic_json;
-				diagnostic_json["time"] = diagnostic.time;
-				diagnostic_json["event"] = diagnostic.event;
-				diagnostic_json["reason"] = diagnostic.reason;
-				diagnostic_json["method"] = diagnostic.method;
-				diagnostic_json["requestId"] = diagnostic.request_id;
-				diagnostic_json["code"] = uam::nlohmann_json::IntOrNull(diagnostic.has_code, diagnostic.code);
-				diagnostic_json["message"] = diagnostic.message;
-				diagnostic_json["detail"] = diagnostic.detail;
-				diagnostic_json["lifecycleState"] = diagnostic.lifecycle_state;
-				diagnostics_json.push_back(std::move(diagnostic_json));
-			}
-			return diagnostics_json;
+			nlohmann::json diagnostic_json;
+			diagnostic_json["time"] = diagnostic.time;
+			diagnostic_json["event"] = diagnostic.event;
+			diagnostic_json["reason"] = diagnostic.reason;
+			diagnostic_json["method"] = diagnostic.method;
+			diagnostic_json["requestId"] = diagnostic.request_id;
+			diagnostic_json["code"] = uam::nlohmann_json::IntOrNull(diagnostic.has_code, diagnostic.code);
+			diagnostic_json["message"] = diagnostic.message;
+			diagnostic_json["detail"] = diagnostic.detail;
+			diagnostic_json["lifecycleState"] = diagnostic.lifecycle_state;
+			return diagnostic_json;
 		}
 
-		nlohmann::json SerializeAcpToolCalls(const std::vector<AcpToolCallState>& tool_calls)
+		nlohmann::json SerializeAcpToolCall(const AcpToolCallState& tool_call)
 		{
 			constexpr std::size_t kInlineToolContentMaxBytes = 64 * 1024;
-			nlohmann::json tool_calls_json = JsonArrayWithCapacity(tool_calls.size());
-			for (const AcpToolCallState& tool_call : tool_calls)
-			{
-				const std::string content = StateSerializer::ToolCallContentForFrontend(tool_call);
-				nlohmann::json tool_call_json = {
-				    {"id", tool_call.id}, {"title", tool_call.title}, {"kind", tool_call.kind}, {"status", tool_call.status}, {"approvalStatus", tool_call.approval_status}, {"contentDeferred", content.size() > kInlineToolContentMaxBytes}, {"isSubAgent", tool_call.is_sub_agent}, {"subAgentId", tool_call.sub_agent_id}, {"subAgentTitle", tool_call.sub_agent_title},
-				};
-				AddManagedResultCard(tool_call_json, tool_call.title, tool_call.is_sub_agent, tool_call.sub_agent_id, tool_call.content);
-				if (tool_call.sub_agent_children_authoritative || !tool_call.sub_agent_children.empty())
-					tool_call_json["subAgentChildren"] = SerializeSubAgentChildren(tool_call.sub_agent_children);
-				if (tool_call.is_sub_agent) tool_call_json["currentActivity"] = LatestChildActivity(tool_call.child_activity);
-				if (content.size() <= kInlineToolContentMaxBytes)
-					tool_call_json["content"] = content;
-				else
-					tool_call_json["contentDigest"] = std::to_string(std::hash<std::string>{}(content)) + ":" + std::to_string(std::hash<std::string>{}(tool_call.permission_review_decision)) + ":" + std::to_string(std::hash<std::string>{}(tool_call.permission_review_reason));
-				tool_calls_json.push_back(std::move(tool_call_json));
-			}
-			return tool_calls_json;
+			const std::string content = StateSerializer::ToolCallContentForFrontend(tool_call);
+			nlohmann::json tool_call_json = {
+			    {"id", tool_call.id}, {"title", tool_call.title}, {"kind", tool_call.kind}, {"status", tool_call.status}, {"approvalStatus", tool_call.approval_status}, {"contentDeferred", content.size() > kInlineToolContentMaxBytes}, {"isSubAgent", tool_call.is_sub_agent}, {"subAgentId", tool_call.sub_agent_id}, {"subAgentTitle", tool_call.sub_agent_title},
+			};
+			AddManagedResultCard(tool_call_json, tool_call.title, tool_call.is_sub_agent, tool_call.sub_agent_id, tool_call.content);
+			if (tool_call.sub_agent_children_authoritative || !tool_call.sub_agent_children.empty())
+				tool_call_json["subAgentChildren"] = SerializeSubAgentChildren(tool_call.sub_agent_children);
+			if (tool_call.is_sub_agent) tool_call_json["currentActivity"] = LatestChildActivity(tool_call.child_activity);
+			if (content.size() <= kInlineToolContentMaxBytes)
+				tool_call_json["content"] = content;
+			else
+				tool_call_json["contentDigest"] = std::to_string(std::hash<std::string>{}(content)) + ":" + std::to_string(std::hash<std::string>{}(tool_call.permission_review_decision)) + ":" + std::to_string(std::hash<std::string>{}(tool_call.permission_review_reason));
+			return tool_call_json;
 		}
 
-		struct StampedToolCallJson
+		nlohmann::json SerializeAcpPlanEntry(const AcpPlanEntryState& entry)
 		{
-			std::uint64_t revision = 0;
-			nlohmann::json tool_calls;
+			return {
+			    {"content", entry.content},
+			    {"priority", entry.priority},
+			    {"status", entry.status},
+			};
+		}
+
+		nlohmann::json SerializeAcpMode(const AcpModeState& mode)
+		{
+			return {
+			    {"id", mode.id},
+			    {"name", mode.name},
+			    {"description", mode.description},
+			};
+		}
+
+		nlohmann::json SerializeAcpCommand(const AcpCommandState& command)
+		{
+			return {
+			    {"name", command.name},
+			    {"description", command.description},
+			    {"inputHint", command.input_hint},
+			};
+		}
+
+		nlohmann::json SerializeAcpTurnEvent(const AcpTurnEventState& event)
+		{
+			nlohmann::json event_json;
+			event_json["type"] = event.type;
+			if (!event.text.empty())
+			{
+				event_json["text"] = event.text;
+			}
+			if (!event.tool_call_id.empty())
+			{
+				event_json["toolCallId"] = event.tool_call_id;
+			}
+			if (!event.request_id_json.empty())
+			{
+				event_json["requestId"] = event.request_id_json;
+			}
+			if (!event.title.empty()) event_json["title"] = event.title;
+			if (event.compaction_tokens_before >= 0) event_json["tokensBefore"] = event.compaction_tokens_before;
+			if (event.compaction_tokens_after >= 0) event_json["tokensAfter"] = event.compaction_tokens_after;
+			return event_json;
+		}
+
+		/// <summary>Visits the lists of a live session that grow with a turn or a session: visit(acpSession name, list, entry serializer).</summary>
+		template <class Visit>
+		void VisitLiveSessionLists(const AcpSessionState& session, Visit&& visit)
+		{
+			visit("toolCalls", session.tool_calls, SerializeAcpToolCall);
+			visit("turnEvents", session.turn_events, SerializeAcpTurnEvent);
+			visit("diagnostics", session.diagnostics, SerializeAcpDiagnostic);
+			visit("planEntries", session.plan_entries, SerializeAcpPlanEntry);
+			visit("availableCommands", session.available_commands, SerializeAcpCommand);
+			visit("availableModes", session.available_modes, SerializeAcpMode);
+		}
+
+		template <class List, class SerializeEntry>
+		nlohmann::json SerializeEntries(const List& list, SerializeEntry serialize, std::size_t from = 0)
+		{
+			nlohmann::json entries = JsonArrayWithCapacity(list.size() - std::min(from, list.size()));
+			for (std::size_t index = from; index < list.size(); ++index) entries.push_back(serialize(list[index]));
+			return entries;
+		}
+
+		/// <summary>The digest of each serialized entry of one live session list, kept from push to push.</summary>
+		template <class T> struct RevisionedEntryDigests
+		{
+			typename uam::RevisionedVector<T>::Position position;
+			std::vector<std::uint64_t> digests;
+			// The verifying cycle that is rechecking them, and how many leading entries that cycle has rechecked.
+			std::uint64_t checked_cycle = 0;
+			std::size_t checked_entries = 0;
 		};
-		// A live session's serialized tool calls by chat id, valid while the tool call list's stamp is unchanged.
-		thread_local std::unordered_map<std::string, StampedToolCallJson> g_live_tool_call_json;
+		template <class T> struct ComparedEntryDigests
+		{
+			std::vector<T> entries;
+			std::vector<std::uint64_t> digests;
+		};
+
+		/// Everything a live session's model catalogue is built from.
+		struct LiveCatalogInputs
+		{
+			std::vector<AcpModelState> models;
+			std::vector<AcpConfigOptionState> options;
+			std::string provider_id;
+			std::string checked_version;
+			std::string scope;
+		};
+
+		struct LiveSessionDigests
+		{
+			RevisionedEntryDigests<AcpToolCallState> tool_calls;
+			RevisionedEntryDigests<AcpTurnEventState> turn_events;
+			ComparedEntryDigests<AcpDiagnosticEntryState> diagnostics;
+			ComparedEntryDigests<AcpPlanEntryState> plan_entries;
+			ComparedEntryDigests<AcpCommandState> commands;
+			ComparedEntryDigests<AcpModeState> modes;
+			LiveCatalogInputs catalog;
+			std::string catalog_id;
+
+			auto& For(const uam::RevisionedVector<AcpToolCallState>&) { return tool_calls; }
+			auto& For(const uam::RevisionedVector<AcpTurnEventState>&) { return turn_events; }
+			auto& For(const std::vector<AcpDiagnosticEntryState>&) { return diagnostics; }
+			auto& For(const std::vector<AcpPlanEntryState>&) { return plan_entries; }
+			auto& For(const std::vector<AcpCommandState>&) { return commands; }
+			auto& For(const std::vector<AcpModeState>&) { return modes; }
+		};
+		// By chat id; only pushes keep them, see StampedCacheMode.
+		thread_local std::unordered_map<std::string, LiveSessionDigests> g_live_sessions;
 		thread_local std::size_t g_live_tool_call_serializations = 0;
 		thread_local std::size_t g_restamped_unchanged_tool_calls = 0;
+		thread_local std::size_t g_live_entry_serializations = 0;
+
+		std::uint64_t LiveEntryDigest(const nlohmann::json& entry)
+		{
+			++g_live_entry_serializations;
+			return JsonDigest(entry);
+		}
 
 		/// <summary>
-		/// The session's tool calls as the frontend receives them. A streamed token leaves the tool calls alone, so
-		/// inside a push their JSON (each call's arguments and output, up to 64 KB inline) is reused by stamp instead
-		/// of being rebuilt from the session on every 100 ms rebuild.
+		/// Brings the digests of a list up to date. A streamed token changes the last turn event only, and a finished tool
+		/// call (its arguments and output, up to 64 KB inline) is never looked at again while its part of the list was not
+		/// opened for writing.
 		/// </summary>
-		nlohmann::json SerializeLiveAcpToolCalls(const AcpSessionState& session)
+		template <class T, class SerializeEntry>
+		void UpdateEntryDigests(RevisionedEntryDigests<T>& known, const uam::RevisionedVector<T>& list, SerializeEntry serialize)
 		{
-			const std::uint64_t revision = session.tool_calls.revision();
-			const auto known = g_live_tool_call_json.find(session.chat_id);
-			const bool stamped = g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact && revision != 0 &&
-			    known != g_live_tool_call_json.end() && known->second.revision == revision;
-			const bool restamped = g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact && known != g_live_tool_call_json.end() && known->second.revision != revision;
-			if (stamped && g_stamped_cache_mode == StateSerializer::StampedCacheMode::Trust)
+			constexpr bool tool_calls = std::is_same_v<T, AcpToolCallState>;
+			const std::size_t kept = std::min(list.UnchangedPrefix(known.position), known.digests.size());
+			if (kept == list.size() && kept == known.digests.size())
 			{
-				++g_trusted_cache_reads;
-				return known->second.tool_calls;
+				g_trusted_cache_reads += kept == 0 ? 0 : 1;
+				return;
 			}
-			++g_live_tool_call_serializations;
-			nlohmann::json tool_calls = SerializeAcpToolCalls(session.tool_calls);
-			if (stamped && known->second.tool_calls != tool_calls) ReportCacheDivergence("live tool calls", session.chat_id);
+			if (tool_calls) ++g_live_tool_call_serializations;
+			const std::vector<std::uint64_t> previous = known.digests;
+			known.digests.resize(kept);
+			for (std::size_t index = kept; index < list.size(); ++index) known.digests.push_back(LiveEntryDigest(serialize(list[index])));
 			// Opened for writing since the last push, yet identical: a non-const read restamped them and they were rebuilt for nothing.
-			if (restamped && known->second.tool_calls == tool_calls) ++g_restamped_unchanged_tool_calls;
-			if (revision != 0 && g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact)
-			{
-				if (known == g_live_tool_call_json.end() && g_live_tool_call_json.size() >= 256) g_live_tool_call_json.erase(g_live_tool_call_json.begin());
-				g_live_tool_call_json[session.chat_id] = StampedToolCallJson{revision, tool_calls};
-			}
-			return tool_calls;
+			if (tool_calls && kept < list.size() && previous == known.digests) ++g_restamped_unchanged_tool_calls;
+			known.position = list.position();
 		}
 
-		nlohmann::json SerializeAcpPlanEntries(const std::vector<AcpPlanEntryState>& plan_entries)
+		template <class T, class SerializeEntry>
+		void UpdateEntryDigests(ComparedEntryDigests<T>& known, const std::vector<T>& list, SerializeEntry serialize)
 		{
-			nlohmann::json plan_entries_json = JsonArrayWithCapacity(plan_entries.size());
-			for (const AcpPlanEntryState& entry : plan_entries)
-			{
-				plan_entries_json.push_back(SerializePlanEntryForFrontend(entry));
-			}
-			return plan_entries_json;
+			const std::size_t kept = static_cast<std::size_t>(std::ranges::mismatch(known.entries, list).in1 - known.entries.begin());
+			if (kept == list.size() && kept == known.entries.size()) return;
+			known.digests.resize(kept);
+			for (std::size_t index = kept; index < list.size(); ++index) known.digests.push_back(LiveEntryDigest(serialize(list[index])));
+			known.entries = list;
 		}
 
-		nlohmann::json SerializeAcpModes(const std::vector<AcpModeState>& modes)
+		std::size_t LiveEntryBytes(const AcpToolCallState& call) { return call.content.size() + call.args_json.size() + 256; }
+		std::size_t LiveEntryBytes(const AcpTurnEventState& event) { return event.text.size() + 128; }
+
+		/// <summary>
+		/// Compares remembered entry digests with the entries, up to the byte budget of this pass; a long list is continued in
+		/// later passes. From an entry that differs on, the digests are dropped and rebuilt. Returns whether all are compared.
+		/// </summary>
+		template <class T, class SerializeEntry>
+		bool VerifyEntryDigests(RevisionedEntryDigests<T>& known, const uam::RevisionedVector<T>& list, SerializeEntry serialize, std::uint64_t cycle, std::size_t& bytes_left, const std::string& chat_id, bool& repaired)
 		{
-			nlohmann::json modes_json = JsonArrayWithCapacity(modes.size());
-			for (const AcpModeState& mode : modes)
+			if (std::exchange(known.checked_cycle, cycle) != cycle) known.checked_entries = 0;
+			// What was opened for writing since is digested from its source anyway.
+			const std::size_t kept = std::min(list.UnchangedPrefix(known.position), known.digests.size());
+			for (; known.checked_entries < kept; ++known.checked_entries)
 			{
-				modes_json.push_back({
-				    {"id", mode.id},
-				    {"name", mode.name},
-				    {"description", mode.description},
-				});
+				if (bytes_left == 0) return false;
+				const T& entry = list[known.checked_entries];
+				bytes_left -= std::min(bytes_left, LiveEntryBytes(entry));
+				if (LiveEntryDigest(serialize(entry)) == known.digests[known.checked_entries]) continue;
+				ReportCacheDivergence(std::is_same_v<T, AcpToolCallState> ? "live tool calls" : "live turn events", chat_id);
+				known.digests.resize(known.checked_entries);
+				repaired = true;
+				break;
 			}
-			return modes_json;
+			return true;
 		}
 
-		nlohmann::json SerializeAcpCommands(const std::vector<AcpCommandState>& commands)
+		/// These are compared with a copy whenever they are used.
+		template <class T, class SerializeEntry>
+		bool VerifyEntryDigests(ComparedEntryDigests<T>&, const std::vector<T>&, SerializeEntry, std::uint64_t, std::size_t&, const std::string&, bool&)
 		{
-			nlohmann::json commands_json = JsonArrayWithCapacity(commands.size());
-			for (const AcpCommandState& command : commands)
-			{
-				commands_json.push_back({
-				    {"name", command.name},
-				    {"description", command.description},
-				    {"inputHint", command.input_hint},
-				});
-			}
-			return commands_json;
+			return true;
 		}
 
 		nlohmann::json SerializeAcpModels(const std::vector<AcpModelState>& models)
@@ -1617,33 +1881,6 @@ namespace uam
 				result.push_back({{"id", option.id}, {"name", option.name}, {"description", option.description}, {"category", option.category}, {"currentValue", option.current_value}, {"options", std::move(choices)}});
 			}
 			return result;
-		}
-
-		nlohmann::json SerializeAcpTurnEvents(const std::vector<AcpTurnEventState>& turn_events)
-		{
-			nlohmann::json turn_events_json = JsonArrayWithCapacity(turn_events.size());
-			for (const AcpTurnEventState& event : turn_events)
-			{
-				nlohmann::json event_json;
-				event_json["type"] = event.type;
-				if (!event.text.empty())
-				{
-					event_json["text"] = event.text;
-				}
-				if (!event.tool_call_id.empty())
-				{
-					event_json["toolCallId"] = event.tool_call_id;
-				}
-				if (!event.request_id_json.empty())
-				{
-					event_json["requestId"] = event.request_id_json;
-				}
-				if (!event.title.empty()) event_json["title"] = event.title;
-				if (event.compaction_tokens_before >= 0) event_json["tokensBefore"] = event.compaction_tokens_before;
-				if (event.compaction_tokens_after >= 0) event_json["tokensAfter"] = event.compaction_tokens_after;
-				turn_events_json.push_back(std::move(event_json));
-			}
-			return turn_events_json;
 		}
 
 		nlohmann::json SerializeAcpTokenUsageBreakdown(const AcpTokenUsageBreakdownState& usage)
@@ -1735,10 +1972,19 @@ namespace uam
 			permission_json["kind"] = permission.kind;
 			permission_json["status"] = permission.status;
 			permission_json["content"] = permission.content;
+			if (!permission.arguments.empty())
+			{
+				permission_json["summary"] = permission.summary;
+				nlohmann::json arguments = JsonArrayWithCapacity(permission.arguments.size());
+				for (const AcpPermissionArgumentState& argument : permission.arguments)
+					arguments.push_back({{"name", argument.name}, {"value", argument.value}, {"nested", argument.nested}});
+				permission_json["arguments"] = std::move(arguments);
+			}
 			permission_json["safetyRisk"] = permission.safety_risk;
 			permission_json["safetyTier"] = permission.safety_tier;
 			permission_json["safetyRequiresApproval"] = permission.safety_requires_approval;
 			if (!permission.command_rule_notice.empty()) permission_json["ruleNotice"] = permission.command_rule_notice;
+			if (permission.desktop_only) permission_json["desktopOnly"] = true;
 
 			nlohmann::json options = JsonArrayWithCapacity(permission.options.size());
 			for (const AcpPermissionOptionState& option : permission.options)
@@ -1798,10 +2044,12 @@ namespace uam
 			input_json["questions"] = std::move(questions);
 			if (!input.secret_request.is_null()) input_json["secretRequest"] = input.secret_request;
 			if (!input.svn_publish.is_null()) input_json["svnPublish"] = input.svn_publish;
+			if (input.desktop_only) input_json["desktopOnly"] = true;
+			if (input.can_decline) input_json["canDecline"] = true;
 			return input_json;
 		}
 
-		std::size_t ManagedChildRunCountForChat(const AppState& app, const ChatSession& chat, CatalogSnapshotCache& cache)
+		const std::unordered_map<std::string, std::size_t>& ActiveRunCounts(const AppState& app, CatalogSnapshotCache& cache)
 		{
 			if (!cache.active_run_counts)
 			{
@@ -1809,8 +2057,14 @@ namespace uam
 				for (const AgentRun& run : app.agent_runs)
 					if (run.status == "queued" || run.status == "running") ++(*cache.active_run_counts)[run.root_chat_id];
 			}
-			const auto found = cache.active_run_counts->find(chat.id);
-			return found == cache.active_run_counts->end() ? std::size_t{0} : found->second;
+			return *cache.active_run_counts;
+		}
+
+		std::size_t ManagedChildRunCountForChat(const AppState& app, const ChatSession& chat, CatalogSnapshotCache& cache)
+		{
+			const auto& counts = ActiveRunCounts(app, cache);
+			const auto found = counts.find(chat.id);
+			return found == counts.end() ? std::size_t{0} : found->second;
 		}
 
 		bool ManualCompactionAvailable(const AppState& app, const ChatSession& chat, const AcpSessionState* session)
@@ -1884,6 +2138,7 @@ namespace uam
 			w.Set("lastStopReason", chat.last_stop_reason);
 			w.Set("attentionKind", nullptr);
 			w.Set("lifecycleState", chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : "stopped");
+			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, nullptr); resets_at > 0) w.Set("limitResetsAt", resets_at);
 			w.Set("lastError", "");
 			w.Set("timeoutStop", nullptr);
 			w.Set("recentStderr", "");
@@ -1934,6 +2189,55 @@ namespace uam
 			return acp_json;
 		}
 
+		std::string CheckedVersionForChat(const AppState& app, const ChatSession& chat)
+		{
+			const auto* host = execution_hosts::Find(app.settings.execution_hosts, CatalogSnapshotHost(chat.execution_host_id));
+			return host != nullptr ? CheckedProviderConfigurationVersion(app, chat.provider_id, *host) : std::string{};
+		}
+
+		/// <summary>Gives a session the models and options it reported; those it has not reported yet stay as its catalogue scope lists them.</summary>
+		void AddLiveSessionModels(nlohmann::json& acp_json, const AppState& app, const ChatSession& chat, const AcpSessionState& session)
+		{
+			if (session.session_ready && !session.available_models.empty())
+				acp_json["availableModels"] = SerializeAcpModels(session.available_models);
+			else
+				acp_json["availableModels"] = ProviderModelCatalogService::MergeAcpModelArrays(std::move(acp_json["availableModels"]), SerializeAcpModels(session.available_models), true);
+			ProviderModelCatalogService::ApplyLaunchOptionMetadata(acp_json["availableModels"], chat.provider_id, CheckedVersionForChat(app, chat));
+			if (session.session_ready || !session.available_config_options.empty()) acp_json["configOptions"] = SerializeAcpConfigOptions(session.available_config_options);
+		}
+
+		/// <summary>The id of a live session's model catalogue; hashed again only when something it is built from changed.</summary>
+		std::string LiveSessionCatalogId(LiveSessionDigests& known, const AppState& app, const ChatSession& chat, const AcpSessionState& session, CatalogSnapshotCache& cache)
+		{
+			const bool owns_models = session.session_ready && !session.available_models.empty();
+			const bool owns_options = session.session_ready || !session.available_config_options.empty();
+			std::string scope = std::string(owns_models ? "m" : "-") + (owns_options ? "o" : "-");
+			if (!owns_models || !owns_options) scope += CatalogFingerprintForChat(app, chat, cache).value("catalogDigest", "");
+			std::string checked_version = CheckedVersionForChat(app, chat);
+			LiveCatalogInputs& inputs = known.catalog;
+			if (!known.catalog_id.empty() && inputs.scope == scope && inputs.checked_version == checked_version && inputs.provider_id == chat.provider_id &&
+			    inputs.models == session.available_models && inputs.options == session.available_config_options) return known.catalog_id;
+			nlohmann::json catalog = StateSerializer::LiveSessionModelCatalog(app, chat);
+			known.catalog_id = std::to_string(JsonDigest(catalog));
+			inputs = {session.available_models, session.available_config_options, chat.provider_id, std::move(checked_version), std::move(scope)};
+			return known.catalog_id;
+		}
+
+		/// <summary>Fills in the digests of a live session's lists and returns its model catalogue's id.</summary>
+		std::string DescribeLiveSession(const AppState& app, const ChatSession& chat, const AcpSessionState& session, CatalogSnapshotCache& cache, std::vector<StateSerializer::LiveChatSummary::Field>& fields)
+		{
+			LiveSessionDigests fresh;
+			const bool keep = g_stamped_cache_mode != StateSerializer::StampedCacheMode::Exact;
+			LiveSessionDigests& known = keep ? g_live_sessions[chat.id] : fresh;
+			VisitLiveSessionLists(session, [&](const char* name, const auto& list, auto serialize)
+			{
+				auto& digests = known.For(list);
+				UpdateEntryDigests(digests, list, serialize);
+				fields.push_back({name, digests.digests});
+			});
+			return LiveSessionCatalogId(known, app, chat, session, cache);
+		}
+
 		nlohmann::json SerializeAcpSessionSummary(const AppState& app, const ChatSession& chat,
 		                                          CatalogSnapshotCache& cache)
 		{
@@ -1946,7 +2250,20 @@ namespace uam
 
 			const bool session_owns_models = session->session_ready && !session->available_models.empty();
 			const bool session_owns_config = session->session_ready || !session->available_config_options.empty();
-			nlohmann::json acp_json = CatalogSnapshotForChat(app, chat, cache, !session_owns_models, !session_owns_config);
+			const std::string model_catalog_id = cache.live_fields == nullptr ? std::string{} : DescribeLiveSession(app, chat, *session, cache, *cache.live_fields);
+			nlohmann::json acp_json;
+			if (cache.live_fields == nullptr)
+			{
+				acp_json = CatalogSnapshotForChat(app, chat, cache, !session_owns_models, !session_owns_config);
+				AddLiveSessionModels(acp_json, app, chat, *session);
+			}
+			else
+			{
+				acp_json = CatalogSnapshotForChat(app, chat, cache, false, false);
+				acp_json.erase("availableModels");
+				acp_json.erase("configOptions");
+				acp_json["modelCatalogId"] = model_catalog_id;
+			}
 			acp_json["sessionId"] = session->session_id;
 			acp_json["providerId"] = session->provider_id;
 			acp_json["manualCompaction"] = SerializeManualCompactionAvailability(app, chat, session);
@@ -1971,6 +2288,11 @@ namespace uam
 					: AcpAttentionKindForFrontend(*session);
 			acp_json["attentionKind"] = uam::nlohmann_json::StringOrNull(attention_kind);
 			acp_json["lifecycleState"] = chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : session->lifecycle_state;
+			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, session); resets_at > 0)
+			{
+				acp_json["lifecycleState"] = "waiting_quota"; // A goal's refused turn ended in an error, but the goal is only waiting.
+				acp_json["limitResetsAt"] = resets_at;
+			}
 			if (uam::compute_pools::IsWaiting(*session, GetAppTimeSeconds()) || uam::compute_pools::HostStartHeld(*session, GetAppTimeSeconds()))
 			{
 				acp_json["computePoolWait"] = {{"poolName", session->compute_pool_wait_name}, {"inUse", session->compute_pool_wait_in_use}, {"limit", session->compute_pool_wait_limit}};
@@ -1997,23 +2319,12 @@ namespace uam
 			    {"version", session->agent_version},
 			};
 
-			acp_json["diagnostics"] = SerializeAcpDiagnostics(session->diagnostics);
-			acp_json["toolCalls"] = SerializeLiveAcpToolCalls(*session);
+			if (cache.live_fields == nullptr)
+				VisitLiveSessionLists(*session, [&acp_json](const char* name, const auto& list, auto serialize) { acp_json[name] = SerializeEntries(list, serialize); });
 			acp_json["planSummary"] = session->plan_summary;
-			acp_json["planEntries"] = SerializeAcpPlanEntries(session->plan_entries);
-			acp_json["availableCommands"] = SerializeAcpCommands(session->available_commands);
-			acp_json["availableModes"] = SerializeAcpModes(session->available_modes);
 			acp_json["currentModeId"] = uam::strings::NonEmptyOrFallback(session->current_mode_id, chat.approval_mode);
-			if (session_owns_models)
-				acp_json["availableModels"] = SerializeAcpModels(session->available_models);
-			else
-				acp_json["availableModels"] = ProviderModelCatalogService::MergeAcpModelArrays(std::move(acp_json["availableModels"]), SerializeAcpModels(session->available_models), true);
-			const auto* model_host = execution_hosts::Find(app.settings.execution_hosts, CatalogSnapshotHost(chat.execution_host_id));
-			ProviderModelCatalogService::ApplyLaunchOptionMetadata(acp_json["availableModels"], chat.provider_id, model_host != nullptr ? CheckedProviderConfigurationVersion(app, chat.provider_id, *model_host) : std::string{});
-			if (session_owns_config) acp_json["configOptions"] = SerializeAcpConfigOptions(session->available_config_options);
 			acp_json["nativeModelOptions"] = ProviderRuntimeRegistry::ResolveById(session->provider_id).OnAcpNativeModelOptionsForFrontend(*session);
 			acp_json["currentModelId"] = uam::strings::NonEmptyOrFallback(session->current_model_id, FallbackAcpCurrentModelForChat(app, chat));
-			acp_json["turnEvents"] = SerializeAcpTurnEvents(session->turn_events);
 			acp_json["turnUserMessageIndex"] = session->turn_user_message_index;
 			acp_json["turnAssistantMessageIndex"] = session->turn_assistant_message_index;
 			acp_json["turnSerial"] = session->turn_serial;
@@ -2038,7 +2349,7 @@ namespace uam
 				acp_json["pendingUserInput"] = SerializePendingAcpUserInput(session->pending_user_input);
 			}
 			acp_json["providerUsage"] = SerializeAcpProviderUsage(session->provider_usage);
-			if (cache.catalog_table != nullptr) StateSerializer::ReferenceModelCatalog(acp_json, *cache.catalog_table);
+			if (cache.catalog_table != nullptr && cache.live_fields == nullptr) StateSerializer::ReferenceModelCatalog(acp_json, *cache.catalog_table);
 
 			return acp_json;
 		}
@@ -2101,15 +2412,15 @@ namespace uam
 			w.Object("cliTerminal", [&](auto& terminal) { WriteChatTerminalSummary(terminal, app, chat, !AttentionRevisionForChat(app, chat, cache).empty()); });
 			if (FindAcpSessionForChat(app, chat.id) == nullptr)
 			{
-				// The session ended: its serialized tool calls are not needed again.
-				if (!g_live_tool_call_json.empty()) g_live_tool_call_json.erase(chat.id);
+				// The session ended: what pushes remember of it is not needed again.
+				if (!g_live_sessions.empty()) g_live_sessions.erase(chat.id);
 				const bool ready_since_last_select = !AttentionRevisionForChat(app, chat, cache).empty();
 				w.Object("acpSession", [&](auto& acp) { WriteStoppedAcpSessionSummary(acp, app, chat, ready_since_last_select, cache); });
 			}
 			else
 			{
 				nlohmann::json acp = SerializeAcpSessionSummary(app, chat, cache);
-				// Mirrors cef_push's StripVolatileAcpWaitTelemetry: the wait counter alone never publishes a summary.
+				// The wait counter alone never publishes a summary.
 				if constexpr (Writer::kDigest) acp.erase("waitSeconds");
 				w.Set("acpSession", std::move(acp));
 			}
@@ -2243,7 +2554,7 @@ namespace uam
 			    : execution_hosts::SameConnection(observed, current);
 		}
 
-		nlohmann::json SerializeCliVersionEntry(const AppState& app, const ProviderCliCompatibilityService& service, const std::string& provider_id, const ExecutionHost& execution_host = ExecutionHost{})
+		nlohmann::json SerializeCliVersionEntry(const AppState& app, const ProviderCliCompatibilityService& service, const std::vector<ProviderCliBlockingChat>& blocking_chats, const std::string& provider_id, const ExecutionHost& execution_host = ExecutionHost{})
 		{
 			const bool check_running_for_provider = app.runtime_cli_version_check_task.running &&
 			                                        NormalizedCliVersionManagedProviderId(app.runtime_cli_version_provider_id) == provider_id &&
@@ -2308,7 +2619,7 @@ namespace uam
 			    CliObservationMatchesHost(pending->second.execution_host, execution_host) &&
 			    (pending->second.provider_id.empty() || NormalizedCliVersionManagedProviderId(pending->second.provider_id) == provider_id);
 			provider_json["running"] = check_running_for_provider || install_running_for_provider || update_pending_for_provider;
-			provider_json["blockingChatIds"] = ProviderCliBlockingChatIds(app, provider_id, execution_host.id);
+			provider_json["blockingChatIds"] = ProviderCliBlockingChatIds(blocking_chats, provider_id, execution_host.id);
 			provider_json["installMethod"] = provider_state.install_method;
 			provider_json["lastInstallStatus"] = provider_state.last_install_status;
 			provider_json["installAttempt"] = provider_state.install_attempt;
@@ -2323,6 +2634,7 @@ namespace uam
 		nlohmann::json SerializeCliVersionManager(const AppState& app)
 		{
 			const ProviderCliCompatibilityService service;
+			const std::vector<ProviderCliBlockingChat> blocking_chats = ProviderCliBlockingChats(app);
 			nlohmann::json providers = JsonArrayWithCapacity(app.provider_profiles.size());
 			std::unordered_set<std::string> seen_provider_ids;
 			for (const ProviderProfile& profile : app.provider_profiles)
@@ -2332,7 +2644,7 @@ namespace uam
 				{
 					continue;
 				}
-				providers.push_back(SerializeCliVersionEntry(app, service, provider_id));
+				providers.push_back(SerializeCliVersionEntry(app, service, blocking_chats, provider_id));
 			}
 
 			nlohmann::json remote_providers = nlohmann::json::array();
@@ -2344,7 +2656,7 @@ namespace uam
 				    !seen_host_ids.insert(host.id).second) continue;
 				// Curated policy is available before probing; installed state remains explicitly unknown.
 				for (const std::string& provider_id : seen_provider_ids)
-					remote_providers.push_back(SerializeCliVersionEntry(app, service, provider_id, host));
+					remote_providers.push_back(SerializeCliVersionEntry(app, service, blocking_chats, provider_id, host));
 			}
 			std::sort(remote_providers.begin(), remote_providers.end(), [](const nlohmann::json& left, const nlohmann::json& right)
 			{
@@ -2365,9 +2677,9 @@ namespace uam
 				nlohmann::json object = StateSerializer::SerializeFolder(folder, false);
 				uam::icons::AddFrontendAsset(object, data_root, folder.custom_icon);
 				// The worker availability scan finds the icon; use it only while it matches this folder's location.
-				if (folder.custom_icon.type.empty() && !folder.project_icon.empty() && folder.availability_directory == folder.directory &&
+				if (folder.custom_icon.type.empty() && folder.project_icon != nullptr && folder.availability_directory == folder.directory &&
 				    folder.availability_host_id == folder.execution_host_id)
-					object["projectIcon"] = folder.project_icon;
+					object["projectIcon"] = *folder.project_icon;
 				folders_json.push_back(std::move(object));
 			}
 			return folders_json;
@@ -2399,6 +2711,13 @@ namespace uam
 			}
 			return providers_json;
 		}
+
+	/// null while no deletion is running, so a patch can also end the shown progress.
+	nlohmann::json DeletionProgressForFrontend(const uam::AppState& app)
+	{
+		if (!app.deletion_progress) return nullptr;
+		return {{"completed", app.deletion_progress->completed}, {"total", app.deletion_progress->total}, {"currentLabel", app.deletion_progress->current_label}};
+	}
 
 		/// Null when nothing is waiting, so a patch can also withdraw the notice.
 		nlohmann::json PendingDeletionForFrontend(const AppState& app)
@@ -2435,7 +2754,7 @@ namespace uam
 
 		bool IsInternalChat(const ChatSession& chat)
 		{
-			return !chat.agent_run_id.empty() || !chat.goal_owner_chat_id.empty();
+			return ChatDigestTable::IsInternal(chat);
 		}
 
 		std::unordered_map<std::string, std::size_t> ManagedSubagentCounts(const AppState& app)
@@ -2513,6 +2832,225 @@ namespace uam
 			}
 		}
 
+		/// <summary>The digest of one chat's compact summary, and the summary itself when it had to be built.</summary>
+		std::uint64_t ChatSummaryDigestValue(const AppState& app, const ChatSession& chat, CatalogSnapshotCache& cache, bool selected, std::size_t managed_count, StateSerializer::LiveChatSummary& live)
+		{
+			SummaryDigestWriter w;
+			if (FindAcpSessionForChat(app, chat.id) == nullptr)
+			{
+				WriteFingerprintChat(w, app, chat, cache, selected, managed_count);
+				return w.Digest();
+			}
+			// Live sessions change on most ticks and are built anyway when they do, so keep the JSON for the patch. Their long
+			// lists stay out of it: a push must not cost more the longer a turn gets.
+			SummaryJsonWriter json_writer(live.summary);
+			cache.live_fields = &live.fields;
+			WriteFingerprintChat(json_writer, app, chat, cache, selected, managed_count);
+			cache.live_fields = nullptr;
+			// The wait counter alone never publishes a summary.
+			if (const nlohmann::json::iterator acp = live.summary.find("acpSession"); acp != live.summary.end() && acp->is_object()) acp->erase("waitSeconds");
+			w.Merge(live.summary);
+			for (const StateSerializer::LiveChatSummary::Field& field : live.fields)
+			{
+				w.Set(field.name, field.entries.size());
+				for (const std::uint64_t entry : field.entries) w.Set("", entry);
+			}
+			return w.Digest();
+		}
+
+		// Digests of the chats' compact summaries, kept from pass to pass on this thread.
+		thread_local ChatDigestTable g_chat_digests;
+
+		/// <summary>Everything outside the chats that a stopped chat's summary reads, as the previous pass saw it.</summary>
+		struct ChatSummaryInputs
+		{
+			// Read by every chat, so a change recomputes them all: model catalogues, workspace folders and the memory settings.
+			std::string catalogs;
+			std::string folders;
+			bool memory_enabled_default = false;
+			std::string memory_level_default;
+			std::map<std::string, ProviderChatDefaults> provider_chat_defaults;
+			std::map<std::string, HostScopedSettings> host_scoped_settings;
+			// Which terminal belongs to which chat, by the ids it is matched with.
+			std::string terminals;
+			// Kept per chat, so a change recomputes only the chats it names.
+			std::unordered_set<std::string> unseen_updates;
+			std::unordered_map<std::string, std::string> resolved_native_sessions;
+			std::unordered_map<std::string, std::size_t> active_runs;
+			std::unordered_map<std::string, std::size_t> managed_subagents;
+		};
+		thread_local ChatSummaryInputs g_chat_summary_inputs;
+
+		template <class Map> void MarkChangedKeys(ChatDigestTable& table, Map& remembered, const Map& current)
+		{
+			if (remembered == current) return;
+			if constexpr (requires { typename Map::mapped_type; })
+			{
+				for (const auto& [id, value] : current)
+					if (const auto known = remembered.find(id); known == remembered.end() || known->second != value) table.Mark(id);
+				for (const auto& [id, value] : remembered)
+					if (!current.contains(id)) table.Mark(id);
+			}
+			else
+			{
+				for (const std::string& id : current)
+					if (!remembered.contains(id)) table.Mark(id);
+				for (const std::string& id : remembered)
+					if (!current.contains(id)) table.Mark(id);
+			}
+			remembered = current;
+		}
+
+		/// <summary>
+		/// Marks the chats for which something outside the chat moved since the previous pass. Returns the ids of chats with
+		/// live state (a session, Computer Use, a waiting approval, a routing wait): those are recomputed in every pass.
+		/// </summary>
+		std::unordered_set<std::string_view> MarkMovedSummaryInputs(const AppState& app, CatalogSnapshotCache& cache, ChatDigestTable& table)
+		{
+			ChatSummaryInputs& seen = g_chat_summary_inputs;
+			bool all = false;
+			const auto watch = [&all](auto& remembered, const auto& current)
+			{
+				if (remembered == current) return;
+				remembered = current;
+				all = true;
+			};
+			if (g_stable_pass != nullptr && g_stable_pass->catalog_inputs) watch(seen.catalogs, *g_stable_pass->catalog_inputs);
+			else watch(seen.catalogs, app.provider_model_catalog != nullptr ? CatalogInputs(app) : std::string{});
+			std::string folders;
+			for (const ChatFolder& folder : app.folders)
+				for (const std::string* field : {&folder.id, &folder.directory, &folder.execution_host_id}) folders += std::to_string(field->size()) + ':' + *field;
+			watch(seen.folders, folders);
+			watch(seen.memory_enabled_default, app.settings.memory_enabled_default);
+			watch(seen.memory_level_default, app.settings.memory_level_default);
+			watch(seen.provider_chat_defaults, app.settings.provider_chat_defaults);
+			watch(seen.host_scoped_settings, app.settings.host_scoped_settings);
+			if (all) table.MarkAll();
+
+			std::string terminals;
+			for (const auto& terminal : app.cli_terminals)
+			{
+				if (terminal == nullptr) continue;
+				for (const std::string* field : {&terminal->attached_chat_id, &terminal->frontend_chat_id, &terminal->attached_session_id})
+					terminals += std::to_string(field->size()) + ':' + *field;
+				terminals += '\n';
+			}
+			if (seen.terminals != terminals)
+			{
+				seen.terminals = std::move(terminals);
+				// A chat that lost its terminal was not remembered; one that gained it is found by asking for it.
+				if (!seen.terminals.empty()) table.MarkIf(app.chats.items(), [&app](const ChatSession& chat) { return FindTerminalForChat(app, chat) != nullptr; });
+			}
+
+			MarkChangedKeys(table, seen.unseen_updates, app.chats_with_unseen_updates);
+			MarkChangedKeys(table, seen.resolved_native_sessions, app.resolved_native_sessions_by_chat_id);
+			MarkChangedKeys(table, seen.active_runs, ActiveRunCounts(app, cache));
+			MarkChangedKeys(table, seen.managed_subagents, ManagedSubagentCounts(app));
+
+			std::unordered_set<std::string_view> live;
+			for (const auto& session : app.acp_sessions)
+				if (session != nullptr) live.insert(session->chat_id);
+			for (const auto& [id, state] : app.computer_use_by_chat_id) live.insert(id);
+			for (const auto& [id, wait] : app.execution_routing_waits) live.insert(id);
+			for (const std::string& id : app.execution_routing_restored_unresolved_chat_ids) live.insert(id);
+			for (const UamControlCapability& capability : app.uam_control_capabilities)
+			{
+				if (!capability.pending_approval) continue;
+				live.insert(capability.chat_id);
+				live.insert(capability.session_chat_id);
+			}
+			for (const std::string_view id : live) table.Mark(id);
+			return live;
+		}
+
+		/// <summary>
+		/// Whether a stopped chat's summary read nothing outside the chat but the inputs MarkMovedSummaryInputs watches. Queued,
+		/// held or unsent input and unsettled remote work also ask about saves, stops and preparations, so those chats are not remembered.
+		/// </summary>
+		bool SummaryReadsOnlyTheChat(const AppState& app, const ChatSession& chat)
+		{
+			return chat.acp_queued_prompts.empty() && chat.acp_dispatched_queued_prompt_count == 0 && !chat.acp_queue_held && !chat.acp_queue_storage_error &&
+			    !chat.managed_followup_input_unavailable && chat.acp_unsent_prompt_recoveries.empty() && chat.remote_interaction_responses.empty() &&
+			    !ChatHasUncertainRemoteInput(chat) && FindTerminalForChat(app, chat) == nullptr &&
+			    (!chat.messages_loaded || std::ranges::none_of(chat.messages.items(), [](const Message& message) { return message.acp_prompt_not_sent || message.acp_prompt_discarded; }));
+		}
+
+		/// <summary>
+		/// Compares remembered transcript digests with the transcripts, up to the byte budget of this pass; a very large
+		/// transcript is continued message by message in later passes. A repaired chat is marked. Returns whether all are compared.
+		/// </summary>
+		bool VerifyTranscripts(const AppState& app, ChatDigestTable& table, std::uint64_t cycle)
+		{
+			const std::vector<ChatSession>& chats = app.chats.items();
+			std::size_t bytes_left = g_verify_budget.transcript_bytes;
+			for (auto entry = g_transcript_digests.begin(); entry != g_transcript_digests.end();)
+			{
+				TranscriptDigest& known = entry->second;
+				if (known.checked_cycle == cycle && known.checked_messages == known.prefix_hashes.size())
+				{
+					++entry;
+					continue;
+				}
+				const ChatSession* chat = table.Find(chats, entry->first);
+				if (chat == nullptr || !chat->messages_loaded)
+				{
+					// Deleted or unloaded: the digest has nothing left to describe.
+					entry = g_transcript_digests.erase(entry);
+					continue;
+				}
+				if (known.checked_cycle != cycle)
+				{
+					known.checked_cycle = cycle;
+					known.checked_messages = 0;
+				}
+				// What was opened for writing since is hashed from its source anyway.
+				const std::size_t kept = known.KeptMessages(chat->messages);
+				std::uint64_t hash = known.checked_messages == 0 ? uam::hashing::kFnv1a64OffsetBasis : known.prefix_hashes[known.checked_messages - 1];
+				for (; known.checked_messages < kept; ++known.checked_messages)
+				{
+					if (bytes_left == 0) return false;
+					const Message& message = chat->messages[known.checked_messages];
+					chat_pages::AppendMessageDigest(hash, message);
+					++g_hashed_transcript_messages;
+					bytes_left -= std::min(bytes_left, ApproximateMessageBytes(message));
+					if (hash == known.prefix_hashes[known.checked_messages]) continue;
+					ReportCacheDivergence("transcript digest", entry->first);
+					if (g_selected_history_digest.chat_id == entry->first) g_selected_history_digest.transcript = {};
+					// Everything from here on is hashed again when the chat's digest is computed below.
+					known.prefix_hashes.resize(known.checked_messages);
+					table.Mark(entry->first);
+					break;
+				}
+				known.checked_messages = known.prefix_hashes.size();
+				++entry;
+			}
+			return true;
+		}
+
+		/// <summary>The same for the entries of live sessions. A repaired session's chat is marked.</summary>
+		bool VerifyLiveSessions(const AppState& app, ChatDigestTable& table, std::uint64_t cycle)
+		{
+			bool finished = true;
+			std::size_t bytes_left = g_verify_budget.live_entry_bytes;
+			for (auto entry = g_live_sessions.begin(); entry != g_live_sessions.end();)
+			{
+				const AcpSessionState* session = FindAcpSessionForChat(app, entry->first);
+				if (session == nullptr)
+				{
+					entry = g_live_sessions.erase(entry);
+					continue;
+				}
+				bool repaired = false;
+				VisitLiveSessionLists(*session, [&](const char*, const auto& list, auto serialize)
+				{
+					finished = VerifyEntryDigests(entry->second.For(list), list, serialize, cycle, bytes_left, entry->first, repaired) && finished;
+				});
+				if (repaired) table.Mark(entry->first);
+				++entry;
+			}
+			return finished;
+		}
+
 	} // anonymous namespace
 
 	// ---------------------------------------------------------------------------
@@ -2562,6 +3100,11 @@ namespace uam
 		return g_trusted_cache_reads;
 	}
 
+	std::size_t StateSerializer::LiveEntrySerializationCountForTests()
+	{
+		return g_live_entry_serializations;
+	}
+
 	std::size_t StateSerializer::LiveToolCallSerializationCountForTests()
 	{
 		return g_live_tool_call_serializations;
@@ -2572,10 +3115,16 @@ namespace uam
 		return g_catalog_slice_builds;
 	}
 
-	void StateSerializer::ForgetCatalogMemo()
+	std::size_t StateSerializer::PushedSliceBuildCountForTests()
 	{
-		g_catalog_memo = CatalogMemo{};
+		return g_pushed_slice_builds;
 	}
+
+	std::size_t StateSerializer::ScannedChatSummaryCountForTests()
+	{
+		return g_scanned_chat_summaries;
+	}
+
 
 	std::size_t StateSerializer::CacheDivergenceCount()
 	{
@@ -2630,6 +3179,34 @@ namespace uam
 		acp_session["modelCatalogId"] = AddModelCatalog(catalogs, std::move(models), std::move(options));
 	}
 
+	nlohmann::json StateSerializer::LiveSessionFieldEntries(const AcpSessionState& session, std::string_view name, std::size_t from)
+	{
+		nlohmann::json entries = nlohmann::json::array();
+		VisitLiveSessionLists(session, [&](const char* field, const auto& list, auto serialize)
+		{
+			if (name == field) entries = SerializeEntries(list, serialize, from);
+		});
+		return entries;
+	}
+
+	nlohmann::json StateSerializer::LiveSessionModelCatalog(const AppState& app, const ChatSession& chat)
+	{
+		nlohmann::json catalog = nlohmann::json::object();
+		const AcpSessionState* session = FindAcpSessionForChat(app, chat.id);
+		if (session == nullptr) return catalog;
+		ScopedCatalogCache scoped_cache(false);
+		catalog = CatalogSnapshotForChat(app, chat, scoped_cache.cache, !session->session_ready || session->available_models.empty(),
+		    !session->session_ready && session->available_config_options.empty());
+		AddLiveSessionModels(catalog, app, chat, *session);
+		// The same two fields AddModelCatalog keeps: a catalogue has one id however it reached the page.
+		return {{"availableModels", std::move(catalog["availableModels"])}, {"configOptions", std::move(catalog["configOptions"])}};
+	}
+
+	std::uint64_t StateSerializer::ValueDigest(const nlohmann::json& value)
+	{
+		return JsonDigest(value);
+	}
+
 	nlohmann::json StateSerializer::Serialize(const AppState& app, bool summary_only)
 	{
 		nlohmann::json model_catalogs = nlohmann::json::object();
@@ -2651,11 +3228,7 @@ namespace uam
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
 		j["pendingDeletion"] = PendingDeletionForFrontend(app);
-		if (app.deletion_progress)
-		{
-			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
-			    {"total", app.deletion_progress->total}, {"currentLabel", app.deletion_progress->current_label}};
-		}
+		j["deletionProgress"] = DeletionProgressForFrontend(app);
 		const StartupNativeImportSnapshot import_snapshot = app.startup_native_import_service
 		    ? app.startup_native_import_service->Snapshot(0, 0) : StartupNativeImportSnapshot{};
 		j["startupNativeImports"] = {{"phase", import_snapshot.phase}, {"generation", import_snapshot.generation},
@@ -2707,7 +3280,7 @@ namespace uam
 		j["selectedChatId"] = uam::nlohmann_json::StringOrNull(selected_chat_id);
 
 		j["providers"] = SerializeProvidersForFrontend(app.provider_profiles);
-		j["providerModelCatalogs"] = SerializeProviderModelCatalogs(app, catalog_cache);
+		j["providerModelCatalogs"] = SerializeProviderModelCatalogs(app, catalog_cache, ProviderModelCatalogScopes(app, catalog_cache));
 		j["modelCatalogs"] = std::move(model_catalogs);
 
 		// Settings slice that the UI cares about
@@ -2716,17 +3289,23 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
-			for (nlohmann::json& host : j["settings"]["executionHosts"])
-			{
-				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
-				if (configured != nullptr) uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
-				// The UI compares this with the host's installed runnerSha256 to offer rebuilt helpers.
-				if (configured != nullptr && configured->transport == "ssh")
-					host["bundledRunnerSha256"] = uam::remote::PackagedRunnerSha256(configured->platform, configured->architecture);
-			}
+			DecorateExecutionHosts(app, j["settings"]);
 		}
 
 		return j;
+	}
+
+	void StateSerializer::DecorateExecutionHosts(const AppState& app, nlohmann::json& settings)
+	{
+		for (nlohmann::json& host : settings["executionHosts"])
+		{
+			const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
+			if (configured == nullptr) continue;
+			uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
+			// The UI compares this with the host's installed runnerSha256 to offer rebuilt helpers.
+			if (configured->transport == "ssh")
+				host["bundledRunnerSha256"] = uam::remote::PackagedRunnerSha256(configured->platform, configured->architecture);
+		}
 	}
 
 	nlohmann::json StateSerializer::SerializeChatSummary(const AppState& app, const ChatSession& chat, nlohmann::json* model_catalogs)
@@ -2744,41 +3323,241 @@ namespace uam
 		digests.reserve(app.chats.size());
 		ScanFingerprintChats(app, [&](const ChatSession& chat, bool selected, std::size_t managed_count)
 		{
-			SummaryDigestWriter w;
-			if (FindAcpSessionForChat(app, chat.id) == nullptr)
-			{
-				WriteFingerprintChat(w, app, chat, catalog_cache, selected, managed_count);
-				digests.push_back({&chat, w.Digest(), nullptr});
-				return;
-			}
-			// Live sessions change on most ticks and are built anyway when they do, so keep the JSON for the patch.
-			nlohmann::json summary;
-			SummaryJsonWriter json_writer(summary);
-			WriteFingerprintChat(json_writer, app, chat, catalog_cache, selected, managed_count);
-			// Mirrors cef_push's StripVolatileAcpWaitTelemetry: the wait counter alone never publishes a summary.
-			if (const nlohmann::json::iterator acp = summary.find("acpSession"); acp != summary.end() && acp->is_object()) acp->erase("waitSeconds");
-			w.Merge(summary);
-			digests.push_back({&chat, w.Digest(), std::move(summary)});
+			LiveChatSummary live;
+			digests.push_back({&chat, ChatSummaryDigestValue(app, chat, catalog_cache, selected, managed_count, live)});
 		});
 		return digests;
 	}
 
-	std::vector<nlohmann::json> StateSerializer::SerializeChatFingerprints(const AppState& app, const std::vector<const ChatSession*>& chats)
+	StateSerializer::ChatDigestScan StateSerializer::ScanChatDigests(const AppState& app, std::chrono::steady_clock::time_point now)
 	{
+		const auto started = std::chrono::steady_clock::now();
 		ScopedCatalogCache scoped_cache(true);
 		CatalogSnapshotCache& catalog_cache = scoped_cache.cache;
-		const auto managed_counts = ManagedSubagentCounts(app);
-		const std::string selected_chat_id = SelectedVisibleChatId(app);
-		std::vector<nlohmann::json> summaries;
-		summaries.reserve(chats.size());
-		for (const ChatSession* chat : chats)
+		const std::vector<ChatSession>& chats = app.chats.items();
+		ChatDigestTable& table = g_chat_digests;
+		const bool verify = g_stamped_cache_mode == StampedCacheMode::Verify;
+		const std::uint64_t cycle = verify ? CurrentVerifyCycle() : 0;
+
+		table.Align(chats, now);
+		const std::unordered_set<std::string_view> live = MarkMovedSummaryInputs(app, catalog_cache, table);
+		ChatDigestScan scan;
+		scan.managed_subagent_counts = &g_chat_summary_inputs.managed_subagents;
+		// Outside a push nothing is trusted: the baseline a full state sets is computed from the source.
+		if (g_stamped_cache_mode == StampedCacheMode::Exact) table.MarkAll();
+		if (verify)
 		{
-			const auto managed_count = managed_counts.find(chat->id);
-			SummaryJsonWriter w(summaries.emplace_back());
-			WriteFingerprintChat(w, app, *chat, catalog_cache, chat->id == selected_chat_id,
-			    managed_count == managed_counts.end() ? std::size_t{0} : managed_count->second);
+			const CatalogCheck catalogs = CheckCatalogScopes(app, catalog_cache);
+			// Any chat may use a repaired scope.
+			if (catalogs.repaired) table.MarkAll();
+			scan.verified = catalogs.finished && (g_stable_pass == nullptr || g_stable_pass->slices_verified);
+			scan.verified = VerifyTranscripts(app, table, cycle) && scan.verified;
+			scan.verified = VerifyLiveSessions(app, table, cycle) && scan.verified;
 		}
-		return summaries;
+
+		const std::string selected_chat_id = SelectedVisibleChatId(app);
+		SelectHistoryDigestCache(selected_chat_id);
+		std::size_t computed = 0;
+		const auto compute = [&](const ChatSession& chat, std::size_t position) -> ChatDigestTable::Computed
+		{
+			++computed;
+			++g_scanned_chat_summaries;
+			LiveChatSummary summary;
+			const std::uint64_t digest = ChatSummaryDigestValue(app, chat, catalog_cache, chat.id == selected_chat_id, scan.ManagedSubagentCount(chat.id), summary);
+			if (!summary.summary.is_null()) scan.live_summaries[position] = std::move(summary);
+			return {digest, !live.contains(chat.id) && SummaryReadsOnlyTheChat(app, chat)};
+		};
+		table.Recompute(chats, compute);
+		if (verify)
+		{
+			scan.verified = table.Verify(chats, cycle, g_verify_budget.chats, compute,
+			    [](const ChatSession& chat) { ReportCacheDivergence("chat summary", chat.id); }) && scan.verified;
+			g_verify_cycle.finished = scan.verified;
+		}
+		else g_trusted_cache_reads += table.ReusedCount();
+		scan.layout = table.Layout();
+		scan.digests = &table.Digests();
+
+		const auto finished = std::chrono::steady_clock::now();
+		static auto last_slow_chat_scan_report = std::chrono::steady_clock::time_point::min();
+		if (finished - started >= std::chrono::milliseconds(50) &&
+		    (last_slow_chat_scan_report == std::chrono::steady_clock::time_point::min() || finished - last_slow_chat_scan_report >= std::chrono::seconds(5)))
+		{
+			uam::diagnostics::Write("[performance] Chat change scan took " +
+				std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(finished - started).count()) +
+				" ms; summaries computed=" + std::to_string(computed) + " of " + std::to_string(chats.size()) +
+				", verifying=" + (verify ? "yes" : "no") +
+				", acpSessions=" + std::to_string(app.acp_sessions.size()) +
+				", terminals=" + std::to_string(app.cli_terminals.size()) + ".");
+			last_slow_chat_scan_report = finished;
+		}
+		return scan;
+	}
+
+	std::size_t StateSerializer::ChatDigestScan::ManagedSubagentCount(const std::string& chat_id) const
+	{
+		const auto found = managed_subagent_counts->find(chat_id);
+		return found == managed_subagent_counts->end() ? std::size_t{0} : found->second;
+	}
+
+	void StateSerializer::BeginCompleteVerification()
+	{
+		g_verify_cycle.finished = true;
+		g_verify_budget = {kUnlimited, kUnlimited, kUnlimited, kUnlimited, kUnlimited};
+	}
+
+	void StateSerializer::EndCompleteVerification()
+	{
+		g_verify_budget = {};
+	}
+
+	namespace
+	{
+		/// <summary>A piece of state that slices are built from, remembered so that one comparison tells whether it moved.</summary>
+		template <class T> struct RememberedInput
+		{
+			T value{};
+			// Zero until the first look; every later value takes a new number.
+			std::uint64_t version = 0;
+
+			std::uint64_t Version(const T& current)
+			{
+				static thread_local std::uint64_t latest_version = 0;
+				if (version == 0 || !(value == current))
+				{
+					value = current;
+					version = ++latest_version;
+				}
+				return version;
+			}
+		};
+
+		/// <summary>A slice as last compared with the pushed baseline, and what it was built from.</summary>
+		struct ComparedSlice
+		{
+			bool known = false;
+			std::array<std::uint64_t, 5> inputs{};
+			std::uint64_t digest = 0;
+			std::uint64_t checked_cycle = 0;
+		};
+
+		/// <summary>What the slices that rarely change were last built from, on this thread.</summary>
+		struct PushedSlices
+		{
+			RememberedInput<AppSettings> settings;
+			RememberedInput<std::vector<ProviderProfile>> profiles;
+			RememberedInput<std::vector<ChatFolder>> folders;
+			RememberedInput<std::vector<ResourceCollection>> collections;
+			RememberedInput<std::vector<ShellAction>> shell_actions;
+			RememberedInput<std::unordered_map<std::string, CliProviderVersionState>> cli_versions;
+			RememberedInput<std::vector<ProviderCliBlockingChat>> cli_blocking_chats;
+			// Texts of a few small fields each, separated so that they cannot run together.
+			RememberedInput<std::string> cli_tasks;
+			RememberedInput<std::string> settings_status;
+
+			ComparedSlice folders_slice;
+			ComparedSlice collections_slice;
+			ComparedSlice shell_actions_slice;
+			ComparedSlice providers_slice;
+			ComparedSlice cli_versions_slice;
+			ComparedSlice settings_slice;
+		};
+		thread_local PushedSlices g_pushed_slices;
+
+		/// <summary>
+		/// Adds a slice for the page unless it equals the one last compared with the pushed baseline. While its inputs stand
+		/// still it is not even built; a verifying pass builds it anyway, a few each pass. reads_files: also shows files (PNG
+		/// icons) that change on their own, so a difference found then is news rather than a missed input.
+		/// </summary>
+		template <class Build>
+		void AddPushedSlice(nlohmann::json& state, const char* name, ComparedSlice& slice, const std::array<std::uint64_t, 5>& inputs, std::size_t entries, bool reads_files, Build&& build)
+		{
+			const std::uint64_t cycle = g_stamped_cache_mode == StateSerializer::StampedCacheMode::Verify ? CurrentVerifyCycle() : 0;
+			const bool same_inputs = slice.known && slice.inputs == inputs;
+			if (same_inputs)
+			{
+				bool verify = cycle != 0 && slice.checked_cycle != cycle;
+				if (verify && g_stable_pass != nullptr)
+				{
+					// A slice larger than the whole budget still gets its turn, alone in a pass.
+					std::size_t& used = g_stable_pass->verified_slice_entries;
+					if (used != 0 && entries > g_verify_budget.slice_entries - std::min(used, g_verify_budget.slice_entries))
+					{
+						g_stable_pass->slices_verified = false;
+						verify = false;
+					}
+					else used += std::max<std::size_t>(entries, 1);
+				}
+				if (!verify)
+				{
+					++g_trusted_cache_reads;
+					return;
+				}
+			}
+			++g_pushed_slice_builds;
+			nlohmann::json value = build();
+			const std::uint64_t digest = JsonDigest(value);
+			const bool same = slice.known && slice.digest == digest;
+			if (same_inputs && !same && !reads_files) ReportCacheDivergence("state slice", name);
+			slice = {true, inputs, digest, cycle};
+			if (!same) state[name] = std::move(value);
+		}
+
+		std::string CliTaskFields(const AppState& app)
+		{
+			std::string fields;
+			const auto add = [&fields](std::string_view value) { fields += std::to_string(value.size()) + ':' + std::string(value); };
+			const auto add_host = [&add](const ExecutionHost& host) { add(nlohmann::json(execution_hosts::Serialize({host})).dump()); };
+			const auto add_task = [&](const AsyncCommandTask& task)
+			{
+				add(task.running ? "1" : "0");
+				if (!task.running) return;
+				add_host(task.execution_host);
+				add(task.command_preview);
+			};
+			add(app.runtime_cli_version_provider_id);
+			add_task(app.runtime_cli_version_check_task);
+			for (const auto& [key, task] : app.runtime_cli_install_tasks) { add(key); add_task(task); }
+			for (const auto& [key, pending] : app.pending_cli_updates) { add(key); add(pending.provider_id); add_host(pending.execution_host); }
+			return fields;
+		}
+
+		/// <summary>The slices a push compares with what the page has; those that did not change are left out.</summary>
+		void AddPushedSlices(nlohmann::json& state, const AppState& app)
+		{
+			PushedSlices& known = g_pushed_slices;
+			const std::uint64_t settings = known.settings.Version(app.settings);
+			const std::uint64_t profiles = known.profiles.Version(app.provider_profiles);
+			AddPushedSlice(state, "folders", known.folders_slice, {known.folders.Version(app.folders)}, app.folders.size(), true,
+			    [&app] { return SerializeFoldersForFrontend(app.folders, app.data_root); });
+			AddPushedSlice(state, "resourceCollections", known.collections_slice, {known.collections.Version(app.resource_collections)}, app.resource_collections.size(), true,
+			    [&app] { return SerializeResourceCollectionsForFrontend(app.resource_collections, app.data_root); });
+			AddPushedSlice(state, "shellActions", known.shell_actions_slice, {known.shell_actions.Version(app.shell_actions)}, app.shell_actions.size(), false,
+			    [&app] { return SerializeShellActionsForFrontend(app.shell_actions); });
+			AddPushedSlice(state, "providers", known.providers_slice, {profiles}, app.provider_profiles.size(), false,
+			    [&app] { return SerializeProvidersForFrontend(app.provider_profiles); });
+			// Each provider installation carries identities of the whole provider and settings configuration it launches with.
+			AddPushedSlice(state, "cliVersionManager", known.cli_versions_slice,
+			    {settings, profiles, known.cli_versions.Version(app.runtime_cli_versions_by_provider_id), known.cli_tasks.Version(CliTaskFields(app)), known.cli_blocking_chats.Version(ProviderCliBlockingChats(app))},
+			    app.provider_profiles.size() * (app.settings.execution_hosts.size() + 1), false, [&app] { return SerializeCliVersionManager(app); });
+			const bool revocation_pending = !app.computer_use_revocation_pending_chat_ids.empty();
+			AddPushedSlice(state, "settings", known.settings_slice, {settings, known.settings_status.Version((revocation_pending ? "1" : "0") + app.memory_last_status)}, app.settings.execution_hosts.size() + 1, true,
+			    [&app] { return StateSerializer::SerializeSettingsForPatch(app); });
+		}
+	} // namespace
+
+	void StateSerializer::ForgetComparedSlices()
+	{
+		g_catalog_memo = CatalogMemo{};
+		g_pushed_slices = PushedSlices{};
+	}
+
+	nlohmann::json StateSerializer::SerializeSettingsForPatch(const AppState& app)
+	{
+		nlohmann::json settings = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
+		settings["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
+		DecorateExecutionHosts(app, settings);
+		return settings;
 	}
 
 	nlohmann::json StateSerializer::SerializeFingerprint(const AppState& app, bool compact_catalogs, bool include_chats)
@@ -2786,10 +3565,18 @@ namespace uam
 		ScopedCatalogCache scoped_cache(compact_catalogs);
 		CatalogSnapshotCache& catalog_cache = scoped_cache.cache;
 		nlohmann::json j;
+		// Only a push has a baseline that says which slices the page already holds.
+		const bool pushing = !include_chats && g_stamped_cache_mode != StampedCacheMode::Exact;
 
-		j["folders"] = SerializeFoldersForFrontend(app.folders, app.data_root);
-		j["resourceCollections"] = SerializeResourceCollectionsForFrontend(app.resource_collections, app.data_root);
-		j["shellActions"] = SerializeShellActionsForFrontend(app.shell_actions);
+		if (pushing) AddPushedSlices(j, app);
+		else
+		{
+			j["folders"] = SerializeFoldersForFrontend(app.folders, app.data_root);
+			j["resourceCollections"] = SerializeResourceCollectionsForFrontend(app.resource_collections, app.data_root);
+			j["shellActions"] = SerializeShellActionsForFrontend(app.shell_actions);
+			j["providers"] = SerializeProvidersForFrontend(app.provider_profiles);
+			j["cliVersionManager"] = SerializeCliVersionManager(app);
+		}
 		j["computePoolUsage"] = uam::compute_pools::UsageForFrontend(app);
 		j["hostAdmissionUsage"] = uam::HostAdmissionUsageForFrontend(app);
 		j["executionHostLoad"] = uam::HostLoadForFrontend(app);
@@ -2798,11 +3585,7 @@ namespace uam
 		j["shellActionNotification"] = app.shell_action_notification;
 		j["statusLine"] = app.status_line;
 		j["pendingDeletion"] = PendingDeletionForFrontend(app);
-		if (app.deletion_progress)
-		{
-			j["deletionProgress"] = {{"completed", app.deletion_progress->completed},
-			    {"total", app.deletion_progress->total}, {"currentLabel", app.deletion_progress->current_label}};
-		}
+		j["deletionProgress"] = DeletionProgressForFrontend(app);
 		const StartupNativeImportSnapshot import_snapshot = app.startup_native_import_service
 		    ? app.startup_native_import_service->Snapshot(0, 0) : StartupNativeImportSnapshot{};
 		j["startupNativeImports"] = {{"phase", import_snapshot.phase}, {"generation", import_snapshot.generation},
@@ -2823,34 +3606,41 @@ namespace uam
 
 		j["selectedChatId"] = uam::nlohmann_json::StringOrNull(selected_chat_id);
 
-		j["providers"] = SerializeProvidersForFrontend(app.provider_profiles);
 		// A push whose catalogue inputs are unchanged omits the slice: it equals the one last compared with the pushed baseline.
-		if (CatalogMemo* memo = CurrentCatalogMemo(app); memo != nullptr && memo->slice_digest && g_stamped_cache_mode == StampedCacheMode::Trust)
+		(void)CheckCatalogScopes(app, catalog_cache);
+		CatalogMemo* const memo = CurrentCatalogMemo(app);
+		const std::uint64_t verify_cycle = g_stamped_cache_mode == StampedCacheMode::Verify ? CurrentVerifyCycle() : 0;
+		if (memo == nullptr)
+			j["providerModelCatalogs"] = SerializeProviderModelCatalogs(app, catalog_cache, ProviderModelCatalogScopes(app, catalog_cache));
+		else if (memo->slice_known && (verify_cycle == 0 || memo->slice_checked_cycle == verify_cycle))
 			++g_trusted_cache_reads;
 		else
 		{
-			nlohmann::json catalogs = SerializeProviderModelCatalogs(app, catalog_cache);
-			if (memo != nullptr)
+			const std::vector<ProviderModelCatalogScope> scopes = ProviderModelCatalogScopes(app, catalog_cache);
+			const std::uint64_t signature = ProviderModelCatalogsSignature(app, catalog_cache, scopes);
+			if (memo->compared_signature != signature)
 			{
-				const std::uint64_t digest = JsonDigest(catalogs);
-				if (memo->slice_digest && *memo->slice_digest != digest) ReportCacheDivergence("model catalogues", "the provider catalogue list");
-				memo->slice_digest = digest;
+				if (memo->slice_known) ReportCacheDivergence("model catalogues", "the provider catalogue list");
+				j["providerModelCatalogs"] = SerializeProviderModelCatalogs(app, catalog_cache, scopes);
+				memo->compared_signature = signature;
 			}
-			j["providerModelCatalogs"] = std::move(catalogs);
+			memo->slice_known = true;
+			memo->slice_checked_cycle = verify_cycle;
 		}
 		j["memoryActivity"] = SerializeMemoryActivity(app);
-		j["cliVersionManager"] = SerializeCliVersionManager(app);
 
+		if (!include_chats)
+		{
+			// Patches have their own form of the settings.
+			if (!pushing) j["settings"] = SerializeSettingsForPatch(app);
+		}
+		else
 		{
 			j["settings"] = uam::settings_frontend_json::SerializeFingerprintSettingsFields(app.settings);
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
-			for (nlohmann::json& host : j["settings"]["executionHosts"])
-			{
-				const ExecutionHost* configured = uam::execution_hosts::Find(app.settings.execution_hosts, host.value("id", ""));
-				if (configured != nullptr) uam::icons::AddFrontendAsset(host, app.data_root, configured->custom_icon);
-			}
+			DecorateExecutionHosts(app, j["settings"]);
 		}
 
 		return j;

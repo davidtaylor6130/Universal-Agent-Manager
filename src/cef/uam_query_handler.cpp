@@ -3,10 +3,13 @@
 #include "app/timer_service.h"
 #include "cef/uam_bridge_request.h"
 #include "cef/pending_operation_gate.h"
+#include "app/uam_control_service.h"
 #include "cef/uam_cef_security.h"
 #include "common/chat/attachment_payload.h"
 #include "common/companion/protocol.h"
 #include "app/chat_domain_service.h"
+#include "app/chat_lifecycle_service.h"
+#include "common/runtime/acp/acp_session_runtime.h"
 #include "cef/cef_push.h"
 #include "common/utils/nlohmann_json_utils.h"
 #include "cef/uam_window_chrome.h"
@@ -188,6 +191,7 @@ CefRefPtr<CefTaskRunner> UamQueryHandler::SlowQueryRunner(const ChatSession& cha
 UamQueryHandler::~UamQueryHandler()
 {
 	m_asyncLifetime.reset();
+	m_app.delete_side_chat_in_background = {};
 	// Before the slow-query threads are joined: a large attachment copy stops instead of holding up exit.
 	uam::attachment_payload::ShuttingDown().store(true);
 	for (const std::pair<const std::string, std::shared_ptr<std::stop_source>>& request : m_titleRequests) request.second->request_stop();
@@ -205,6 +209,11 @@ UamQueryHandler::~UamQueryHandler()
 
 bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 {
+	m_app.delete_side_chat_in_background = [this, browser](const std::string& chat_id)
+	{
+		const std::shared_ptr<uam::WorkspaceDeletionTask> task = std::make_shared<uam::WorkspaceDeletionTask>();
+		return !m_workspaceDeletionPending && uam::PrepareChatDeletion(m_app, {chat_id}, *task) && StartPreparedDeletion(browser, task, true, nullptr);
+	};
 #if UAM_ENABLE_MOBILE_COMPANION
 	// Schedules are local timers: their launcher exists whether or not Phone access is on.
 	RegisterAutomationScheduleLauncher(browser);
@@ -216,6 +225,8 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 		{ callback->Failure(403, "Desktop transcript ownership is required."); return; }
 		if (request.value("action", std::string{}) == "getLegacyChatImports" || request.value("action", std::string{}) == "resolveLegacyChatImport")
 		{ callback->Failure(403, "Previous-version chat history is decided on the desktop."); return; }
+		if (request.value("action", std::string{}) == "getLeftoverShellActions" || request.value("action", std::string{}) == "resolveLeftoverShellAction")
+		{ callback->Failure(403, "Unfinished shell actions are answered on the desktop."); return; }
 		if (lifetime.expired()) { callback->Failure(503, "UAM is shutting down."); return; }
 		if (m_app.startup_state_loading) { callback->Failure(503, "UAM is still loading its chats; try again in a moment."); return; }
 		const std::string action = request.at("action").get<std::string>();
@@ -225,6 +236,11 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 #if UAM_ENABLE_COMPUTER_USE
 		if (uam::companion::AnswersComputerUse(action, payload)) { callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
 #endif
+		if (const std::string chat_id = payload.is_object() && payload.contains("chatId") && payload["chatId"].is_string() ? payload["chatId"].get<std::string>() : std::string{}; !chat_id.empty())
+			if (const uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id); session != nullptr && uam::companion::AnswersDesktopOnlyRequest(action, payload,
+			        session->pending_permission.desktop_only ? std::string_view(session->pending_permission.request_id_json) : std::string_view{},
+			        session->pending_user_input.desktop_only ? std::string_view(session->pending_user_input.request_id_json) : std::string_view{}))
+			{ callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
 		if (HoldCompanionLoosening(browser, action, payload, callback)) return;
 		m_dispatchingCompanion = true;
 		struct CompanionDispatchReset { bool& flag; ~CompanionDispatchReset() { flag = false; } } reset{m_dispatchingCompanion};
@@ -287,6 +303,11 @@ bool UamQueryHandler::CompanionStartupFailed() const
 bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const std::string chat_id = payload.value("chatId", "");
+	if (m_workspaceDeletionPending && uam::cef::IsDeletion(action))
+	{
+		m_queuedDeletions.push_back({std::string(action), payload, browser, cb});
+		return true;
+	}
 	if (uam::RequiresWorkspaceMutationLease(action))
 	{
 		std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = m_app.worktree_retention_gate.TryAcquireMutation();
@@ -305,8 +326,9 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		cb->Failure(409, std::string(refusal));
 		return true;
 	}
+	const bool waits_for_deletion = m_workspaceDeletionPending && !(action == "createSession" && CreatesChatInKeptWorkspace(payload));
 	if (const std::string_view refusal = uam::cef::PendingOperationRefusal(action, !chat_id.empty() && m_app.worktree_operation_chat_ids.contains(chat_id),
-	        !m_app.worktree_operation_chat_ids.empty(), m_workspaceDeletionPending, !chat_id.empty() && m_app.pending_deletion && m_app.pending_deletion->open_chat_ids.contains(chat_id)); !refusal.empty())
+	        !m_app.worktree_operation_chat_ids.empty(), waits_for_deletion, !chat_id.empty() && m_app.pending_deletion && m_app.pending_deletion->open_chat_ids.contains(chat_id)); !refusal.empty())
 	{
 		cb->Failure(409, std::string(refusal));
 		return true;
@@ -475,6 +497,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"setHostAdmission", &UamQueryHandler::HandleSetHostAdmission},
 		{"runHeldWorkAnyway", &UamQueryHandler::HandleRunHeldWorkAnyway},
 		{"applyShellActions", &UamQueryHandler::HandleApplyShellActions},
+		{"getLeftoverShellActions", &UamQueryHandler::HandleGetLeftoverShellActions},
+		{"resolveLeftoverShellAction", &UamQueryHandler::HandleResolveLeftoverShellAction},
 		{"dismissShellActionNotification", &UamQueryHandler::HandleDismissShellActionNotification},
 		{"managePullRequestWatch", &UamQueryHandler::HandleManagePullRequestWatch},
 		{"refreshCliProviderVersion", &UamQueryHandler::HandleRefreshCliProviderVersion},
@@ -612,6 +636,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 	{
 		if (route.action == action)
 		{
+			// First, so an answer to a waiting UAM card is accepted even after the tools paused.
+			if (uam::cef::IsUserChatActivity(action)) uam::UamControlService::RenewForUserActivity(m_app, chat_id);
 			(this->*route.handler)(browser, payload, cb);
 			if (m_app.poll_after_action) m_app.poll_after_action();
 			return true;

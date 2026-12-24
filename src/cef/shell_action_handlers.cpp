@@ -2,9 +2,11 @@
 
 #include "app/shell_action_service.h"
 #include "common/platform/platform_services.h"
+#include "common/provider/excluded_provider_data.h"
 #include "common/utils/string_utils.h"
 #include "cef/cef_push.h"
 
+#include <algorithm>
 #include <nlohmann/json.hpp>
 
 namespace
@@ -81,6 +83,30 @@ void UamQueryHandler::HandleApplyShellActions(CefRefPtr<CefBrowser> browser, con
 		return;
 	}
 	m_app.shell_action_notification = "Shell actions applied successfully.";
+	uam::PushStateUpdateIfChanged(browser, m_app);
+	cb->Success("{}");
+}
+
+void UamQueryHandler::HandleGetLeftoverShellActions(CefRefPtr<CefBrowser>, const nlohmann::json&, CefRefPtr<Callback> cb)
+{
+	nlohmann::json actions = nlohmann::json::array();
+	for (const uam::LeftoverShellAction& leftover : m_app.leftover_shell_actions)
+	{
+		const auto action = std::ranges::find(m_app.shell_actions, leftover.action_id, &ShellAction::id);
+		const bool known = action != m_app.shell_actions.end() && !uam::excluded_provider_data::IsExcluded(action->provider_id);
+		actions.push_back({{"id", leftover.id}, {"label", known ? action->label : std::string{}}, {"paths", leftover.paths}});
+	}
+	cb->Success(nlohmann::json{{"actions", std::move(actions)}}.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+}
+
+void UamQueryHandler::HandleResolveLeftoverShellAction(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	std::string error;
+	if (!ShellActionService::ResolveLeftoverRequest(m_app, payload.value("id", ""), payload.value("run", false), &error))
+	{
+		cb->Failure(409, error);
+		return;
+	}
 	uam::PushStateUpdateIfChanged(browser, m_app);
 	cb->Success("{}");
 }

@@ -1,9 +1,9 @@
 #include "data_folder_test_support.h"
 
+#include <algorithm>
+
 #if !defined(_WIN32)
 #include <sys/stat.h>
-
-#include <algorithm>
 
 using namespace uam_test;
 
@@ -368,6 +368,113 @@ UAM_TEST(DurableReplaceFallbackKeepsConditionalPredecessorEvidenceContract)
 		}
 		else
 			UAM_ASSERT(Leftovers(temp.root, {"chat.json"}).empty());
+	}
+}
+#endif
+
+// Shared by every platform: what a two-step native replacement (Windows ReplaceFileW) does after failing part-way.
+using namespace uam_test;
+
+namespace
+{
+	std::vector<std::string> FileNames(const fs::path& folder)
+	{
+		std::vector<std::string> names;
+		for (const auto& entry : fs::directory_iterator(folder)) names.push_back(entry.path().filename().string());
+		std::sort(names.begin(), names.end());
+		return names;
+	}
+
+	bool MoveWithoutReplacing(const fs::path& from, const fs::path& to)
+	{
+		std::error_code error;
+		if (fs::exists(fs::symlink_status(to, error))) return false;
+		fs::rename(from, to, error);
+		return !error;
+	}
+}
+
+UAM_TEST(InterruptedReplaceRestoresThePreviousFileOrInstallsTheOnlyCopy)
+{
+	using uam::io::InterruptedReplaceOutcome;
+	for (const bool evidence : {false, true})
+	{
+		TempDir temp("uam-interrupted-replace");
+		const fs::path file = temp.root / "chat.json", candidate = temp.root / "chat.json.tmp.new", previous = temp.root / "chat.json.tmp.old";
+		UAM_ASSERT(uam::io::WriteTextFile(candidate, "new"));
+		UAM_ASSERT(uam::io::WriteTextFile(previous, "old"));
+		uam::io::AtomicWriteResult result;
+		result.error = "failed";
+		UAM_ASSERT(uam::io::RecoverInterruptedReplace(file, candidate, previous, evidence, MoveWithoutReplacing, result) == InterruptedReplaceOutcome::Unchanged);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(file), std::string("old"));
+		UAM_ASSERT(uam::strings::Contains(result.error, "its previous file was restored"));
+	}
+	{
+		// The previous file is gone, so the new version is the only copy and must not be thrown away.
+		TempDir temp("uam-interrupted-replace-only-copy");
+		const fs::path file = temp.root / "chat.json", candidate = temp.root / "chat.json.tmp.new";
+		UAM_ASSERT(uam::io::WriteTextFile(candidate, "new"));
+		uam::io::AtomicWriteResult result;
+		result.error = "failed";
+		UAM_ASSERT(uam::io::RecoverInterruptedReplace(file, candidate, temp.root / "chat.json.tmp.old", false, MoveWithoutReplacing, result) == InterruptedReplaceOutcome::Installed);
+		UAM_ASSERT(result.error.empty());
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(file), std::string("new"));
+	}
+}
+
+UAM_TEST(InterruptedReplaceKeepsEverySurvivingCopyWhenNothingCanBePutBack)
+{
+	TempDir temp("uam-interrupted-replace-held");
+	const fs::path file = temp.root / "chat.json", candidate = temp.root / "chat.json.tmp.new", previous = temp.root / "chat.json.tmp.old";
+	UAM_ASSERT(uam::io::WriteTextFile(candidate, "new"));
+	UAM_ASSERT(uam::io::WriteTextFile(previous, "old"));
+	uam::io::AtomicWriteResult result;
+	result.error = "failed";
+	const auto refuse_destination = [&](const fs::path& from, const fs::path& to) { return to != file && MoveWithoutReplacing(from, to); };
+	UAM_ASSERT(uam::io::RecoverInterruptedReplace(file, candidate, previous, false, refuse_destination, result) == uam::io::InterruptedReplaceOutcome::Held);
+	const std::vector<std::string> names = FileNames(temp.root);
+	UAM_ASSERT_EQ(names.size(), std::size_t{2});
+	std::vector<std::string> contents;
+	for (const std::string& name : names)
+	{
+		UAM_ASSERT(name.starts_with("chat.json.held.")); // No temporary-file sweep matches this name.
+		UAM_ASSERT(uam::strings::Contains(result.error, name));
+		contents.push_back(uam::io::ReadTextFile(temp.root / name));
+	}
+	std::sort(contents.begin(), contents.end());
+	UAM_ASSERT_EQ(contents, (std::vector<std::string>{"new", "old"}));
+}
+
+UAM_TEST(InterruptedReplaceLeavesAnUntouchedDestinationAlone)
+{
+	TempDir temp("uam-interrupted-replace-untouched");
+	const fs::path file = temp.root / "chat.json", candidate = temp.root / "chat.json.tmp.new";
+	UAM_ASSERT(uam::io::WriteTextFile(file, "old"));
+	UAM_ASSERT(uam::io::WriteTextFile(candidate, "new"));
+	uam::io::AtomicWriteResult result;
+	result.error = "failed";
+	UAM_ASSERT(uam::io::RecoverInterruptedReplace(file, candidate, temp.root / "chat.json.tmp.old", false, MoveWithoutReplacing, result) == uam::io::InterruptedReplaceOutcome::Unchanged);
+	UAM_ASSERT_EQ(result.error, std::string("failed"));
+	UAM_ASSERT_EQ(FileNames(temp.root), (std::vector<std::string>{"chat.json", "chat.json.tmp.new"}));
+}
+
+#if defined(_WIN32)
+UAM_TEST(DurableReplaceWindowsPartialFailureKeepsThePreviousFile)
+{
+	for (const bool preserve_backup : {false, true})
+	{
+		TempDir temp("uam-windows-partial-replace");
+		const fs::path file = temp.root / "chat.json";
+		UAM_ASSERT(uam::io::AtomicWriteFileDetailed(file, "old", {}, false).success);
+		uam::io::t_replace_file_error_for_tests = ERROR_UNABLE_TO_MOVE_REPLACEMENT_2;
+		const uam::io::AtomicWriteResult failed = uam::io::AtomicWriteFileDetailed(file, "new", {}, preserve_backup);
+		uam::io::t_replace_file_error_for_tests = 0;
+		UAM_ASSERT(!failed.success && !failed.primary_committed && !failed.error.empty());
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(file), std::string("old"));
+		UAM_ASSERT_EQ(FileNames(temp.root), (std::vector<std::string>{"chat.json"}));
+		// An ordinary replacement leaves no moved-aside copy behind.
+		UAM_ASSERT(uam::io::AtomicWriteFileDetailed(file, "new", {}, preserve_backup).success);
+		UAM_ASSERT_EQ(FileNames(temp.root), preserve_backup ? (std::vector<std::string>{"chat.json", "chat.json.bak"}) : (std::vector<std::string>{"chat.json"}));
 	}
 }
 #endif

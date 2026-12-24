@@ -78,6 +78,7 @@ class MemoryService
 	static ChatSession CaptureWorkerInput(const ChatSession& chat, int start_message_index = 0);
 	static std::vector<ManualScanCandidate> ListManualScanCandidates(const uam::AppState& app);
 	static bool QueueManualScan(uam::AppState& app, const std::vector<std::string>& chat_ids, int* queued_count_out = nullptr, std::string* error_out = nullptr);
-	static bool ProcessDueMemoryWork(uam::AppState& app);
+	/// <summary>Settles finished memory workers and starts queued ones. Looking through every chat for one whose idle delay has passed can be left out: that delay is counted in seconds.</summary>
+	static bool ProcessDueMemoryWork(uam::AppState& app, bool look_for_idle_chats = true);
 	static void StopMemoryTasks(uam::AppState& app);
 };

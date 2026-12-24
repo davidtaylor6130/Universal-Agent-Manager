@@ -427,9 +427,10 @@ namespace uam::custom_acp
 
 	std::string ResolveChatAgent(const std::vector<AgentConfig>& agents, std::string_view chat_agent_id, bool chat_started, AgentConfig& out)
 	{
+		// A chat moved here while no agent was set up names none; that is not a removed agent.
+		if (chat_agent_id.empty() && agents.empty()) return "Set up a custom ACP agent in Settings before starting a chat with it.";
 		if (chat_agent_id.empty() && !chat_started)
 		{
-			if (agents.empty()) return "Set up a custom ACP agent in Settings before starting a chat with it.";
 			out = agents.front();
 			return "";
 		}

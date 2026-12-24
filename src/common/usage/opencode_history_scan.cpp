@@ -114,9 +114,11 @@ namespace uam::usage
 			// shortcut: clock rollback can resemble a fork copy; use original-message identity when OpenCode exposes it.
 			if (created < session_created) { ++suppressed; continue; }
 			std::optional<Record> record;
-			try { record = OpenCodeRecord(message, ColumnText(statement.get(), 2), ColumnText(statement.get(), 1), created); }
+			bool no_tokens = false;
+			try { record = OpenCodeRecord(message, ColumnText(statement.get(), 2), ColumnText(statement.get(), 1), created, &no_tokens); }
 			catch (const nlohmann::json::exception&) { ++invalid; continue; }
-			if (record) records.push_back(std::move(*record)); else ++invalid;
+			if (record) records.push_back(std::move(*record));
+			else if (!no_tokens) ++invalid; // A reply that used no tokens is complete history with nothing to add.
 		}
 		if (status != SQLITE_DONE)
 		{

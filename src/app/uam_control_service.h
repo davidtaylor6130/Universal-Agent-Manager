@@ -39,6 +39,9 @@ namespace uam
 		static bool PrepareTerminalMcpServer(AppState& app, CliTerminalState& terminal, const ChatSession& chat, nlohmann::json& server, std::string& error);
 		static void RevokeForChat(AppState& app, std::string_view chat_id);
 		static void RevokeForSession(AppState& app, AcpSessionState& session);
+		/// Gives the running tool connections of a chat, and of the subagents it started, a fresh lifetime. Call it only for
+		/// something the user did in that chat: agent calls, wake-ups and automations must let an unattended session expire.
+		static void RenewForUserActivity(AppState& app, std::string_view chat_id);
 		/// A cancelled turn abandons its in-flight UAM tool call: decline that session's pending request with the caller's reason
 		/// and ask a running svn_pull or svn_publish to stop at its next safe point.
 		static bool DeclinePendingApprovalForSession(AppState& app, const AcpSessionState& session, std::string_view reason);

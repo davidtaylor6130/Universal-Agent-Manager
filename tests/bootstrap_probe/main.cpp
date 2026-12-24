@@ -70,7 +70,7 @@ int main(int argc, char** argv)
 		try
 		{
 			test.run();
-			std::cout << "[PASS] " << test.name << '\n';
+			std::cout << "[PASS] " << test.name << '\n' << std::flush;
 			++passed;
 		}
 		catch (const std::exception& error)

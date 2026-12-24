@@ -1261,16 +1261,16 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const detail = [...result.errors, ...result.warnings][0]
     if (operation === 'export') {
       const text = result.status === 'complete'
-        ? `Exported ${result.exportedCount ?? 0} chats.`
+        ? `Exported ${result.exportedCount ?? 0} chats${detail ? ' with a warning' : ''}.`
         : `Exported ${result.exportedCount ?? 0} of ${result.totalCount} chats.`
-      if (result.status === 'complete') reportAppNotice(text, 'success', { detail: result.folder })
+      if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail: detail ? `${detail} Saved in ${result.folder}` : result.folder })
       else reportAppFailure(text, failureDetail(detail || 'The bundle is incomplete.', 'Check the chat data folder and try again.'))
       return
     }
     const text = result.status === 'complete'
-      ? `Imported ${result.importedCount ?? 0} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
+      ? `Imported ${result.importedCount ?? 0} chats${detail ? ' with a warning' : ''}${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
       : `Imported ${result.importedCount ?? 0} of ${result.totalCount} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
-    if (result.status === 'complete') reportAppNotice(text, 'success')
+    if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail })
     else reportAppFailure(text, failureDetail(detail || 'Some chats could not be imported.', 'Check the chat data folder and try again.'))
   }
 
@@ -1383,7 +1383,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
+      // While text is being composed, Escape cancels the composition; that keypress belongs to the field.
+      if (e.defaultPrevented || e.isComposing) return
       const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
       const top = dialogs.item(dialogs.length - 1)
       if (top && top !== dialogRef.current && !top.hasAttribute('data-settings-owned-overlay')) return

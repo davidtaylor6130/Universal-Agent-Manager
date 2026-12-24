@@ -101,6 +101,20 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
     run("checkout", standard_url + "/trunk", "recency copy", cwd=root)
     subprocess.run([str(binary), "--recency-integration", str(root / "recency copy"), str(config)], check=True, timeout=120)
 
+    # More files than one listing used to hold, on branches whose names svn does not escape in its URLs.
+    large = root / "large"
+    subprocess.run(["svnadmin", "create", str(large)], check=True, timeout=30)
+    large_url = large.as_uri()
+    files = root / "large-files"
+    files.mkdir()
+    for number in range(5000):
+        (files / ("file-%d.txt" % number)).write_text("%d\n" % number)
+    run("mkdir", large_url + "/branches", "-m", "large layout")
+    run("import", "large-files", large_url + "/branches/c%2B%2B%20%28v1%29", "-m", "many files", cwd=root)
+    run("copy", large_url + "/branches/c%2B%2B%20%28v1%29", large_url + "/branches/fix%402@", "-m", "second branch")
+    run("checkout", large_url + "/branches/fix%402@", "large copy", cwd=root)
+    subprocess.run([str(binary), "--large-integration", str(root / "large copy"), str(config)], check=True, timeout=300)
+
     if posix:
         # A non-ASCII working copy with no locale in the launch environment: it fails without the shared SVN environment
         # (the control), then discovers, switches and refuses exactly like the ASCII copy with it.

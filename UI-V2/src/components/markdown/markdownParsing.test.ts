@@ -76,6 +76,11 @@ describe('markdownParsing', () => {
     it('honors escaped pipes inside a cell', () => {
       expect(splitTableRow('| a \\| b | c |')).toEqual(['a | b', 'c'])
     })
+
+    it('keeps every other backslash, so paths and patterns read as written', () => {
+      expect(splitTableRow('| C:\\work\\a.cpp | `\\d+\\.txt` | \\\\host\\share |')).toEqual(['C:\\work\\a.cpp', '`\\d+\\.txt`', '\\\\host\\share'])
+      expect(splitTableRow('| $\\rightarrow$ | end\\')).toEqual(['$\\rightarrow$', 'end\\'])
+    })
   })
 
   describe('parseTableSeparator', () => {

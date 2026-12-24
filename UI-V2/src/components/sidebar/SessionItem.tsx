@@ -3,7 +3,7 @@ import { SnoozeMenu } from './SnoozeMenu'
 import { RowSubmenu } from './RowSubmenu'
 import { startNewChatInFolder } from './startNewChatInFolder'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
-import { useState, useRef, useEffect, useLayoutEffect, useSyncExternalStore, memo, useContext } from 'react'
+import { useState, useRef, useEffect, useLayoutEffect, useMemo, useSyncExternalStore, memo, useContext } from 'react'
 import type { FocusEvent as ReactFocusEvent, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent, RefObject } from 'react'
 import { ChatSortContext, type ChatSortList } from './sortableDrag'
 import { automationStartPending, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
@@ -13,10 +13,14 @@ import {
   Folder as FolderIcon, GitBranch, Monitor, Server, CircleDashed, CircleCheck,
   MessageCircleQuestion, ShieldQuestion, Copy, RefreshCw, MessageSquarePlus, AlarmClockOff, Clock, SmilePlus, Bot, Eye,
 } from 'lucide-react'
+import { useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import { useShallow } from 'zustand/react/shallow'
 import { shallow } from 'zustand/shallow'
-import type { Session } from '../../types/session'
+import type { Session, Folder } from '../../types/session'
+import type { AppState } from '../../store/storeTypes'
+import { sessionById } from '../../utils/sessionIndex'
+import { useListedSessions } from '../../hooks/useListedSessions'
 import { IconButton, MenuItem, Presence, ViewportMenu } from '../ui'
 import { DeleteConfirmDialog, chatDeleteFailure, relatedBranchContents } from './DeleteConfirmDialog'
 import { ProviderLogo } from '../shared/ProviderLogo'
@@ -67,6 +71,7 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
   const importedReadOnly = session?.importedReadOnly === true
   const scope = sessionId ? JSON.stringify([sessionId, session?.executionHostId ?? 'local', session?.workspaceDirectory ?? '', session?.workspaceWorktreeDirectory ?? '', session?.folderId ?? '']) : ''
   const refresh = (session?.interactionAt ?? session?.updatedAt)?.getTime() ?? 0
+  const vcsFollowKey = useVcsFollowKey()
   const [branch, setBranch] = useState(() => ({ scope, name: branchCache.get(scope) || '' }))
   const [visible, setVisible] = useState(() => typeof IntersectionObserver === 'undefined')
   useEffect(() => {
@@ -89,7 +94,7 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
       setBranch({ scope, name: next })
     })
     return () => { cancelled = true }
-  }, [scope, refresh, sessionId, isolatedBranch, importedReadOnly, visible])
+  }, [scope, refresh, sessionId, isolatedBranch, importedReadOnly, visible, vcsFollowKey])
   return importedReadOnly ? '' : isolatedBranch || (branch.scope === scope ? branch.name : '')
 }
 
@@ -215,104 +220,140 @@ const PREFETCH_INTENT_MS = 150
 
 const HOVER_FADE = 'transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0'
 
+const workspaceKey = (hostId: string, directory: string) => `${hostId}\0${workspacePathIdentity(directory)}`
+const workspaceNameIndexes = new WeakMap<Folder[], Map<string, string>>()
+function workspaceNames(folders: Folder[]): Map<string, string> {
+  let names = workspaceNameIndexes.get(folders)
+  if (!names) {
+    names = new Map()
+    for (const folder of folders) {
+      const key = workspaceKey(folder.executionHostId || 'local', folder.directory)
+      if (!names.has(key)) names.set(key, folder.name)
+    }
+    workspaceNameIndexes.set(folders, names)
+  }
+  return names
+}
+
+const EMPTY_ROW_SUMMARY = {
+  name: '',
+  attentionRevision: undefined as Session['attentionRevision'],
+  automationHeld: false,
+  snoozedUntilMs: 0,
+  lastOpenedAt: null as Date | null,
+  isPinned: false,
+  providerId: undefined as Session['providerId'],
+  customIcon: undefined as Session['customIcon'],
+  folderId: null as string | null,
+  workspaceDirectory: '',
+  worktreeDirectory: '',
+  sourceDirectory: '',
+  branchName: '',
+  executionHostId: 'local',
+  importedReadOnly: false,
+}
+const rowSummaries = new WeakMap<Session, typeof EMPTY_ROW_SUMMARY>()
+/** What a row shows of its chat, worked out once per chat object: every row asks on every store update. */
+function rowSummary(session: Session | undefined) {
+  if (!session) return EMPTY_ROW_SUMMARY
+  let summary = rowSummaries.get(session)
+  if (!summary) {
+    summary = {
+      name: session.name,
+      attentionRevision: session.attentionRevision,
+      automationHeld: Boolean(session.automationPendingPrompt),
+      snoozedUntilMs: session.snoozedUntilMs ?? 0,
+      lastOpenedAt: session.lastOpenedAt ?? session.updatedAt ?? null,
+      isPinned: session.isPinned ?? false,
+      providerId: session.providerId,
+      customIcon: session.customIcon,
+      folderId: session.folderId,
+      workspaceDirectory: session.workspaceDirectory ?? '',
+      worktreeDirectory: session.workspaceWorktreeDirectory ?? '',
+      sourceDirectory: session.workspaceSourceDirectory ?? '',
+      branchName: session.workspaceBranchName ?? '',
+      executionHostId: session.executionHostId || 'local',
+      importedReadOnly: session.importedReadOnly === true,
+    }
+    rowSummaries.set(session, summary)
+  }
+  return summary
+}
+
+/** What a row reads from the store, through one subscription: an update that leaves `inputs` alone costs the row a comparison.
+ * Anything it reads outside the store must re-render it, which reads it again. */
+function useRow<T extends object>(inputs: (state: AppState) => unknown[], read: (state: AppState) => T): T {
+  const kept = useRef<T>()
+  let seen: unknown[] | undefined
+  return useAppStore((state) => {
+    const next = inputs(state)
+    if (!seen || !shallow(seen, next)) {
+      const value = read(state)
+      if (!shallow(kept.current, value)) kept.current = value
+      seen = next
+    }
+    return kept.current!
+  })
+}
+
 export const SessionItem = memo(function SessionItem({ sessionId, session, familySessionIds: providedFamilySessionIds, selected = false, activityLayout = false, activityFolderName, activityFolderIcon, activityHostLabel, activityHostRemote = false, onSessionClick, onSessionOpen, subagentRow = false, sortList }: SessionItemProps) {
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
-  // Verified native lineage, not only the catalogue's prop, decides the robot icon on every sidebar path.
-  const lineageSubagent = useAppStore(state => { const candidate = session ?? state.sessions.find(item => item.id === sessionId); return candidate ? hasNativeSubagentLineage(candidate) : false })
-  const isSubagentRow = subagentRow || lineageSubagent
-  // Fine-grained selectors — each only re-renders when its specific value changes
-  const sessionSummary = useAppStore(useShallow((s) => {
-    if (session) {
-      return {
-        name: session.name,
-        attentionRevision: session.attentionRevision,
-        automationHeld: Boolean(session.automationPendingPrompt),
-        snoozedUntilMs: session.snoozedUntilMs ?? 0,
-        lastOpenedAt: session.lastOpenedAt ?? session.updatedAt ?? null,
-        isPinned: session.isPinned ?? false,
-        providerId: session.providerId,
-        customIcon: session.customIcon,
-        folderId: session.folderId,
-        workspaceDirectory: session.workspaceDirectory ?? '',
-        worktreeDirectory: session.workspaceWorktreeDirectory ?? '',
-        sourceDirectory: session.workspaceSourceDirectory ?? '',
-        branchName: session.workspaceBranchName ?? '',
-        executionHostId: session.executionHostId || 'local',
-        importedReadOnly: session.importedReadOnly === true,
-      }
+  const familySessionIds = useListedSessions((sessions) => providedFamilySessionIds ?? sessions
+    .filter((candidate) => candidate.id === sessionId || (!subagentParentFor(candidate, sessions) && (candidate.branchRootChatId || candidate.parentChatId || candidate.id) === sessionId))
+    .map((candidate) => candidate.id), [providedFamilySessionIds, sessionId])
+  // Re-renders when the attempt changes; the row below also follows native's pending prompts.
+  useSyncExternalStore(subscribeOutgoingAttempts, () => { const state = useAppStore.getState(); const chat = session ?? sessionById(state.sessions, sessionId); return chat ? automationStartPending(chat, state.acpBindingBySessionId[sessionId]?.pendingDirectPrompts) : false })
+  const sessionSummary = useRow((state) => {
+    const chat = session ?? sessionById(state.sessions, sessionId)
+    const activeId = state.activeSessionId
+    // A row's selection follows the pane layout while its family is open, and a subagent's follows its parent.
+    const followsList = familySessionIds.includes(activeId ?? '') || Boolean(chat && (hasNativeSubagentLineage(chat) || chat.subagentParentChatId === activeId))
+    return [chat, activeId, state.folders, state.prWatches, state.showProviderIconsInSidebar, state.showWorktreePathInSidebar, activityLayout ? sessionById(state.sessions, sessionId) : null,
+      followsList ? state.sessions : null, followsList ? readChatGridLayout().activeLeafId : null,
+      state.acpBindingBySessionId[sessionId], ...familySessionIds.flatMap((id) => [state.acpBindingBySessionId[id], state.cliBindingBySessionId[id]])]
+  }, (state) => {
+    const chat = session ?? sessionById(state.sessions, sessionId)
+    const summary = rowSummary(chat)
+    const activeId = state.activeSessionId
+    const acpBindings = familySessionIds.map((id) => state.acpBindingBySessionId[id])
+    // Verified native lineage, not only the catalogue's prop, decides the robot icon on every sidebar path.
+    const lineageSubagent = Boolean(chat && hasNativeSubagentLineage(chat))
+    const isActive = familySessionIds.includes(activeId ?? '')
+    let selection = { childSelected: false, isSelectedChat: false, hasNavigationRoute: false }
+    if (activeId === sessionId || isActive || lineageSubagent || (chat && chat.subagentParentChatId === activeId)) {
+      const navigationParent = chat && subagentParentFor(chat, state.sessions)
+      const route = chat && subagentRouteFor(readChatGridLayout().activeLeafId, navigationParent || chat)
+      const childSelected = (navigationParent?.id === activeId || activeId === sessionId) && route?.kind === 'native' && route.chatId === sessionId
+      selection = { childSelected, isSelectedChat: childSelected || (activeId === sessionId && !route), hasNavigationRoute: Boolean(route) }
     }
-
-    const storeSession = s.sessions.find((x) => x.id === sessionId)
+    let status = summary.automationHeld ? null : displayedChatStatus(familySessionIds.map((id) => state.cliBindingBySessionId[id]), acpBindings)
+    if (!summary.automationHeld && chat && automationStartPending(chat, state.acpBindingBySessionId[sessionId]?.pendingDirectPrompts) && (!status || status.type === 'done')) status = { type: 'processing' }
+    const starts = !activityLayout ? [] : acpBindings.flatMap((binding) => binding?.processing && binding.processingStartedAtMs ? [binding.processingStartedAtMs] : [])
     return {
-      name: storeSession?.name ?? '',
-      attentionRevision: storeSession?.attentionRevision,
-      automationHeld: Boolean(storeSession?.automationPendingPrompt),
-      snoozedUntilMs: storeSession?.snoozedUntilMs ?? 0,
-      lastOpenedAt: storeSession?.lastOpenedAt ?? storeSession?.updatedAt ?? null,
-      isPinned: storeSession?.isPinned ?? false,
-      providerId: storeSession?.providerId,
-      customIcon: storeSession?.customIcon,
-      folderId: storeSession?.folderId ?? null,
-      workspaceDirectory: storeSession?.workspaceDirectory ?? '',
-      worktreeDirectory: storeSession?.workspaceWorktreeDirectory ?? '',
-      sourceDirectory: storeSession?.workspaceSourceDirectory ?? '',
-      branchName: storeSession?.workspaceBranchName ?? '',
-      executionHostId: storeSession?.executionHostId || 'local',
-      importedReadOnly: storeSession?.importedReadOnly === true,
+      ...summary, ...selection, lineageSubagent, isActive,
+      sourceFolderName: summary.sourceDirectory ? workspaceNames(state.folders).get(workspaceKey(summary.executionHostId, summary.sourceDirectory)) ?? '' : '',
+      showProviderIcon: state.showProviderIconsInSidebar,
+      showWorktreePath: state.showWorktreePathInSidebar,
+      lifecycle: status ? status.type === 'attention' ? `attention:${status.kind}` as const : status.type : null,
+      workingStartedAtMs: starts.length > 0 ? Math.min(...starts) : null,
+      // A streaming reply does not refresh the `session` the sidebar passes, so a card that shows its age reads the time itself.
+      updatedAtMs: activityLayout && status?.type !== 'processing' ? (sessionById(state.sessions, sessionId) ?? session)?.updatedAt?.getTime() : undefined,
+      watchingPullRequest: state.prWatches.some((watch) => watch.watching && familySessionIds.includes(watch.chatId)),
     }
-  }))
-  const sourceFolderName = useAppStore((s) => sessionSummary.sourceDirectory
-    ? s.folders.find((folder) => (folder.executionHostId || 'local') === sessionSummary.executionHostId
-      && workspacePathIdentity(folder.directory) === workspacePathIdentity(sessionSummary.sourceDirectory))?.name ?? ''
-    : '')
+  })
+  const { lineageSubagent, sourceFolderName, showProviderIcon, showWorktreePath, isActive, childSelected, isSelectedChat, hasNavigationRoute,
+    lifecycle, workingStartedAtMs, updatedAtMs, watchingPullRequest } = sessionSummary
+  const lifecycleStatus = useMemo<DisplayedChatStatus>(() => !lifecycle ? null
+    : lifecycle === 'processing' || lifecycle === 'done' ? { type: lifecycle } : { type: 'attention', kind: lifecycle.slice('attention:'.length) as AcpAttentionKind }, [lifecycle])
+  const isSubagentRow = subagentRow || lineageSubagent
   const sourceWorkspaceName = sourceFolderName || sidebarPathName(sessionSummary.sourceDirectory) || activityFolderName || 'Unsorted'
   const worktreeName = sessionSummary.branchName.trim() || sidebarPathName(sessionSummary.worktreeDirectory)
   const sessionName = sessionSummary.name
   const sessionLastOpenedAt = sessionSummary.lastOpenedAt
   const isPinned = sessionSummary.isPinned
-  const showProviderIcon = useAppStore((s) => s.showProviderIconsInSidebar)
-  const showWorktreePath = useAppStore((s) => s.showWorktreePathInSidebar)
-  const addSession = useAppStore((s) => s.addSession)
-  const familySessionIds = useAppStore(useShallow((s) => providedFamilySessionIds ?? s.sessions
-    .filter((candidate) => candidate.id === sessionId || (!subagentParentFor(candidate, s.sessions) && (candidate.branchRootChatId || candidate.parentChatId || candidate.id) === sessionId))
-    .map((candidate) => candidate.id)))
-  const isActive = useAppStore((s) => familySessionIds.includes(s.activeSessionId ?? ''))
-  // Subscribe to this row's selection result, so unrelated selection changes do not render every row.
-  const [childSelected, isSelectedChat, hasNavigationRoute] = useAppStore(useShallow(state => {
-    const activeId = state.activeSessionId
-    if (activeId !== sessionId && !familySessionIds.includes(activeId ?? '')) {
-      const candidate = session ?? state.sessions.find(candidate => candidate.id === sessionId)
-      const parentId = candidate?.subagentParentChatId
-      if (parentId !== activeId && (!candidate || !hasNativeSubagentLineage(candidate))) return [false, false, false] as const
-    }
-    const currentSession = session ?? state.sessions.find(candidate => candidate.id === sessionId)
-    const navigationParent = currentSession && subagentParentFor(currentSession, state.sessions)
-    const route = currentSession && subagentRouteFor(readChatGridLayout().activeLeafId, navigationParent || currentSession)
-    const selectedChild = (navigationParent?.id === activeId || activeId === sessionId) && route?.kind === 'native' && route.chatId === sessionId
-    return [selectedChild, selectedChild || (activeId === sessionId && !route), Boolean(route)] as const
-  }))
-  // Re-renders when the attempt changes; the selector below also follows native's pending prompts.
-  useSyncExternalStore(subscribeOutgoingAttempts, () => { const state = useAppStore.getState(); const chat = session ?? state.sessions.find((x) => x.id === sessionId); return chat ? automationStartPending(chat, state.acpBindingBySessionId[sessionId]?.pendingDirectPrompts) : false })
-  const lifecycleStatus = useAppStore(useShallow((s) => {
-    const acpBindings = familySessionIds.flatMap((id) => s.acpBindingBySessionId[id] ? [s.acpBindingBySessionId[id]] : [])
-    const cliBindings = familySessionIds.flatMap((id) => s.cliBindingBySessionId[id] ? [s.cliBindingBySessionId[id]] : [])
-    if (sessionSummary.automationHeld) return null
-    const status = displayedChatStatus(cliBindings, acpBindings)
-    const chat = session ?? s.sessions.find((x) => x.id === sessionId)
-    return chat && automationStartPending(chat, s.acpBindingBySessionId[sessionId]?.pendingDirectPrompts) && (!status || status.type === 'done') ? { type: 'processing' as const } : status
-  }))
-  const workingStartedAtMs = useAppStore((s) => {
-    if (!activityLayout) return null
-    const starts = familySessionIds.flatMap((id) => {
-      const binding = s.acpBindingBySessionId[id]
-      return binding?.processing && binding.processingStartedAtMs ? [binding.processingStartedAtMs] : []
-    })
-    return starts.length > 0 ? Math.min(...starts) : null
-  })
-  const setChatSettled = useAppStore((s) => s.setChatSettled)
-  const setActiveSession = useAppStore((s) => s.setActiveSession)
   const selectChat = () => {
     const current = useAppStore.getState()
+    const { setActiveSession } = current
     const child = current.sessions.find(candidate => candidate.id === sessionId)
     const parent = child && subagentParentFor(child, current.sessions)
     if (parent) { setActiveSession(sessionId); onSessionOpen?.(sessionId); return }
@@ -388,24 +429,24 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
     setActiveSession(sessionId)
     onSessionOpen?.(sessionId)
   }
-  const setSessionPinned = useAppStore((s) => s.setSessionPinned)
-  const renameSession = useAppStore((s) => s.renameSession)
   const deleteSessions = useAppStore((s) => s.deleteSessions)
 
   const [editing, setEditing] = useState(false)
   const [editValue, setEditValue] = useState(sessionName)
   const [gridLayout, setGridLayout] = useState(readChatGridLayout)
   // Context/overflow menu anchored to a viewport position (cursor or button).
-  const canReuseWorktree = useAppStore((state) => {
-    const source = state.sessions.find((candidate) => candidate.id === sessionId)
-    return Boolean(source && !source.importedReadOnly && source.workspaceIsolationKind === 'gitWorktree' && source.workspaceWorktreeDirectory && source.folderId && (source.executionHostId || 'local') === 'local')
-  })
-  // Workspace the chat belongs to; opens the same New chat dialog as the workspace header, which preselects its host.
-  const workspaceFolderId = useAppStore((state) => {
-    const folderId = state.sessions.find((candidate) => candidate.id === sessionId)?.folderId
-    return folderId && state.folders.some((folder) => folder.id === folderId) ? folderId : null
-  })
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null)
+  // Only an open menu shows these, so a closed one looks nothing up. Its workspace opens the same New chat dialog as the
+  // workspace header, which preselects its host.
+  const { canReuseWorktree, workspaceFolderId, nativeSessionId } = useAppStore(useShallow((state) => {
+    const source = menuPos ? sessionById(state.sessions, sessionId) : undefined
+    const folderId = source?.folderId
+    return {
+      canReuseWorktree: Boolean(source && !source.importedReadOnly && source.workspaceIsolationKind === 'gitWorktree' && source.workspaceWorktreeDirectory && source.folderId && (source.executionHostId || 'local') === 'local'),
+      workspaceFolderId: folderId && state.folders.some((folder) => folder.id === folderId) ? folderId : null,
+      nativeSessionId: menuPos ? state.acpBindingBySessionId[sessionId]?.sessionId ?? '' : '',
+    }
+  }))
   // Resting row text (wake time, age, status) gives way whenever the hover actions show, so they never overlap.
   const restingFade = menuPos ? 'transition-opacity duration-100 opacity-0' : HOVER_FADE
   // Rows of the multi-selection the open menu acts on; empty while the menu targets only this row.
@@ -425,7 +466,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
   const setPinnedFromRow = (pinned: boolean) => {
     const ids = selectionIds()
     if (ids.length > 0) void setChatsPinned(ids, pinned)
-    else void setSessionPinned(sessionId, pinned)
+    else void useAppStore.getState().setSessionPinned(sessionId, pinned)
   }
   const multiSelected = selected === 'multi'
   const openMenu = (point: { x: number; y: number }) => {
@@ -435,17 +476,17 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
   const [snoozePos, setSnoozePos] = useState<{ x: number; y: number } | null>(null)
   const [snoozeTargets, setSnoozeTargets] = useState<BulkTarget[]>([])
   const snoozeRef = useRef<HTMLDivElement>(null)
-  const setChatSnoozedUntil = useAppStore((s) => s.setChatSnoozedUntil)
   const snoozedUntilMs = sessionSummary.snoozedUntilMs
   const isSnoozed = snoozedUntilMs > Date.now()
   const [confirmDelete, setConfirmDelete] = useState(false)
+  const confirmDeleteRef = useRef(confirmDelete)
+  confirmDeleteRef.current = confirmDelete
   const [childBrowserOpen, setChildBrowserOpen] = useState(false)
   const canBrowseGeminiChildren = GEMINI_ENABLED && sessionSummary.providerId === GEMINI_CLI_PROVIDER_ID && !sessionSummary.importedReadOnly && !isSubagentRow && isCefContext()
   const [deleting, setDeleting] = useState(false)
   const [deleteError, setDeleteError] = useState('')
   const iconPicker = useCustomIconPicker()
   const chatIcon = resolveCustomIcon(sessionSummary.customIcon)
-  const nativeSessionId = useAppStore((s) => s.acpBindingBySessionId[sessionId]?.sessionId ?? '')
   const workspacePath = sessionSummary.worktreeDirectory || sessionSummary.workspaceDirectory
   const branchName = sessionSummary.branchName.trim()
   const copyItems: CopyDetail[] = [
@@ -514,11 +555,10 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
   const crossesRow = (event: ReactFocusEvent<HTMLDivElement>) =>
     !(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)
   const menuReturnFocusRef = useRef<HTMLElement | null>(null)
-  const activityDate = activityLayout ? session?.updatedAt ?? sessionLastOpenedAt : sessionLastOpenedAt
-  const lastOpenedLabel = formatSidebarTime(activityDate)
+  const activityDate = updatedAtMs === undefined ? sessionLastOpenedAt : new Date(updatedAtMs)
+  const lastOpenedLabel = activityLayout ? '' : formatSidebarTime(sessionLastOpenedAt)
   const activityBranch = useActivityBranch(activityLayout ? session : null, rowRef)
   const activityWorktree = activityLayout ? sessionSummary.worktreeDirectory.trim() : ''
-  const watchingPullRequest = useAppStore((s) => s.prWatches.some((watch) => watch.watching && familySessionIds.includes(watch.chatId)))
   // Attention outranks the watch; a finished turn does not, because the chat is still waiting on its pull request.
   const activityStatus = !activityLayout ? null : sessionSummary.automationHeld ? AUTOMATION_HELD_STATUS
     : watchingPullRequest && lifecycleStatus?.type !== 'attention' ? WATCHING_STATUS : activityStatusLabel(lifecycleStatus)
@@ -529,7 +569,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
     !activityLayout && isSnoozed ? `snoozed until ${formatWakeTime(snoozedUntilMs)}` : '',
     selected ? 'selected for bulk actions' : '',
   ].filter(Boolean).join(', ')
-  const lastOpenedTitle = formatSidebarTimeTitle(activityDate)
+  const lastOpenedTitle = activityLayout ? '' : formatSidebarTimeTitle(sessionLastOpenedAt)
   const gridLeaves = chatGridLeaves(gridLayout.root)
   const paneIndexes = gridLeaves.flatMap((leaf, index) => familySessionIds.includes(leaf.sessionId) ? [index] : [])
   const paneNumbers = paneIndexes.map((index) => index + 1)
@@ -596,10 +636,13 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
     }
   }, [snoozePos])
 
+  // The title may change while the field is open (Regenerate title, a rename on the phone), so an untouched field is
+  // recognised by the title it opened with, and leaving it never writes that older title back.
+  const renameStartRef = useRef(sessionName)
+  const beginRename = () => { renameStartRef.current = sessionName; setEditValue(sessionName); setEditing(true) }
   const commitRename = () => {
     const trimmed = editValue.trim()
-    if (trimmed && trimmed !== sessionName) renameSession(sessionId, trimmed)
-    else setEditValue(sessionName)
+    if (trimmed && trimmed !== renameStartRef.current.trim() && trimmed !== sessionName) useAppStore.getState().renameSession(sessionId, trimmed)
     setEditing(false)
   }
 
@@ -608,11 +651,11 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
     setDeleting(true)
     setDeleteError('')
     try {
-      if (await deleteSessions(familySessionIds)) {
+      // deleteSessions reports a refusal as a notification too, so it also reaches a user who closed the dialog.
+      if (!await deleteSessions(familySessionIds)) setDeleteError(chatDeleteFailure(1))
+      else if (confirmDeleteRef.current) {
         setConfirmDelete(false)
         rowRef.current?.focus()
-      } else {
-        setDeleteError(chatDeleteFailure(1))
       }
     } catch {
       setDeleteError(chatDeleteFailure(1))
@@ -650,8 +693,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
         event.preventDefault()
         // Rename is single-chat only; it never silently renames one row of a multi-selection.
         if (selectionIds().length > 0) return
-        setEditing(true)
-        setEditValue(sessionName)
+        beginRename()
       } else if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
         event.preventDefault()
         const rect = (frameRef.current ?? event.currentTarget).getBoundingClientRect()
@@ -693,8 +735,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
         }}
         onDoubleClick={() => {
           if (editing) return
-          setEditing(true)
-          setEditValue(sessionName)
+          beginRename()
         }}
         onContextMenu={(e) => {
           // The rename field keeps its own text menu.
@@ -756,7 +797,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
                   const ids = selectionIds()
                   if (ids.length > 0) { void markChatsDone(ids); return }
                   if (sessionSummary.attentionRevision) void useAppStore.getState().acknowledgeChatAttention(sessionId, sessionSummary.attentionRevision)
-                  void setChatSettled(sessionId, true)
+                  void useAppStore.getState().setChatSettled(sessionId, true)
                 }}
                 onDoubleClick={(e) => e.stopPropagation()}
               >
@@ -926,7 +967,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
                 e.stopPropagation()
                 const ids = selectionIds()
                 if (ids.length > 0) { void wakeChats(ids); return }
-                void setChatSnoozedUntil(sessionId, 0).then((result) => {
+                void useAppStore.getState().setChatSnoozedUntil(sessionId, 0).then((result) => {
                   if (!result.ok) reportAppFailure(`Could not wake "${sessionName}".`, result.error || 'Wake request failed.')
                 })
               }}
@@ -1015,13 +1056,13 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             }} />
           <MenuDivider />
           <MenuItem className="uam-sb-menu-item" icon={<Pencil size={13} aria-hidden />} label="Rename" shortcut="F2"
-            onSelect={() => { setMenuPos(null); setEditing(true); setEditValue(sessionName) }} />
+            onSelect={() => { setMenuPos(null); beginRename() }} />
           <MenuItem className="uam-sb-menu-item" nativeDisabled disabled={generatingTitle} icon={<RefreshCw size={13} aria-hidden />}
             label={generatingTitle ? 'Generating title…' : 'Regenerate title'} onSelect={() => { void regenerateTitle() }} />
           {generatingTitle && <MenuItem className="uam-sb-menu-item" nativeDisabled disabled={cancellingTitle}
             label={cancellingTitle ? 'Cancelling…' : 'Cancel title generation'} onSelect={() => { void cancelTitle() }} />}
           <MenuItem className="uam-sb-menu-item" icon={<Pin size={13} fill={isPinned ? 'currentColor' : 'none'} aria-hidden />} label={isPinned ? 'Unpin chat' : 'Pin chat'}
-            onSelect={() => { setMenuPos(null); void setSessionPinned(sessionId, !isPinned) }} />
+            onSelect={() => { setMenuPos(null); void useAppStore.getState().setSessionPinned(sessionId, !isPinned) }} />
           <MenuItem className="uam-sb-menu-item" icon={<SmilePlus size={13} aria-hidden />} label="Icon…"
             onSelect={() => { setMenuPos(null); iconPicker.open('chat', sessionId, sessionName) }} />
           {canBrowseGeminiChildren && <MenuItem className="uam-sb-menu-item" icon={<Bot size={13} aria-hidden />} label="Subagent conversations…"
