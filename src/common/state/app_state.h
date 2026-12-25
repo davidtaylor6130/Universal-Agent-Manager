@@ -620,7 +620,9 @@ namespace uam
 		bool hidden_tool_refusal_logged = false; // One diagnostic line per capability, not one per refused request.
 		/// Signing key held only by this capability's MCP server process; a request without its signature is refused.
 		std::string request_key;
+		/// Moved forward only by the user's own activity (UamControlService::RenewForUserActivity), never by tool calls.
 		int64_t expires_at_epoch_ms = 0;
+		bool expiry_reported = false; // The current expiry was logged and stopped SVN work; cleared on renewal.
 		/// When this session last raised its chat's attention flag through `notify`; bounds it to once a minute.
 		int64_t last_notify_epoch_ms = 0;
 		std::deque<int64_t> request_times_epoch_ms;

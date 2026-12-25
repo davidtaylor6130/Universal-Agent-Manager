@@ -2076,6 +2076,15 @@ UAM_TEST(ChatDeletionPersistsFolderWorkspaceWithoutUsingCleanupWorkingDirectory)
 	}
 }
 
+UAM_TEST(OnlyWhatTheUserDoesInAChatCountsAsItsActivity)
+{
+	for (const std::string_view action : {"sendAcpPrompt", "steerCliTerminal", "manageQueuedAcpPrompt", "resolveAcpPermission", "resolveAcpUserInput", "submitSecretRequest", "submitManagedSubagentFollowup", "resumeGoal"})
+		UAM_ASSERT(uam::cef::IsUserChatActivity(action));
+	// Opening, reading and background traffic, raw keystrokes (terminal replies share that path) and automation leave access to expire.
+	for (const std::string_view action : {"selectSession", "getChatMessages", "getProviderMcpStatus", "recordRuntimeActivity", "startCliTerminal", "resizeCliTerminal", "writeCliInput", "automationHttpRequest", "saveAutomationSchedule"})
+		UAM_ASSERT(!uam::cef::IsUserChatActivity(action));
+}
+
 UAM_TEST(PendingOperationGatesNeverRefuseSelectionReadsOrStops)
 {
 	using uam::cef::PendingOperationRefusal;

@@ -8,7 +8,7 @@ import { sessionById } from '../../utils/sessionIndex'
 import { Button, Notice } from '../ui'
 import '../settings/provider-settings.css'
 
-type Connection = { providerId: string; status: string; detail: string }
+type Connection = { providerId: string; status: string; detail: string; toolsPaused?: boolean }
 
 /** A missing UAM connection is actionable without interrupting the provider's work. */
 export function ProviderMcpWarning() {
@@ -69,11 +69,13 @@ export function ProviderMcpWarning() {
 
   if (session?.viewMode === 'cli' || !notice || notice.key !== key || isDismissed) return null
   const showResult = result?.key === key && !(result.success && notice.connection.status === 'failed')
+  const paused = notice.connection.toolsPaused === true
   return <div role="alert" className="uam-prov-warning shrink-0 px-4 py-3 text-sm">
-    <Notice tone="warning" title="UAM tools are unavailable in this chat" dismissLabel="Dismiss" dismissible={false}>
+    <Notice tone="warning" title={paused ? 'UAM tools are paused in this chat' : 'UAM tools are unavailable in this chat'} dismissLabel="Dismiss" dismissible={false}>
     <p className="uam-prov-sub flex items-center gap-1.5">{showResult && result?.success && <Check size={14} aria-hidden style={{ color: 'var(--success)' }} />}{showResult ? result?.text : notice.connection.detail}</p>
     <div className="mt-2 flex flex-wrap gap-2">
-      <Button size="sm" variant="primary" loading={busy} onClick={() => {
+      {/* A paused connection resumes with the next message; there is nothing to enable or to continue without. */}
+      {!paused && <Button size="sm" variant="primary" loading={busy} onClick={() => {
         if (!session) return
         const selected = session; const submittedKey = key
         setBusy(true)
@@ -89,9 +91,9 @@ export function ProviderMcpWarning() {
           } catch (error) { setResult({ key: submittedKey, text: error instanceof Error ? error.message : 'Could not enable UAM MCP setup.' }) }
           finally { setBusy(false) }
         })()
-      }}>{busy ? 'Enabling…' : 'Enable UAM connection'}</Button>
+      }}>{busy ? 'Enabling…' : 'Enable UAM connection'}</Button>}
       <Button size="sm" onClick={() => useAppStore.getState().setSettingsOpen(true)}>View settings</Button>
-      <Button size="sm" variant="ghost" disabled={busy} onClick={() => { if (session) setDismissed(previous => new Map(previous).set(scopeKey, { chatId: session.id, runtimeId })) }}>Continue without it</Button>
+      {!paused && <Button size="sm" variant="ghost" disabled={busy} onClick={() => { if (session) setDismissed(previous => new Map(previous).set(scopeKey, { chatId: session.id, runtimeId })) }}>Continue without it</Button>}
     </div>
     </Notice>
   </div>
