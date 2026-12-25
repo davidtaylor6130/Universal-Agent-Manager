@@ -213,6 +213,13 @@ namespace uam::acp_detail
 		return true;
 	}
 
+	bool OwnTurnCheckpointPreflightRunning(const AppState& app, const AcpSessionState& session)
+	{
+		return session.processing && session.turn_checkpoint_preflight_pending &&
+		    std::ranges::any_of(app.turn_checkpoint_tasks, [&session](const AsyncTurnCheckpointTask& task)
+		    { return task.kind == AsyncTurnCheckpointTaskKind::Preflight && task.chat_id == session.chat_id && task.turn_serial == session.turn_serial; });
+	}
+
 	namespace
 	{
 		bool ScheduleTurnCheckpointCommit(AppState& app,

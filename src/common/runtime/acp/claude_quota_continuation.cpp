@@ -91,7 +91,7 @@ namespace uam::acp_detail
 			return !app.managed_initial_shutdown && !AcpStopInProgress(app, chat.id) && !chat.side_cleanup_requested &&
 			    !chat.acp_queue_held && !chat.acp_queue_storage_error &&
 			    !chat.remote_turn_reconnect_pending && !chat.remote_stop_cleanup_pending && !chat.remote_restart_pending &&
-			    !app.worktree_operation_chat_ids.contains(chat.id) &&
+			    (!app.worktree_operation_chat_ids.contains(chat.id) || (session && OwnTurnCheckpointPreflightRunning(app, *session))) &&
 			    (!session || (session->provider_id == chat.provider_id && session->transport_ownership_error.empty() &&
 			     (!session->running || (session->session_id == chat.native_session_id && session->process_execution_host_id == chat.execution_host_id)) &&
 			     !AcpSessionHasPendingCancel(*session) && !AcpSessionIsWaitingForInput(*session) &&
@@ -187,9 +187,11 @@ namespace uam::acp_detail
 				    CaptureGoalPromptReceiptScope(app, absent, *chat) == scope.goal_scope) &&
 				    LocalSessionReceiptOwnership(app, absent, *chat) == scope.runtime_scope;
 			}
+			// A chat in its own worktree does not launch before this very save, which its launch reports as a wait without a cancellation.
+			const bool waits_for_this_save = scope.processing && !session->running && session->worktree_launch_pending && !session->worktree_launch_cancellation;
 			return (!session->running || (session->session_ready &&
 			    (chat->execution_host_id == execution_hosts::kLocalHostId || ValidateAcpRestartOwnership(app, *session, *chat, nullptr)))) &&
-			    session->prompt_request_id == 0 && session->worktree_launch_pending == scope.worktree_pending &&
+			    session->prompt_request_id == 0 && (session->worktree_launch_pending == scope.worktree_pending || waits_for_this_save) &&
 			    session->worktree_launch_cancellation == scope.worktree_cancellation &&
 			    (!scope.worktree_cancellation || !scope.worktree_cancellation->stop_requested()) &&
 			    session->reconnect_pending == scope.reconnect_pending && session->pending_local_launch == scope.launch &&

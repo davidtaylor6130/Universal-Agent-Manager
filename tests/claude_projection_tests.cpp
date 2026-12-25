@@ -1,8 +1,10 @@
 #include "common/runtime/acp/claude_quota_continuation.h"
 #include "test_harness.h"
 #include "app/goal_service.h"
+#include "app/uam_control_service.h"
 #include "common/provider/native_agent_history.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "common/runtime/acp/acp_goal_loop.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
 #include "common/runtime/acp/acp_polling.h"
 #include "injected_acp_input.h"
@@ -2372,6 +2374,146 @@ UAM_TEST(ClaudeQuotaColdSettlementRetainsPreparedInputWithoutNativeReplay)
 		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 120));
 		UAM_ASSERT_EQ(chat.messages.size(), std::size_t{2});
 	}
+#endif
+}
+
+namespace
+{
+	/// <summary>Moves the waiting chat into a real Git repository, with its baseline recorded as before its first message.</summary>
+	fs::path PlaceQuotaChatInGit(ClaudeQuotaFixture& fixture, bool own_worktree)
+	{
+		auto& app = fixture.app;
+		auto& chat = app.chats.front();
+		const fs::path repo = fixture.temp.root / "repo";
+		fs::create_directories(repo);
+		UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(uam::paths::Utf8PathString(repo))));
+		UAM_ASSERT(RunGitForTest(repo, "config user.email uam@example.test"));
+		UAM_ASSERT(RunGitForTest(repo, "config user.name UAM"));
+		UAM_ASSERT(RunGitForTest(repo, "config core.autocrlf false"));
+		UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "before\n"));
+		UAM_ASSERT(RunGitForTest(repo, "add -A"));
+		UAM_ASSERT(RunGitForTest(repo, "commit -m initial"));
+		app.data_root = fixture.temp.root / "automatic-data";
+		ChatFolder folder;
+		folder.id = chat.folder_id = "quota-folder";
+		folder.directory = chat.workspace_directory = uam::paths::Utf8PathString(repo);
+		app.folders.push_back(folder);
+		if (own_worktree) UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, chat).ok);
+		auto sessions = std::exchange(app.acp_sessions, {});
+		const auto messages = std::exchange(chat.messages, {});
+		const std::string native = std::exchange(chat.native_session_id, {});
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (uam::PrepareChatRepositoryBaseline(app, chat) == uam::ChatBaselineReadiness::Pending && std::chrono::steady_clock::now() < deadline)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, chat) == uam::ChatBaselineReadiness::Ready);
+		chat.messages = messages;
+		chat.native_session_id = native;
+		app.acp_sessions = std::move(sessions);
+		return repo;
+	}
+
+	std::size_t QuotaUserLines(const std::string& input)
+	{
+		std::size_t users = 0;
+		std::istringstream lines(input);
+		for (std::string line; std::getline(lines, line);)
+			if (nlohmann::json::parse(line).value("type", "") == "user") ++users;
+		return users;
+	}
+
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI && !defined(_WIN32)
+	/// <summary>Runs the app's own poll order after the reset, with a stand-in for the Claude CLI, until its input arrives.</summary>
+	void ContinueStoppedQuotaChat(uam::AppState& app, const fs::path& root, int64_t after_reset, bool own_worktree)
+	{
+		const fs::path received_path = root / "received.jsonl";
+		UAM_ASSERT(uam::io::WriteTextFile(root / "claude", "#!/bin/sh\nexec /bin/cat >> '" + received_path.string() + "'\n"));
+		fs::permissions(root / "claude", fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write);
+		std::string received;
+		bool answered = false;
+		const auto tick = [&]()
+		{
+			(void)uam::acp_detail::PollClaudeQuotaContinuations(app, after_reset);
+			(void)uam::PollAllAcpSessions(app);
+			(void)uam::UamControlService::ProcessPendingRequests(app);
+			(void)uam::FlushPendingChatSaves(app);
+			uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, "quota-boundary");
+			if (session != nullptr && session->running && session->initialize_request_id != 0 && !answered)
+			{
+				answered = true;
+				UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, app.chats.front(), nlohmann::json({{"type", "control_response"}, {"response", {{"subtype", "success"},
+				    {"request_id", std::to_string(session->initialize_request_id)}, {"response", nlohmann::json::object()}}}}).dump()));
+			}
+			(void)uam::io::TryReadTextFile(received_path, received);
+		};
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (received.find(uam::acp_detail::kClaudeQuotaContinuationPrompt) == std::string::npos && std::chrono::steady_clock::now() < deadline)
+		{
+			tick();
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		ChatSession& chat = app.chats.front();
+		uam::AcpSessionState* session = uam::FindAcpSessionForChat(app, chat.id);
+		UAM_ASSERT(session != nullptr);
+		UAM_ASSERT_EQ(session->last_error, std::string());
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("continued"));
+		UAM_ASSERT(received.find("ACCEPTED-PROMPT-MUST-NOT-REPLAY") == std::string::npos);
+		UAM_ASSERT_EQ(session->turn_checkpoint_eligible, own_worktree); // The continued turn keeps its undo checkpoint.
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, chat, nlohmann::json({{"type", "result"}, {"session_id", chat.native_session_id},
+		    {"subtype", "success"}, {"is_error", false}, {"result", "Finished"}}).dump()));
+		for (int attempt = 0; attempt < 20; ++attempt)
+		{
+			tick();
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		UAM_ASSERT_EQ(QuotaUserLines(received), std::size_t{1});
+		UAM_ASSERT_EQ(std::ranges::count(chat.messages, std::string(uam::acp_detail::kClaudeQuotaContinuationPrompt), &Message::content), std::ptrdiff_t{1});
+	}
+#endif
+}
+
+UAM_TEST(ClaudeQuotaContinuesOnceInAChatWithItsOwnWorktree)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	{
+		ClaudeQuotaFixture fixture;
+		(void)PlaceQuotaChatInGit(fixture, true);
+		PrepareAutomaticQuotaSink(fixture);
+		auto& app = fixture.app;
+		auto& chat = app.chats.front();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (fixture.injected_input.Bytes().empty() && chat.claude_quota_continuation.state != "held" && std::chrono::steady_clock::now() < deadline)
+		{
+			(void)uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60);
+			(void)uam::acp_detail::PollTurnCheckpointTasks(app, nullptr);
+			(void)uam::FlushPendingChatSaves(app);
+			(void)uam::acp_detail::SendQueuedPromptIfReady(app, *fixture.session, chat);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		UAM_ASSERT_EQ(fixture.session->last_error, std::string());
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("continued"));
+		UAM_ASSERT(fixture.session->turn_checkpoint_eligible); // The continued turn keeps its undo checkpoint.
+		for (int attempt = 0; attempt < 5; ++attempt)
+			UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 120));
+		const std::string input = fixture.injected_input.Bytes();
+		UAM_ASSERT(input.find(uam::acp_detail::kClaudeQuotaContinuationPrompt) != std::string::npos);
+		UAM_ASSERT_EQ(QuotaUserLines(input), std::size_t{1});
+		UAM_ASSERT_EQ(chat.messages.size(), std::size_t{2});
+	}
+#if !defined(_WIN32)
+	// The provider had stopped during the wait, without and with the UAM tools that prepare its launch separately.
+	for (const bool uam_tools : {false, true})
+	{
+		ClaudeQuotaFixture fixture;
+		auto& app = fixture.app;
+		app.chats.front().uam_control_enabled = uam_tools;
+		(void)PlaceQuotaChatInGit(fixture, true);
+		std::string error;
+		if (uam_tools) UAM_ASSERT(uam::UamControlService::Initialize(app, &error) && error.empty());
+		PrepareAutomaticQuotaSink(fixture);
+		app.acp_sessions.clear();
+		ContinueStoppedQuotaChat(app, fixture.temp.root, fixture.now + 60, true);
+	}
+#endif
 #endif
 }
 
