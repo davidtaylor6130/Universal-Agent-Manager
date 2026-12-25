@@ -20,14 +20,8 @@ import {
   discardPendingPushesForChats,
 } from './push/pushBuffers'
 import {
-  CLAUDE_CLI_PROVIDER_ID,
-  CODEX_CLI_PROVIDER_ID,
-  COPILOT_CLI_PROVIDER_ID,
+  BUILT_IN_PROVIDERS,
   DEFAULT_PROVIDER_ID,
-  GEMINI_CLI_PROVIDER_ID,
-  OPENCODE_CLI_PROVIDER_ID,
-  SUPPORTED_CLI_PROVIDER_IDS,
-  fallbackProviderForId,
 } from '../utils/providerMetadata'
 import {
   isRecord,
@@ -71,14 +65,6 @@ export type { AppState }
 // ---------------------------------------------------------------------------
 // Deserialiser — convert C++ format → React store format
 // ---------------------------------------------------------------------------
-
-const initialProviders: Provider[] = [
-  { ...fallbackProviderForId(GEMINI_CLI_PROVIDER_ID), color: '#f97316' },
-  { ...fallbackProviderForId(CODEX_CLI_PROVIDER_ID), color: '#0ea5e9' },
-  { ...fallbackProviderForId(CLAUDE_CLI_PROVIDER_ID), color: '#7c3aed' },
-  { ...fallbackProviderForId(OPENCODE_CLI_PROVIDER_ID), color: '#14b8a6' },
-  { ...fallbackProviderForId(COPILOT_CLI_PROVIDER_ID), color: '#22c55e' },
-].filter((provider) => SUPPORTED_CLI_PROVIDER_IDS.includes(provider.id))
 
 let lastPushStatusUpdateAtMs = 0
 
@@ -223,7 +209,7 @@ function deserializeState(
 
   const visibleProviders = cpp.providers.length > 0
     ? cpp.providers
-    : initialProviders
+    : BUILT_IN_PROVIDERS
   const newSessions: Session[] = cpp.chats.map((chat) =>
     sessionFromCppChat(chat, existingSessionsById[chat.id], visibleProviders)
   )

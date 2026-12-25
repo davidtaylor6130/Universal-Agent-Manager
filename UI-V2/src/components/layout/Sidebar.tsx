@@ -8,7 +8,7 @@ import { Button, Notice, RowButton } from '../ui'
 import { useAppStore } from '../../store/useAppStore'
 import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
 import type { ChatSearchFilters, ChatStatusFilterId } from '../sidebar/chatSearch'
-import { DEFAULT_PROVIDER_ID, providerDisabledOn } from '../../utils/providerMetadata'
+import { DEFAULT_PROVIDER_ID, providerEnabledOnAny } from '../../utils/providerMetadata'
 import './SidebarGlide.css'
 import { shortcutLabel } from '../../utils/shortcuts'
 import { loadNewChatPanel, warmPanelOn } from './panelModules'
@@ -31,13 +31,14 @@ export function Sidebar() {
   const bootstrapPending = useAppStore((s) => s.bootstrapPending)
   const providers = useAppStore((s) => s.providers)
   const providerAvailability = useAppStore((s) => s.providerAvailability)
+  const executionHosts = useAppStore((s) => s.executionHosts)
   const jumpToChatSearchHit = useAppStore((s) => s.jumpToChatSearchHit)
   const clearChatSearchNavigation = useAppStore((s) => s.clearChatSearchNavigation)
   const searchNavigation = useAppStore((s) => s.chatSearchNavigation)
   const clearSearch = useCallback(() => setSearchQuery(''), [])
   const providerOptions = useMemo(() => {
-    // A provider disabled on this computer stays filterable only while chats still use it.
-    const labels = new Map(providers.filter((provider) => !providerDisabledOn(providerAvailability, provider.id, 'local') || sessions.some((session) => (session.providerId || DEFAULT_PROVIDER_ID) === provider.id))
+    // The sidebar lists chats from every computer, so a provider turned off on all of them stays filterable only while chats still use it.
+    const labels = new Map(providers.filter((provider) => providerEnabledOnAny(providerAvailability, provider.id, executionHosts) || sessions.some((session) => (session.providerId || DEFAULT_PROVIDER_ID) === provider.id))
       .map((provider) => [provider.id, provider.shortName || provider.name || provider.id]))
     for (const session of sessions) {
       const providerId = session.providerId || DEFAULT_PROVIDER_ID
@@ -48,7 +49,7 @@ export function Sidebar() {
     return Array.from(labels.entries())
       .map(([id, label]) => ({ id, label }))
       .sort((a, b) => a.label.localeCompare(b.label))
-  }, [providers, providerAvailability, sessions])
+  }, [providers, providerAvailability, executionHosts, sessions])
   const toggleProviderFilter = useCallback((providerId: string) => {
     setFilters((current) => ({
       ...current,
