@@ -181,7 +181,7 @@ namespace
 					++switches; switch_args = args; switch_timeout = timeout;
 					Check(std::find(args.begin(), args.end(), "--force") == args.end(), "no force");
 					Check(std::find(args.begin(), args.end(), "--ignore-ancestry") == args.end(), "ancestry is required");
-					if (switch_ok && verify_switch) { url = args[args.size() - 2]; url.erase(url.rfind('@')); revision = head; }
+					if (switch_ok && verify_switch) { url = args[args.size() - 2]; url.erase(url.rfind('@')); revision = *std::next(std::find(args.begin(), args.end(), "-r")); }
 					if (plain_urls)
 						for (const auto& [escaped, plain] : {std::pair{"%2B", "+"}, std::pair{"%40", "@"}, std::pair{"%28", "("}, std::pair{"%29", ")"}})
 							for (auto at = url.find(escaped); at != std::string::npos; at = url.find(escaped)) url.replace(at, 3, plain);
@@ -333,6 +333,7 @@ namespace
 			};
 			const auto result = uam::SwitchSvnBranch(f.scope, found.context, chosen, run);
 			Check(result.ok && f.switches == 1, "the folder shown as current finishes it as another one does: " + result.error);
+			Check(result.context.revision == (found.branches[0].path == chosen ? "2" : "3"), "finishing keeps the stopped switch's revision, going to another folder takes the newest");
 		}
 		// Only what the stopped switch left behind is accepted; anything of the person's refuses as before.
 		for (const std::string& entries : {behind, root + entry("working-copy/a", "item=\"modified\" props=\"none\""), root + entry("working-copy/a", "item=\"unversioned\" props=\"none\""),

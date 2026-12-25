@@ -1259,6 +1259,91 @@ UAM_TEST(SvnBranchStopEndsASwitchButNeverACommitOrTheCleanup)
 	if (!cleaned) throw TestFailure("cleanup after a stop failed: " + failure);
 }
 
+namespace
+{
+	/// Ends an svn command part way, at the same place every time, where it reads the one file changed in this revision.
+	class DamagedRevision
+	{
+	  public:
+		DamagedRevision(const fs::path& repository, const int revision) : m_path(repository / "db" / "revs" / "0" / std::to_string(revision)), m_intact(ReadFile(m_path)), m_damaged(m_intact)
+		{
+			std::smatch digest;
+			UAM_ASSERT(std::regex_search(m_intact, digest, std::regex(R"(type: file[^]*?text: \d+ \d+ \d+ \d+ ([0-9a-f]{32}))")));
+			char& first = m_damaged[static_cast<std::size_t>(digest.position(1))];
+			first = first == '0' ? '1' : '0';
+			fs::permissions(m_path, fs::perms::owner_write, fs::perm_options::add);
+		}
+		void Damage() const { Write(m_damaged); }
+		void Repair() const { Write(m_intact); }
+
+	  private:
+		void Write(const std::string& bytes) const { std::ofstream(m_path, std::ios::binary | std::ios::trunc) << bytes; }
+		fs::path m_path;
+		std::string m_intact, m_damaged;
+	};
+} // namespace
+
+UAM_TEST(SvnStoppedUpdateBesideASwitchedFolderRunsAgain)
+{
+	// Windows svn writes `\`; something added has no revision; the last line of a long listing can be cut off.
+	UAM_ASSERT(uam::SvnUpdateStopped("7          .\r\n5          a\\1.txt\r\n", {"z"}));
+	UAM_ASSERT(!uam::SvnUpdateStopped("7          .\r\n7          a\r\n           a\\new.txt\r\n5          z\\deep\r\n5          z\\deep\\1.txt\r\n5          a\\1", {"z\\deep"}));
+	UAM_ASSERT(uam::SvnUpdateStopped("7          wc @1\n5          wc @1/a\n", {"z"}));
+	UAM_ASSERT(!uam::SvnUpdateStopped("7          wc @1\n7          wc @1/a\n5          wc @1/z\n5          wc @1/z/1.txt\n", {"z"}));
+	UAM_ASSERT(!uam::SvnUpdateStopped({}, {"z"}));
+
+	if (!RealSvnAvailable()) return;
+	TempDir temp{"uam-svn-stopped-update"};
+	const fs::path root = fs::canonical(temp.root), repository = root / "repository", checkout = root / "wc", other = root / "other";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(uam::paths::Utf8PathString(repository))));
+	const std::string generic = repository.generic_string();
+	const std::string url = "file://" + std::string(generic.starts_with('/') ? "" : "/") + generic;
+	Svn(root, {"mkdir", url + "/trunk", url + "/vendor", url + "/branches", "-m", "layout"});
+	Svn(root, {"checkout", url + "/trunk", uam::paths::Utf8PathString(checkout)});
+	for (const char* folder : {"a", "m", "z"})
+	{
+		fs::create_directories(checkout / folder);
+		for (const char* file : {"1.txt", "2.txt"}) UAM_ASSERT(uam::io::WriteTextFile(checkout / folder / file, "trunk\n"));
+		Svn(checkout, {"add", folder});
+	}
+	Svn(checkout, {"commit", "-m", "files"});
+	Svn(root, {"copy", url + "/trunk/z", url + "/vendor/z", "-m", "vendor"});
+	Svn(checkout, {"update"});
+	Svn(checkout, {"switch", "^/vendor/z", "z"});
+	Svn(root, {"checkout", url + "/trunk", uam::paths::Utf8PathString(other)});
+	UAM_ASSERT(uam::io::WriteTextFile(other / "m" / "2.txt", "newer\n"));
+	Svn(other, {"commit", "-m", "middle"});
+
+	uam::AppState app;
+	app.settings.svn_enabled = true;
+	ChatSession chat;
+	chat.workspace_directory = uam::paths::Utf8PathString(checkout);
+	const DamagedRevision middle(repository, 4);
+	middle.Damage();
+	UAM_ASSERT(!uam::VcsCommitService().Update(app, chat, uam::VcsType::Svn).ok);
+	middle.Repair();
+	Svn(checkout, {"cleanup"});
+	const std::string status = uam::RunSvn(checkout, {"status"}).output;
+	if (!status.starts_with("!       .") || status.find("    S   z") == std::string::npos) throw TestFailure("the update did not stop part way: " + status);
+
+	// Choosing a branch would move the folder the person switched on purpose, so it refuses and names the update first.
+	const std::vector<SvnRepositoryLayout> layouts;
+	const uam::SvnBranchRunner run = uam::CreateSvnBranchRunner();
+	const uam::SvnBranchScope scope{checkout, checkout, {}, true};
+	const uam::SvnBranchResult found = uam::DiscoverSvnBranches(scope, "^/", run, &layouts);
+	const uam::SvnBranchResult refused = uam::SwitchSvnBranch(scope, found.context, "^/trunk", run, &layouts);
+	if (refused.ok || !refused.error.starts_with("An update or a switch of this working copy did not finish. After an update, update again.")) throw TestFailure(found.error + refused.error);
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "a" / "1.txt", "mine\n"));
+	const std::string committed = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Svn, "mine", {"a/1.txt"}).error;
+	if (!committed.empty()) throw TestFailure(committed);
+
+	const auto updated = uam::VcsCommitService().Update(app, chat, uam::VcsType::Svn);
+	if (!updated.ok) throw TestFailure(updated.error);
+	UAM_ASSERT(ReadFile(checkout / "m" / "2.txt").starts_with("newer"));
+	UAM_ASSERT(uam::RunSvn(checkout, {"info", "--show-item", "url", "z"}).output.starts_with(url + "/vendor/z"));
+	UAM_ASSERT(!uam::RunSvn(checkout, {"status"}).output.starts_with('!'));
+}
+
 UAM_TEST(SvnInterruptedSwitchCanBeFinishedOrUndoneFromThePicker)
 {
 	if (!RealSvnAvailable()) return;
@@ -1286,18 +1371,7 @@ UAM_TEST(SvnInterruptedSwitchCanBeFinishedOrUndoneFromThePicker)
 	UAM_ASSERT(uam::io::WriteTextFile(other / "a" / "1.txt", "branch\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(other / "z" / "3.txt", "branch\n"));
 	Svn(other, {"commit", "-m", "edges"});
-	const fs::path revision = repository / "db" / "revs" / "0" / "4";
-	const std::string intact = ReadFile(revision);
-	std::string damaged = intact;
-	std::smatch digest;
-	UAM_ASSERT(std::regex_search(intact, digest, std::regex(R"(type: file[^]*?text: \d+ \d+ \d+ \d+ ([0-9a-f]{32}))")));
-	char& first = damaged[static_cast<std::size_t>(digest.position(1))];
-	first = first == '0' ? '1' : '0';
-	fs::permissions(revision, fs::perms::owner_write, fs::perm_options::add);
-	const auto write_revision = [&](const std::string& bytes)
-	{
-		std::ofstream(revision, std::ios::binary | std::ios::trunc) << bytes;
-	};
+	const DamagedRevision middle(repository, 4);
 
 	const uam::SvnBranchScope scope{checkout, checkout, {}, true};
 	const std::vector<SvnRepositoryLayout> svn_layouts;
@@ -1315,16 +1389,19 @@ UAM_TEST(SvnInterruptedSwitchCanBeFinishedOrUndoneFromThePicker)
 	};
 	const auto interrupt = [&]()
 	{
-		write_revision(damaged);
+		middle.Damage();
 		const uam::SvnBranchResult stopped = switch_to("^/branches/x");
-		write_revision(intact);
-		UAM_ASSERT(!stopped.ok);
-		UAM_ASSERT(stopped.error.find("To finish it, choose ^/branches/x in the branch picker, or the previous folder to go back.") != std::string::npos);
+		middle.Repair();
+		if (stopped.ok || stopped.error.find("To finish it, choose ^/branches/x in the branch picker, or the previous folder to go back.") == std::string::npos) throw TestFailure("the switch did not stop part way: " + stopped.error);
 		UAM_ASSERT_EQ(uam::DiscoverSvnBranches(scope, {}, run).context.url, url + "/branches/x");
 	};
 
 	interrupt();
-	UAM_ASSERT_EQ(cleanups, 1);
+	// A colleague's commit in between does not make the second interruption look like a stopped update.
+	UAM_ASSERT(uam::io::WriteTextFile(other / "a" / "2.txt", "later\n"));
+	Svn(other, {"commit", "-m", "later"});
+	interrupt();
+	UAM_ASSERT_EQ(cleanups, 2);
 	// An update or a commit would settle the mix of two branches instead of finishing the switch.
 	uam::AppState app;
 	app.settings.svn_enabled = true;

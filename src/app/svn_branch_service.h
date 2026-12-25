@@ -4,6 +4,7 @@
 #include <functional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct ChatSession;
@@ -69,6 +70,12 @@ namespace uam
 	/// working copy is then unlocked but part way, and choosing either folder again here finishes the switch or goes back.
 	SvnBranchResult SwitchSvnBranch(const SvnBranchScope&, const SvnBranchContext& expected,
 	    const std::string& path, const SvnBranchRunner&, const std::vector<SvnRepositoryLayout>* layouts = nullptr);
+
+	/// Whether an incomplete working copy was left by a stopped update, not by a stopped switch: something that follows its own
+	/// branch is still at another revision than the folder itself. A stopped switch leaves nothing of the kind, as what it did
+	/// not reach follows the previous branch. `revisions` is the output of `svn info --show-item revision --depth infinity`,
+	/// which may be cut off; `switched` holds the paths in that folder that follow another branch.
+	bool SvnUpdateStopped(std::string_view revisions, std::vector<std::string> switched);
 
 	/// Where a new branch starts: the working copy's own URL at its revision, or the main line (trunk) at the repository's newest revision.
 	enum class SvnBranchSource

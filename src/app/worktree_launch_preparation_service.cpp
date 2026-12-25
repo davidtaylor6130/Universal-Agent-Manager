@@ -192,7 +192,7 @@ namespace uam
 			};
 			if (!command("SVN status", source, {"status"}, status)) return false;
 			if (conflicts(status)) { error = "Resolve SVN conflicts before starting the chat."; return false; }
-			if (svn_history::UnfinishedSwitch(status)) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
+			if (svn_history::UnfinishedSwitch(status, [&] { return RunSvn(source, svn_history::kRevisionListing, svn_history::kReadTimeoutMs, stop).output; })) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
 			const auto locked = [](const std::string& value)
 			{
 				std::istringstream lines(value);

@@ -873,7 +873,7 @@ namespace uam
 			// One fresh read for the whole selection: the panel's list can be older than what is on disk now.
 			std::string output;
 			if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) return false;
-			if (svn_history::UnfinishedSwitch(output)) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
+			if (svn_history::UnfinishedSwitch(output, [&svn] { return svn(svn_history::kRevisionListing).output; })) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
 			std::vector<VcsChangedFile> changed = ParseSvnStatusOutput(output, svn.workspace);
 			const std::map<std::string, VcsChangedFile*> rows = SvnRowsByKey(changed);
 			LinkSvnCommitRows(rows);
