@@ -2893,7 +2893,7 @@ namespace uam
 			case SvnBranchCreateOutcome::Refused: diagnostics::Write("[svn] Branch creation refused before anything was committed."); break;
 			case SvnBranchCreateOutcome::NotCreated: diagnostics::Write("[svn] Branch creation failed; the branch is confirmed absent."); break;
 			case SvnBranchCreateOutcome::NeedsInspection: diagnostics::Write("[svn] Branch creation needs inspection: the repository commit was not confirmed."); break;
-			case SvnBranchCreateOutcome::CreatedNotSwitched: diagnostics::Write("[svn] Created a branch on the server; the working copy was not switched."); break;
+			case SvnBranchCreateOutcome::CreatedNotSwitched: diagnostics::Write("[svn] Created a branch on the server; the working copy was not confirmed to be on it."); break;
 			case SvnBranchCreateOutcome::CreatedAndSwitched: diagnostics::Write("[svn] Created a branch on the server and switched the working copy to it."); break;
 			}
 		}

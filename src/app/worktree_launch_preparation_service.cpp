@@ -214,6 +214,8 @@ namespace uam
 					nlohmann::json saved = nlohmann::json::parse(text);
 					const std::string state = saved.value("state", "");
 					saved.erase("state");
+					// An update that did not finish is run again, so the working copy may have been switched or relocated since.
+					if (state != "complete") saved["url"] = url;
 					if (saved != identity)
 					{ error = "The saved SVN update belongs to a different workspace, so the working copy was left as is."; return false; }
 					if (state == "complete") return true;

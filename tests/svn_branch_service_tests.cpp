@@ -310,7 +310,6 @@ namespace
 	/// A stopped switch is unlocked, never rolled back, and choosing either folder again carries on from where it stopped.
 	void InterruptedSwitchCases()
 	{
-		const std::string guidance = "Nothing was rolled back, so some files may still be from the previous folder. Choose the new folder again to finish, or the previous one to go back.";
 		const auto entry = [](const std::string& path, const std::string& attributes) { return "<entry\n   path=\"" + path + "\">\n<wc-status\n   " + attributes + "\n   revision=\"3\">\n</wc-status>\n</entry>\n"; };
 		const auto status = [](const std::string& entries) { return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<status>\n<target\n   path=\"working-copy\">\n" + entries + "</target>\n</status>\n"; };
 		const std::string root = entry("working-copy", "item=\"incomplete\"\n   props=\"none\""), behind = entry("working-copy/z", "props=\"none\"\n   switched=\"true\"\n   item=\"normal\"");
@@ -318,11 +317,8 @@ namespace
 			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
 			f.failure_text = "Canceled.";
 			f.fails = [](const std::vector<std::string>& args) { return args[0] == "switch"; };
-			auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
-			Check(!result.ok && f.cleanups == 1 && result.error == "SVN did not confirm the switch. Canceled. " + guidance, "a stopped switch is unlocked and says how to go on: " + result.error);
-			f.fails = [](const std::vector<std::string>& args) { return args[0] == "switch" || args[0] == "cleanup"; };
-			result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
-			Check(!result.ok && result.error == "SVN did not confirm the switch. Canceled. Run svn cleanup in the working copy first. " + guidance, "a failed cleanup is named: " + result.error);
+			const auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!result.ok && f.cleanups == 1 && result.error == "SVN did not confirm the switch. Canceled. Nothing was rolled back. The working copy is still on ^/lines/main.", "a stopped switch is unlocked and says where the working copy is: " + result.error);
 		}
 		for (const char* chosen : {"^/lines/main", "^/lines/feature & fix"})
 		{
@@ -346,7 +342,7 @@ namespace
 			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
 			f.status = status(entries);
 			const auto refused = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
-			Check(!refused.ok && f.switches == 0 && refused.error.starts_with("Resolve changes"), "a change beside an interrupted switch refuses: " + entries);
+			Check(!refused.ok && f.switches == 0 && refused.error.starts_with("This working copy is locked, incomplete") && refused.error.find("branch picker") == std::string::npos, "a change beside an interrupted switch refuses: " + entries);
 		}
 		std::cout << "PASS: an interrupted switch is unlocked and can be finished or undone\n";
 	}
@@ -399,7 +395,7 @@ namespace
 			f.failure_text = "E155004: Run 'svn cleanup' to remove locks (type 'svn help cleanup' for details)";
 			f.fails = [](const std::vector<std::string>& args) { return args[0] == "switch"; };
 			const auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
-			Check(!result.ok && result.error == "SVN did not confirm the switch. E155004: Run 'svn cleanup' to remove locks (type 'svn help cleanup' for details). Nothing was rolled back; inspect the working copy before retrying.", "switch failure keeps the inspection warning and adds svn's reason: " + result.error);
+			Check(!result.ok && result.error == "SVN did not confirm the switch. E155004: Run 'svn cleanup' to remove locks (type 'svn help cleanup' for details). Nothing was rolled back. The working copy is still on ^/lines/main.", "switch failure adds svn's reason and where the working copy is: " + result.error);
 			Check(result.error.find('\n') == std::string::npos, "one line");
 			Check(f.cleanups == 0, "another svn command's lock on the working copy is never cleaned up");
 		}
@@ -409,6 +405,70 @@ namespace
 			Check(!result.ok && result.error == "Could not discover directories in that SVN repository folder.", "a failure without a reason keeps the service's sentence");
 		}
 		std::cout << "PASS: SVN failure reasons carried into discovery and switch refusals\n";
+	}
+	/// A switch cut off partway, and every attempt after it, names the steps that finish it.
+	void InterruptedSwitchStepsCases()
+	{
+		const std::string steps = "in the working copy, run svn cleanup and then svn switch \"file:///private/repository/lines/feature%20%26%20fix\".";
+		const std::string picker = "choose ^/lines/feature & fix in the branch picker, or the previous folder to go back. Outside UAM, ";
+		{
+			// Unlocked, with nothing but the stopped switch's own marks: the picker finishes it, also after a second cut.
+			Fixture f; auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.failure_text = "Canceled.";
+			f.fails = [&](const std::vector<std::string>& args)
+			{
+				if (args[0] != "switch") return false;
+				++f.switches;
+				f.url = "file:///private/repository/lines/feature%20%26%20fix"; f.revision = f.head;
+				f.status = "<?xml version=\"1.0\"?><status><target path=\"copy\"><entry path=\"copy\"><wc-status item=\"incomplete\" props=\"none\"/></entry><entry path=\"copy/child\"><wc-status item=\"normal\" props=\"none\" switched=\"true\"/></entry></target></status>";
+				return true;
+			};
+			for (int attempt = 1; attempt <= 2; ++attempt)
+			{
+				const auto cut = uam::SwitchSvnBranch(f.scope, found.context, "^/lines/feature & fix", f.Runner());
+				Check(!cut.ok && f.switches == attempt && f.cleanups == attempt && cut.error == "SVN did not confirm the switch. Canceled. Nothing was rolled back. It stopped partway, so the working copy can hold files from both folders. To finish it, " + picker + steps, "a switch canceled partway offers the picker and names the steps: " + cut.error);
+				found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			}
+		}
+		for (const std::string& left : {"item=\"incomplete\"", "item=\"normal\" wc-locked=\"true\"", "item=\"normal\" switched=\"true\""})
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.failure_text = "E210002: Network connection closed unexpectedly";
+			f.fails = [&](const std::vector<std::string>& args)
+			{
+				if (args[0] != "switch") return false;
+				++f.switches;
+				// svn moves the root first, then its children one by one.
+				f.url = "file:///private/repository/lines/feature%20%26%20fix"; f.revision = f.head;
+				f.status = "<?xml version=\"1.0\"?><status><target path=\"copy\"><entry path=\"copy/child\"><wc-status " + left + "/></entry></target></status>";
+				return true;
+			};
+			const auto cut = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!cut.ok && cut.error == "SVN did not confirm the switch. E210002: Network connection closed unexpectedly. Nothing was rolled back. It stopped partway, so the working copy can hold files from both folders. To finish it, " + steps, "a switch cut off partway names the steps: " + cut.error);
+			const auto after = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			const auto again = uam::SwitchSvnBranch(f.scope, after.context, found.branches[1].path, f.Runner());
+			Check(!again.ok && f.switches == 1 && again.error.starts_with("This working copy is locked, incomplete or has folders from another branch") && again.error.ends_with(steps), "a later attempt names them too: " + again.error);
+		}
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.fails = [&](const std::vector<std::string>& args)
+			{
+				if (args[0] == "switch") f.status = "<?xml version=\"1.0\"?><status><target path=\"copy\"><entry path=\"copy\"><wc-status item=\"normal\" wc-locked=\"true\"/></entry></target></status>";
+				return args[0] == "switch";
+			};
+			const auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!result.ok && result.error.find("stopped partway, so") == std::string::npos && result.error.find("Once no other SVN command is using it, " + steps) != std::string::npos, "another SVN command's lock is not a switch that stopped partway: " + result.error);
+		}
+		for (const bool unlocked : {false, true})
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			// A stop ends the reads after the switch as well, but not the cleanup.
+			bool cut = false;
+			f.fails = [&](const std::vector<std::string>& args) { cut = cut || args[0] == "switch"; return cut && (args[0] != "cleanup" || !unlocked); };
+			const auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!result.ok && result.error == "SVN did not confirm the switch. Nothing was rolled back. If it stopped partway, " + (unlocked ? picker : "") + steps, "a working copy that cannot be read claims no state: " + result.error);
+		}
+		std::cout << "PASS: an interrupted switch names svn cleanup and the switch that finishes it\n";
 	}
 	/// The log keeps svn's own error lines only: no command output, workspace paths shortened, URL user names removed,
 	/// and one entry per operation and code at a time.
@@ -542,6 +602,7 @@ namespace
 		LargeWorkingCopyCases();
 		SlowSwitchCases();
 		InterruptedSwitchCases();
+		InterruptedSwitchStepsCases();
 		SpecialCharacterCases();
 		WorkspaceRemapLeaseCase();
 		{
@@ -677,6 +738,29 @@ namespace
 		Check(found.ok && found.branches.size() == 2, "a working copy without the files this account may not read is listed: " + found.error);
 		std::cout << "PASS: real svnserve hides a folder and a file, and the working copy still counts as complete\n";
 	}
+	/// Real svn whose connection drops in the middle of a switch (`cut`): the script runs the steps the errors show, and the
+	/// working copy is then listed on that branch and can be switched back.
+	void InterruptedSwitch(const std::filesystem::path& directory, const std::string& config, const bool cut)
+	{
+		uam::SvnBranchScope scope{directory, directory, {}, true};
+		const uam::SvnBranchRunner run = RealRunner(config, true);
+		const auto found = uam::DiscoverSvnBranches(scope, "^/lines", run);
+		Check(found.ok && found.branches.size() == 2, "the working copy is listed: " + found.error);
+		if (cut)
+		{
+			const auto first = uam::SwitchSvnBranch(scope, found.context, "^/lines/next", run);
+			Check(!first.ok && first.error.find("E210002") != std::string::npos && first.error.find("It stopped partway") != std::string::npos, "the dropped connection is reported: " + first.error);
+			const auto listed = uam::DiscoverSvnBranches(scope, "^/lines", run);
+			const auto again = uam::SwitchSvnBranch(scope, listed.context, "^/lines/next", run);
+			Check(!again.ok && again.error.find("It stopped partway") != std::string::npos, "finishing it over the same connection stops partway too: " + again.error);
+			std::cout << "ERROR " << first.error << "\nERROR " << again.error << "\n";
+			return;
+		}
+		for (const auto& branch : found.branches) Check(branch.current == (branch.name == "next"), "the working copy is on the branch the steps named");
+		const auto back = uam::SwitchSvnBranch(scope, found.context, "^/lines/main", run);
+		Check(back.ok, "and can be switched again: " + back.error);
+		std::cout << "PASS: the steps shown after a dropped connection finish the switch\n";
+	}
 	/// svn+ssh through the shared environment: ssh runs in batch mode and its refusal reads as missing credentials.
 	void SshProbe(const std::string& config, const std::string& url)
 	{
@@ -763,6 +847,7 @@ int main(int argc, char** argv)
 		else if (argc == 4 && std::string(argv[1]) == "--locale-off-integration") LocaleOffWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--credentials-integration") CredentialsWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--restricted-integration") RestrictedWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
+		else if (argc == 4 && (std::string(argv[1]) == "--cut-integration" || std::string(argv[1]) == "--repaired-integration")) InterruptedSwitch(uam::paths::PathFromUtf8(argv[2]), argv[3], std::string(argv[1]) == "--cut-integration");
 		else if (argc == 4 && std::string(argv[1]) == "--ssh-probe") SshProbe(argv[2], argv[3]);
 		else if (argc == 2 && std::string(argv[1]) == "--ownership-regression") SourceOwnershipCases();
 		else if (argc == 2 && std::string(argv[1]) == "--depth-regression") SparseDescendantCases();

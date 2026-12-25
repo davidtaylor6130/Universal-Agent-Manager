@@ -1,6 +1,9 @@
 """Only disposable file:// repositories and a listen-once svnserve on 127.0.0.1; never an installed app or saved SVN profile."""
+import base64
+import filecmp
 import os
 import pathlib
+import re
 import shutil
 import socket
 import stat
@@ -181,3 +184,56 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
         finally:
             server.kill()
             server.wait(timeout=30)
+
+    if posix and shutil.which("svnserve"):
+        # A connection that drops in the middle of a switch: the tunnel stops after 150,000 bytes until the file `whole` exists.
+        dropped, tunnel_config, whole = root / "dropped", root / "tunnel config", root / "whole"
+        tunnel_config.mkdir()
+        tunnel = root / "tunnel.py"
+        tunnel.write_text(
+            "import os, subprocess\n"
+            "child = subprocess.Popen(['svnserve', '-t'], stdout=subprocess.PIPE)\n"
+            "left = 1 << 40 if os.path.exists(%r) else 150000\n" % str(whole) +
+            "while left > 0:\n"
+            "    data = os.read(child.stdout.fileno(), min(left, 4096))\n"
+            "    if not data:\n"
+            "        break\n"
+            "    os.write(1, data)\n"
+            "    left -= len(data)\n"
+            "child.kill()\n")
+        (tunnel_config / "config").write_text("[tunnels]\nssh = %s %s\n" % (sys.executable, tunnel))
+        subprocess.run(["svnadmin", "create", str(dropped)], check=True, timeout=30)
+        dropped_url = dropped.as_uri()
+        contents = root / "dropped-files"
+        run("mkdir", dropped_url + "/lines", "-m", "dropped layout")
+        for line in ("main", "next"):
+            for number in range(100):
+                file = contents / ("folder-%d" % (number % 4)) / ("file-%d.txt" % number)
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_bytes(base64.encodebytes(os.urandom(6000)))
+            if line == "main":
+                run("import", str(contents), dropped_url + "/lines/main", "-m", "main files")
+                run("copy", dropped_url + "/lines/main", dropped_url + "/lines/next", "-m", "next line")
+            else:
+                run("checkout", dropped_url + "/lines/next", "next-edit", cwd=root)
+                shutil.copytree(contents, root / "next-edit", dirs_exist_ok=True)
+                run("commit", str(root / "next-edit"), "-m", "next files")
+        tools = root / "terminal"
+        tools.mkdir()
+        (tools / "svn").write_text("#!/bin/sh\nexec '%s' --config-dir '%s' --non-interactive \"$@\"\n" % (shutil.which("svn"), tunnel_config))
+        (tools / "svn").chmod(0o755)
+        terminal = dict(fixture_environment, PATH=str(tools) + os.pathsep + bare_environment["PATH"])
+        dropped_copy = root / "dropped copy"
+        whole.touch()
+        subprocess.run([str(tools / "svn"), "checkout", "--quiet", "svn+ssh://fixture.invalid" + str(dropped) + "/lines/main@", str(dropped_copy)], check=True, timeout=60)
+        whole.unlink()
+        output = subprocess.run([str(binary), "--cut-integration", str(dropped_copy), str(tunnel_config)], check=True, timeout=120, stdout=subprocess.PIPE, text=True).stdout
+        print(output, end="")
+        steps = re.findall(r'in the working copy, run (svn cleanup) and then (svn switch "[^"]+")\.$', output, re.MULTILINE)
+        assert len(steps) == 2 and steps[0] == steps[1], "both errors must show the same steps"
+        whole.touch()
+        for step in steps[0]:
+            subprocess.run(step, shell=True, cwd=dropped_copy, env=terminal, check=True, timeout=60, stdout=subprocess.DEVNULL)
+        for file in contents.rglob("*.txt"):
+            assert filecmp.cmp(file, dropped_copy / file.relative_to(contents), shallow=False), "every file must be the new branch's"
+        subprocess.run([str(binary), "--repaired-integration", str(dropped_copy), str(tunnel_config)], check=True, timeout=120)

@@ -1319,7 +1319,7 @@ UAM_TEST(SvnInterruptedSwitchCanBeFinishedOrUndoneFromThePicker)
 		const uam::SvnBranchResult stopped = switch_to("^/branches/x");
 		write_revision(intact);
 		UAM_ASSERT(!stopped.ok);
-		UAM_ASSERT(stopped.error.find("Choose the new folder again to finish, or the previous one to go back.") != std::string::npos);
+		UAM_ASSERT(stopped.error.find("To finish it, choose ^/branches/x in the branch picker, or the previous folder to go back.") != std::string::npos);
 		UAM_ASSERT_EQ(uam::DiscoverSvnBranches(scope, {}, run).context.url, url + "/branches/x");
 	};
 

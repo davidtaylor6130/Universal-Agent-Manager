@@ -580,8 +580,8 @@ case "$1" in
 info)
     case "$3" in
     wc-root) printf '%s\n' "$UAM_TEST_SVN_ROOT" ;;
-    url) printf '%s\n' 'file:///private-fixture/trunk' ;;
-    repos-uuid) printf '%s\n' 'private-fixture-uuid' ;;
+    url) printf '%s\n' "${UAM_TEST_SVN_URL:-file:///private-fixture/trunk}" ;;
+    repos-uuid) printf '%s\n' "${UAM_TEST_SVN_UUID:-private-fixture-uuid}" ;;
     kind)
         if [ "$UAM_TEST_SVN_MODE" = unversioned ]; then
             printf '%s\n' "svn: warning: W155010: The node '$PWD' was not found." "svn: E200009: Could not display info for all targets because some targets don't exist" >&2
@@ -867,6 +867,46 @@ UAM_TEST(SvnUpdateBeforeChatCancellationAndStaleSourceCannotPublish)
 			fixture.Wait(retry);
 			UAM_ASSERT_EQ(retry->merged, behavior == "canceled");
 			UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.log), "update\nupdate\n");
+		}
+	}
+#endif
+}
+
+UAM_TEST(SvnUpdateBeforeChatRetriesAfterTheWorkingCopyWasSwitchedOrRelocated)
+{
+#if !defined(_WIN32)
+	for (const std::string& state : {"failed", "started", "complete", "other repository"})
+	{
+		FakeSvnLaunchFixture fixture("failure");
+		const auto first = fixture.Start();
+		fixture.Wait(first);
+		UAM_ASSERT(!first->merged);
+		UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, fixture.app.chats.front()).state, uam::WorktreeLaunchPreparationState::Failed);
+		if (state != "failed" && state != "other repository")
+		{
+			const fs::path receipt = fs::directory_iterator(fixture.app.data_root / ".svn-launch")->path();
+			nlohmann::json saved = nlohmann::json::parse(uam::io::ReadTextFile(receipt));
+			UAM_ASSERT_EQ(saved.at("state").get<std::string>(), std::string("failed"));
+			saved["state"] = state;
+			UAM_ASSERT(uam::io::WriteTextFile(receipt, saved.dump()));
+		}
+		ScopedEnvVar mode("UAM_TEST_SVN_MODE", "success");
+		ScopedEnvVar url("UAM_TEST_SVN_URL", "https://moved.example.test/branches/next");
+		ScopedEnvVar uuid("UAM_TEST_SVN_UUID", state == "other repository" ? "another-uuid" : "private-fixture-uuid");
+		const auto retry = fixture.Start();
+		fixture.Wait(retry);
+		if (state == "failed" || state == "started")
+		{
+			if (!retry->merged) throw TestFailure(retry->error);
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.log), "update\nupdate\n");
+			fixture.Save(retry);
+		}
+		else
+		{
+			// A finished update keeps its address, and another repository is never taken for the recorded one.
+			UAM_ASSERT(!retry->merged);
+			UAM_ASSERT(retry->error.find("belongs to a different workspace") != std::string::npos);
+			UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.log), "update\n");
 		}
 	}
 #endif

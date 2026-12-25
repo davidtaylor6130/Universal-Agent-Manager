@@ -108,7 +108,7 @@ namespace uam
 		NotCreated,
 		/// The repository may have changed in an unconfirmed way (no confirmation, or a copy nested into another folder).
 		NeedsInspection,
-		/// Committed; the working copy stayed where it was.
+		/// Committed; the working copy was not found to be on the new branch.
 		CreatedNotSwitched,
 		CreatedAndSwitched,
 	};
@@ -122,7 +122,8 @@ namespace uam
 	/// confirms that commit from the repository log, then switches the working copy straight to that commit with the folder
 	/// switch's checks. The working copy must still match `expected` (directory, URL, repository, UUID and revision) and be
 	/// clean before anything is committed. On success `branches` holds the new branch, marked current; after a commit whose
-	/// switch did not finish it holds the branch marked not current, and `error` says the branch was created.
+	/// switch was not confirmed it holds the branch, marked current only when the working copy was read back at it, and `error`
+	/// says the branch was created and where the working copy is.
 	SvnBranchCreateResult CreateSvnBranch(const SvnBranchScope&, const SvnBranchContext& expected, const SvnBranchCreateRequest&,
 	    const std::vector<SvnRepositoryLayout>&, const SvnBranchRunner&);
 
