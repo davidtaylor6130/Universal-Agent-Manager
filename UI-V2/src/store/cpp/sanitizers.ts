@@ -64,6 +64,7 @@ import type {
   VoiceInputCapabilities,
   VoiceInputSettings,
   VcsStorageSettings,
+  WorktreeCleanup,
   SvnMirrorCommit,
   SvnMirrorPublishResult,
   SvnMirrorPullResult,
@@ -2166,6 +2167,21 @@ export function sanitizeVcsStorageSettings(value: unknown): Partial<VcsStorageSe
   return settings
 }
 
+function sanitizeWorktreeCleanup(value: unknown): WorktreeCleanup | undefined {
+  if (!isRecord(value) || !Array.isArray(value.questions) || !Array.isArray(value.saved)) return undefined
+  const text = (entry: unknown) => typeof entry === 'string' ? entry : ''
+  const count = (entry: unknown) => typeof entry === 'number' && Number.isSafeInteger(entry) && entry > 0 ? entry : 0
+  const texts = (entry: unknown) => Array.isArray(entry) ? entry.filter((item): item is string => typeof item === 'string') : []
+  return {
+    questions: value.questions.filter(isRecord).filter((entry) => text(entry.id) && text(entry.state)).map((entry) => ({
+      id: text(entry.id), state: text(entry.state), folder: text(entry.folder), source: text(entry.source), branch: text(entry.branch), chatId: text(entry.chatId),
+      changed: texts(entry.changed), changedCount: count(entry.changedCount), ignored: texts(entry.ignored), ignoredCount: count(entry.ignoredCount),
+      commits: count(entry.commits), snapshot: entry.snapshot === true, shared: entry.shared === true, submodules: entry.submodules === true, savedCopy: entry.savedCopy === true, told: entry.told === true,
+    })),
+    saved: value.saved.filter(isRecord).map((entry) => ({ folder: text(entry.folder), savedAt: text(entry.savedAt), fileCount: count(entry.fileCount), chatIds: texts(entry.chatIds) })),
+  }
+}
+
 /** Partial bridge updates carry only explicitly supplied settings, so omitted values cannot reset saved configuration. */
 function sanitizeCppSettingsPatch(value: Record<string, unknown>): Partial<CppSettings> {
   const sanitized = sanitizeCppSettings(value)
@@ -2355,6 +2371,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
   return {
     ...sanitizeVoiceInputSettings(value),
     ...sanitizeVcsStorageSettings(value),
+    worktreeCleanup: sanitizeWorktreeCleanup(value.worktreeCleanup),
     providerAvailability: sanitizeProviderAvailability(value.providerAvailability),
     activeProviderId: stringOr(value.activeProviderId, DEFAULT_PROVIDER_ID),
     theme,

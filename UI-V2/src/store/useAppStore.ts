@@ -113,6 +113,7 @@ function mapCppGoal(chatId: string, cppGoal: CppGoal): Goal {
 function deserializeState(
   cpp: CppAppState,
   existing: VoiceInputSettings & VcsStorageSettings & {
+    worktreeCleanup: AppState['worktreeCleanup']
     providerAvailability?: ProviderAvailabilityOverride[]
     sessions: Session[]
     folders: Folder[]
@@ -393,6 +394,7 @@ function deserializeState(
     worktreeRetentionDays: cpp.settings.worktreeRetentionDays ?? existing.worktreeRetentionDays,
     backupLogRetentionDays: cpp.settings.backupLogRetentionDays ?? existing.backupLogRetentionDays,
     httpCacheClearIntervalDays: cpp.settings.httpCacheClearIntervalDays ?? existing.httpCacheClearIntervalDays,
+    worktreeCleanup: cpp.settings.worktreeCleanup ?? existing.worktreeCleanup,
     centralProviderConfiguration: cpp.settings.centralProviderConfiguration ?? DEFAULT_CENTRAL_PROVIDER_CONFIGURATION,
     mcpServers: cpp.settings.mcpServers ?? [],
     ...(SSH_ENABLED ? { executionRouting: cpp.settings.executionRouting ?? existing.executionRouting } : {}),
@@ -648,6 +650,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     worktreeRetentionDays: patch.settings?.worktreeRetentionDays ?? current.worktreeRetentionDays,
     backupLogRetentionDays: patch.settings?.backupLogRetentionDays ?? current.backupLogRetentionDays,
     httpCacheClearIntervalDays: patch.settings?.httpCacheClearIntervalDays ?? current.httpCacheClearIntervalDays,
+    worktreeCleanup: patch.settings?.worktreeCleanup ?? current.worktreeCleanup,
     centralProviderConfiguration: patch.settings?.centralProviderConfiguration ?? current.centralProviderConfiguration,
     mcpServers: patch.settings?.mcpServers ?? current.mcpServers,
     ...(SSH_ENABLED ? { executionRouting: patch.settings?.executionRouting ?? current.executionRouting } : {}),
@@ -936,6 +939,7 @@ export const useAppStore = create<AppState>((set, get) => {
           worktreeRetentionDays: current.worktreeRetentionDays,
           backupLogRetentionDays: current.backupLogRetentionDays,
           httpCacheClearIntervalDays: current.httpCacheClearIntervalDays,
+          worktreeCleanup: current.worktreeCleanup,
           fileExplorerApplication: current.fileExplorerApplication,
           windowsPowerShell: current.windowsPowerShell,
         defaultEditorPresetId: current.defaultEditorPresetId,
@@ -1540,6 +1544,7 @@ export const useAppStore = create<AppState>((set, get) => {
       worktreeRetentionDays: current.worktreeRetentionDays,
       backupLogRetentionDays: current.backupLogRetentionDays,
       httpCacheClearIntervalDays: current.httpCacheClearIntervalDays,
+      worktreeCleanup: current.worktreeCleanup,
       fileExplorerApplication: current.fileExplorerApplication,
       windowsPowerShell: current.windowsPowerShell,
       defaultEditorPresetId: current.defaultEditorPresetId,

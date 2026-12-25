@@ -3057,6 +3057,19 @@ namespace uam
 	// StateSerializer implementation
 	// ---------------------------------------------------------------------------
 
+	nlohmann::json StateSerializer::SerializeWorktreeCleanup(const AppState& app)
+	{
+		nlohmann::json questions = nlohmann::json::array(), saved = nlohmann::json::array();
+		for (const WorktreeCleanupQuestion& question : app.worktree_cleanup_questions)
+			questions.push_back({{"id", question.id}, {"state", question.state}, {"folder", paths::Utf8PathString(question.folder)}, {"source", paths::Utf8PathString(question.source)},
+			    {"branch", question.branch_name}, {"chatId", question.chat_id}, {"changed", question.changed}, {"changedCount", question.changed_count},
+			    {"ignored", question.ignored}, {"ignoredCount", question.ignored_count}, {"commits", question.commits}, {"snapshot", question.snapshot}, {"shared", question.shared}, {"submodules", question.submodules},
+			    {"savedCopy", question.saved_copy}, {"told", question.told}});
+		for (const SavedWorktreeSummary& copy : app.saved_worktrees)
+			if (!copy.chat_ids.empty()) saved.push_back({{"folder", paths::Utf8PathString(copy.folder)}, {"savedAt", copy.saved_at}, {"fileCount", copy.file_count}, {"chatIds", copy.chat_ids}});
+		return {{"questions", std::move(questions)}, {"saved", std::move(saved)}};
+	}
+
 	nlohmann::json StateSerializer::SerializeStartupNativeImports(const StartupNativeImportSnapshot& snapshot)
 	{
 		nlohmann::json candidates = nlohmann::json::array();
@@ -3289,6 +3302,7 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
+			j["settings"]["worktreeCleanup"] = SerializeWorktreeCleanup(app);
 			DecorateExecutionHosts(app, j["settings"]);
 		}
 
@@ -3541,7 +3555,7 @@ namespace uam
 			    {settings, profiles, known.cli_versions.Version(app.runtime_cli_versions_by_provider_id), known.cli_tasks.Version(CliTaskFields(app)), known.cli_blocking_chats.Version(ProviderCliBlockingChats(app))},
 			    app.provider_profiles.size() * (app.settings.execution_hosts.size() + 1), false, [&app] { return SerializeCliVersionManager(app); });
 			const bool revocation_pending = !app.computer_use_revocation_pending_chat_ids.empty();
-			AddPushedSlice(state, "settings", known.settings_slice, {settings, known.settings_status.Version((revocation_pending ? "1" : "0") + app.memory_last_status)}, app.settings.execution_hosts.size() + 1, true,
+			AddPushedSlice(state, "settings", known.settings_slice, {settings, known.settings_status.Version((revocation_pending ? "1" : "0") + StateSerializer::SerializeWorktreeCleanup(app).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace) + app.memory_last_status)}, app.settings.execution_hosts.size() + 1, true,
 			    [&app] { return StateSerializer::SerializeSettingsForPatch(app); });
 		}
 	} // namespace
@@ -3556,6 +3570,7 @@ namespace uam
 	{
 		nlohmann::json settings = uam::settings_frontend_json::SerializeLiveSettingsFields(app.settings, app.memory_last_status);
 		settings["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
+		settings["worktreeCleanup"] = SerializeWorktreeCleanup(app);
 		DecorateExecutionHosts(app, settings);
 		return settings;
 	}
@@ -3640,6 +3655,7 @@ namespace uam
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;
 			j["settings"]["branchSwitchSystems"] = BranchSwitchSystems();
+			j["settings"]["worktreeCleanup"] = SerializeWorktreeCleanup(app);
 			DecorateExecutionHosts(app, j["settings"]);
 		}
 

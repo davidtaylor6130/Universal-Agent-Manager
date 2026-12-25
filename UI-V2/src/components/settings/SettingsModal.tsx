@@ -1,5 +1,7 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
 import { VcsAdapterSettings } from './VcsAdapterSettings'
+import { AutomaticCleanupSettingsSection } from './AutomaticCleanupSettingsSection'
+import { UnusedWorktreesSettingsSection } from './UnusedWorktreesSettingsSection'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -658,7 +660,7 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   permissions: 'privacy local network microphone speech recording accessibility authorization',
   'permission-rules': 'command rules allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test',
   vcs: 'git svn source control version control worktrees checkpoints commits revisions base branch merge squash patch pull',
-  'storage-cleanup': 'data folder directory storage migration restart cleanup retention worktrees backup logs cache days',
+  'storage-cleanup': 'data folder directory storage migration restart cleanup retention backup logs cache days',
   appearance: 'themes colours colors palettes dark light import export sidebar icons worktree paths compact working activity typography font fonts size text code monospace terminal message input',
   defaults: `models reasoning providers permissions safety approval yolo memory defaults ${PROVIDER_SEARCH_TERMS} reviewer`,
   agents: `agents agent store create edit delete helpers subagents instructions import providers ${PROVIDER_SEARCH_TERMS}`,
@@ -676,7 +678,7 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   editors: 'editors extensions associations groups default vscode clion file types file explorer finder open powershell pwsh terminal shell',
   'shell-actions': 'finder explorer context menus shell actions groups save',
   'compute-pools': 'compute pools limit concurrency slots queue gpu models local inference',
-  'chat-data': 'chat data native provider history discovery storage import export backup',
+  'chat-data': 'chat data native provider history discovery storage import export backup automatic cleanup retention unused worktrees setup copies patches weeks',
   about: 'version build release updates app information',
 }
 
@@ -1113,6 +1115,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const vcsRef = useRef<SettingsDraftHandle>(null)
   const routingRef = useRef<ExecutionRoutingSettingsHandle>(null)
   const cleanupRef = useRef<SettingsDraftHandle>(null)
+  const automaticCleanupRef = useRef<SettingsDraftHandle>(null)
   const dataFolderRef = useRef<DataFolderSettingsHandle>(null)
   const providerAvailabilityRef = useRef<SettingsDraftHandle>(null)
   const customAcpRef = useRef<CustomAcpAgentSettingsHandle>(null)
@@ -1195,7 +1198,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     else if (selectedSection === 'markdown-store' && markdownStoreRef.current) markdownStoreRef.current.requestLeave(next)
     else if (selectedSection === 'shell-actions' && shellRef.current) shellRef.current.requestLeave(next)
     else if ((selectedSection === 'central-configuration' || selectedSection === 'agents') && centralRef.current) centralRef.current.requestLeave(next)
-    else if ((selectedSection === 'mcp-servers' && mcpDraftDirty) || (selectedSection === 'chat-data' && importFiltersDirty) || (SSH_ENABLED && selectedSection === 'remote-hosts' && remoteHostOptionsDirty)) { setDiscardExit(() => next); setConfirmDiscard(true) }
+    else if (selectedSection === 'chat-data') {
+      const leaveFilters = () => { if (importFiltersDirty) { setDiscardExit(() => next); setConfirmDiscard(true) } else next() }
+      if (automaticCleanupRef.current) automaticCleanupRef.current.requestLeave(leaveFilters)
+      else leaveFilters()
+    }
+    else if ((selectedSection === 'mcp-servers' && mcpDraftDirty) || (SSH_ENABLED && selectedSection === 'remote-hosts' && remoteHostOptionsDirty)) { setDiscardExit(() => next); setConfirmDiscard(true) }
     else next()
   }
   const editorDirty = editorAssociationsDraft.some(item => {
@@ -1237,6 +1245,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const changeSectionRef = useRef(changeSection)
   changeSectionRef.current = changeSection
   selectedSectionRef.current = selectedSection
+  const requestedSection = useAppStore((state) => state.requestedSettingsSection)
+  useEffect(() => {
+    if (!requestedSection) return
+    useAppStore.setState({ requestedSettingsSection: null })
+    changeSectionRef.current(requestedSection)
+  }, [requestedSection])
 
   useImperativeHandle(ref, () => ({ requestClose, showMemory: () => changeSection('memory-store') }))
 
@@ -3313,6 +3327,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               }
             />
           </SettingsSection>
+          <AutomaticCleanupSettingsSection ref={automaticCleanupRef} />
+          <UnusedWorktreesSettingsSection />
         </div>
       )
     }

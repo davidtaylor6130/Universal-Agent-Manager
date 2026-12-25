@@ -5,6 +5,7 @@
 
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -126,6 +127,12 @@ namespace uam
 	/// Drops the renamed worktree's Git record and deletes its files; false when some are left for a later try.
 	bool FinishWorktreeTombstone(const std::filesystem::path& tombstone, std::stop_token stop_token = {});
 
+	/// Puts back a worktree that was being checked for removal when UAM stopped. False when `folder` is not such a folder.
+	/// `make_room` moves aside what something else created at its place, for when no chat can be working there yet.
+	bool ReturnCheckedWorktree(const std::filesystem::path& folder, bool make_room = false);
+	/// The same for every such folder, at startup and whatever the cleanup settings are.
+	void ReturnCheckedWorktrees(const std::filesystem::path& data_root);
+
 	struct GitWorktreeRetentionCandidate
 	{
 		std::filesystem::path directory;
@@ -134,6 +141,51 @@ namespace uam
 		std::string head_sha;
 		std::filesystem::file_time_type activity_at;
 	};
+
+	/// What an unused worktree still holds that removing it would lose, for the question Automatic cleanup asks.
+	struct GitWorktreeUnsavedWork
+	{
+		/// The first few changed and new files, and how many there are.
+		std::vector<std::string> changed;
+		std::size_t changed_count = 0;
+		/// Likewise for ignored files and folders.
+		std::vector<std::string> ignored;
+		std::size_t ignored_count = 0;
+		/// Commits that no other branch and no remote holds.
+		std::size_t commits = 0;
+		/// Initialised submodules, whose own files are not looked through completely.
+		bool submodules = false;
+		/// Differs once any of this, or a named file's size or time, has changed: an answer counts only for the state it was given for.
+		std::string state;
+		bool Any() const { return changed_count != 0 || ignored_count != 0 || commits != 0; }
+	};
+
+	/// Names one worktree folder the same way whether it exists or not, and whichever link leads to it.
+	std::string WorktreeFolderKey(const std::filesystem::path& worktree);
+
+	/// The changed files of a worktree whose folder was removed, kept in `worktrees/saved/<id>` until they are put back.
+	struct SavedWorktreeChanges
+	{
+		std::string id;
+		std::filesystem::path folder;
+		std::filesystem::path worktree;
+		std::filesystem::path repository;
+		std::string branch_name;
+		std::string head_sha;
+		std::string files_tree;
+		std::string staged_tree;
+		std::string saved_at;
+		std::vector<std::string> files;
+		std::size_t file_count = 0;
+	};
+	std::vector<SavedWorktreeChanges> ListSavedWorktreeChanges(const std::filesystem::path& data_root);
+	/// The saved changes that stand in for the missing worktree this chat works in, its own or its parent chat's; empty while that worktree exists.
+	std::optional<SavedWorktreeChanges> SavedChangesInPlaceOfWorktree(const std::filesystem::path& data_root, const ChatSession& chat);
+	/// Deletes the saved copy and the ref that keeps its commit.
+	bool RemoveSavedWorktreeChanges(const SavedWorktreeChanges& saved);
+	/// Deletes checkouts a save or restore left behind when it was interrupted more than a day ago. Never a finished copy.
+	void RemoveAbandonedSavedWorktreeWork(const std::filesystem::path& data_root, std::stop_token stop_token = {});
+	inline constexpr std::string_view kWorktreeReducedMessage = "This chat's worktree folder was removed and only its changed files were kept. Choose Restore worktree in the chat to put it back first.";
 
 	struct GitTurnRollbackSnapshot
 	{
@@ -190,13 +242,23 @@ namespace uam
 		explicit GitWorktreeService(std::function<void(GitWorktreeCleanupStage)> cleanup_hook_for_tests = {})
 		    : m_cleanup_hook_for_tests(std::move(cleanup_hook_for_tests)) {}
 		/// Background-only inspection. Removal requires a separate exclusive workspace lease and fresh reference validation.
+		/// Refuses a worktree that holds any work, unless `work` is given to describe it.
 		bool InspectRetentionCandidate(const std::filesystem::path& data_root, const std::filesystem::path& source_root,
 		    const std::filesystem::path& worktree, const std::vector<std::filesystem::path>& protected_paths,
-		    GitWorktreeRetentionCandidate& candidate, std::stop_token stop_token = {}, int retention_days = 14) const;
+		    GitWorktreeRetentionCandidate& candidate, std::stop_token stop_token = {}, int retention_days = 14, GitWorktreeUnsavedWork* work = nullptr) const;
 		/// Requires the live data-root gate's exclusive lease and freshly captured references. Keeps the branch and its commits.
+		/// Work in the worktree is only removed with `answered_state`, the state the person was shown when they chose to remove it.
 		bool RemoveRetentionCandidate(const std::filesystem::path& data_root, const std::filesystem::path& source_root,
 		    const GitWorktreeRetentionCandidate& candidate, const std::vector<std::filesystem::path>& protected_paths,
-		    const WorkspaceLeaseGate::Lease& lease, std::stop_token stop_token = {}, int retention_days = 14, std::filesystem::path* tombstone_out = nullptr) const;
+		    const WorkspaceLeaseGate::Lease& lease, std::stop_token stop_token = {}, int retention_days = 14, std::filesystem::path* tombstone_out = nullptr, const std::string& answered_state = {}) const;
+		/// Saves the uncommitted and new files, proves the copy by rebuilding the whole worktree from it in a second checkout, and
+		/// only then moves the worktree aside for FinishWorktreeTombstone. On any doubt nothing is removed and `error` says why.
+		bool SaveChangesAndRemoveWorktree(const std::filesystem::path& data_root, const std::filesystem::path& source_root,
+		    const GitWorktreeRetentionCandidate& candidate, const std::vector<std::filesystem::path>& protected_paths,
+		    const WorkspaceLeaseGate::Lease& lease, int retention_days, const std::string& answered_state,
+		    std::filesystem::path& tombstone, std::string& error, std::stop_token stop_token = {}) const;
+		/// Puts the worktree back where it was, on its branch, with the same staged, changed and new files, then drops the saved copy.
+		bool RestoreSavedWorktree(const std::filesystem::path& data_root, const SavedWorktreeChanges& saved, std::string& error, std::stop_token stop_token = {}) const;
 		/// Background-only inspection of a plain-folder snapshot repository (`worktrees/<key>/managed-repository-<id>`) that has no
 		/// linked worktree, no uncommitted or ignored files, no ref with commits beyond its snapshot and no activity within the retention period.
 		/// The caller also refuses snapshots that belong to a known chat.
@@ -234,7 +296,7 @@ namespace uam
 		bool ValidatePreparedWorkspace(const std::filesystem::path& root, const std::filesystem::path& receipt, const ChatSession& metadata, std::string& error, std::stop_token stop = {}) const;
 		GitWorktreeOperationResult CreateBranchForChat(const AppState& app, const ChatSession& source, ChatSession& branch, const std::string& checkpoint_sha) const;
 		bool RemoveUnusedBranchWorktree(const AppState& app, const ChatSession& branch, std::string* error_out = nullptr) const;
-		GitWorktreeOperationResult DiscardChatChanges(AppState& app, ChatSession& chat) const;
+		GitWorktreeOperationResult DiscardChatChanges(AppState& app, ChatSession& chat, const std::string& answered_state = {}) const;
 		GitWorktreeOperationResult PortChatChanges(AppState& app, ChatSession& chat) const;
 		GitWorktreeOperationResult PortCommittedChanges(AppState& app, const ChatSession& chat, std::stop_token stop) const;
 		bool CanCheckpointTurn(const AppState& app, const ChatSession& chat, std::string* reason_out = nullptr, std::stop_token stop_token = {}) const;

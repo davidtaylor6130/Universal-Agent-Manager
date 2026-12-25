@@ -5,7 +5,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/memory_service.h"
-#include "app/provider_setup_copies.h"
+#include "common/provider/provider_setup_copies.h"
 #include "common/memory/memory_categories.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"

@@ -914,6 +914,8 @@ namespace uam
 		}
 		if (WorktreeLaunchWaitsForChatSave(app, chat))
 			return {WorktreeLaunchPreparationState::Pending, {}, {}};
+		// Without its folder a provider would start somewhere else or in an empty one.
+		if (SavedChangesInPlaceOfWorktree(app.data_root, chat)) return {WorktreeLaunchPreparationState::Failed, std::string(kWorktreeReducedMessage), {}};
 		const bool remote_workspace = !paths::IsControllerLocalWorkspace(chat);
 		if (remote_workspace && explicit_create && !app.settings.git_enabled)
 			return {WorktreeLaunchPreparationState::Failed, "Git is disabled in Settings.", {}};

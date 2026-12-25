@@ -1004,7 +1004,7 @@ UAM_TEST(DeletedMemoryLeavesEveryInstalledSetupCopy)
 	UAM_ASSERT(ReadFile(again / "memory/index.md").find(shared) != std::string::npos);
 }
 
-UAM_TEST(UnusedSetupCopiesAreRemovedAfterADayAndUsedOnesStay)
+UAM_TEST(UnusedSetupCopiesAreRemovedAfterTheirAgeAndUsedOnesStay)
 {
 	TempDir temp("uam-setup-copy-cleanup");
 	const fs::path root = temp.root / "data" / "runtime" / "provider-setup";
@@ -1031,18 +1031,18 @@ UAM_TEST(UnusedSetupCopiesAreRemovedAfterADayAndUsedOnesStay)
 	{
 		// A launch being prepared postpones the removal instead of making other launches wait for it.
 		const std::shared_lock<std::shared_mutex> launching(uam::provider_setup_copies::Mutex());
-		const std::size_t removed = std::async(std::launch::async, [&]() { return uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now); }).get();
+		const std::size_t removed = std::async(std::launch::async, [&]() { return uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, std::chrono::hours(24), {}, now); }).get();
 		UAM_ASSERT_EQ(removed, std::size_t(1));
 		UAM_ASSERT(fs::exists(unused) && !fs::exists(interrupted));
 	}
-	UAM_ASSERT_EQ(uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now), std::size_t(1));
+	UAM_ASSERT_EQ(uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, std::chrono::hours(24), {}, now), std::size_t(1));
 	UAM_ASSERT(!fs::exists(unused) && !fs::exists(interrupted));
 	UAM_ASSERT(fs::exists(running / "memory/index.md") && fs::exists(recent / "memory/index.md") && fs::exists(foreign / "memory/index.md"));
 #if !defined(_WIN32)
 	UAM_ASSERT(fs::is_symlink(root / "0000000000000005") && fs::exists(temp.root / "outside" / "owner.json"));
 #endif
 
-	// Starting a chat with an old copy again counts as use, so it stays for another day.
+	// Starting a chat with an old copy again counts as use, so it stays.
 	AppSettings settings;
 	settings.central_provider_configuration.enabled = true;
 	ChatSession chat;
@@ -1053,7 +1053,7 @@ UAM_TEST(UnusedSetupCopiesAreRemovedAfterADayAndUsedOnesStay)
 	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, ExecutionHost{}, temp.root, bundle, error));
 	fs::last_write_time(bundle.local_directory / "owner.json", now - std::chrono::hours(500));
 	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, ExecutionHost{}, temp.root, bundle, error));
-	(void)uam::provider_setup_copies::RemoveUnused(temp.root / "data", {}, {}, now);
+	(void)uam::provider_setup_copies::RemoveUnused(temp.root / "data", {}, std::chrono::hours(24), {}, now);
 	UAM_ASSERT(fs::exists(bundle.local_directory / "owner.json"));
 }
 

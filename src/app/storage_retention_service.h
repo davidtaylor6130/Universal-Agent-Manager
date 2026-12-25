@@ -21,7 +21,7 @@ namespace uam
 		bool operator==(const StorageRetentionPolicy&) const = default;
 	};
 
-	/// Also removes installed provider setup copies that nothing has used for a day, at startup and then hourly.
+	/// Also removes setup, custom agent and attached skill copies unused for the Automatic cleanup age, at startup and then hourly.
 	/// Owns storage-retention.json independently of ordinary settings snapshots; browser profiles are never traversed.
 	class StorageRetentionService
 	{
@@ -97,5 +97,6 @@ namespace uam
 		std::shared_ptr<Owner> m_setupCopies;
 		std::future<void> m_setupCopiesWorker;
 		int64_t m_setupCopiesAtMs = 0;
+		std::chrono::hours m_setupCopiesAge{};
 	};
 }

@@ -12,6 +12,7 @@
 #include "app/vcs_provider.h"
 #include "app/workspace_vcs_context_service.h"
 #include "app/worktree_launch_preparation_service.h"
+#include "app/worktree_retention_service.h"
 #include "cef/cef_push.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/execution_host_config.h"
@@ -188,12 +189,15 @@ namespace
 		target.updated_at = source.updated_at;
 	}
 
+	/// `carry_out` replaces what `operation` does with the same admission, fences and publication; `finished` runs last on the app thread.
 	void RunWorktreeOperationAsync(std::weak_ptr<void> lifetime, uam::AppState& app,
 	                               CefRefPtr<CefBrowser> browser,
 	                               CefRefPtr<CefMessageRouterBrowserSide::Callback> callback,
 	                               const std::string& chat_id,
 	                               WorktreeOperation operation,
-	                               std::string failure_fallback)
+	                               std::string failure_fallback,
+	                               std::function<uam::GitWorktreeOperationResult(uam::AppState&, ChatSession&)> carry_out = {},
+	                               std::function<void(bool)> finished_operation = {})
 	{
 		std::shared_ptr<const uam::ManagedWorktreeFamily> family;
 		std::vector<std::string> fenced_ids{chat_id};
@@ -232,7 +236,7 @@ namespace
 		// A query that could not be queued never runs its completion, so its gate entry is released here.
 		const bool queued = RunAsyncCefQuery(std::move(lifetime),
 		    callback,
-		    [snapshot_inputs = std::move(snapshot_inputs), state, family, family_request, chat_id, operation, failure_fallback = std::move(failure_fallback)]() mutable
+		    [snapshot_inputs = std::move(snapshot_inputs), state, family, family_request, chat_id, operation, failure_fallback = std::move(failure_fallback), carry_out = std::move(carry_out)]() mutable
 		    {
 			    struct FinishFamilyWorker
 			    {
@@ -267,7 +271,7 @@ namespace
 			    snapshot.chats.push_back(std::move(*chat));
 			    snapshot.worktree_cleanup_family = family;
 			    const uam::VcsProvider& provider = uam::IsolationProviderFor(snapshot, snapshot.chats.front());
-			    state->result = (provider.*operation)(snapshot, snapshot.chats.front());
+			    state->result = carry_out ? carry_out(snapshot, snapshot.chats.front()) : (provider.*operation)(snapshot, snapshot.chats.front());
 			    CaptureWorktreeFields(*state, snapshot.chats.front());
 			    if (!state->result.ok)
 			    {
@@ -280,8 +284,14 @@ namespace
 			    }
 			    return AsyncDisplaySuccess(SerializeGitWorktreeResult(state->result));
 		    },
-		    [live_app, browser, state, chat_id, fenced_ids, family_request](AsyncCefResult& result)
+		    [live_app, browser, state, chat_id, fenced_ids, family_request, finished_operation = std::move(finished_operation)](AsyncCefResult& result)
 		    {
+			    struct Finished
+			    {
+				    const std::function<void(bool)>& run;
+				    const AsyncCefResult& result;
+				    ~Finished() { if (run) run(result.ok); }
+			    } finished{finished_operation, result};
 			    bool owns_completion = true;
 			    if (family_request)
 			    {
@@ -583,6 +593,73 @@ void UamQueryHandler::HandleDiscardChatWorktreeChanges(CefRefPtr<CefBrowser> bro
 	                          chat->id,
 	                          &uam::VcsProvider::DiscardIsolatedChanges,
 	                          "Failed to discard worktree changes.");
+}
+
+namespace
+{
+	/// Runs one answer about an unused worktree, or a restore, with every chat of that folder fenced until it is done.
+	void RunWorktreeCleanupTask(std::weak_ptr<void> lifetime, uam::AppState& app, CefRefPtr<CefTaskRunner> runner, CefRefPtr<CefBrowser> browser,
+	    CefRefPtr<CefMessageRouterBrowserSide::Callback> cb, std::shared_ptr<uam::WorktreeRetentionService::AnswerTask> task)
+	{
+		app.worktree_operation_chat_ids.insert(task->chat_ids.begin(), task->chat_ids.end());
+		uam::AppState* live_app = &app;
+		const bool queued = RunAsyncCefQuery(runner, std::move(lifetime), cb,
+		    [task]
+		    {
+			    std::string error;
+			    if (!uam::WorktreeRetentionService::Run(*task, error)) return AsyncFailure(409, error);
+			    if (!task->tombstone.empty()) (void)uam::FinishWorktreeTombstone(task->tombstone);
+			    return AsyncSuccess(nlohmann::json::object());
+		    },
+		    [live_app, browser, task](AsyncCefResult& result)
+		    {
+			    for (const std::string& id : task->chat_ids) live_app->worktree_operation_chat_ids.erase(id);
+			    uam::WorktreeRetentionService::Finish(*live_app, *task, result.ok);
+			    uam::PushStateUpdateIfChanged(browser, *live_app);
+		    });
+		if (!queued) for (const std::string& id : task->chat_ids) app.worktree_operation_chat_ids.erase(id);
+	}
+}
+
+void UamQueryHandler::HandleAnswerWorktreeCleanup(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const std::string answer = payload.value("answer", "");
+	const std::string id = payload.value("id", "");
+	const std::optional<uam::WorktreeCleanupAnswer> choice = answer == "told" ? std::optional(uam::WorktreeCleanupAnswer::Told) : answer == "keep" ? std::optional(uam::WorktreeCleanupAnswer::Keep)
+	    : answer == "remove" ? std::optional(uam::WorktreeCleanupAnswer::Remove) : answer == "saveChanges" ? std::optional(uam::WorktreeCleanupAnswer::SaveChanges) : std::nullopt;
+	if (!choice || (id.empty() && *choice != uam::WorktreeCleanupAnswer::Told)) { cb->Failure(400, "An answer about a worktree needs its id and told, keep, remove or saveChanges."); return; }
+	std::string error;
+	const std::shared_ptr<uam::WorktreeRetentionService::AnswerTask> task = uam::WorktreeRetentionService::Begin(m_app, *choice, id, payload.value("state", ""), error);
+	if (!task) { cb->Failure(409, error); return; }
+	if (task->discard_chat_id.empty())
+	{
+		RunWorktreeCleanupTask(m_asyncLifetime, m_app, SlowQueryRunner("worktree-cleanup"), browser, cb, task);
+		return;
+	}
+	uam::AppState* live_app = &m_app;
+	RunWorktreeOperationAsync(m_asyncLifetime, m_app, browser, cb, task->discard_chat_id, &uam::VcsProvider::DiscardIsolatedChanges, "Failed to remove the worktree.",
+	    [task](uam::AppState& snapshot, ChatSession& chat)
+	    {
+		    uam::GitWorktreeOperationResult result;
+		    result.message = "This worktree changed since you were asked, or could not be checked. It was kept.";
+		    // Its commits stay on the branch, as with every other worktree cleanup removes.
+		    return uam::WorktreeRetentionService::StillAsShown(*task) ? uam::GitWorktreeService().DiscardChatChanges(snapshot, chat, task->questions.front().state) : result;
+	    },
+	    [live_app, browser, task](const bool done)
+	    {
+		    uam::WorktreeRetentionService::Finish(*live_app, *task, done);
+		    uam::PushStateUpdateIfChanged(browser, *live_app);
+	    });
+}
+
+void UamQueryHandler::HandleRestoreChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
+	if (chat == nullptr) return;
+	std::string error;
+	const std::shared_ptr<uam::WorktreeRetentionService::AnswerTask> task = uam::WorktreeRetentionService::BeginRestore(m_app, *chat, error);
+	if (!task) { cb->Failure(409, error); return; }
+	RunWorktreeCleanupTask(m_asyncLifetime, m_app, SlowQueryRunner("worktree-cleanup"), browser, cb, task);
 }
 
 void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)

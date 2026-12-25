@@ -605,7 +605,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 		settings.default_new_chat_provider_id = SelectIncludedProvider(settings, kDefaultNewChatProviderIdKey, settings.default_new_chat_provider_id, settings.active_provider_id);
 		uam::settings::ClampRuntimeTimeoutSettings(settings);
 		settings.git_default_base_branch = uam::strings::Trim(settings.git_default_base_branch);
-		if (settings.worktree_retention_days < 1 || settings.worktree_retention_days > 3650) settings.worktree_retention_days = 14;
+		settings.worktree_retention_days = uam::settings::CleanupRetentionDays(settings.worktree_retention_days);
 		settings.ui_theme = uam::settings::NormalizeThemeId(settings.ui_theme);
 		uam::settings::ClampWindowSettings(settings);
 		uam::settings::ClampMemorySettings(settings);

@@ -8,6 +8,7 @@ import { LeftoverShellActionPrompt } from '../modals/LeftoverShellActionPrompt'
 import { CompanionConfirmationPrompt } from '../modals/CompanionConfirmationPrompt'
 import { ProviderMcpWarning } from '../shared/ProviderMcpWarning'
 import { nextAttentionSession } from '../../utils/nextAttention'
+import { worktreeCleanupName, worktreeCleanupReason } from '../../utils/worktreeCleanup'
 import { useShallow } from 'zustand/react/shallow'
 import { subscribeChatGridLayout } from '../../utils/chatGridStorage'
 import { subscribeSubagentNavigation } from '../../utils/subagentNavigation'
@@ -940,6 +941,7 @@ export function AppShell() {
     reportTimerNotices(timerNotices, (chatId) => useAppStore.getState().sessions.find((candidate) => candidate.id === chatId)?.name)
   }, [timerNotices])
   // Files a deletion could not remove. Each failed try is a new notice, so an earlier dismissal does not hide it.
+  const toldWorktrees = useRef(new Set<string>())
   const pendingDeletionNoticeId = useAppStore((s) => s.pendingDeletion ? `pending-deletion-${s.pendingDeletion.attempt}` : '')
   const pendingDeletionDetail = useAppStore((s) => s.pendingDeletion?.detail ?? '')
   const retryPendingDeletion = useAppStore((s) => s.retryPendingDeletion)
@@ -954,6 +956,20 @@ export function AppShell() {
   useEffect(() => {
     if (pendingDeletionNoticeId) return () => resolveAppNotice(pendingDeletionNoticeId)
   }, [pendingDeletionNoticeId])
+
+  // Unused worktrees that hold work: said once, without a dialog. The questions stay in Settings until they are answered.
+  const worktreeQuestions = useAppStore((s) => s.worktreeCleanup.questions)
+  useEffect(() => {
+    const { sessions: chats, openSettingsSection, answerWorktreeCleanup } = useAppStore.getState()
+    const untold = worktreeQuestions.filter((question) => !question.told && !toldWorktrees.current.has(question.id + question.state))
+    if (untold.length === 0) return
+    for (const question of untold) toldWorktrees.current.add(question.id + question.state)
+    reportAppNotice(untold.length === 1 ? 'An unused worktree still holds work' : `${untold.length} unused worktrees still hold work`, 'info', {
+      detail: `${untold.map((question) => `${worktreeCleanupName(question, chats.find((chat) => chat.id === question.chatId)?.name)}: ${worktreeCleanupReason(question)}`).join('\n')}\nThey stay until you choose.`,
+      actions: [{ label: 'Review', run: () => openSettingsSection('chat-data') }],
+    })
+    for (const question of untold) void answerWorktreeCleanup(question, 'told').catch(() => {})
+  }, [worktreeQuestions])
 
   const [dismissedNotificationIds, setDismissedNotificationIds] = useState<Set<string>>(() => new Set())
   const [updatesOpen, setUpdatesOpen] = useState(false)

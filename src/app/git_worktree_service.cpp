@@ -32,6 +32,10 @@
 #include <atomic>
 #include <fstream>
 #include <functional>
+#include <map>
+#include <mutex>
+#include <thread>
+#include <optional>
 #include <chrono>
 #include <algorithm>
 #include <cctype>
@@ -1655,11 +1659,18 @@ namespace uam
 			return !listed || GitCommand(repository, remove, error_out);
 		}
 
+		bool IsInState(const std::filesystem::path& worktree, const std::string& state);
+		bool MoveWorktreeAside(const std::filesystem::path& data_root, const std::filesystem::path& repository, const std::filesystem::path& worktree,
+		    const std::function<bool(const std::filesystem::path&)>& unchanged, std::filesystem::path& tombstone, std::stop_token stop);
+
 		/// Returns the chat to its source folder and removes its worktree, or with `keep_worktree` leaves the worktree and its
-		/// branch on disk for the files only it holds.
+		/// branch on disk for the files only it holds. With `answered_state`, what the person was shown and agreed to lose, only a worktree
+		/// still in that state is removed, and its branch stays.
 		bool ClearWorktreeIsolation(AppState& app, ChatSession& chat, const GitWorktreeStatus& status, std::string* error_out,
-		    const std::function<void(GitWorktreeCleanupStage)>& observe, const bool keep_worktree = false)
+		    const std::function<void(GitWorktreeCleanupStage)>& observe, const bool keep_worktree = false, const std::string& answered_state = {})
 		{
+			const bool keep_branch = !answered_state.empty();
+			std::filesystem::path tombstone;
 			const std::filesystem::path source = SourcePathFromStatusOrChat(app, chat, status);
 			const std::filesystem::path repository = status.managed_repository ? ManagedRepositoryRoot(app, source, chat.id) : source;
 			const std::filesystem::path worktree = WorktreePathFromStatus(status);
@@ -1707,13 +1718,19 @@ namespace uam
 			if (!current()) return false;
 			if (observe) observe(GitWorktreeCleanupStage::BeforeWorktreeRemoval);
 			if (!current()) return false;
-			if (!keep_worktree && !worktree.empty() && uam::paths::PathExistsNoThrow(worktree) &&
+			if (keep_branch && !MoveWorktreeAside(app.data_root, repository, uam::paths::AbsolutePathNoThrow(worktree).lexically_normal(),
+			        [&](const std::filesystem::path& moved) { return IsInState(moved, answered_state); }, tombstone, {}))
+			{
+				if (error_out != nullptr) *error_out = "This worktree is in use or changed since you were asked. It was kept.";
+				return false;
+			}
+			if (!keep_branch && !keep_worktree && !worktree.empty() && uam::paths::PathExistsNoThrow(worktree) &&
 			    !RemoveOwnedWorktree(app.data_root, repository, worktree, error_out))
 				return interrupted();
 			if (observe) observe(GitWorktreeCleanupStage::AfterWorktreeRemoval);
 			if (!current()) return interrupted();
 			const std::string branch_name = BranchNameFromStatusOrChat(status, chat);
-			if (!keep_worktree && !branch_name.empty() && OriginalWorktreeBranchPath(app, source, worktree, branch_name, chat.id))
+			if (!keep_worktree && !keep_branch && !branch_name.empty() && OriginalWorktreeBranchPath(app, source, worktree, branch_name, chat.id))
 			{
 				// An already absent owned branch is an idempotent retry, not a reason to hide a
 				// different Git error (including a branch checked out by another worktree).
@@ -1737,13 +1754,14 @@ namespace uam
 				return false;
 			}
 			if (observe) observe(GitWorktreeCleanupStage::AfterMetadataPublication);
+			if (!tombstone.empty()) (void)FinishWorktreeTombstone(tombstone);
 
 			// Metadata commit is the completion boundary. A snapshot is retired only afterward,
 			// under the same recognized tombstone name used by retention. Failed retirement
 			// leaves a complete unreferenced baseline for ordinary retention, never a partial one.
-			if (keep_worktree && status.managed_repository)
+			if ((keep_worktree || keep_branch) && status.managed_repository)
 			{
-				// The kept worktree needs its repository, whose folder name the chat's next snapshot would need too.
+				// The kept worktree or branch needs its repository, whose folder name the chat's next snapshot would need too.
 				const std::filesystem::path kept = ManagedRepositoryRoot(app, source, chat.id + "-" + uam::time::SystemEpochMicrosecondsTokenNow());
 				std::error_code ec;
 				std::filesystem::rename(repository, kept, ec);
@@ -3200,15 +3218,163 @@ namespace uam
 		return result;
 	}
 
+	std::string WorktreeFolderKey(const std::filesystem::path& worktree)
+	{
+		std::error_code ec;
+		const std::filesystem::path resolved = std::filesystem::weakly_canonical(worktree, ec);
+		return uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(ec ? uam::paths::AbsolutePathNoThrow(worktree).lexically_normal() : resolved)));
+	}
+
+	namespace
+	{
+		constexpr std::size_t kNamedWorktreeFiles = 50;
+
+		/// Git names an ignored folder or a nested repository without looking inside, so UAM does. False when it cannot see everything.
+		bool ReadFolderFiles(const std::filesystem::path& root, std::string& state, std::size_t& files, std::filesystem::file_time_type& newest,
+		    const std::chrono::steady_clock::time_point deadline, std::stop_token stop)
+		{
+			std::vector<std::filesystem::path> folders{root};
+			std::vector<std::string> found;
+			while (!folders.empty())
+			{
+				const std::filesystem::path folder = std::move(folders.back());
+				folders.pop_back();
+				std::error_code error;
+				for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+				{
+					if (stop.stop_requested() || std::chrono::steady_clock::now() >= deadline) return false;
+					const std::filesystem::path path = it->path();
+					if (uam::paths::IsLinkOrReparsePointNoThrow(path)) 
+					{
+						// Named by its place and target, never by where the worktree is, so the same link reads the same after a move.
+						std::error_code target_error;
+						++files;
+						found.push_back(uam::paths::PortablePathString(path.lexically_relative(root)) + "->" + uam::paths::PortablePathString(std::filesystem::read_symlink(path, target_error)));
+						continue;
+					}
+					const bool folder_entry = std::filesystem::is_directory(it->symlink_status(error));
+					if (error) return false;
+					const std::filesystem::file_time_type modified = std::filesystem::last_write_time(path, error);
+					if (error) return false;
+					newest = std::max(newest, modified);
+					std::string entry = uam::paths::PortablePathString(path.lexically_relative(root)) + ":" + std::to_string(static_cast<std::int64_t>(modified.time_since_epoch().count()));
+					if (folder_entry) folders.push_back(path);
+					else
+					{
+						++files;
+						if (std::filesystem::is_regular_file(it->symlink_status(error))) entry += ":" + std::to_string(std::filesystem::file_size(path, error));
+						if (error) return false;
+					}
+					found.push_back(std::move(entry));
+				}
+				if (error) return false;
+			}
+			std::ranges::sort(found);
+			for (const std::string& entry : found) state += "\n" + entry;
+			return true;
+		}
+
+		/// Adds the files below `folder` that Git was told to overlook but that are on the disk, whatever was written in them since. A list
+		/// too long to read at once is read folder by folder. False when it could not be read.
+		bool ReadOverlookedFiles(const std::filesystem::path& worktree, const std::filesystem::path& folder, std::vector<std::string>& found,
+		    const std::chrono::steady_clock::time_point deadline, std::stop_token stop, const bool only_direct = false)
+		{
+			const int remaining_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
+			if (remaining_ms <= 0 || stop.stop_requested()) return false;
+			const ProcessExecutionResult result = RunCommand(BuildGitCommandInDirectory(folder, "--no-optional-locks ls-files -v -z" +
+			    (only_direct ? " -- " + uam::shell::EscapeArg(":(glob)*") : std::string())), remaining_ms, stop);
+			if (result.output_truncated && !only_direct)
+			{
+				if (!ReadOverlookedFiles(worktree, folder, found, deadline, stop, true)) return false;
+				std::error_code error;
+				for (std::filesystem::directory_iterator it(folder, error), end; !error && it != end; it.increment(error))
+					if (it->path().filename() != ".git" && !uam::paths::IsLinkOrReparsePointNoThrow(it->path()) && uam::paths::IsDirectoryNoThrow(it->path()) &&
+					    !uam::paths::PathExistsNoThrow(it->path() / ".git") && !ReadOverlookedFiles(worktree, it->path(), found, deadline, stop)) return false;
+				return !error;
+			}
+			if (!CommandSucceeded(result) || result.output_truncated) return false;
+			for (const std::string& entry : GitPathList(result.output))
+			{
+				if (entry.size() < 3 || (entry[0] != 'S' && (entry[0] < 'a' || entry[0] > 'z'))) continue;
+				const std::filesystem::path file = folder / uam::paths::PathFromUtf8(entry.substr(2));
+				if (uam::paths::PathExistsNoThrow(file)) found.push_back(uam::paths::PortablePathString(file.lexically_relative(worktree)));
+			}
+			return true;
+		}
+
+		/// Reads what a worktree holds beyond its last commit, and in `state` exactly what it is now: branch, commit and every named file.
+		/// `newest` is raised to the newest time among those files. False when anything could not be read.
+		bool ReadUnsavedFiles(const std::filesystem::path& worktree, GitWorktreeUnsavedWork& work,
+		    std::filesystem::file_time_type& newest, const int timeout_ms, std::stop_token stop)
+		{
+			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+			const ProcessExecutionResult branch = RunCommand(BuildGitCommandInDirectory(worktree, "symbolic-ref HEAD"), timeout_ms, stop);
+			const ProcessExecutionResult head = RunCommand(BuildGitCommandInDirectory(worktree, "rev-parse HEAD"), timeout_ms, stop);
+			std::vector<std::string> overlooked;
+			if (!CommandSucceeded(branch) || !CommandSucceeded(head) || HasUnreadableFolder(worktree, stop) || !ReadOverlookedFiles(worktree, worktree, overlooked, deadline, stop)) return false;
+			// Git removes ignored files with a clean worktree, so they count as work here.
+			const ProcessExecutionResult status = RunCommand(BuildGitCommandInDirectory(worktree, "--no-optional-locks status --porcelain=v1 -z --no-renames --untracked-files=all --ignored=matching --ignore-submodules=none"), timeout_ms, stop);
+			if (!CommandSucceeded(status) || status.output_truncated) return false;
+			std::string state = branch.output + '\n' + head.output + '\n' + status.output;
+			std::vector<std::string> entries = GitPathList(status.output);
+			for (const std::string& name : overlooked)
+			{
+				entries.push_back(" M " + name);
+				state += "\n" + name;
+			}
+			for (const std::string& entry : entries)
+			{
+				if (entry.size() <= 3) continue;
+				const bool ignored = entry.starts_with("!!");
+				std::vector<std::string>& names = ignored ? work.ignored : work.changed;
+				const std::string name = entry.substr(3);
+				++(ignored ? work.ignored_count : work.changed_count);
+				const bool named = names.size() < kNamedWorktreeFiles;
+				if (named) names.push_back(name);
+				const std::filesystem::path file = worktree / uam::paths::PathFromUtf8(name);
+				std::error_code error;
+				const std::filesystem::file_status type = std::filesystem::symlink_status(file, error);
+				if (std::filesystem::is_directory(type))
+				{
+					std::size_t files = 0;
+					if (!ReadFolderFiles(file, state, files, newest, deadline, stop)) return false;
+					if (named) names.back() += " (" + std::to_string(files) + (files == 1 ? " file)" : " files)");
+				}
+				if (type.type() == std::filesystem::file_type::not_found) continue;
+				if (error) return false;
+				if (std::filesystem::is_symlink(type)) continue;
+				const std::filesystem::file_time_type modified = std::filesystem::last_write_time(file, error);
+				if (error) return false;
+				newest = std::max(newest, modified);
+				state += "\n" + std::to_string(static_cast<std::int64_t>(modified.time_since_epoch().count()));
+				if (std::filesystem::is_regular_file(type)) state += ":" + std::to_string(std::filesystem::file_size(file, error));
+				if (error) return false;
+			}
+			work.state = uam::hashing::Hex64(uam::hashing::Fnv1a64(state));
+			return true;
+		}
+	}
+
+	namespace
+	{
+		bool IsInState(const std::filesystem::path& worktree, const std::string& state)
+		{
+			GitWorktreeUnsavedWork found;
+			std::filesystem::file_time_type newest{};
+			return ReadUnsavedFiles(worktree, found, newest, 30000, {}) && found.state == state;
+		}
+	}
+
 	bool GitWorktreeService::InspectRetentionCandidate(const std::filesystem::path& data_root,
 	    const std::filesystem::path& source_root, const std::filesystem::path& worktree,
 	    const std::vector<std::filesystem::path>& protected_paths, GitWorktreeRetentionCandidate& candidate,
-	    std::stop_token stop_token, int retention_days) const
+	    std::stop_token stop_token, int retention_days, GitWorktreeUnsavedWork* work) const
 	{
 		candidate = {};
+		if (work != nullptr) *work = {};
 		if (stop_token.stop_requested() || retention_days < 1 || retention_days > 3650 || data_root.empty() || source_root.empty() || worktree.empty()) return false;
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-		const std::function<bool(const std::filesystem::path&, const std::string&, std::string&)> query = [&stop_token, deadline](const std::filesystem::path& directory, const std::string& arguments, std::string& output)
+		std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		const std::function<bool(const std::filesystem::path&, const std::string&, std::string&)> query = [&stop_token, &deadline](const std::filesystem::path& directory, const std::string& arguments, std::string& output)
 		{
 			const int remaining_ms = static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count());
 			if (remaining_ms <= 0 || stop_token.stop_requested()) return false;
@@ -3271,39 +3437,489 @@ namespace uam
 			if (error || modified >= cutoff) return false;
 			inspected.activity_at = std::max(inspected.activity_at, modified);
 		}
-		// Git removes ignored files with a clean worktree, so include them in the preservation check.
-		std::string status;
-		if (!query(absolute, "status --porcelain --untracked-files=normal --ignored=matching", status) || !status.empty() || HasUnreadableFolder(absolute, stop_token) || stop_token.stop_requested()) return false;
+		GitWorktreeUnsavedWork found;
+		std::string commits;
+		// Editing a file changes neither Git's own files nor the top folder, so the changed files' times count as use too.
+		if (!ReadUnsavedFiles(absolute, found, inspected.activity_at, 15000, stop_token) || inspected.activity_at >= cutoff) return false;
+		deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		if (!query(absolute, "rev-list --count HEAD --not " + uam::shell::EscapeArg("--exclude=" + inspected.branch_name) + " --branches --remotes", commits) ||
+		    commits.empty() || commits.size() > 9 || commits.find_first_not_of("0123456789") != std::string::npos || stop_token.stop_requested()) return false;
+		found.commits = static_cast<std::size_t>(std::stoul(commits));
+		if (work == nullptr && found.Any()) return false;
+		// Git keeps the repositories of submodules in use here, does not move such a worktree, and says nothing about their ignored files.
+		found.submodules = uam::paths::PathExistsNoThrow(admin / "modules");
+		if (work != nullptr) *work = std::move(found);
 		candidate = std::move(inspected);
 		return true;
+	}
+
+	namespace
+	{
+		constexpr std::string_view kWorktreeCheckPrefix = "checking-worktree-";
+		constexpr const char* kMovedFromFile = "uam-moved-from";
+
+		/// Held while a worktree is away from its place to be checked, so a scan never mistakes it for one left by an earlier run.
+		std::mutex& WorktreeCheckMutex()
+		{
+			static std::mutex mutex;
+			return mutex;
+		}
+
+		/// Git moves a worktree in one step. It is checked once more at a name no scan deletes, because moving does not look at the files,
+		/// and only one that `unchanged` accepts gets the name that a later scan recognises and finishes deleting. Otherwise it goes back.
+		bool MoveWorktreeAside(const std::filesystem::path& data_root, const std::filesystem::path& repository, const std::filesystem::path& worktree,
+		    const std::function<bool(const std::filesystem::path&)>& unchanged, std::filesystem::path& tombstone, std::stop_token stop)
+		{
+			const std::filesystem::path root = uam::paths::AbsolutePathNoThrow(data_root / "worktrees").lexically_normal();
+			if (worktree == root || !PathIsWithin(worktree, root)) return false;
+			const std::filesystem::path bucket = root / *worktree.lexically_relative(root).begin();
+			const std::string token = uam::time::SystemEpochMicrosecondsTokenNow();
+			const std::filesystem::path checked = bucket / (std::string(kWorktreeCheckPrefix) + token), aside = bucket / (std::string(kWorktreeTombstonePrefix) + token);
+			const auto quoted = [](const std::filesystem::path& path) { return " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(path)); };
+			const std::unique_lock<std::mutex> lock(WorktreeCheckMutex());
+			std::string admin;
+			if (!GitOutput(worktree, "rev-parse --absolute-git-dir", &admin, nullptr, stop) ||
+			    !uam::io::AtomicWriteFile(uam::paths::PathFromUtf8(admin) / kMovedFromFile, uam::paths::Utf8PathString(worktree)) ||
+			    !CommandSucceeded(RunCommand(BuildGitCommandInDirectory(repository, "worktree move" + quoted(worktree) + quoted(checked)), 30000, stop))) return false;
+			if (!unchanged(checked) || !GitCommand(repository, "worktree move" + quoted(checked) + quoted(aside)))
+			{
+				// Another program may hold a file open for a moment. If it stays away, ReturnCheckedWorktrees tries again.
+				for (int attempt = 0; attempt < 10; ++attempt)
+				{
+					if (GitCommand(repository, "worktree move" + quoted(checked) + quoted(worktree))) return false;
+					std::this_thread::sleep_for(std::chrono::milliseconds(200));
+				}
+				diagnostics::Write("[Worktree] Could not put back " + uam::paths::Utf8PathString(checked) + " to " + uam::paths::Utf8PathString(worktree) + ".");
+				return false;
+			}
+			tombstone = aside;
+			return true;
+		}
+
+		std::filesystem::path SavedWorktreesRoot(const std::filesystem::path& data_root) { return data_root / "worktrees" / "saved"; }
+
+		std::string SavedWorktreeRef(const std::string& id) { return "refs/uam/saved/" + id; }
+
+		std::optional<SavedWorktreeChanges> ReadSavedWorktreeChanges(const std::filesystem::path& folder)
+		{
+			const std::string id = uam::paths::Utf8PathString(folder.filename());
+			std::string text;
+			if (id.empty() || id.size() > 16 || id.find_first_not_of("0123456789abcdef") != std::string::npos ||
+			    uam::paths::IsLinkOrReparsePointNoThrow(folder) || !uam::io::TryReadTextFile(folder / "copy.json", text)) return std::nullopt;
+			const nlohmann::json value = nlohmann::json::parse(text, nullptr, false);
+			if (!value.is_object()) return std::nullopt;
+			const auto field = [&](const char* name) { return value.contains(name) && value[name].is_string() ? value[name].get<std::string>() : std::string(); };
+			SavedWorktreeChanges saved;
+			saved.id = id;
+			saved.folder = folder;
+			saved.worktree = uam::paths::PathFromUtf8(field("worktree"));
+			saved.repository = uam::paths::PathFromUtf8(field("repository"));
+			saved.branch_name = field("branch");
+			saved.head_sha = field("commit");
+			saved.files_tree = field("filesTree");
+			saved.staged_tree = field("stagedTree");
+			saved.saved_at = field("savedAt");
+			if (value.contains("files") && value["files"].is_array())
+				for (const nlohmann::json& name : value["files"]) if (name.is_string()) saved.files.push_back(name.get<std::string>());
+			saved.file_count = value.value("fileCount", nlohmann::json(0)).is_number_unsigned() ? value["fileCount"].get<std::size_t>() : 0;
+			if (saved.worktree.empty() || saved.repository.empty() || saved.branch_name.empty() || !IsGitObjectId(saved.head_sha) ||
+			    !IsGitObjectId(saved.files_tree) || !IsGitObjectId(saved.staged_tree) || WorktreeFolderKey(saved.worktree) != id) return std::nullopt;
+			return saved;
+		}
+
+		/// One entry of a worktree, compared by everything UAM must be able to put back.
+		struct WorktreeEntry
+		{
+			bool directory = false;
+			std::uintmax_t size = 0;
+			std::filesystem::file_time_type modified;
+			std::filesystem::perms permissions = std::filesystem::perms::none;
+			bool operator==(const WorktreeEntry&) const = default;
+		};
+		using WorktreeEntries = std::map<std::string, WorktreeEntry>;
+
+		/// Lists every file and folder of a worktree. False, with the reason, when one is of a kind that cannot be put back exactly.
+		bool ListWorktreeEntries(const std::filesystem::path& root, WorktreeEntries& entries, std::string& error, std::stop_token stop)
+		{
+			entries.clear();
+			std::vector<std::filesystem::path> folders{root};
+			while (!folders.empty())
+			{
+				const std::filesystem::path folder = std::move(folders.back());
+				folders.pop_back();
+				std::error_code ec;
+				for (std::filesystem::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+				{
+					if (stop.stop_requested()) { error = "Saving was stopped."; return false; }
+					const std::filesystem::path path = it->path();
+					const std::string name = uam::paths::PortablePathString(path.lexically_relative(root));
+					if (name == ".git") continue;
+					if (path.filename() == ".git") { error = "It holds another repository in " + uam::paths::PortablePathString(folder.lexically_relative(root)) + "."; return false; }
+					const std::filesystem::file_status status = std::filesystem::symlink_status(path, ec);
+					if (ec) break;
+					WorktreeEntry entry;
+					entry.directory = std::filesystem::is_directory(status);
+					if (uam::paths::IsLinkOrReparsePointNoThrow(path)) { error = name + " is a link."; return false; }
+					if (!entry.directory && !std::filesystem::is_regular_file(status)) { error = name + " is not an ordinary file."; return false; }
+					entry.permissions = status.permissions();
+					if (entry.directory) folders.push_back(path);
+					else
+					{
+						entry.size = std::filesystem::file_size(path, ec);
+						if (!ec) entry.modified = std::filesystem::last_write_time(path, ec);
+						if (ec) break;
+					}
+					entries.emplace(name, entry);
+				}
+				if (ec) { error = "A folder could not be read: " + uam::paths::PortablePathString(folder) + "."; return false; }
+			}
+			return true;
+		}
+
+		/// The first thing that differs between a worktree and the one rebuilt from its saved copy; empty when they are the same.
+		std::string RebuiltDifference(const std::filesystem::path& worktree, const WorktreeEntries& original, const std::filesystem::path& rebuilt_root, const WorktreeEntries& rebuilt, std::stop_token stop)
+		{
+			for (const auto& [name, entry] : original)
+			{
+				const auto found = rebuilt.find(name);
+				if (found == rebuilt.end()) return entry.directory ? "the empty folder " + name : name;
+				if (entry.directory != found->second.directory || entry.size != found->second.size) return name;
+				if (entry.permissions != found->second.permissions) return "the permissions of " + name;
+				if (stop.stop_requested()) return "everything, because saving was stopped";
+				const std::filesystem::path relative = uam::paths::PathFromUtf8(name);
+				if (!entry.directory && !FilesHaveSameContents(worktree / relative, rebuilt_root / relative)) return name;
+			}
+			for (const auto& [name, entry] : rebuilt) if (!original.contains(name)) return name;
+			return {};
+		}
+
+		/// Applies both saved patches to a clean checkout of the commit they were made from, and checks the result against the saved
+		/// trees. An empty `staged_tree` is filled in instead, for the save to compare with the worktree itself.
+		bool RebuildWorktree(const std::filesystem::path& checkout, const std::filesystem::path& patches, const std::string& files_tree, std::string& staged_tree, std::string& error, std::stop_token stop)
+		{
+			// The person's own whitespace settings would change what is written, or refuse it.
+			const auto apply = [&](const char* target, const char* name)
+			{
+				const std::filesystem::path patch = uam::paths::AbsolutePathNoThrow(patches / name);
+				std::error_code ec;
+				const std::uintmax_t size = std::filesystem::file_size(patch, ec);
+				if (ec) { error = "A saved file is missing: " + uam::paths::PortablePathString(patch); return false; }
+				return size == 0 || GitCommand(checkout, std::string("-c apply.whitespace=nowarn -c apply.ignoreWhitespace=no apply -p1 ") + target + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(patch)), &error, stop);
+			};
+			const auto tree_is = [&](const std::string& expected)
+			{
+				std::string tree;
+				if (!GitOutput(checkout, "write-tree", &tree, &error, stop)) return false;
+				if (expected.empty()) staged_tree = tree;
+				if (expected.empty() || tree == expected) return true;
+				error = "The saved changes do not rebuild the same files.";
+				return false;
+			};
+			if (!apply("--index", "files.patch") || !tree_is(files_tree) || !GitCommand(checkout, "read-tree HEAD", &error, stop) ||
+			    !apply("--cached", "staged.patch") || !tree_is(staged_tree)) return false;
+			(void)GitCommand(checkout, "update-index -q --refresh", nullptr, stop);
+			return true;
+		}
+
+		/// Rewrites a patch Git wrote so that it is on the disk before anything is removed.
+		bool SyncPatch(const std::filesystem::path& path)
+		{
+			constexpr std::uintmax_t kLargestPatch = 512ULL * 1024 * 1024;
+			std::error_code ec;
+			std::string text;
+			const std::uintmax_t size = std::filesystem::file_size(path, ec);
+			return !ec && size <= kLargestPatch && uam::io::TryReadBinaryFile(path, text) && text.size() == size && uam::io::AtomicWriteFile(path, text);
+		}
+
+		/// Removes a checkout UAM made for a save or restore, with its Git record.
+		bool RemoveScratchCheckout(const std::filesystem::path& checkout)
+		{
+			return !uam::paths::PathExistsNoThrow(checkout) || FinishWorktreeTombstone(checkout);
+		}
+	}
+
+	namespace
+	{
+		/// Something may have created the folder while its worktree was away. Its files are kept beside it, never merged or deleted.
+		bool MakeRoomForWorktree(const std::filesystem::path& place)
+		{
+			if (!uam::paths::PathExistsNoThrow(place)) return true;
+			if (uam::paths::PathExistsNoThrow(place / ".git")) return false;
+			std::error_code ec;
+			bool files = uam::paths::IsLinkOrReparsePointNoThrow(place) || !uam::paths::IsDirectoryNoThrow(place);
+			if (!files)
+				for (std::filesystem::recursive_directory_iterator it(place, ec), end; !ec && it != end && !files; it.increment(ec)) files = !it->is_directory(ec) || it->is_symlink(ec);
+			if (ec) return false;
+			if (!files) return uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(place);
+			std::filesystem::path beside = place;
+			beside += "-found-" + uam::time::SystemEpochMicrosecondsTokenNow();
+			std::filesystem::rename(place, beside, ec);
+			diagnostics::Write("[Worktree] Files found at the place of a worktree are now in " + uam::paths::Utf8PathString(beside) + ".");
+			return !ec;
+		}
+	}
+
+	void ReturnCheckedWorktrees(const std::filesystem::path& data_root)
+	{
+		const std::filesystem::path root = data_root / "worktrees";
+		if (data_root.empty() || uam::paths::IsLinkOrReparsePointNoThrow(root)) return;
+		std::vector<std::filesystem::path> away;
+		std::error_code ec;
+		for (std::filesystem::directory_iterator bucket(root, ec), end; !ec && bucket != end; bucket.increment(ec))
+		{
+			if (uam::paths::IsLinkOrReparsePointNoThrow(bucket->path()) || !uam::paths::IsDirectoryNoThrow(bucket->path())) continue;
+			std::error_code list_error;
+			for (std::filesystem::directory_iterator it(bucket->path(), list_error); !list_error && it != end; it.increment(list_error))
+				if (uam::paths::Utf8PathString(it->path().filename()).starts_with(kWorktreeCheckPrefix)) away.push_back(it->path());
+		}
+		for (const std::filesystem::path& folder : away) (void)ReturnCheckedWorktree(folder, true);
+	}
+
+	bool ReturnCheckedWorktree(const std::filesystem::path& folder, const bool make_room)
+	{
+		if (!uam::paths::Utf8PathString(folder.filename()).starts_with(kWorktreeCheckPrefix)) return false;
+		const std::unique_lock<std::mutex> lock(WorktreeCheckMutex(), std::try_to_lock);
+		std::string admin, common, from;
+		if (!lock.owns_lock() || !uam::paths::PathExistsNoThrow(folder / ".git") || !GitOutput(folder, "rev-parse --absolute-git-dir", &admin) ||
+		    !GitOutput(folder, "rev-parse --path-format=absolute --git-common-dir", &common) ||
+		    !uam::io::TryReadTextFile(uam::paths::PathFromUtf8(admin) / kMovedFromFile, from)) return true;
+		const std::filesystem::path place = uam::paths::PathFromUtf8(from);
+		if (!PathIsWithin(place, folder.parent_path()) || (make_room ? !MakeRoomForWorktree(place) : uam::paths::PathExistsNoThrow(place))) return true;
+		std::string error;
+		const bool returned = uam::paths::CreateDirectoriesNoThrow(place.parent_path()) && GitCommand(uam::paths::PathFromUtf8(common), "worktree move " +
+		    uam::shell::EscapeArg(uam::paths::Utf8PathString(folder)) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(place)), &error);
+		diagnostics::Write(returned ? "[Worktree] Put back " + uam::paths::Utf8PathString(place) + " after an interrupted removal." : "[Worktree] Could not put back " + uam::paths::Utf8PathString(folder) + ": " + error);
+		return true;
+	}
+
+	std::vector<SavedWorktreeChanges> ListSavedWorktreeChanges(const std::filesystem::path& data_root)
+	{
+		std::vector<SavedWorktreeChanges> saved;
+		const std::filesystem::path root = SavedWorktreesRoot(data_root);
+		if (data_root.empty() || uam::paths::IsLinkOrReparsePointNoThrow(root)) return saved;
+		std::error_code ec;
+		for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+			if (std::optional<SavedWorktreeChanges> found = ReadSavedWorktreeChanges(it->path())) saved.push_back(std::move(*found));
+		return saved;
+	}
+
+	std::optional<SavedWorktreeChanges> SavedChangesInPlaceOfWorktree(const std::filesystem::path& data_root, const ChatSession& chat)
+	{
+		if (data_root.empty() || !uam::paths::IsControllerLocalWorkspace(chat)) return std::nullopt;
+		// A side chat works in its parent's worktree without owning it.
+		const std::filesystem::path worktree = TrimmedPathOrEmpty(uam::paths::IsGitWorktreeIsolated(chat) ? chat.workspace_worktree_directory : chat.workspace_directory);
+		// A folder that something created at the empty place since is not the worktree.
+		if (worktree.empty() || uam::paths::PathExistsNoThrow(worktree / ".git")) return std::nullopt;
+		return ReadSavedWorktreeChanges(SavedWorktreesRoot(data_root) / WorktreeFolderKey(worktree));
+	}
+
+	bool RemoveSavedWorktreeChanges(const SavedWorktreeChanges& saved)
+	{
+		// Without its description the copy is no longer offered, so an interrupted deletion never leaves half of one to restore.
+		std::error_code ec;
+		std::filesystem::remove(saved.folder / "copy.json", ec);
+		if (ec || !uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(saved.folder)) return false;
+		if (uam::paths::PathExistsNoThrow(saved.repository)) (void)GitCommand(saved.repository, "update-ref -d " + SavedWorktreeRef(saved.id));
+		return true;
+	}
+
+	void RemoveAbandonedSavedWorktreeWork(const std::filesystem::path& data_root, std::stop_token stop_token)
+	{
+		const std::filesystem::path root = SavedWorktreesRoot(data_root);
+		if (data_root.empty() || uam::paths::IsLinkOrReparsePointNoThrow(root)) return;
+		const std::filesystem::file_time_type cutoff = std::filesystem::file_time_type::clock::now() - std::chrono::hours(24);
+		std::error_code ec;
+		std::vector<std::filesystem::path> abandoned;
+		for (std::filesystem::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec))
+		{
+			const std::string extension = uam::paths::Utf8PathString(it->path().extension());
+			std::error_code time_error;
+			if ((extension == ".partial" || extension == ".restoring") && std::filesystem::last_write_time(it->path(), time_error) < cutoff && !time_error) abandoned.push_back(it->path());
+		}
+		for (const std::filesystem::path& folder : abandoned)
+			if (!stop_token.stop_requested() && RemoveScratchCheckout(folder / "checkout")) (void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(folder);
 	}
 
 	bool GitWorktreeService::RemoveRetentionCandidate(const std::filesystem::path& data_root,
 	    const std::filesystem::path& source_root, const GitWorktreeRetentionCandidate& candidate,
 	    const std::vector<std::filesystem::path>& protected_paths, const WorkspaceLeaseGate::Lease& lease,
-	    std::stop_token stop_token, int retention_days, std::filesystem::path* tombstone_out) const
+	    std::stop_token stop_token, int retention_days, std::filesystem::path* tombstone_out, const std::string& answered_state) const
 	{
 		if (!lease.IsExclusive() || stop_token.stop_requested()) return false;
 		GitWorktreeRetentionCandidate current;
-		if (!InspectRetentionCandidate(data_root, source_root, candidate.directory, protected_paths, current, stop_token, retention_days) ||
+		GitWorktreeUnsavedWork work;
+		if (!InspectRetentionCandidate(data_root, source_root, candidate.directory, protected_paths, current, stop_token, retention_days, &work) || (answered_state.empty() && work.Any()) ||
 		    current.administrative_directory != candidate.administrative_directory || current.branch_name != candidate.branch_name ||
-		    current.head_sha != candidate.head_sha || current.activity_at != candidate.activity_at) return false;
-		// Deleting a large worktree can outlast any limit, or the app. Git moves it in one step first, so an interrupted deletion
-		// leaves a folder that a later scan recognises and finishes.
-		const std::filesystem::path bucket = *current.directory.lexically_relative(uam::paths::AbsolutePathNoThrow(data_root / "worktrees").lexically_normal()).begin();
-		const std::filesystem::path tombstone = data_root / "worktrees" / bucket /
-		    (std::string(kWorktreeTombstonePrefix) + uam::time::SystemEpochMicrosecondsTokenNow());
-		if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(source_root, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(current.directory)) + " " +
-		        uam::shell::EscapeArg(uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(tombstone)))), 30000, stop_token))) return false;
-		// Unlike removing, moving does not look at the files, so anything written since the inspection sends the worktree back.
-		const ProcessExecutionResult moved = RunCommand(BuildGitCommandInDirectory(tombstone, "--no-optional-locks status --porcelain --untracked-files=normal --ignored=matching"), 30000);
-		if (!CommandSucceeded(moved) || !uam::strings::IsBlank(moved.output))
-		{
-			(void)GitCommand(source_root, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(tombstone))) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(current.directory)));
-			return false;
-		}
+		    current.head_sha != candidate.head_sha || current.activity_at != candidate.activity_at || (!answered_state.empty() && work.state != answered_state)) return false;
+		std::filesystem::path tombstone;
+		if (!MoveWorktreeAside(data_root, source_root, current.directory, [&](const std::filesystem::path& moved) { return IsInState(moved, work.state); }, tombstone, stop_token)) return false;
+		// The person chose to lose what is in it, which includes a copy left by a save that did not finish.
+		if (!answered_state.empty())
+			if (const std::optional<SavedWorktreeChanges> copy = ReadSavedWorktreeChanges(SavedWorktreesRoot(data_root) / WorktreeFolderKey(current.directory))) (void)RemoveSavedWorktreeChanges(*copy);
 		if (tombstone_out != nullptr) *tombstone_out = tombstone;
 		else (void)FinishWorktreeTombstone(tombstone, stop_token);
+		return true;
+	}
+
+	bool GitWorktreeService::SaveChangesAndRemoveWorktree(const std::filesystem::path& data_root, const std::filesystem::path& source_root,
+	    const GitWorktreeRetentionCandidate& candidate, const std::vector<std::filesystem::path>& protected_paths,
+	    const WorkspaceLeaseGate::Lease& lease, int retention_days, const std::string& answered_state,
+	    std::filesystem::path& tombstone, std::string& error, std::stop_token stop_token) const
+	{
+		constexpr std::string_view changed_since = "The worktree changed since you were asked, so nothing was removed.";
+		error = changed_since;
+		if (!lease.IsExclusive() || answered_state.empty()) return false;
+		GitWorktreeRetentionCandidate current;
+		GitWorktreeUnsavedWork work;
+		if (!InspectRetentionCandidate(data_root, source_root, candidate.directory, protected_paths, current, stop_token, retention_days, &work) || work.state != answered_state) return false;
+		if (work.ignored_count != 0)
+		{
+			error = "Ignored files cannot be saved this way: " + vcs_command::NameSome(work.ignored) + ". The whole worktree was kept.";
+			return false;
+		}
+		for (const char* unfinished : {"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG", "rebase-merge", "rebase-apply", "sequencer", "config.worktree"})
+			if (uam::paths::PathExistsNoThrow(current.administrative_directory / unfinished))
+			{
+				error = "A Git operation is unfinished in it (" + std::string(unfinished) + "). The whole worktree was kept.";
+				return false;
+			}
+		const std::filesystem::path& worktree = current.directory;
+		const std::string id = WorktreeFolderKey(worktree);
+		const std::filesystem::path root = uam::paths::AbsolutePathNoThrow(SavedWorktreesRoot(data_root)).lexically_normal();
+		const std::filesystem::path partial = root / (id + ".partial"), checkout = partial / "checkout", folder = root / id;
+		const auto status = [&](const std::filesystem::path& directory, std::string& text)
+		{
+			const ProcessExecutionResult result = RunCommand(BuildGitCommandInDirectory(directory, "--no-optional-locks status --porcelain=v1 -z --no-renames --untracked-files=all"), kVcsCommandTimeoutMs, stop_token);
+			text = result.output;
+			return CommandSucceeded(result) && !result.output_truncated;
+		};
+		const auto clear_partial = [&] { return RemoveScratchCheckout(checkout) && uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(partial); };
+		const auto patch_argument = [&](const char* name) { return "--output=" + uam::shell::EscapeArg(uam::paths::Utf8PathString(partial / name)) + " HEAD"; };
+		constexpr const char* kPatch = "diff --binary --unified=3 --inter-hunk-context=0 --cached ";
+		WorktreeEntries before, rebuilt, after;
+		std::string staged_tree;
+		const auto same_index = [&](const std::filesystem::path& directory)
+		{
+			std::string head, branch;
+			return GitOutput(directory, "rev-parse HEAD", &head) && head == current.head_sha && GitOutput(directory, "symbolic-ref --short HEAD", &branch) && branch == current.branch_name &&
+			    CommandSucceeded(RunCommand(BuildGitCommandInDirectory(directory, "--no-optional-locks diff-index --cached --quiet " + staged_tree + " --"), kVcsCommandTimeoutMs, stop_token));
+		};
+		const bool saved = [&]
+		{
+			if (!ListWorktreeEntries(worktree, before, error, stop_token)) return false;
+			error = "The changed files could not be saved.";
+			if (!clear_partial() || !uam::paths::CreateDirectoriesNoThrow(partial) || !OwnedAncestorsAreRealDirectories(partial, data_root) ||
+			    !GitCommand(source_root, "worktree add --detach " + uam::shell::EscapeArg(uam::paths::Utf8PathString(checkout)) + " " + current.head_sha, &error, stop_token)) return false;
+			// The second checkout's own index takes in the worktree's files, so the worktree's index, and what is staged in it, is never written.
+			std::string files_tree;
+			const std::string from_worktree = "--work-tree=" + uam::shell::EscapeArg(uam::paths::Utf8PathString(worktree)) + " ";
+			if (!GitCommand(checkout, from_worktree + "add -A", &error, stop_token) || !GitOutput(checkout, "write-tree", &files_tree, &error, stop_token) ||
+			    !GitCommand(checkout, kPatch + patch_argument("files.patch"), &error, stop_token) ||
+			    !GitCommand(worktree, "--no-optional-locks " + (kPatch + patch_argument("staged.patch")), &error, stop_token)) return false;
+			if (!SyncPatch(partial / "files.patch") || !SyncPatch(partial / "staged.patch")) { error = "The changed files could not be written, or are too large."; return false; }
+			if (!GitCommand(checkout, "read-tree HEAD", &error, stop_token)) return false;
+			(void)GitCommand(checkout, "update-index -q --refresh", nullptr, stop_token);
+			// From here the copy has to prove itself: rebuilt on a clean checkout, it must match the worktree file for file.
+			if (!RebuildWorktree(checkout, partial, files_tree, staged_tree, error, stop_token)) return false;
+			std::string expected_status, rebuilt_status;
+			if (!same_index(worktree) ||
+			    !status(worktree, expected_status) || !status(checkout, rebuilt_status) || expected_status != rebuilt_status)
+			{
+				error = "What is staged in it cannot be saved exactly.";
+				return false;
+			}
+			if (!ListWorktreeEntries(checkout, rebuilt, error, stop_token)) return false;
+			if (const std::string difference = RebuiltDifference(worktree, before, checkout, rebuilt, stop_token); !difference.empty())
+			{
+				error = "This cannot be saved exactly: " + difference + ".";
+				return false;
+			}
+			if (!ListWorktreeEntries(worktree, after, error, stop_token)) return false;
+			if (after != before) { error = changed_since; return false; }
+			error = "The saved copy could not be stored.";
+			if (!RemoveScratchCheckout(checkout) || !GitCommand(source_root, "update-ref " + SavedWorktreeRef(id) + " " + current.head_sha, &error, stop_token)) return false;
+			// A copy already here is from a save that stopped before its worktree was removed, and this one replaces it.
+			std::error_code ec;
+			std::filesystem::remove(folder / "copy.json", ec);
+			if (ec || !uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(folder)) return false;
+			std::filesystem::rename(partial, folder, ec);
+			const nlohmann::json copy = {{"version", 1}, {"worktree", uam::paths::Utf8PathString(worktree)}, {"repository", uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(source_root))},
+			    {"branch", current.branch_name}, {"commit", current.head_sha}, {"filesTree", files_tree}, {"stagedTree", staged_tree},
+			    {"fileCount", work.changed_count}, {"files", work.changed}, {"savedAt", uam::time::IsoUtcTimestampNow()}};
+			return !ec && uam::io::AtomicWriteFile(folder / "copy.json", copy.dump(2) + "\n") && ReadSavedWorktreeChanges(folder).has_value();
+		}();
+		if (!saved)
+		{
+			(void)clear_partial();
+			error += error.ends_with('.') ? " The whole worktree was kept." : ". The whole worktree was kept.";
+			return false;
+		}
+		if (m_cleanup_hook_for_tests) m_cleanup_hook_for_tests(GitWorktreeCleanupStage::BeforeWorktreeRemoval);
+		const auto unchanged = [&](const std::filesystem::path& moved)
+		{
+			std::string ignored;
+			return same_index(moved) && ListWorktreeEntries(moved, after, ignored, {}) && after == before;
+		};
+		if (!MoveWorktreeAside(data_root, source_root, worktree, unchanged, tombstone, stop_token))
+		{
+			// The folder is back or never left, so the copy is not needed; if it is gone after all, the copy is what remains of it.
+			if (uam::paths::PathExistsNoThrow(worktree / ".git"))
+				if (const std::optional<SavedWorktreeChanges> copy = ReadSavedWorktreeChanges(folder)) (void)RemoveSavedWorktreeChanges(*copy);
+			error = "The worktree is in use or changed while it was being saved, so nothing was removed.";
+			return false;
+		}
+		error.clear();
+		return true;
+	}
+
+	bool GitWorktreeService::RestoreSavedWorktree(const std::filesystem::path& data_root, const SavedWorktreeChanges& saved, std::string& error, std::stop_token stop_token) const
+	{
+		const std::string place = uam::paths::PortablePathString(saved.worktree);
+		const std::filesystem::path owned = uam::paths::AbsolutePathNoThrow(data_root / "worktrees").lexically_normal();
+		if (!PathIsWithin(saved.worktree, owned) || saved.worktree == owned) { error = "The saved changes belong to a folder outside UAM's worktrees."; return false; }
+		if (uam::paths::PathExistsNoThrow(saved.worktree / ".git")) { error = "Something is already at " + place + ". Move it away, then try again."; return false; }
+		std::string head;
+		if (!GitOutput(saved.repository, "rev-parse --verify --quiet " + uam::shell::EscapeArg("refs/heads/" + saved.branch_name + "^{commit}"), &head, nullptr, stop_token))
+		{
+			// The saved ref still holds the commit when the branch was deleted meanwhile.
+			if (!GitCommand(saved.repository, "branch --no-track " + uam::shell::EscapeArg(saved.branch_name) + " " + saved.head_sha, &error, stop_token)) return false;
+			head = saved.head_sha;
+		}
+		const std::string by_hand = " The saved files are in " + uam::paths::PortablePathString(saved.folder) + ".";
+		if (head != saved.head_sha)
+		{
+			error = "Branch " + saved.branch_name + " has moved since the files were saved. Move it back to " + saved.head_sha.substr(0, 12) + ", then try again." + by_hand;
+			return false;
+		}
+		std::vector<LinkedWorktree> linked;
+		if (!ListLinkedWorktrees(saved.repository, linked, stop_token)) { error = "The repository of this worktree could not be read." + by_hand; return false; }
+		// Built beside the saved copy and moved into place in one step, so a folder at the old place is always a complete one.
+		const std::filesystem::path scratch = uam::paths::AbsolutePathNoThrow(SavedWorktreesRoot(data_root) / (saved.id + ".restoring")).lexically_normal(), checkout = scratch / "checkout";
+		for (const LinkedWorktree& other : linked)
+			if (other.branch == "refs/heads/" + saved.branch_name && uam::paths::PathExistsNoThrow(other.path) && !SamePhysicalPath(other.path, checkout))
+			{
+				error = "Branch " + saved.branch_name + " is open in " + uam::paths::PortablePathString(other.path) + ". Close it there, then try again.";
+				return false;
+			}
+		const auto clear = [&] { return RemoveScratchCheckout(checkout) && uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(scratch); };
+		error = "The worktree could not be put back.";
+		std::string staged_tree = saved.staged_tree;
+		// Forced only past a record of this branch whose folder is gone, which the check above leaves.
+		const bool restored = clear() && uam::paths::CreateDirectoriesNoThrow(scratch) && OwnedAncestorsAreRealDirectories(scratch, data_root) &&
+		    GitCommand(saved.repository, "worktree add --force " + uam::shell::EscapeArg(uam::paths::Utf8PathString(checkout)) + " " + uam::shell::EscapeArg(saved.branch_name), &error, stop_token) &&
+		    GitOutput(checkout, "rev-parse HEAD", &head, &error, stop_token) && head == saved.head_sha &&
+		    RebuildWorktree(checkout, saved.folder, saved.files_tree, staged_tree, error, stop_token) &&
+		    MakeRoomForWorktree(saved.worktree) && uam::paths::CreateDirectoriesNoThrow(saved.worktree.parent_path()) && OwnedAncestorsAreRealDirectories(saved.worktree.parent_path(), data_root) &&
+		    GitCommand(saved.repository, "worktree move " + uam::shell::EscapeArg(uam::paths::Utf8PathString(checkout)) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(saved.worktree)), &error);
+		if (!restored)
+		{
+			(void)clear();
+			error += " Nothing was changed." + by_hand;
+			return false;
+		}
+		(void)uam::paths::RemoveTreeWithoutFollowingLinksNoThrow(scratch);
+		(void)RemoveSavedWorktreeChanges(saved);
+		error.clear();
 		return true;
 	}
 
@@ -3396,6 +4012,8 @@ namespace uam
 		// (an agent branch with checkpoints, a stash) may hold commits beyond it.
 		if (!query("rev-list --count HEAD", commits) || commits != "1") return false;
 		if (!query("for-each-ref --no-merged=HEAD", unmerged) || !unmerged.empty()) return false;
+		// Changed files saved from one of its worktrees need this repository to be put back.
+		if (!query("for-each-ref refs/uam/saved", unmerged) || !unmerged.empty()) return false;
 		// Ignored files in the snapshot are copies of the source folder's own (dependencies, build output): agents work in the
 		// linked worktree, so only tracked changes and new untracked files count as unsaved work here.
 		if (!query("status --porcelain --untracked-files=normal", status) || !status.empty() || HasUnreadableFolder(absolute, stop_token)) return false;
@@ -3491,7 +4109,7 @@ namespace uam
 		return true;
 	}
 
-	GitWorktreeOperationResult GitWorktreeService::DiscardChatChanges(AppState& app, ChatSession& chat) const
+	GitWorktreeOperationResult GitWorktreeService::DiscardChatChanges(AppState& app, ChatSession& chat, const std::string& answered_state) const
 	{
 		GitWorktreeOperationResult result;
 		if (!app.settings.git_enabled) { result.message = "Git is disabled in Settings."; return result; }
@@ -3509,12 +4127,16 @@ namespace uam
 
 		if (RefuseSharedWorktreeMutation(app, chat, WorktreePathFromStatus(result.status), &result.message, true)) return result;
 
+		// Also a copy whose folder is still there, left by a save or restore that did not finish.
+		const std::optional<SavedWorktreeChanges> saved = ReadSavedWorktreeChanges(SavedWorktreesRoot(app.data_root) / WorktreeFolderKey(WorktreePathFromStatus(result.status)));
 		std::string save_error;
-		if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests))
+		if (!ClearWorktreeIsolation(app, chat, result.status, &save_error, m_cleanup_hook_for_tests, false, answered_state))
 		{
 			result.message = save_error;
 			return result;
 		}
+		// Discarding asks about every change of this chat, so the ones saved from its folder go too.
+		if (saved) (void)RemoveSavedWorktreeChanges(*saved);
 
 		CompleteSuccessfulResult(result, Status(app, chat), "Discarded chat worktree changes and returned to the source workspace.");
 		return result;

@@ -43,6 +43,9 @@ import type {
   ProviderAvailabilityOverride,
   VoiceInputSettings,
   VcsStorageSettings,
+  WorktreeCleanup,
+  WorktreeCleanupAnswer,
+  WorktreeCleanupQuestion,
   VcsSettingsRequest,
   StorageSettingsRequest,
   ProviderAvailabilityRequest,
@@ -252,6 +255,9 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   newChatFolderId: string | null
   newChatWorktreeContext: NewChatWorktreeContext | null
   isSettingsOpen: boolean
+  /** A Settings page a notice asked for; Settings opens it and clears the request. */
+  requestedSettingsSection: 'chat-data' | null
+  worktreeCleanup: WorktreeCleanup
   memoryLibraryScope: MemoryScope | null
   memoryLibraryEntries: MemoryEntry[]
   memoryLibraryLoading: boolean
@@ -374,6 +380,9 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getChatWorktreeStatus: (id: string) => Promise<GitWorktreeStatus | null>
   createChatWorktree: (id: string) => Promise<GitWorktreeResult>
   discardChatWorktreeChanges: (id: string) => Promise<GitWorktreeResult>
+  /** Resolves to why it was refused, or an empty string. */
+  answerWorktreeCleanup: (question: Pick<WorktreeCleanupQuestion, 'id' | 'state'>, answer: WorktreeCleanupAnswer) => Promise<string>
+  restoreChatWorktree: (id: string) => Promise<string>
   portChatWorktreeChanges: (id: string) => Promise<GitWorktreeResult>
   previewChatTurnRollback: (id: string, messageIndex: number) => Promise<GitTurnCheckpointResult | null>
   rollbackChatTurn: (id: string, messageIndex: number, undoCommits: boolean) => Promise<GitTurnCheckpointResult | null>
@@ -514,6 +523,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   testPermissionCommandRules: (rules: PermissionCommandRule[], command: string) => Promise<PermissionRuleTestResult | { error: string }>
   setNewChatModalOpen: (open: boolean, folderId?: string | null, worktreeContext?: NewChatWorktreeContext | null) => void
   setSettingsOpen: (open: boolean) => void
+  openSettingsSection: (section: 'chat-data') => void
   setSettingsScopeHostId: (hostId: string) => void
   setSidebarCollapsed: (collapsed: boolean) => void
   setCommitPanelOpen: (open: boolean) => void

@@ -563,6 +563,8 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		{"switchChatBranch", &UamQueryHandler::HandleSwitchChatBranch},
 		{"createChatWorktree", &UamQueryHandler::HandleCreateChatWorktree},
 		{"discardChatWorktreeChanges", &UamQueryHandler::HandleDiscardChatWorktreeChanges},
+		{"answerWorktreeCleanup", &UamQueryHandler::HandleAnswerWorktreeCleanup},
+		{"restoreChatWorktree", &UamQueryHandler::HandleRestoreChatWorktree},
 		{"portChatWorktreeChanges", &UamQueryHandler::HandlePortChatWorktreeChanges},
 		{"previewChatTurnRollback", &UamQueryHandler::HandlePreviewChatTurnRollback},
 		{"rollbackChatTurn", &UamQueryHandler::HandleRollbackChatTurn},

@@ -177,6 +177,14 @@ namespace uam::settings
 		return seconds <= 0 ? kDefaultAcpSetupInactivityTimeoutSeconds : std::clamp(seconds, kMinAcpSetupInactivityTimeoutSeconds, kMaxAcpSetupInactivityTimeoutSeconds);
 	}
 
+	inline constexpr int kMaxCleanupWeeks = 521;
+
+	/// <summary>Automatic cleanup is chosen in whole weeks. Other day counts round up, to at most 521 weeks, so an older or phone-set value does not remove anything sooner.</summary>
+	inline int CleanupRetentionDays(int days)
+	{
+		return days < 1 || days > 3650 ? 14 : std::min((days + 6) / 7, kMaxCleanupWeeks) * 7;
+	}
+
 	inline void ClampRuntimeTimeoutSettings(AppSettings& settings)
 	{
 		settings.cli_idle_timeout_seconds = std::clamp(settings.cli_idle_timeout_seconds, kMinCliIdleTimeoutSeconds, kMaxCliIdleTimeoutSeconds);

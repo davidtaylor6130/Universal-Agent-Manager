@@ -1,4 +1,4 @@
-// MSVC resolves every reference before /OPT:REF discards code, unlike -dead_strip and --gc-sections.
+// A linker can resolve a reference before it discards the code that makes it.
 // These product services are referenced only by RunnerClient/MemoryLibraryService paths this isolated target
 // never reaches; a call aborts loudly, and any other missing symbol still fails the link.
 #include "app/chat_domain_service.h"
