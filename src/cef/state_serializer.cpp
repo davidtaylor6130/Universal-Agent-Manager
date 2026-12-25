@@ -2622,6 +2622,7 @@ namespace uam
 			provider_json["blockingChatIds"] = ProviderCliBlockingChatIds(blocking_chats, provider_id, execution_host.id);
 			provider_json["installMethod"] = provider_state.install_method;
 			provider_json["lastInstallStatus"] = provider_state.last_install_status;
+			provider_json["installAttempt"] = provider_state.install_attempt;
 			provider_json["lastCommand"] = install_running_for_provider
 			                                   ? install->second.command_preview
 			                                   : (check_running_for_provider ? app.runtime_cli_version_check_task.command_preview : provider_state.install_command);
@@ -3577,6 +3578,7 @@ namespace uam
 			j["cliVersionManager"] = SerializeCliVersionManager(app);
 		}
 		j["computePoolUsage"] = uam::compute_pools::UsageForFrontend(app);
+		j["hostAdmissionUsage"] = uam::HostAdmissionUsageForFrontend(app);
 		j["executionHostLoad"] = uam::HostLoadForFrontend(app);
 		j["prWatches"] = app.pr_watch_service != nullptr ? app.pr_watch_service->SerializeForFrontend() : nlohmann::json::array();
 		j["timers"] = app.timer_service != nullptr ? app.timer_service->SerializeForFrontend() : nlohmann::json{{"notices", nlohmann::json::array()}};
@@ -3629,12 +3631,11 @@ namespace uam
 
 		if (!include_chats)
 		{
-			// No patch carries host admission usage, and patches have their own form of the settings.
+			// Patches have their own form of the settings.
 			if (!pushing) j["settings"] = SerializeSettingsForPatch(app);
 		}
 		else
 		{
-			j["hostAdmissionUsage"] = uam::HostAdmissionUsageForFrontend(app);
 			j["settings"] = uam::settings_frontend_json::SerializeFingerprintSettingsFields(app.settings);
 			j["settings"]["computerUseRevocationPending"] = !app.computer_use_revocation_pending_chat_ids.empty();
 			j["settings"]["branchSwitching"] = true;

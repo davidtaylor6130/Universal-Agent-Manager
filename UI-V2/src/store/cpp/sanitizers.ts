@@ -1837,6 +1837,7 @@ export function sanitizeCliVersionProviderState(value: unknown): CliVersionProvi
     blockingChatIds: Array.isArray(value.blockingChatIds) ? value.blockingChatIds.filter((id): id is string => typeof id === 'string') : [],
     installMethod: normalizedInstallMethod,
     lastInstallStatus: normalizedLastInstallStatus,
+    ...(typeof value.installAttempt === 'number' ? { installAttempt: value.installAttempt } : {}),
     lastCommand: stringOr(value.lastCommand),
     lastOutput: stringOr(value.lastOutput),
   }

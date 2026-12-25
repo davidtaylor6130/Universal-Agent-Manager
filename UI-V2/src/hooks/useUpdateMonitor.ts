@@ -16,7 +16,7 @@ import {
 import { isSshHost } from '../utils/remoteWorkspace'
 import { SSH_ENABLED } from '../config/buildFeatures'
 import { providerDisabledOn } from '../utils/providerMetadata'
-import { reportAppNotice } from '../utils/appFailure'
+import { reportAppFailure, reportAppNotice } from '../utils/appFailure'
 
 function updateCheckErrorIdentity(message: string): string {
   // ponytail: 64-bit FNV-1a keeps settings bounded; collisions are negligible for UI dismissal state.
@@ -279,11 +279,24 @@ export function useUpdateMonitor() {
       name: `${provider?.shortName || provider?.name || state.providerId}${state.executionHostId ? ` · ${state.executionHostName || state.executionHostId}` : ''}`,
       shortName: provider?.shortName || provider?.name || state.providerId,
       status: state.lastInstallStatus,
+      attempt: state.installAttempt ?? 0,
       message: state.lastInstallStatus === 'succeeded' ? `Installed ${state.installedVersion || 'provider update'}.` : state.message,
       output: state.lastOutput,
       installedVersion: state.installedVersion,
     }]
   }), [providerAvailability, providers, providerStates])
+  // Installs run on after the Updates panel closes, so their failures alert from here. A version check rewrites the
+  // message of a failed install, so only a new attempt or a new outcome is a new failure.
+  const reportedResults = useRef(new Map<string, string>())
+  useEffect(() => {
+    for (const result of providerUpdateResults) {
+      const owner = JSON.stringify([result.executionHostId || '', result.providerId])
+      const outcome = `${result.attempt}:${result.status}`
+      if (reportedResults.current.get(owner) === outcome) continue
+      reportedResults.current.set(owner, outcome)
+      if (result.status === 'failed') reportAppFailure(`${result.name} update failed`, result.message)
+    }
+  }, [providerUpdateResults])
   const allProviderCheckErrors = useMemo(() => (versionManager.remoteProviders ?? []).flatMap((state) => {
     const host = executionHosts.find((candidate) => candidate.id === state.executionHostId && isSshHost(candidate))
     if (!host || state.running || !state.checkError || providerDisabledOn(providerAvailability, state.providerId, host.id)) return []

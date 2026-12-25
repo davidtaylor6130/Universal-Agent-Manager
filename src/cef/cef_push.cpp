@@ -90,6 +90,7 @@ namespace
 	nlohmann::json g_last_pushed_cli_version_manager_fingerprint;
 	nlohmann::json g_last_pushed_shell_actions_fingerprint;
 	nlohmann::json g_last_pushed_compute_pool_usage_fingerprint;
+	nlohmann::json g_last_pushed_host_admission_usage_fingerprint;
 	nlohmann::json g_last_pushed_execution_host_load_fingerprint;
 	nlohmann::json g_last_pushed_pr_watches_fingerprint;
 	nlohmann::json g_last_pushed_timers_fingerprint;
@@ -274,6 +275,7 @@ namespace
 		g_last_pushed_cli_version_manager_fingerprint = std::move(fingerprint_state.at("cliVersionManager"));
 		g_last_pushed_shell_actions_fingerprint = std::move(fingerprint_state.at("shellActions"));
 		g_last_pushed_compute_pool_usage_fingerprint = std::move(fingerprint_state.at("computePoolUsage"));
+		g_last_pushed_host_admission_usage_fingerprint = std::move(fingerprint_state.at("hostAdmissionUsage"));
 		g_last_pushed_execution_host_load_fingerprint = std::move(fingerprint_state.at("executionHostLoad"));
 		g_last_pushed_pr_watches_fingerprint = std::move(fingerprint_state.at("prWatches"));
 		g_last_pushed_timers_fingerprint = std::move(fingerprint_state.at("timers"));
@@ -596,6 +598,7 @@ namespace
 		compare_slice("cliVersionManager", g_last_pushed_cli_version_manager_fingerprint);
 		compare_slice("shellActions", g_last_pushed_shell_actions_fingerprint);
 		compare_slice("computePoolUsage", g_last_pushed_compute_pool_usage_fingerprint);
+		compare_slice("hostAdmissionUsage", g_last_pushed_host_admission_usage_fingerprint);
 		compare_slice("executionHostLoad", g_last_pushed_execution_host_load_fingerprint);
 		compare_slice("prWatches", g_last_pushed_pr_watches_fingerprint);
 		compare_slice("timers", g_last_pushed_timers_fingerprint);

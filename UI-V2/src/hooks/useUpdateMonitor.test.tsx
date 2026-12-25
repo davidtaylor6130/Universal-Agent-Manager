@@ -162,7 +162,7 @@ describe('useUpdateMonitor', () => {
       expect(payload.allowInteractiveElevation).toBe(true)
       for (const target of payload.targets) {
         requests.push(target.executionHostId)
-        push(target.executionHostId, { status: 'installing', running: true, lastInstallStatus: 'running' })
+        push(target.executionHostId, { status: 'installing', running: true, lastInstallStatus: 'running', installAttempt: 1 })
       }
       onSuccess('{}')
     }
@@ -332,6 +332,32 @@ describe('useUpdateMonitor', () => {
     } finally {
       act(() => root.unmount())
       useAppStore.setState(previous, true)
+    }
+  })
+
+  it('alerts once per failed install without the Updates panel open', () => {
+    const failures: AppFailure[] = []
+    const listen = (event: Event) => failures.push((event as CustomEvent<AppFailure>).detail)
+    window.addEventListener(APP_FAILURE_EVENT, listen)
+    const push = (lastInstallStatus: 'running' | 'failed', installAttempt: number, message: string) => act(() => useAppStore.setState({ updateChecksEnabled: false, cliVersionManager: { providers: [
+      { providerId: 'codex-cli', installedVersion: '1.0.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'verified', message, running: false, lastInstallStatus, installAttempt, lastCommand: '', lastOutput: '' },
+    ] } }))
+    function Results() { useUpdateMonitor(); return null }
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      push('running', 1, '')
+      act(() => root.render(<Results />))
+      push('failed', 1, 'Update command failed.')
+      expect(failures).toEqual([expect.objectContaining({ message: 'Codex update failed', detail: 'Update command failed.' })])
+      push('failed', 1, 'Checking installed Codex version...')
+      expect(failures).toHaveLength(1)
+      // The same refusal of a second attempt is a second failure.
+      push('failed', 2, 'Update command failed.')
+      expect(failures).toHaveLength(2)
+    } finally {
+      window.removeEventListener(APP_FAILURE_EVENT, listen)
+      act(() => root.unmount())
     }
   })
 

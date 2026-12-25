@@ -1,4 +1,6 @@
 #include "test_harness.h"
+#include "app/host_admission_integration.h"
+#include "cef/cef_push.h"
 #include "cef/state_serializer.h"
 #include "common/config/compute_pools.h"
 #include "common/config/settings_store.h"
@@ -534,4 +536,49 @@ UAM_TEST(HostAdmissionHardLoadHoldsAgentsAndUserTurnsWaitWithRunAnyway)
 	fixture.Tick(user);
 	UAM_ASSERT(PoolFixture::Delivered(user));
 	UAM_ASSERT(!PoolFixture::Delivered(agent));
+}
+
+namespace
+{
+	std::string g_host_usage_patch;
+
+	/// The `data` of the patch the next push would send, or an empty object when nothing changed.
+	nlohmann::json PushedPatch(uam::AppState& app)
+	{
+		g_host_usage_patch.clear();
+		if (!uam::PushStateUpdateIfChanged(nullptr, app)) return nlohmann::json::object();
+		return nlohmann::json::parse(g_host_usage_patch).at("data");
+	}
+}
+
+UAM_TEST(HostAdmissionUsageReachesTheOpenPageWithStatePatches)
+{
+	uam::SetStatePatchObserverForTests([](const std::string& message) { g_host_usage_patch = message; });
+	struct Restore { ~Restore() { uam::SetStatePatchObserverForTests(nullptr); } } restore;
+	PoolFixture fixture;
+	EnableHostAdmission(fixture, 2);
+	uam::AcpSessionState& turn = fixture.AddTurn("one");
+	uam::PushStateUpdate(nullptr, fixture.app);
+
+	fixture.Tick(turn);
+	UAM_ASSERT(PoolFixture::Delivered(turn));
+	fixture.app.host_admission_next_refresh_s = 0.0;
+	UAM_ASSERT(uam::PollHostAdmission(fixture.app));
+	UAM_ASSERT_EQ(PushedPatch(fixture.app).at("hostAdmissionUsage").at("local").at("interactive").get<int>(), 1);
+	UAM_ASSERT(!PushedPatch(fixture.app).contains("hostAdmissionUsage"));
+
+	// The finished turn is pushed before the next refresh counts it out, so the refresh itself must ask for a push.
+	uam::acp_detail::CompletePromptTurn(turn, "ready");
+	(void)PushedPatch(fixture.app);
+	fixture.app.host_admission_next_refresh_s = 0.0;
+	UAM_ASSERT(uam::PollHostAdmission(fixture.app));
+	UAM_ASSERT_EQ(PushedPatch(fixture.app).at("hostAdmissionUsage").at("local").at("interactive").get<int>(), 0);
+	fixture.app.host_admission_next_refresh_s = 0.0;
+	UAM_ASSERT(!uam::PollHostAdmission(fixture.app));
+
+	// A saved limit shows without a full reload.
+	fixture.app.settings.host_admission.local_slot_limit = 5;
+	fixture.app.host_admission_next_refresh_s = 0.0;
+	UAM_ASSERT(uam::PollHostAdmission(fixture.app));
+	UAM_ASSERT_EQ(PushedPatch(fixture.app).at("hostAdmissionUsage").at("local").at("slotLimit").get<int>(), 5);
 }

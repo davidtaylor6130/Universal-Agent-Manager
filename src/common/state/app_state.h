@@ -1575,6 +1575,8 @@ namespace uam
 		std::string install_method = "npm";
 		std::string install_command;
 		std::string last_install_status = "none";
+		// Number of the latest install asked for, so the page can tell a repeated failure from the same one sent again.
+		int install_attempt = 0;
 		std::string raw_output;
 		std::string message;
 		std::string check_error;
@@ -1728,7 +1730,7 @@ namespace uam
 		/// Each entry is the wait's message and when it was last asked; PollHostAdmission drops stale ones.
 		std::unordered_map<std::string, std::pair<std::string, double>> host_admission_waits;
 		double host_admission_next_refresh_s = 0.0;
-		std::string host_admission_health_snapshot;
+		std::string host_admission_published;
 		std::vector<RepositoryRouteWorkspace> repository_route_workspaces;
 		std::filesystem::path repository_route_data_root;
 		double repository_route_observed_at_s = -1.0;
@@ -1943,6 +1945,8 @@ namespace uam
 		std::unordered_map<std::string, MemoryWorkerFailureStreak> memory_failure_streak_by_chat_id;
 		double memory_failure_pause_recheck_at = 0.0;
 		std::unordered_map<std::string, CliProviderVersionState> runtime_cli_versions_by_provider_id;
+		// Never reset: a version state is recreated when its host's connection changes and must not repeat an attempt number.
+		int runtime_cli_install_attempts = 0;
 		std::unordered_map<std::string, ComputerUseRuntimeState> computer_use_by_chat_id;
 		std::unordered_set<std::string> computer_use_revocation_pending_chat_ids;
 		std::string memory_last_status;

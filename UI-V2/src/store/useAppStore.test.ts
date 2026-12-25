@@ -7522,6 +7522,24 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(cefStore.getState().deletionProgress).toBeUndefined()
   })
 
+  it('follows live host usage and deletion progress through patches', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(makeCppState(1)))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const patch = (stateRevision: number, fields: object) => testWindow.uamPush!({ type: 'statePatch', data: { stateRevision, ...fields } as never })
+    const local = { label: 'this computer', interactive: 2, agent: 1, background: 0, waiting: 0, slotLimit: 8, backgroundBudget: 2, health: 'ready' }
+    patch(2, { hostAdmissionUsage: { local }, deletionProgress: { completed: 1, total: 3 } })
+    expect(cefStore.getState()).toMatchObject({ hostAdmissionUsage: { local: { interactive: 2, agent: 1 } }, deletionProgress: { completed: 1, total: 3 } })
+    patch(3, { statusLine: 'Unrelated' })
+    expect(cefStore.getState().deletionProgress).toEqual({ completed: 1, total: 3 })
+    patch(4, { hostAdmissionUsage: { local: { ...local, interactive: 0 } }, deletionProgress: null })
+    expect(cefStore.getState().hostAdmissionUsage.local.interactive).toBe(0)
+    expect(cefStore.getState().deletionProgress).toBeUndefined()
+  })
+
   it('retries an unfinished deletion once at a time and reports a retry that could not start', async () => {
     const requests: Array<{ action: string; payload?: unknown }> = []
     const failures: AppFailure[] = []

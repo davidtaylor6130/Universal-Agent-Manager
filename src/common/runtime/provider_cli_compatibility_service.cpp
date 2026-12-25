@@ -923,6 +923,7 @@ bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState&
 		provider_state.selected_version.assign(install_version);
 		provider_state.requested_minimum_version.assign(requested_minimum);
 		provider_state.last_install_status = "running";
+		provider_state.install_attempt = ++app.runtime_cli_install_attempts;
 		provider_state.message = "Stopping provider sessions before installing the update.";
 		provider_state.install_output = allow_interactive_elevation ? std::string(kInteractiveConsentMarker) : "";
 		for (const std::string& chat_id : blocking)
@@ -944,6 +945,7 @@ bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState&
 	provider_state.install_command = command;
 	provider_state.install_output.clear();
 	provider_state.last_install_status = "running";
+	provider_state.install_attempt = ++app.runtime_cli_install_attempts;
 	if (prepare_only) return true;
 	StartAsyncCommandTask(app.runtime_cli_install_tasks[CliProviderVersionStateKey(resolved.provider_id, host->id)], *host, resolved.provider_id, command, true, kProviderCliInstallTimeoutMs, provider_state.raw_output, InstallManager(provider_state.install_method), {}, allow_interactive_elevation);
 	app.status_line = ProviderTitleMessage("Running ", ProviderTitle(app, resolved.provider_id), " install command...");
@@ -1000,6 +1002,7 @@ void ProviderCliCompatibilityService::StartInstallProviderVersions(uam::AppState
 			state.provider_id = uam::provider_ids::CanonicalCliProviderLookupId(provider);
 			if (const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, host_id)) state.execution_host = *host;
 			state.last_install_status = "failed";
+			state.install_attempt = ++app.runtime_cli_install_attempts;
 			state.message = error;
 			continue;
 		}

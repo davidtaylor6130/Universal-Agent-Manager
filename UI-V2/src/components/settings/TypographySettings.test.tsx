@@ -53,7 +53,7 @@ describe('Typography preferences', () => {
     expect(style.getPropertyValue('--fs-base')).toBe('13px')
   })
 
-  it('edits, persists and resets preferences through the settings controls', () => {
+  it('previews edits, then persists, discards or resets them on request', () => {
     const host = document.createElement('div')
     document.body.append(host)
     const root = createRoot(host)
@@ -70,9 +70,28 @@ describe('Typography preferences', () => {
         input.focus()
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
       })
+      const press = (label: string) => act(() => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === label)!.click())
+      const shown = () => document.documentElement.style.getPropertyValue('--fs-prompt')
+      expect(useTypographyStore.getState().preferences).toEqual(DEFAULT_TYPOGRAPHY)
+      expect(shown()).toBe('18px')
+      press('Discard')
+      expect(input.value).toBe('13')
+      expect(shown()).toBe('13px')
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, '18')
+        input.dispatchEvent(new Event('input', { bubbles: true }))
+        input.focus()
+        input.blur()
+      })
+      act(() => font.click())
+      act(() => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((item) => item.textContent?.includes('Consolas'))!.click())
+      press('Save typography')
       expect(useTypographyStore.getState().preferences).toMatchObject({ terminalFont: 'consolas', promptSize: 18 })
       expect(JSON.parse(window.localStorage.getItem('uam-typography-v1')!).state.preferences).toMatchObject({ terminalFont: 'consolas', promptSize: 18 })
-      act(() => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Reset typography')!.click())
+      press('Reset typography')
+      expect(input.value).toBe('13')
+      expect(useTypographyStore.getState().preferences.promptSize).toBe(18)
+      press('Save typography')
       expect(useTypographyStore.getState().preferences).toEqual(DEFAULT_TYPOGRAPHY)
       expect(font.textContent).toContain('JetBrains')
     } finally {
