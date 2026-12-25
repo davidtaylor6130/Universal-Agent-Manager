@@ -286,6 +286,16 @@ namespace uam
 	/// One SVN ignore pattern as a Git exclude line (design note "Ignore rules"); empty when SVN could never match it.
 	/// `recursive` is for svn:global-ignores and the client list; `folder` is relative to the mirrored path.
 	std::string SvnIgnorePatternToGitExclude(std::string_view folder, std::string_view pattern, bool recursive);
+	/// Where UAM lists exceptions to SVN's ignore rules in a chat repository's exclude file, see ShowNewFilesOnlyGitIgnores.
+	inline constexpr std::string_view kSvnExceptionsHeading = "# Written by UAM: SVN's rules above do not cover these, because SVN tells upper and lower case apart.";
+	inline constexpr std::string_view kSvnExceptionsEnd = "# End of UAM's list. Rules below it are yours.";
+	/// SVN's ignore rules for a chat repository, with the still empty list below them. Rules that have it stay as they are.
+	inline std::string WithSvnExceptionList(std::string rules)
+	{
+		if (rules.find(kSvnExceptionsHeading) != std::string::npos) return rules;
+		if (!rules.empty() && !rules.ends_with('\n')) rules += '\n';
+		return std::move(rules.append(kSvnExceptionsHeading).append("\n").append(kSvnExceptionsEnd).append("\n"));
+	}
 	/// svn:ignore, svn:global-ignores (own and inherited) and the client's list for a whole working copy, as Git exclude lines.
 	/// `propget` runs svn with those arguments in `working_copy` and returns its XML, empty when no path has the property.
 	std::vector<std::string> SvnIgnoreRulesAsGitExcludes(const std::filesystem::path& working_copy, const std::filesystem::path& svn_config,
