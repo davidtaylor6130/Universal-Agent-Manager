@@ -4444,6 +4444,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 				return false;
 			}
 			RecordAcpQueuedInputAdmission(admission_out, queued);
+			const bool behind_referenced_launch = !session.pending_referenced_queue_launch_fingerprint.empty() &&
+			    session.pending_referenced_queue_launch_fingerprint == ChatRepository::QueueAdmissionFingerprint(chat);
 			session.queued_user_prompts.push_back(std::move(queued));
 			if (restart_remote_cancellation) chat.remote_restart_pending = true;
 			if (!PersistQueuedPromptOutbox(app, session, chat, error_out, !restart_remote_cancellation, !session.processing && !restart_remote_cancellation))
@@ -4455,6 +4457,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 				chat.remote_restart_pending = previous_restart_pending;
 				return false;
 			}
+			// The launch still starts with the retried message it was prepared for; this one is sent after it.
+			if (behind_referenced_launch) session.pending_referenced_queue_launch_fingerprint = ChatRepository::QueueAdmissionFingerprint(chat);
 			if (session.pending_agent_input && session.pending_agent_input->resuming &&
 			    session.pending_agent_input->preserve_session)
 			{

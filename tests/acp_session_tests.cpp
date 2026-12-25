@@ -12909,6 +12909,35 @@ namespace
 			attachment.path = photo.string();
 			UAM_ASSERT(uam::SendAcpPrompt(app, Chat().id, "Describe the photo.", {}, {attachment}, false, &error));
 		}
+		int Received(const std::string& text) const
+		{
+			const std::string log = fs::exists(received) ? ReadFile(received) : std::string{};
+			int count = 0;
+			for (std::size_t at = log.find(text); at != std::string::npos; at = log.find(text, at + 1)) ++count;
+			return count;
+		}
+		/// <summary>Waits for each prompt in turn, ends its turn, and checks that every one arrived once and in this order.</summary>
+		void ExpectDelivered(const std::vector<std::string>& prompts)
+		{
+			for (const std::string& text : prompts)
+			{
+				UAM_ASSERT(PollUntil([&] { return Received(text) > 0 && Session().prompt_request_id != 0; }));
+				if (&text == &prompts.back()) break;
+				UAM_ASSERT(uam::ProcessAcpLineForTests(app, Session(), Chat(),
+				    nlohmann::json{{"jsonrpc", "2.0"}, {"id", Session().prompt_request_id}, {"result", {{"stopReason", "end_turn"}}}}.dump()));
+			}
+			UAM_ASSERT(PollUntil([&] { return std::ranges::none_of(Chat().messages, [&](const Message& row)
+			    { return row.acp_prompt_not_sent && std::ranges::find(prompts, row.content) != prompts.end(); }); }));
+			const std::string log = ReadFile(received);
+			std::size_t last = 0;
+			for (const std::string& text : prompts)
+			{
+				UAM_ASSERT_EQ(Received(text), 1);
+				UAM_ASSERT(log.find(text) >= last);
+				last = log.find(text);
+			}
+			UAM_ASSERT(Session().queued_user_prompts.empty() && !Session().queue_held && !Chat().acp_queue_held);
+		}
 		bool PollUntil(const std::function<bool()>& done, double seconds = 20.0)
 		{
 			const double limit = uam::GetAppTimeSeconds() + seconds;
@@ -13012,6 +13041,8 @@ UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
 		fixture.app.settings.permission_ai_review_enabled = !fixture.app.settings.permission_ai_review_enabled;
 		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing; }));
 		UAM_ASSERT_EQ(fixture.Launches(), 0);
+		UAM_ASSERT(std::ranges::any_of(fixture.Session().diagnostics, [](const uam::AcpDiagnosticEntryState& entry)
+		    { return entry.reason == "cold_ownership_lost" && entry.detail.starts_with("check=configuration"); }));
 		UAM_ASSERT(fixture.Chat().messages.front().acp_prompt_not_sent && fixture.Chat().messages.front().interrupted);
 		UAM_ASSERT_EQ(fixture.Session().queue_held, queued_behind);
 		UAM_ASSERT_EQ(fixture.Chat().acp_queue_held, queued_behind);
@@ -13022,6 +13053,41 @@ UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
 		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received); }));
 		UAM_ASSERT_EQ(fixture.Launches(), 1);
 	}
+}
+
+UAM_TEST(AcpMessagesSentWhileTheProviderStartsAreDeliveredInOrder)
+{
+	// Sent straight after the first message, or once its start waits for the save, which a prepared setup also reaches.
+	for (const bool start_pending : {false, true})
+	for (const bool central : {false, true})
+	{
+		if (central && !start_pending) continue; // Refused while that setup is prepared, so the draft stays in the composer.
+		StartingProviderFixture fixture("exit 1", 0);
+		fixture.app.settings.central_provider_configuration.enabled = central;
+		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
+		send("First message.");
+		if (start_pending) UAM_ASSERT(fixture.PollUntil([&] { return uam::acp_detail::HasPendingAcpColdLaunch(fixture.Session()); }));
+		send("Second message.");
+		send("Third message.");
+		fixture.ExpectDelivered({"First message.", "Second message.", "Third message."});
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
+	}
+}
+
+UAM_TEST(AcpMessageSentWhileARetriedMessageStartsTheProviderIsDeliveredAfterIt)
+{
+	// A stopped conversation with an unsent message: Retry starts the provider for exactly that row.
+	StartingProviderFixture fixture("exit 1", 0);
+	fixture.app.settings.central_provider_configuration.enabled = true;
+	fixture.Chat().native_session_id = "started-session";
+	fixture.Chat().messages.push_back({.role = MessageRole::User, .content = "Retried message.", .created_at = "2026-12-01 10:00:00"});
+	fixture.Chat().messages.back().acp_prompt_not_sent = fixture.Chat().messages.back().interrupted = true;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+	UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error));
+	UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().pending_referenced_queue_launch_fingerprint.empty(); }));
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Second message.", {}, {}, false, &fixture.error));
+	fixture.ExpectDelivered({"Retried message.", "Second message."});
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
 }
 
 UAM_TEST(AcpLaunchRefusedWithOnlyQueuedInputSettlesOnceAndHoldsIt)

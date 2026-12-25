@@ -553,6 +553,15 @@ namespace
 		return LocalLaunchOwnership(app, session, chat, task.cold_quota.id.empty());
 	}
 
+	/** True while the queue this launch was bound to is unchanged, or only has newer messages behind it. */
+	bool ColdLaunchQueueOwned(const AcpSessionState& session, const ChatSession& chat, const PendingLocalAcpLaunch& task)
+	{
+		if (session.queued_user_prompts.size() < task.cold_raw.size() ||
+		    !std::equal(task.cold_raw.begin(), task.cold_raw.end(), session.queued_user_prompts.begin())) return false;
+		const std::size_t added = session.queued_user_prompts.size() - task.cold_raw.size();
+		return added <= chat.acp_queued_prompts.size() && ChatRepository::QueueAdmissionFingerprint(chat, added) == task.cold_queue;
+	}
+
 	/** Names the first ownership check a staged cold launch fails, or nullptr while the launch is still owned.
 	    The names are fixed words: they carry no chat content, path or identifier. */
 	const char* ColdLaunchOwnershipLoss(const AppState& app, const AcpSessionState& session, const ChatSession& chat,
@@ -618,7 +627,7 @@ namespace
 		if (session.turn_serial != task.cold_serial || session.processing != task.cold_processing ||
 		    session.queued_prompt != task.cold_prompt || session.prompt_request_id != task.cold_request ||
 		    session.pending_request_methods != task.cold_methods || ColdRuntimeRequests(session) != task.cold_runtime_requests) return "turn";
-		if (session.queued_user_prompts != task.cold_raw || ChatRepository::QueueAdmissionFingerprint(chat) != task.cold_queue) return "queue";
+		if (!ColdLaunchQueueOwned(session, chat, task)) return "queue";
 		if (!std::ranges::all_of(task.cold_rows, [&chat](const auto& row)
 		    { return row.first < chat.messages.size() && chat.messages[row.first] == row.second; })) return "transcript";
 		return nullptr;

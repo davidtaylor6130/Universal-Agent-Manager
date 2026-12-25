@@ -1886,12 +1886,12 @@ namespace
 		return std::nullopt;
 	}
 
-	std::string QueuePayload(const ChatSession& chat)
+	std::string QueuePayload(const ChatSession& chat, std::size_t skip_newest = 0)
 	{
 		JsonValue payload = uam::json::Object();
 		JsonValue prompts = uam::json::Array();
-		for (const uam::AcpQueuedUserPromptState& prompt : chat.acp_queued_prompts)
-			uam::json::PushValue(prompts, AcpQueuedPromptToJson(prompt));
+		for (std::size_t index = 0; index + skip_newest < chat.acp_queued_prompts.size(); ++index)
+			uam::json::PushValue(prompts, AcpQueuedPromptToJson(chat.acp_queued_prompts[index]));
 		uam::json::SetValue(payload, kChatAcpQueuedPromptsField, std::move(prompts));
 		uam::json::SetBool(payload, kChatAcpQueueHeldField, chat.acp_queue_held);
 		uam::json::SetNumber(payload, kChatAcpDispatchedQueuedPromptCountField, static_cast<double>(chat.acp_dispatched_queued_prompt_count));
@@ -5538,9 +5538,9 @@ std::string ChatRepository::QueueStorageOwner(const ChatSession& chat)
 	return QueueOwner(chat);
 }
 
-std::string ChatRepository::QueueAdmissionFingerprint(const ChatSession& chat)
+std::string ChatRepository::QueueAdmissionFingerprint(const ChatSession& chat, std::size_t skip_newest)
 {
-	return QueueOwner(chat) + "\n" + QueuePayload(chat);
+	return QueueOwner(chat) + "\n" + QueuePayload(chat, skip_newest);
 }
 
 bool ChatRepository::SaveQueuedPromptOutbox(const fs::path& data_root, ChatSession& chat, bool* full_save_required, const std::function<bool()>& still_owned)
