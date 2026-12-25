@@ -51,6 +51,8 @@ afterEach(() => {
   host.remove()
 })
 
+const failed = (error: string): VcsCommitStatus => ({ available: false, vcsTypes: [], activeVcsType: 'git', workspaceDirectory: '', branchOrRevision: '', changedFiles: [], lineStatsReady: true, warning: '', error })
+
 describe('external VCS adapters in the commit panel', () => {
   it('offers a registered adapter beside Git, reads it with its id and greys every write with the reason', async () => {
     const getVcsCommitStatus = vi.fn(async (_id: string, _type?: string, options?: { systemId?: string }) => options?.systemId ? adapterStatus() : gitStatus())
@@ -167,5 +169,57 @@ describe('external VCS adapters in the commit panel', () => {
     await chooseSystem('None')
     expect(getVcsCommitStatus).toHaveBeenLastCalledWith('chat-a', 'git', expect.not.objectContaining({ systemId: expect.anything() }))
     expect(host.textContent).not.toContain('a.txt')
+  })
+
+  it('keeps the system menu when the chosen adapter is no longer registered', async () => {
+    let gone = false
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? (gone ? failed('This version-control adapter is no longer registered.') : adapterStatus()) : gitStatus()) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    gone = true
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
+    expect(host.querySelector('[role="combobox"][aria-label="VCS"]')).not.toBeNull()
+  })
+
+  it('reads an adapter once when it is chosen from SVN', async () => {
+    const read = vi.fn(async (_i: string, t?: string, o?: { systemId?: string }) => o?.systemId ? adapterStatus({ available: false, changedFiles: [], capabilities: [], error: 'x', notices: ['The Folder adapter stopped responding.'] }) : { ...gitStatus(), vcsTypes: ['git', 'svn'], activeVcsType: t })
+    useAppStore.setState({ getVcsCommitStatus: read as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('SVN')
+    await chooseSystem('Folder')
+    expect(read.mock.calls.filter((call) => call[2]?.systemId)).toHaveLength(1)
+  })
+
+  it('offers no Pull or Publish to SVN while an adapter is chosen', async () => {
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => ({ ok: true, mirror: true, svnPath: 'trunk', upstream: 'svn/trunk', branch: 'b', revision: 3, rebaseRequired: false, commits: [{ commit: 'a', subject: 's', files: 1 }], leftOut: [], error: '' })) as never,
+      getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? adapterStatus() : gitStatus()) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    expect(buttonNamed('Pull from SVN')).toBeUndefined()
+    expect(buttonNamed('Publish to SVN')).toBeUndefined()
+  })
+
+  it('keeps the system menu while an adapter loads in a folder without Git or SVN', async () => {
+    let done: (s: VcsCommitStatus) => void = () => {}
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => ({ ok: true, mirror: false })) as never, getVcsCommitStatus: vi.fn((_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? new Promise<VcsCommitStatus>((r) => { done = r }) : Promise.resolve({ ...gitStatus(), available: false, vcsTypes: [], capabilities: [], warning: 'No Git or SVN repository detected for this workspace.' })) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    const present = Boolean(host.querySelector('[role="combobox"][aria-label="VCS"]'))
+    await act(async () => done(adapterStatus()))
+    expect(present).toBe(true)
+  })
+
+  it('stays on the adapter when a Git commit ends after the switch', async () => {
+    let finish: (r: unknown) => void = () => {}
+    const files = [{ path: 'a.txt', status: ' M', staged: false, additions: 1, deletions: 1, binary: false }]
+    useAppStore.setState({ commitVcsChanges: vi.fn(() => new Promise((r) => { finish = r })) as never, getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? adapterStatus() : { ...gitStatus(), changedFiles: files }) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Select a.txt"]')!.click())
+    const summary = host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary, 'S'); summary.dispatchEvent(new Event('input', { bubbles: true })) })
+    await act(async () => buttonNamed('Commit 1 file')!.click())
+    await chooseSystem('Folder')
+    await act(async () => finish({ ok: true, message: '' }))
+    expect(host.querySelector('[role="combobox"][aria-label="VCS"]')!.textContent).toContain('Folder')
   })
 })

@@ -625,11 +625,12 @@ export function VcsCommitPanel() {
     setLoading(false)
     const folder = session?.workspaceDirectory ?? ''
     const effective = next ? { ...next, workspaceDirectory: next.workspaceDirectory || folder } : emptyStatus(folder)
-    setStatus(effective)
+    // A failed reply names no adapter; the chosen one stays shown, so the menu can still lead away from it.
+    setStatus((previous) => VCS_ADAPTERS_ENABLED && adapter && !effective.adapter ? { ...effective, adapters: previous.adapters, adapter: previous.adapters?.find((choice) => choice.id === adapter) } : effective)
     if (VCS_ADAPTERS_ENABLED) {
       // A stopped adapter is a failure: its first sentence is the message, any next step the detail.
       for (const line of effective.notices ?? []) { const { message, detail } = firstSentence(line); reportAppFailure(message, detail) }
-      if (!effective.adapter) setSystemTypes(effective.vcsTypes)
+      if (!adapter) setSystemTypes(effective.vcsTypes)
     }
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
@@ -745,7 +746,7 @@ export function VcsCommitPanel() {
     setNotice('Commit created.')
     setCommitOutput(result.message || '')
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   const capabilities = status.available ? status.capabilities ?? [] : []
@@ -826,8 +827,8 @@ export function VcsCommitPanel() {
       setNoticeLines(warnings)
     }
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(vcsType, true)
-  }, [refresh])
+    await refreshRef.current(vcsType, true)
+  }, [])
 
   useEffect(() => {
     const running = activeSessionId ? updatesInFlight.get(activeSessionId) : undefined
@@ -863,7 +864,7 @@ export function VcsCommitPanel() {
     if (useAppStore.getState().activeSessionId !== target.chatId) return
     // A result for a dialog since replaced must not close or fill the current one, but a success still changed the list.
     if (latestResolveRequestRef.current !== request) {
-      if (result.ok) await refresh(selectedVcsType, true)
+      if (result.ok) await refreshRef.current(undefined, true)
       return
     }
     if (!result.ok) {
@@ -875,7 +876,7 @@ export function VcsCommitPanel() {
     setNotice(target.kind === 'blocked' && result.output ? result.output : `Marked ${target.path} resolved.`)
     setNoticeLines([])
     setCommitOutput(result.output)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
     // The row's resolve button is gone once the conflict is; keep the user's place on the row itself.
     if (!document.activeElement || document.activeElement === document.body) findRow(target.path)?.focus()
   }
@@ -975,7 +976,7 @@ export function VcsCommitPanel() {
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   /** Commits the merge in progress whole, with the summary and description when given, else Git's own merge message. */
@@ -1013,7 +1014,7 @@ export function VcsCommitPanel() {
       `If you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, commit it first.`,
     ])
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   /** The person's own Pull: no confirmation, since it never writes to SVN or touches the chat's branch. */
@@ -1033,7 +1034,7 @@ export function VcsCommitPanel() {
       : `Pulled ${revisionSpan(result.imported, ' to ')}.`)
     setNoticeLines(result.warning ? [result.warning] : [])
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   const openPublish = () => {
@@ -1066,7 +1067,7 @@ export function VcsCommitPanel() {
         : next?.rebaseRequired ? `The branch changed. Pull from SVN, then rebase onto ${next.svnPath || 'the repository root'}.`
         : 'The branch changed and has no commits left to publish.')
       setNoticeLines([])
-      await refresh(selectedVcsType, true)
+      await refreshRef.current(undefined, true)
       return
     }
     setMirrorAction(null)
@@ -1082,7 +1083,7 @@ export function VcsCommitPanel() {
       setNotice(`Published ${commitCount(result.published.length)} to ${target.svnPath}${revisions.length > 0 ? ` (${revisionSpan(revisions, '\u2011')})` : ''}.`)
     }
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   // Git and SVN as detected, then any registered external systems (local chats, opt-in build only).
@@ -1096,7 +1097,7 @@ export function VcsCommitPanel() {
   ]
   const selectedSystem = activeAdapter ? `adapter:${activeAdapter.id}` : status.available ? selectedVcsType : ''
   // Nothing is known about the workspace until its first answer arrives.
-  const unread = loading && status.warning === NO_REPOSITORY_WARNING
+  const unread = loading && status.warning === NO_REPOSITORY_WARNING && !status.adapters?.length
   // A stopped adapter keeps its row, so the menu can always lead away from it.
   const readFailed = !activeAdapter && Boolean(status.error) && !status.available
 
@@ -1181,7 +1182,7 @@ export function VcsCommitPanel() {
                 onChange={(value) => {
                   // Changing the choice re-reads status once through the refresh effect; a second read would start a
                   // stopped adapter twice.
-                  if (value.startsWith('adapter:')) setAdapterChoice({ chatId: activeSessionId ?? '', id: value.slice('adapter:'.length) })
+                  if (value.startsWith('adapter:')) { setAdapterChoice({ chatId: activeSessionId ?? '', id: value.slice('adapter:'.length) }); setSelectedVcsType('git') }
                   else if (adapterId) { setAdapterChoice({ chatId: '', id: '' }); if (value) setSelectedVcsType(value as VcsType) }
                   else if (value) void refresh(value as VcsType)
                 }}
@@ -1202,7 +1203,7 @@ export function VcsCommitPanel() {
               : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
             </>}
           </div>}
-          {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
+          {mirror && !activeAdapter && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
             {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
                 after a slash (a single overlong folder name breaks where it must). */}
             <span className="flex min-w-0 flex-[1_1_auto] items-center gap-2" data-svn-mirror-path>
@@ -1224,7 +1225,7 @@ export function VcsCommitPanel() {
             </Button>
             </span>
           </div>}
-          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
+          {mirror?.rebaseRequired && !activeAdapter && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
             Pull from SVN, then rebase onto {mirror.svnPath || 'the repository root'}: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>git rebase {mirror.upstream}</code>
             {mirror.upstream.includes('%') && ' (Git needs the % codes)'}
           </p>}
