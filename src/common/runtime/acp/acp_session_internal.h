@@ -393,6 +393,8 @@ void ClearAcpConfigOptionChangeRequest(AcpSessionState& session);
 void ClearAcpModeChangeRequest(AcpSessionState& session);
 bool RollbackAcpModeChange(AcpSessionState& session, ChatSession& chat);
 void ClearAcpModelChangeRequest(AcpSessionState& session);
+/// Forgets what a provider process that has ended never answered: its setup, mode, model and option requests.
+void ClearAcpSetupRequests(AcpSessionState& session);
 bool UpdateAcpConfigOptions(AcpSessionState& session, const nlohmann::json& config_options);
 void BeginAcpPendingWait(AcpSessionState& session, std::string_view lifecycle_state);
 void ClearAcpPendingWait(AcpSessionState& session);
@@ -645,11 +647,15 @@ void RecordAcpStartupFailure(AppState& app, AcpSessionState& session, ChatSessio
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state);
 /// Keeps the worktree's commit from before the turn with the message that started it, and returns it once.
 std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat);
+/// Whether a message is still the one captured before its turn started. The turn's start commit is recorded on it while it waits to be sent.
+bool SameUnsentMessage(const Message& live, Message captured);
 bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSession& chat,
                              const std::string& prompt, bool review_turn,
                              const std::string& model_id = {}, bool fresh_session = false, std::function<bool()> continuation_owned = {},
     std::function<void(bool, std::string)> completion = {});
 bool ScheduleTurnCheckpointPreflight(AppState& app, AcpSessionState& session, const ChatSession& chat);
+/// <summary>True while the only worktree operation is the running turn's own checkpoint check. That check delays the turn's save and launch; it does not revoke them.</summary>
+bool OwnTurnCheckpointPreflightRunning(const AppState& app, const AcpSessionState& session);
 void ClearGoalReviewState(AcpSessionState& session);
 /// Present the current last_error as a timeout stop; any later error or a cleared error retires it.
 inline void MarkAcpTimeoutStop(AcpSessionState& session, std::string label, int seconds)

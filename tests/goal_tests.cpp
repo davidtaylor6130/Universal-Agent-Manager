@@ -4,6 +4,7 @@
 #include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "common/provider/claude_named_session.h"
 #include "common/provider/provider_runtime.h"
 #include "common/security/read_only_command.h"
 #include <functional>
@@ -3595,6 +3596,21 @@ namespace
 			Session().running = true;
 		}
 
+		/// <summary>Answers the silent stand-in's startup request, then waits until the message is written to it.</summary>
+		void WaitForPrompt()
+		{
+			WaitForGoalSaves(app, [&]()
+			{
+				(void)uam::PollAllAcpSessions(app);
+				if (Session().initialize_request_id != 0)
+					(void)uam::ProcessAcpLineForTests(app, Session(), ReviewChat(), nlohmann::json{{"type", "control_response"}, {"response", {{"subtype", "success"},
+					    {"request_id", std::to_string(Session().initialize_request_id)}, {"response", nlohmann::json::object()}}}}.dump());
+				return Session().session_ready && Session().queued_prompt.empty();
+			});
+			UAM_ASSERT_EQ(Session().last_error, std::string{});
+			UAM_ASSERT(Session().session_ready && Session().processing && Session().queued_prompt.empty());
+		}
+
 		void Refuse()
 		{
 			UAM_ASSERT(uam::ProcessAcpLineForTests(app, Session(), ReviewChat(), nlohmann::json{{"type", "result"}, {"subtype", "error_during_execution"}, {"is_error", true},
@@ -3665,6 +3681,142 @@ UAM_TEST(AcpClaudeRefusalWithoutItsConversationContinuesOnceInANewSession)
 	UAM_ASSERT(!session.processing);
 	UAM_ASSERT_EQ(session.turn_serial, turn_serial);
 	UAM_ASSERT(session.last_error.find("No conversation found") != std::string::npos);
+}
+
+UAM_TEST(AcpClaudeConversationNamedInTheTerminalIsResumedAndReplacedWhenItsTranscriptIsGone)
+{
+	// CLI View named this session and Claude's folder no longer has it. A chat with replies did use it; one without did not.
+	for (const bool answered : {true, false})
+	{
+		TempDir temp("uam-claude-named-conversation");
+		LostClaudeConversationFixture fixture(temp);
+		const fs::path config = temp.root / "claude-folder";
+		fs::create_directories(config / "projects");
+		ScopedEnvVar config_directory("CLAUDE_CONFIG_DIR", config.string());
+		ChatSession& chat = fixture.ReviewChat();
+		chat.claude_named_session = ClaudeNamedSessionKey(LostClaudeConversationFixture::kConversation);
+		UAM_ASSERT(!chat.claude_named_session.empty());
+		if (!answered) chat.messages.erase(chat.messages.begin() + 1);
+		chat.messages.back().input_write_completed = false;
+		auto& session = fixture.Session();
+		session.resumed_prompt.clear();
+		session.queued_prompt = "Which door?";
+		session.prompt_request_id = 0;
+		session.turn_first_user_message_index = session.turn_user_message_index = static_cast<int>(std::as_const(chat.messages).size()) - 1;
+		fixture.ExitBeforeDelivery();
+		fixture.WaitForLaunch();
+		const std::string launch = LastGoalProviderLaunch(session);
+		UAM_ASSERT(launch.find(std::string(answered ? "--resume " : "--session-id ") + LostClaudeConversationFixture::kConversation) != std::string::npos);
+		UAM_ASSERT(launch.find(answered ? "--session-id" : "--resume") == std::string::npos);
+		UAM_ASSERT(chat.messages_loaded);
+		UAM_ASSERT_EQ(std::as_const(chat.messages).size(), std::size_t{answered ? 3u : 2u});
+		if (!answered) continue;
+
+		fixture.WaitForPrompt();
+		session.diagnostics.clear();
+		fixture.Refuse();
+		fixture.WaitForLaunch();
+		fixture.AssertContinuesInANewSession();
+		fixture.WaitForPrompt();
+		UAM_ASSERT(std::ranges::any_of(session.turn_events, [](const uam::AcpTurnEventState& event) { return event.type == "session_replaced"; }));
+	}
+}
+
+UAM_TEST(AcpMessageSentToAReplacedProcessKeepsItsWorktreeCheckpoint)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-replaced-process-checkpoint");
+	LostClaudeConversationFixture fixture(temp);
+	auto& app = fixture.app;
+	const fs::path repo = temp.root / "repo";
+	fs::create_directories(repo);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repo.string())));
+	UAM_ASSERT(RunGitForTest(repo, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repo, "config user.name UAM"));
+	UAM_ASSERT(RunGitForTest(repo, "config core.autocrlf false"));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "before\n"));
+	UAM_ASSERT(RunGitForTest(repo, "add -A"));
+	UAM_ASSERT(RunGitForTest(repo, "commit -m initial"));
+	ChatFolder folder;
+	folder.id = "folder";
+	folder.directory = repo.string();
+	app.folders.push_back(folder);
+	ChatSession& chat = fixture.ReviewChat();
+	chat.folder_id = folder.id;
+	chat.workspace_directory = repo.string();
+	chat.active_goal_id.clear();
+	chat.goals.clear();
+	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, chat).ok);
+	const fs::path worktree = chat.workspace_worktree_directory;
+	auto& session = fixture.Session();
+	const auto head = [&]()
+	{
+		const ProcessExecutionResult result = PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " rev-parse HEAD", 120000);
+		UAM_ASSERT(result.ok);
+		return uam::strings::Trim(result.output);
+	};
+	const auto settle = [&]()
+	{
+		WaitUntilGoalReady([&]()
+		{
+			(void)uam::PollAllAcpSessions(app);
+			return app.turn_checkpoint_tasks.empty();
+		});
+		UAM_ASSERT(app.turn_checkpoint_tasks.empty());
+	};
+	const std::string native = "99999999-9999-4999-8999-999999999999";
+	/// The turn changes a file and answers; its reply must carry a rollback point that starts where the turn did.
+	const auto answer = [&](const std::string& file)
+	{
+		const std::string start = head();
+		UAM_ASSERT(session.turn_checkpoint_eligible);
+		UAM_ASSERT_EQ(session.turn_start_head_sha, start);
+		UAM_ASSERT(uam::io::WriteTextFile(worktree / file, "changed\n"));
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, chat, nlohmann::json{{"type", "assistant"}, {"session_id", native},
+		    {"message", {{"role", "assistant"}, {"content", {{{"type", "text"}, {"text", "Changed " + file}}}}}}}.dump()));
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, chat, nlohmann::json{{"type", "result"}, {"subtype", "success"}, {"session_id", native}, {"result", "Changed " + file}}.dump()));
+		settle();
+		const Message& reply = std::as_const(chat.messages).back();
+		UAM_ASSERT(reply.role == MessageRole::Assistant);
+		UAM_ASSERT_EQ(reply.checkpoint_sha, head());
+		UAM_ASSERT_EQ(reply.checkpoint_parent_sha, start);
+		UAM_ASSERT(reply.checkpoint_sha != start);
+	};
+
+#if defined(_WIN32)
+	fixture.Run("more > NUL");
+#else
+	fixture.Run("cat >/dev/null");
+#endif
+	fixture.Refuse();
+	fixture.WaitForPrompt();
+	answer("replaced.txt");
+
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "One more change", &error));
+	fixture.WaitForPrompt();
+	answer("next.txt");
+
+	// The process was already gone when the message was sent, and is replaced while its worktree is still being read.
+	UAM_ASSERT(uam::StopAcpSession(app, chat.id));
+	WaitUntilGoalReady([&]()
+	{
+		(void)uam::PollAllAcpSessions(app);
+		return !session.running && !session.local_stop_pending;
+	});
+	chat.messages.push_back(Message{MessageRole::User, "And another"});
+	session.queued_prompt = "And another";
+	session.processing = true;
+	session.session_ready = false;
+	session.prompt_request_id = 0;
+	session.cancel_requested = false;
+	++session.turn_serial;
+	session.turn_first_user_message_index = session.turn_user_message_index = static_cast<int>(std::as_const(chat.messages).size()) - 1;
+	session.current_assistant_message_index = session.turn_assistant_message_index = -1;
+	UAM_ASSERT(uam::acp_detail::ScheduleTurnCheckpointPreflight(app, session, chat));
+	fixture.ExitBeforeDelivery();
+	fixture.WaitForPrompt();
+	answer("restarted.txt");
 }
 
 UAM_TEST(AcpManagedFollowupNeverReplacesItsLostConversation)

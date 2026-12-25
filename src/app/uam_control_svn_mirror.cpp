@@ -169,13 +169,13 @@ namespace uam::uam_control_svn_mirror
 				if (!state.ok) return Failed(state, "Could not read the SVN mirror.");
 				if (state.rebase_required)
 					return {.ok = true,
-					        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.svn_path)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", nlohmann::json::array()},
-					                   {"rebaseRequired", true}, {"note", "This branch does not contain the newest SVN revisions UAM has. Call svn_pull, which also shows this chat what other chats pulled or published, rebase onto " + SvnGitMirrorUpstreamName(state.svn_path) + ", then preview again."}},
+					        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.upstream_ref)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", nlohmann::json::array()},
+					                   {"rebaseRequired", true}, {"rebaseCommand", state.rebase_command}, {"note", "This branch does not contain the newest SVN revisions UAM has. Call svn_pull, which also shows this chat what other chats pulled or published, rebase onto " + SvnGitMirrorUpstreamName(state.upstream_ref) + " with `" + state.rebase_command + "`, then preview again."}},
 					        .reason = "The chat must pull from SVN and rebase its branch before anything can be published."};
 				nlohmann::json commits = nlohmann::json::array();
 				for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
 				return {.ok = true,
-				        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.svn_path)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", std::move(commits)},
+				        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.upstream_ref)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", std::move(commits)},
 				                   {"note", "Pass exactly these commit ids, in this order, to svn_publish. Below YOLO the user approves the list on one card."}},
 				        .reason = "Listed the commits svn_publish would write."};
 			}
@@ -185,8 +185,14 @@ namespace uam::uam_control_svn_mirror
 				LogOutcome("pull", chat.id, pulled, pulled.ok ? std::to_string(pulled.imported.size()) + " revisions imported" : "revisions already read are kept for the next pull");
 				if (pulled.stopped) return {.error = "Pulling from SVN was stopped. SVN and this chat's branch are unchanged; the next pull continues."};
 				if (!pulled.ok) return Failed(pulled, "Pulling from SVN failed.");
-				nlohmann::json reply{{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", SvnGitMirrorUpstreamName(pulled.svn_path)},
-				                     {"note", "Your branch and files are unchanged; rebase onto the upstream to bring the revisions in."}};
+				nlohmann::json reply{{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", SvnGitMirrorUpstreamName(pulled.upstream_ref)},
+				                     {"note", "Your branch and files are unchanged; call svn_publish_preview to see whether a rebase must bring the revisions in, and with which command."}};
+				if (const SvnGitMirrorChatState state = ReadSvnGitMirrorChatState(scope, target.repository, target.branch, run); state.ok && state.rebase_required)
+				{
+					reply["rebaseCommand"] = state.rebase_command;
+					reply["note"] = "Your branch and files are unchanged; run `" + state.rebase_command + "` to bring the revisions in.";
+				}
+				else if (state.ok) reply["note"] = "Your branch and files are unchanged and already contain these revisions.";
 				if (!pulled.warning.empty()) reply["warning"] = pulled.warning;
 				return {.ok = true, .result = std::move(reply), .reason = "Pulled SVN revisions into the mirror."};
 			}

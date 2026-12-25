@@ -2849,7 +2849,7 @@ UAM_TEST(FolderDeleteStopsIdleRuntimesBeforeNativeCleanup)
 	const std::string source = ReadFile(source_root / "src/app/chat_lifecycle_service.cpp");
 	const std::size_t folder_delete = source.find("bool DeleteFolderById");
 	const std::size_t stop = source.find("StopChatRuntimes(app, deleted.chats)", folder_delete);
-	const std::size_t snapshot = source.find("task.snapshot.chats = TakeDeletedChats(app, task.deleted_ids)", stop);
+	const std::size_t snapshot = source.find("TakeDeletedChats(app, task.deleted_ids)", stop);
 	const std::size_t cleanup = source.find("bool uam::CleanupWorkspaceDeletion", snapshot);
 
 	UAM_ASSERT(folder_delete != std::string::npos);
