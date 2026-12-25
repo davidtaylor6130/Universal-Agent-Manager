@@ -802,7 +802,8 @@ bool StageAcpColdLaunch(AppState& app, AcpSessionState& session, ChatSession& ch
 	CaptureLaunchControlReservation(app, session, *task);
 	session.pending_local_launch = task;
 	session.lifecycle_state = kAcpLifecycleStarting;
-	if (task->cold_recovery || (session.processing && !session.queued_prompt.empty())) BindPendingAcpColdLaunch(app, session, chat);
+	// A Send stages its reattach before it adds the turn, and binds the launch once that turn exists.
+	if (session.processing && (task->cold_recovery || !session.queued_prompt.empty())) BindPendingAcpColdLaunch(app, session, chat);
 	return true;
 }
 
@@ -1617,6 +1618,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.manual_compaction_pending = false;
 	session.context_compaction_in_progress = false;
 	session.recovering_remote_turn = false;
+	session.remote_setup_unfinished = false;
 	session.restart_marker_save_pending = false;
 	session.restart_after_remote_stop_cleanup = false;
 	session.cancel_requested = false;
@@ -1627,14 +1629,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.turn_checkpoint_preflight_pending = false;
 	session.turn_checkpoint_preflight_due = true;
 	session.turn_checkpoint_commit_pending = false;
-	session.initialize_request_id = 0;
-	session.session_setup_request_id = 0;
-	ClearAcpStartupModelRequest(session);
-	ClearAcpReasoningChangeRequest(session);
-	ClearAcpConfigOptionChangeRequest(session);
-	ClearAcpModeChangeRequest(session);
-	ClearAcpModelChangeRequest(session);
-	session.awaiting_model_config_options = false;
+	ClearAcpSetupRequests(session);
 	session.prompt_request_id = 0;
 	session.cancel_request_id = 0;
 	session.current_assistant_message_index = -1;
@@ -1711,7 +1706,6 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.codex_model_discovery = {};
 	session.available_commands.clear();
 	session.available_config_options.clear();
-	session.pending_request_methods.clear();
 	session.pending_steer_requests.clear();
 	ResetAcpTurnStreamState(session);
 	// A transport reset retains the current turn ownership; a new turn clears it.
@@ -1956,6 +1950,15 @@ bool WriteCommittedRemotePrompt(AppState& app, AcpSessionState& session, const C
 WorktreeLaunchPreparationState PrepareAcpWorkspaceForLaunch(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out)
 {
 	if (session.running) return WorktreeLaunchPreparationState::Ready;
+	// A reattach starts nothing in the workspace: its process already runs there. Preparing it again needs the host, which
+	// can still be away, and that failure would hold the chat's input for good.
+	if (chat.execution_host_id != uam::execution_hosts::kLocalHostId && (session.recovering_remote_turn || session.recovering_remote_process) &&
+	    chat.workspace_isolation_kind != uam::paths::kPendingGitWorktreeIsolationKind && !chat.svn_update_pending)
+	{
+		session.worktree_launch_pending = false;
+		session.worktree_launch_cancellation.reset();
+		return WorktreeLaunchPreparationState::Ready;
+	}
 	// Poll the captured operation before the service can replace a revoked task.
 	if (session.worktree_launch_pending && session.worktree_launch_cancellation)
 	{
@@ -2403,6 +2406,11 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		if (error_out != nullptr) *error_out = "Managed agent runs are never relaunched automatically.";
 		return false;
 	}
+	// The helper may still hold a process whose setup the connection drop cut off. Attaching finds it, stops it and
+	// replaces it; a fresh launch would be refused beside it.
+	if (remote && session.remote_setup_unfinished && chat.remote_process_exists && session.managed_agent_run_id.empty() &&
+	    !session.recovering_remote_turn)
+		session.recovering_remote_process = true;
 	// Recovery may reach a helper not yet known ready, but never one this process is installing (#771).
 	if (execution_host == nullptr ||
 	    (remote && !uam::remote::CanAttemptRunnerConnection(*execution_host) &&
@@ -3023,6 +3031,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	session.pending_remote_stdout_cursor = 0;
 	session.pending_remote_stderr_cursor = 0;
 	session.remote_consumed_stderr_cursor = 0;
+	session.remote_consumed_stdout_cursor = 0;
 	session.pending_remote_source_exit_ack_line.clear();
 	session.remote_source_exit_reported = false;
 	session.remote_source_exit_code = -1;
@@ -3050,7 +3059,10 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		session.remote_output_delivery_token = chat.remote_process_control_token;
 		session.remote_runner_protocol_version = runner_protocol_version;
 		if (session.recovering_remote_turn || session.recovering_remote_process)
+		{
 			session.remote_consumed_stderr_cursor = chat.remote_delivered_stderr_cursor;
+			session.remote_consumed_stdout_cursor = chat.remote_delivered_stdout_cursor;
+		}
 		const std::filesystem::path runner = uam::remote::PackagedRunnerPath();
 		std::error_code runner_error;
 		if (!std::filesystem::is_regular_file(runner, runner_error) || runner_error)
@@ -3178,6 +3190,13 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 				if (error_out)
 					*error_out = app.status_line;
 				return false;
+			}
+			if (session.remote_setup_unfinished)
+			{
+				// This process never finished its setup, so it cannot take the message. The attach only finds it again; the
+				// helper's answer then stops it, and a new process takes the same message.
+				session.lifecycle_state = kAcpLifecycleStarting;
+				return true;
 			}
 			session.prompt_image_supported = chat.remote_process_exists && !chat.remote_process_control_token.empty() && session.process_execution_host_id == chat.execution_host_id && session.provider_id == chat.provider_id && chat.remote_prompt_image_supported;
 			// The remote provider never stopped. Resume its existing byte stream without
@@ -3744,6 +3763,7 @@ bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& 
 		const auto saved = chat.provider_option_choices.find(option.id);
 		// A value this model does not offer stays saved for a model that does.
 		if (saved == chat.provider_option_choices.end() || saved->second == option.current_value ||
+		    ChatSettingOfConfigOption(session.available_config_options, option.id) != AcpChatSetting::None ||
 		    std::ranges::none_of(option.choices, [&](const AcpConfigOptionChoiceState& choice) { return choice.value == saved->second; })) continue;
 		const int id = NextAcpRequestId(session, uam::acp_methods::kSessionSetConfigOption);
 		session.config_option_change_request_id = id;
@@ -3762,6 +3782,11 @@ bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& 
 
 void KeepConfirmedConfigOption(AppState& app, AcpSessionState& session, ChatSession& chat)
 {
+	if (ChatSettingOfConfigOption(session.available_config_options, session.config_option_change_id) != AcpChatSetting::None)
+	{
+		ClearAcpConfigOptionChangeRequest(session);
+		return;
+	}
 	std::string& saved = chat.provider_option_choices[session.config_option_change_id];
 	const bool changed = saved != session.config_option_change_requested_value;
 	saved = session.config_option_change_requested_value;
@@ -4391,6 +4416,8 @@ static bool SendQueuedPromptIfReadyUnguarded(AppState& app, AcpSessionState& ses
 	}
 
 	if (!provider_availability::IsEnabled(app.settings, chat.provider_id, chat.execution_host_id)) return false;
+	// Until the host answers the reattach, its process may be gone. A message not yet staged then still goes to a new one.
+	if (session.running && session.recovering_remote_process && !session.pending_prompt_delivery && chat.remote_prompt_delivery_id.empty()) return false;
 	if (app.pending_chat_save_at_by_chat_id.contains(chat.id)) return false;
 	if (session.memory_recall_preparation != nullptr &&
 	    (!paths::IsControllerLocalWorkspace(chat) || !session.memory_recall_position.has_value() ||
@@ -5611,6 +5638,8 @@ void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, Chat
 {
 	const std::string prompt = session.queued_prompt;
 	const bool turn_unwritten = session.prompt_request_id == 0 && (!prompt.empty() || session.pending_prompt_delivery);
+	// An ended process answers nothing more, and a request still waiting for it would refuse Retry and Edit.
+	if (!session.running) ClearAcpSetupRequests(session);
 	session.reconnect_pending = false;
 	session.reconnect_not_before_time_s = 0.0;
 	session.goal_resume_suppressed = true;

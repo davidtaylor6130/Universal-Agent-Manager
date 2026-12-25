@@ -7957,6 +7957,115 @@ UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(AcpModelAndModeOptionsNeverReplaceTheChatsOwnSettings)
+{
+	// OpenCode names them by ID; a Custom ACP agent may only give the category.
+	struct Case { const char* provider; const char* protocol; const char* model_option; const char* mode_option; };
+	for (const Case& test : {Case{uam::provider_ids::kOpenCodeCli, uam::provider_profile_constants::kProtocolOpenCodeAcp, "model", "mode"},
+	         Case{uam::provider_ids::kCustomAcp, uam::provider_profile_constants::kProtocolCustomAcp, "llm", "persona"}})
+	{
+		if (test.provider == std::string_view(uam::provider_ids::kExcludedCliProviderId)) continue;
+		TempDir temp("uam-acp-model-option");
+		uam::AppState app;
+		app.data_root = temp.root;
+		ChatSession chat;
+		chat.id = "chat-model-option";
+		chat.provider_id = test.provider;
+		chat.model_id = "provider/chosen";
+		chat.approval_mode.clear();
+		// Saved by an earlier version from the phone's provider options.
+		chat.provider_option_choices = std::map<std::string, std::string>{{test.model_option, "provider/other"}, {test.mode_option, "loose"}, {"effort", "high"}};
+		app.chats.push_back(std::move(chat));
+		const std::string chat_id = app.chats.front().id;
+		auto owned = std::make_unique<uam::AcpSessionState>();
+		owned->chat_id = chat_id;
+		owned->provider_id = test.provider;
+		owned->protocol_kind = test.protocol;
+		owned->running = owned->initialized = owned->session_ready = true;
+		owned->session_id = "model-option-session";
+		owned->current_model_id = "provider/other";
+		owned->lifecycle_state = uam::acp_detail::kAcpLifecycleReady;
+		uam::AcpSessionState& session = *owned;
+		app.acp_sessions.push_back(std::move(owned));
+#if defined(_WIN32)
+		const std::vector<std::string> sink_argv = {"cmd", "/C", "more > NUL"};
+#else
+		const std::vector<std::string> sink_argv = {"/bin/sh", "-c", "cat >/dev/null"};
+#endif
+		std::string error;
+		UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(session, temp.root, sink_argv, &error));
+		std::string model = "provider/other", mode = "ask", effort = "low";
+		const auto options = [&]
+		{
+			const auto option = [](const std::string& id, const char* category, const std::string& current, const std::string& other)
+			{
+				return nlohmann::json{{"id", id}, {"name", id}, {"category", category}, {"currentValue", current},
+				    {"options", {{{"value", current}, {"name", current}}, {{"value", other}, {"name", other}}}}};
+			};
+			return nlohmann::json::array({option(test.model_option, "model", model, model == "provider/other" ? "provider/chosen" : "provider/other"),
+			    option(test.mode_option, "mode", mode, mode == "ask" ? "loose" : "ask"), option("effort", "thought_level", effort, effort == "low" ? "high" : "low")});
+		};
+		const auto line = [&](nlohmann::json body)
+		{
+			body["jsonrpc"] = "2.0";
+			return uam::ProcessAcpLineForTests(app, session, app.chats.front(), body.dump());
+		};
+		session.processing = true;
+		session.queued_prompt = "One message.";
+		session.goal_turn_model_id = app.chats.front().model_id;
+		UAM_ASSERT(line({{"method", "session/update"}, {"params", {{"update", {{"sessionUpdate", "config_option_update"}, {"configOptions", options()}}}}}}));
+		// The provider confirms every change with its full option list, until the message is sent.
+		int model_changes = 0, option_changes = 0;
+		for (int step = 0; step < 10 && session.prompt_request_id == 0; ++step)
+		{
+			if (session.model_change_request_id != 0 || session.startup_model_request_id != 0)
+			{
+				++model_changes;
+				const int id = session.model_change_request_id != 0 ? session.model_change_request_id : session.startup_model_request_id;
+				model = "provider/chosen";
+				UAM_ASSERT(line({{"id", id}, {"result", {{"configOptions", options()}}}}));
+			}
+			else if (session.config_option_change_request_id != 0)
+			{
+				++option_changes;
+				UAM_ASSERT_EQ(session.config_option_change_id, std::string("effort"));
+				effort = session.config_option_change_requested_value;
+				UAM_ASSERT(line({{"id", session.config_option_change_request_id}, {"result", {{"configOptions", options()}}}}));
+			}
+			else break;
+		}
+		UAM_ASSERT(session.prompt_request_id != 0 && session.queued_prompt.empty());
+		UAM_ASSERT_EQ(model_changes, 1);
+		UAM_ASSERT_EQ(option_changes, 1);
+		UAM_ASSERT_EQ(session.current_model_id, std::string("provider/chosen"));
+		UAM_ASSERT_EQ(app.chats.front().model_id, std::string("provider/chosen"));
+		UAM_ASSERT_EQ(effort, std::string("high"));
+
+		// A client that still sends the options cannot save them again, running or stopped.
+		UAM_ASSERT(uam::ChatSettingOfAcpConfigOption(app, chat_id, test.model_option) == uam::AcpChatSetting::Model);
+		UAM_ASSERT(uam::ChatSettingOfAcpConfigOption(app, chat_id, test.mode_option) == uam::AcpChatSetting::Mode);
+		UAM_ASSERT(uam::ChatSettingOfAcpConfigOption(app, chat_id, "effort") == uam::AcpChatSetting::None);
+		app.chats.front().provider_option_choices.clear();
+		session.processing = false;
+		session.prompt_request_id = 0;
+		session.pending_request_methods.clear();
+		session.goal_turn_model_id.clear();
+		UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, test.mode_option, "ask", &error));
+		UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, test.mode_option, "loose", &error));
+		mode = "loose";
+		UAM_ASSERT(line({{"id", session.config_option_change_request_id}, {"result", {{"configOptions", options()}}}}));
+		UAM_ASSERT_EQ(session.config_option_change_request_id, 0);
+		UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+		PlatformServicesFactory::Instance().process_service.StopStdioProcess(session, true);
+		PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(session);
+		session.running = false;
+		UAM_ASSERT(!uam::SetAcpSessionConfigOption(app, chat_id, test.model_option, "provider/other", &error));
+		UAM_ASSERT(!uam::SetAcpSessionConfigOption(app, chat_id, test.mode_option, "loose", &error));
+		UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+		UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, "effort", "low", &error));
+	}
+}
+
 UAM_TEST(OpenCodeAcpBlocksStaleStartupModelWithoutRetry)
 {
 	TempDir temp("uam-opencode-stale-startup-model");
@@ -12876,19 +12985,22 @@ namespace
 
 		/// <param name="failure">Shell run for each line the provider reads, or before reading when it starts with "exit".</param>
 		/// <param name="failing_launches">How many launches fail before the stand-in answers normally.</param>
-		StartingProviderFixture(const std::string& failure, int failing_launches)
+		/// <param name="failing_request">Text of the request that fails; the ones before it are answered. Empty fails every one.</param>
+		StartingProviderFixture(const std::string& failure, int failing_launches, const std::string& failing_request = {})
 		{
 			const fs::path shim = temp.root / "gemini";
+			const bool exits_unread = failing_request.empty() && failure.starts_with("exit");
 			UAM_ASSERT(uam::io::WriteTextFile(shim,
 			    "#!/bin/sh\n[ \"$1\" = --version ] && { echo 0.41.0; exit 0; }\n"
 			    "echo launch >> '" + launches.string() + "'\ncount=$(wc -l < '" + launches.string() + "')\n"
 			    "failing=0; [ \"$count\" -le " + std::to_string(failing_launches) + " ] && failing=1\n" +
-			    (failure.starts_with("exit") ? "[ $failing = 1 ] && " + failure + "\n" : std::string{}) +
+			    (exits_unread ? "[ $failing = 1 ] && " + failure + "\n" : std::string{}) +
 			    "while IFS= read -r line; do\n"
 			    "id=$(printf '%s' \"$line\" | sed -n 's/^{\"id\":\\([0-9]*\\),.*/\\1/p')\n" +
-			    (failure.starts_with("exit") ? std::string{} : "if [ $failing = 1 ]; then " + failure + "; continue; fi\n") +
+			    (exits_unread ? std::string{} : "case \"$failing$line\" in 1*'" + failing_request + "'*) " + failure + "; continue;; esac\n") +
 			    "case \"$line\" in\n"
-			    "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"promptCapabilities\":{\"image\":true}}}}\\n' \"$id\";;\n"
+			    "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true}}}}\\n' \"$id\";;\n"
+			    "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\";;\n"
 			    "*'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"started-session\"}}\\n' \"$id\";;\n"
 			    "*'\"method\":\"session/prompt\"'*) printf '%s\\n' \"$line\" >> '" + received.string() + "';;\n"
 			    "esac\ndone\n"));
@@ -13072,6 +13184,97 @@ UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
 		UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error));
 		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received); }));
 		UAM_ASSERT_EQ(fixture.Launches(), 1);
+	}
+}
+
+UAM_TEST(AcpMessageReturnedAfterAFailedStartCanBeEditedAndRetried)
+{
+	// A provider that exits and one that never answers, given up by the start limit or by a user's Stop.
+	struct Case { std::string failure; int failing_launches; bool stopped; };
+	for (const Case& test : {Case{"exit 1", 2, false}, Case{":", 3, false}, Case{":", 1, true}})
+	for (const bool existing_chat : {false, true})
+	{
+		StartingProviderFixture fixture(test.failure, test.failing_launches);
+		if (existing_chat)
+		{
+			fixture.Chat().native_session_id = "started-session";
+			fixture.Chat().messages.push_back({.role = MessageRole::User, .content = "First question."});
+			fixture.Chat().messages.push_back({.role = MessageRole::Assistant, .content = "First answer."});
+			UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+		}
+		const int index = existing_chat ? 2 : 0;
+		const int setup_limit = fixture.app.settings.acp_setup_inactivity_timeout_seconds;
+		if (test.failure == ":" && !test.stopped) fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Describe the photo.", &fixture.error));
+		if (test.stopped)
+		{
+			UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().initialize_request_id != 0; }));
+			(void)uam::StopAcpSession(fixture.app, fixture.Chat().id);
+		}
+		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing && !fixture.Session().reconnect_pending && !fixture.Session().running &&
+		    !fixture.Session().local_stop_pending && fixture.app.pending_chat_save_tasks.empty() && fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		// Nothing from the ended process counts as waiting, so model options and CLI View are free as well.
+		UAM_ASSERT(!uam::AcpSessionHasPendingRuntimeRequest(fixture.Session()));
+		UAM_ASSERT(fixture.PollUntil([&] { return uam::RecoverableUnsentAcpMessageIndices(fixture.app, fixture.Chat()) == std::vector<int>{index}; }, 5.0));
+		UAM_ASSERT(uam::EditableUnsentAcpMessageIndices(fixture.app, fixture.Chat()) == std::vector<int>{index});
+		std::uint64_t digest = uam::hashing::kFnv1a64OffsetBasis;
+		for (const Message& message : fixture.Chat().messages) uam::chat_pages::AppendMessageDigest(digest, message);
+		UAM_ASSERT(uam::EditUnsentAcpMessage(fixture.app, fixture.Chat().id, index, uam::chat_pages::FinishMessageDigest(digest, fixture.Chat().messages.size()), "Describe the drawing.", &fixture.error));
+		fixture.app.settings.acp_setup_inactivity_timeout_seconds = setup_limit;
+		UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, index, &fixture.error));
+		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received) && ReadFile(fixture.received).ends_with('\n'); }));
+		UAM_ASSERT(ReadFile(fixture.received).find("Describe the drawing.") != std::string::npos);
+		UAM_ASSERT_EQ(fixture.Launches(), test.failing_launches + 1);
+	}
+}
+
+UAM_TEST(AgentRunWhoseProviderFailsDuringSetupFailsAtOnceAndTellsTheParent)
+{
+	// An exit, an invalid line and no answer, to the first request and while the new session is being set up.
+	for (const std::string& failure : {std::string("exit 1"), std::string("echo stray output"), std::string(":")})
+	for (const std::string& failing_request : {std::string{}, std::string("session/set_mode")})
+	for (const bool own_worktree : {false, true})
+	{
+		if (own_worktree && !GitAvailableForTests()) continue;
+		StartingProviderFixture fixture(failing_request.empty() ? failure : "touch \"$0.reached\"; " + failure, 1000, failing_request);
+		uam::AppState& app = fixture.app;
+		// Only the step that never answers gets the short limit, so a slow machine still reaches it.
+		const auto shorten_the_limit = [&]
+		{
+			if (failure == ":" && (failing_request.empty() || fs::exists(fixture.temp.root / "gemini.reached")))
+				app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		};
+		shorten_the_limit();
+		if (own_worktree)
+		{
+			const fs::path repository = fixture.temp.root / "repository";
+			UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repository.string())));
+			UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+			UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+			UAM_ASSERT(uam::io::WriteTextFile(repository / "source.txt", "source\n"));
+			UAM_ASSERT(RunGitForTest(repository, "add source.txt"));
+			UAM_ASSERT(RunGitForTest(repository, "commit -m base"));
+			fixture.Chat().workspace_directory = repository.string();
+		}
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, fixture.Chat()));
+		// The result is only added to a parent whose saved copy matches.
+		fixture.Chat() = ChatRepository::LoadLocalChat(app.data_root, fixture.Chat().id).value();
+		std::string run_id;
+		UAM_ASSERT(uam::AgentRunScheduler::Enqueue(app, fixture.Chat().id, "", "plan", "Describe the workspace.", &run_id, &fixture.error, "gemini-cli"));
+		app.agent_runs.front().deliver_result_to_root_chat = true;
+		if (own_worktree) UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, app.chats.back()).ok);
+		const auto run = [&]() -> const AgentRun& { return *std::ranges::find(app.agent_runs, run_id, &AgentRun::id); };
+		UAM_ASSERT(fixture.PollUntil([&]
+		{
+			shorten_the_limit();
+			(void)uam::AgentRunScheduler::Poll(app);
+			return run().status != "queued" && run().status != "running";
+		}));
+		UAM_ASSERT_EQ(run().status, std::string("failed"));
+		UAM_ASSERT(!run().diagnostic.empty());
+		UAM_ASSERT(failing_request.empty() || fs::exists(fixture.temp.root / "gemini.reached"));
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
+		UAM_ASSERT(fixture.PollUntil([&] { (void)uam::AgentRunScheduler::Poll(app); return run().root_result_delivered; }));
 	}
 }
 
@@ -14190,6 +14393,8 @@ UAM_TEST(AcpConfirmedRemoteConfigurationFailurePreservesCauseWithoutReattach)
 		owned_session->remote_output_delivery_token = chat.remote_process_control_token;
 		owned_session->turn_user_message_index = 0;
 		owned_session->turn_first_user_message_index = 0;
+		owned_session->initialize_request_id = 1;
+		owned_session->pending_request_methods[1] = uam::acp_methods::kInitialize;
 		uam::AcpSessionState* session = owned_session.get();
 		// Older runners print the previous two-sentence text; UAM still recognizes it and shows the current one line.
 		const std::string legacy_stderr = "Codex central instructions exceed the OS launch limit. Move reference material into skills.";
@@ -14245,6 +14450,8 @@ UAM_TEST(AcpConfirmedRemoteConfigurationFailurePreservesCauseWithoutReattach)
 		UAM_ASSERT(unsent.role == MessageRole::User && unsent.acp_prompt_not_sent && unsent.interrupted);
 		UAM_ASSERT_EQ(unsent.content, std::string("Start the remote task."));
 		UAM_ASSERT_EQ(uam::KnownUnsentAcpMessageIndices(app, app.chats.front()), (std::vector<int>{0}));
+		// The ended process's own requests no longer count as waiting, which refused Retry, Edit and CLI View.
+		UAM_ASSERT(!uam::AcpSessionHasPendingRuntimeRequest(*session));
 		UAM_ASSERT(app.chats.front().acp_queued_prompts.empty() && session->queued_user_prompts.empty());
 		UAM_ASSERT(!app.chats.front().acp_queue_held && !session->queue_held);
 		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(app.data_root, chat.id);
