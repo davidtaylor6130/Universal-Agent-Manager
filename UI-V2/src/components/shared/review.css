@@ -438,6 +438,15 @@
 
 .uam-rv-row .uam-rv-check { margin-top: 0; }
 .uam-rv-check:disabled { cursor: not-allowed; }
+/* The system's own disabled box all but disappears on dark surfaces. */
+.uam-rv-check:disabled:not(:checked) {
+  appearance: none;
+  width: 13px;
+  height: 13px;
+  background: var(--surface-up);
+  border: 1px solid var(--text-3);
+  border-radius: 3px;
+}
 
 .uam-rv-selectbar {
   display: flex;

@@ -1700,6 +1700,12 @@ namespace
 		Check(Trimmed(f.Git({"rev-parse", "refs/remotes/svn/trunk"}, repository)) == Trimmed(f.Git({"rev-parse", "HEAD"}, worktree)), "the chat sees its own commit upstream");
 		state = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/chat-1", f.runner);
 		Check(state.ok && state.commits.empty(), "nothing is left to publish");
+		// The mirror's own records name a published commit even when the chat's references do not show it.
+		const std::string sent = published.published[0].first;
+		Check(uam::SvnGitMirrorPublished({f.data}, repository, {sent}, f.runner) && !uam::SvnGitMirrorPublished({f.data}, repository, {shown}, f.runner), "a published commit is known by the mirror's record");
+		LeavePublishInProgress(published, "trunk", shown, 4, "awaiting-pull");
+		Check(uam::SvnGitMirrorPublished({f.data}, repository, {shown}, f.runner), "so is one that waits for a pull");
+		fs::remove(published.git_dir.parent_path() / "publish-journal.json");
 		const auto plain = uam::ReadSvnGitMirrorChatState(f.Scope(), f.root, "main", f.runner);
 		Check(plain.ok && !plain.mirror, "a folder that is no chat repository is not in the mode");
 		std::cout << "PASS: MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown\n";
@@ -1790,6 +1796,41 @@ namespace
 		Check(created.ok, "chat repository: " + created.error);
 		f.Git({"worktree", "add", "-q", "-b", branch, chat.worktree.string(), created.start_commit}, chat.repository);
 		return chat;
+	}
+
+	/// svn:ignore says `build`, which on a disk that ignores case Git also reads as `Build`.
+	void PublishTellsUpperAndLowerCaseApartInIgnoredNames()
+	{
+		Fixture f;
+		const MirrorChat chat = MakeMirrorChat(f, "case", "agents/case");
+		f.Git({"config", "core.ignorecase", "true"}, fs::path(Trimmed(f.Git({"config", "--get", "remote.svn.url"}, chat.repository))));
+		const std::string rules = ReadAll(chat.repository / ".git" / "info" / "exclude");
+		Check(rules.ends_with(std::string(uam::kSvnExceptionsHeading) + "\n" + std::string(uam::kSvnExceptionsEnd) + "\n"), "the chat's rules end with the place for exceptions: " + rules);
+		const auto publish = [&]
+		{
+			const auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner);
+			Check(state.ok && state.mirror, "state: " + state.error);
+			std::vector<std::string> shown;
+			for (const auto& commit : state.commits) shown.push_back(commit.commit);
+			uam::SvnGitPublishRequest request;
+			request.approval = {uam::SvnGitMirrorRequester::Person};
+			return uam::PublishSvnGitMirrorChat(f.Scope(), chat.repository, "chat-case", chat.branch, shown, "trunk", request, f.runner);
+		};
+		const auto commit = [&](const fs::path& file)
+		{
+			WriteAll(chat.worktree / file, "new\n");
+			f.Git({"add", "-f", file.generic_string()}, chat.worktree);
+			f.Git({"commit", "-q", "-m", "Add a file"}, chat.worktree);
+		};
+		commit(fs::path("Build") / "a.txt");
+		WriteAll(chat.repository / ".git" / "info" / "exclude", rules + "notes.txt\n");
+		const auto published = publish();
+		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/Build/a.txt"}) == "new\n", "a name SVN does not ignore is published: " + published.error);
+		Check(ReadAll(chat.repository / ".git" / "info" / "exclude") == rules + "notes.txt\n", "a rule somebody added to the chat stays: " + ReadAll(chat.repository / ".git" / "info" / "exclude"));
+		commit(fs::path("deep") / "forced.o");
+		const auto refused = publish();
+		Check(!refused.ok && refused.error == "deep/forced.o is ignored by SVN and would not be published; remove it from the branch.", "an ignored name is still refused: " + refused.error);
+		std::cout << "PASS: PublishTellsUpperAndLowerCaseApartInIgnoredNames\n";
 	}
 
 	std::vector<std::string> Shown(Fixture& f, const MirrorChat& chat)
@@ -2067,6 +2108,7 @@ int main(int argc, char** argv)
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
+		    {"PublishTellsUpperAndLowerCaseApartInIgnoredNames", PublishTellsUpperAndLowerCaseApartInIgnoredNames},
 		    {"MirrorNeverReachesThroughALinkOverADeletedFolder", MirrorNeverReachesThroughALinkOverADeletedFolder},
 		    {"MirrorStillNamesALeftOutPathAfterAFailedPull", MirrorStillNamesALeftOutPathAfterAFailedPull},
 		    {"NewChatStartsWhileSvnCannotBeReached", NewChatStartsWhileSvnCannotBeReached},

@@ -372,7 +372,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   discardChatWorktreeChanges: (id: string) => Promise<GitWorktreeResult>
   portChatWorktreeChanges: (id: string) => Promise<GitWorktreeResult>
   previewChatTurnRollback: (id: string, messageIndex: number) => Promise<GitTurnCheckpointResult | null>
-  rollbackChatTurn: (id: string, messageIndex: number) => Promise<GitTurnCheckpointResult | null>
+  rollbackChatTurn: (id: string, messageIndex: number, undoCommits: boolean) => Promise<GitTurnCheckpointResult | null>
   getChatFileChangeReceipts: (id: string) => Promise<ChatFileChangeReceiptsResponse>
   /** With `reportFailure`, a failed or malformed bridge reply comes back as a status whose `error` is set instead of null. */
   getVcsCommitStatus: (id: string, vcsType?: VcsType, options?: { includeLineStats?: boolean; contextOnly?: boolean; requestId?: string; comparisonRef?: string; reportFailure?: boolean }) => Promise<VcsCommitStatus | null>

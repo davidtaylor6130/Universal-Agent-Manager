@@ -10497,13 +10497,13 @@ describe('ChatView', () => {
   it('previews and confirms an isolated turn rollback before applying it', async () => {
     const previewChatTurnRollback = vi.fn(() => Promise.resolve({
       message: 'Rollback preview is ready.',
-      diff: ' app.txt | 2 +-',
+      diff: '1\t1\tapp.txt\n',
       checkpointSha: 'a'.repeat(40),
       parentSha: 'b'.repeat(40),
     }))
     const rollbackChatTurn = vi.fn(() => Promise.resolve({
       message: 'Rolled the isolated worktree back to before this turn.',
-      diff: ' app.txt | 2 +-',
+      diff: '1\t1\tapp.txt\n',
       checkpointSha: 'a'.repeat(40),
       parentSha: 'b'.repeat(40),
     }))
@@ -10551,7 +10551,7 @@ describe('ChatView', () => {
     })
 
     expect(previewChatTurnRollback).toHaveBeenCalledWith('chat-1', 1)
-    expect(document.body.textContent).toContain('app.txt | 2 +-')
+    expect(document.body.textContent).toContain('app.txt +1-11 file changed +1-1')
     expect(rollbackChatTurn).not.toHaveBeenCalled()
     const confirmRollback = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button'))
       .find((button) => button.textContent === 'Roll back turn')
@@ -10560,9 +10560,78 @@ describe('ChatView', () => {
       await Promise.resolve()
       await Promise.resolve()
     })
-    expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1)
+    expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, false)
     expect(appNotices).toContain('Rolled the isolated worktree back to before this turn.')
 
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it.each([
+    { title: 'undoes the commit by default', preferred: true, blocked: '', left: '1\t1\tapp.txt\n', ticked: true, undo: true },
+    { title: 'keeps the commit when that is preferred', preferred: false, blocked: '', left: '1\t1\tapp.txt\n', ticked: false, undo: false },
+    { title: 'counts more commits than it names', preferred: true, blocked: '', left: '1\t1\tapp.txt\n', ticked: true, undo: true, count: 60 },
+    { title: 'keeps a pushed commit', preferred: true, blocked: 'Already pushed.', left: '1\t1\tapp.txt\n', ticked: false, undo: false },
+    { title: 'has nothing to do when a kept commit is all the turn left', preferred: true, blocked: 'Already published to SVN.', left: '', ticked: false, undo: null },
+  ])('names a commit made during the turn: $title', async ({ preferred, blocked, left, ticked, undo, count = 1 }) => {
+    const answer = { message: 'Rolled back.', diff: '1\t1\tapp.txt\n12\t0\tsrc/deep/made.txt\n-\t-\tlogo.png\n', diffKeepingCommits: left, commits: ['1234567 Add made'], commitCount: count, undoCommitsBlocked: blocked, reachesTurnStart: true, checkpointSha: 'a'.repeat(40), parentSha: 'b'.repeat(40) }
+    const rollbackChatTurn = vi.fn(() => Promise.resolve(answer))
+    useAppStore.setState((state) => ({
+      gitRollbackUndoCommits: preferred,
+      previewChatTurnRollback: vi.fn(() => Promise.resolve(answer)),
+      rollbackChatTurn,
+      sessions: state.sessions.map((session) => ({ ...session, workspaceSourceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, queuedPrompts: [], turnEvents: [] } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')?.click(); await Promise.resolve(); await Promise.resolve() })
+
+    const dialog = document.body.querySelector('[role="alertdialog"]')!
+    const box = dialog.querySelector<HTMLInputElement>('input[type="checkbox"]')!
+    const confirm = Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')!
+    expect(dialog.textContent).toContain(count === 1 ? 'The agent made a commit during this turn:1234567 Add made' : 'The agent made 60 commits during this turn:1234567 Add madeand 59 more')
+    expect(box.closest('label')?.textContent).toBe(count === 1 ? 'Also undo that commit' : 'Also undo those commits')
+    expect(box.checked).toBe(ticked)
+    expect(box.disabled).toBe(blocked !== '')
+    if (blocked) expect(dialog.textContent).toContain(blocked)
+    expect(dialog.textContent?.includes('to before this turn')).toBe(ticked)
+    expect(dialog.textContent?.includes('made.txt')).toBe(ticked)
+    if (ticked) {
+      const list = dialog.querySelector('ul[aria-label="Changed files"]')!
+      expect(Array.from(list.children, (row) => row.textContent)).toEqual(['app.txt +1-1', 'made.txt src/deep +12-0', 'logo.png Binary'])
+      expect(list.nextElementSibling?.textContent).toBe('3 files changed +13-1')
+    }
+    expect(confirm.disabled).toBe(undo === null)
+    if (!blocked) {
+      act(() => box.click())
+      expect(dialog.textContent?.includes('to before this turn')).toBe(!ticked)
+      act(() => box.click())
+    }
+    await act(async () => { confirm.click(); await Promise.resolve(); await Promise.resolve() })
+    if (undo === null) expect(rollbackChatTurn).not.toHaveBeenCalled()
+    else expect(rollbackChatTurn).toHaveBeenCalledWith('chat-1', 1, undo)
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('says in the alert itself why Port back was refused', async () => {
+    const reason = "The chat's worktree has files that were never committed: notes.txt."
+    useAppStore.setState((state) => ({
+      portChatWorktreeChanges: vi.fn(() => Promise.resolve({ ok: false, message: reason, patchPath: '' })),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceSourceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, queuedPrompts: [], turnEvents: [] } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Workspace actions"]')?.click())
+    await act(async () => { Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((item) => item.textContent === 'Port back')?.click(); await Promise.resolve(); await Promise.resolve() })
+    expect(appNotices).toEqual([`Port back did not finish. ${reason}`])
     act(() => root.unmount())
     host.remove()
   })
@@ -10578,6 +10647,7 @@ describe('ChatView', () => {
           workspaceDirectory: '/tmp/project/.uam-worktrees/chat-1',
           workspaceSourceDirectory: '/tmp/project',
           workspaceIsolationKind: 'gitWorktree',
+          workspaceBranchName: 'uam/chat-1',
         },
         {
           id: 'chat-2',
@@ -10627,8 +10697,13 @@ describe('ChatView', () => {
     const discardButton = Array.from(workspaceMenu?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((button) => button.textContent === 'Discard & return')
     expect(discardButton).toBeTruthy()
 
+    act(() => discardButton?.click())
+    const confirmation = document.body.querySelector('[role="alertdialog"]')
+    expect(confirmation?.textContent).toContain('uam/chat-1')
+    expect(confirmation?.textContent).toContain('every uncommitted file and every commit made only there')
+    expect(discardChatWorktreeChanges).not.toHaveBeenCalled()
     await act(async () => {
-      discardButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      Array.from(confirmation?.querySelectorAll('button') ?? []).find((button) => button.textContent === 'Discard & return')?.click()
       await Promise.resolve()
     })
 
@@ -10661,6 +10736,7 @@ describe('ChatView', () => {
               workspaceDirectory: '/tmp/project/.uam-worktrees/chat-1',
               workspaceSourceDirectory: '/tmp/project',
               workspaceIsolationKind: 'gitWorktree',
+          workspaceBranchName: 'uam/chat-1',
             }
           : session
       ),
@@ -10689,8 +10765,13 @@ describe('ChatView', () => {
     const discardButton = Array.from(workspaceMenu?.querySelectorAll<HTMLButtonElement>('button') ?? []).find((button) => button.textContent === 'Discard & return')
     expect(discardButton).toBeTruthy()
 
+    act(() => discardButton?.click())
+    const confirmation = document.body.querySelector('[role="alertdialog"]')
+    expect(confirmation?.textContent).toContain('uam/chat-1')
+    expect(confirmation?.textContent).toContain('every uncommitted file and every commit made only there')
+    expect(discardChatWorktreeChanges).not.toHaveBeenCalled()
     await act(async () => {
-      discardButton?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
+      Array.from(confirmation?.querySelectorAll('button') ?? []).find((button) => button.textContent === 'Discard & return')?.click()
       await Promise.resolve()
     })
 

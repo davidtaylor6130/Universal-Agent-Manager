@@ -1138,24 +1138,39 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	if (prepared_originals && !prepared_originals->ApplyTo(branch, app.status_line))
 		return false;
 	std::string original_ack_warning;
+	std::string branch_base_warning;
 	branch.updated_at = uam::time::TimestampNow();
 	branch.interaction_at = uam::time::InteractionTimestampNow();
 	branch.last_opened_at = branch.updated_at;
 	branch.title = BranchTitleFromMessage(branch.messages.back().content);
 	if (branch_from_git_worktree)
 	{
-		std::string checkpoint_sha = source.workspace_base_ref;
-		for (int previous = message_index - 1; previous >= 0; --previous)
+		// Newest first: where the worktree was when this message was sent, or else when the turn before it finished. Anything
+		// older can miss commits, so the branch then says so.
+		std::vector<std::string> starts;
+		std::size_t exact_starts = 0;
+		bool passed_a_turn = false;
+		for (int index = message_index; index >= 0; --index)
 		{
-			if ((*source_messages)[previous].role == MessageRole::Assistant &&
-			    !(*source_messages)[previous].checkpoint_sha.empty())
-			{
-				checkpoint_sha = (*source_messages)[previous].checkpoint_sha;
-				break;
-			}
+			const Message& message = (*source_messages)[index];
+			const bool finished_turn = message.role == MessageRole::Assistant;
+			if (finished_turn && index == message_index) continue;
+			const std::string& recorded = !message.workspace_head_sha.empty() || !finished_turn ? message.workspace_head_sha : message.checkpoint_sha;
+			if (!recorded.empty()) starts.push_back(recorded);
+			if (!passed_a_turn) exact_starts = starts.size();
+			passed_a_turn = passed_a_turn || finished_turn;
 		}
-		const uam::GitWorktreeOperationResult created =
-		    uam::IsolationProviderFor(app, source).CreateBranchIsolation(app, source, branch, checkpoint_sha);
+		starts.push_back(source.workspace_base_ref);
+		if (!passed_a_turn) exact_starts = starts.size();
+		uam::GitWorktreeOperationResult created;
+		std::size_t used = 0;
+		for (; used < starts.size(); ++used)
+		{
+			created = uam::IsolationProviderFor(app, source).CreateBranchIsolation(app, source, branch, starts[used]);
+			if (created.ok || !created.base_unavailable) break;
+		}
+		if (created.ok && used >= exact_starts)
+			branch_base_warning = " UAM has no record of the exact commit for this message, so commits made just before it may be missing from the new branch.";
 		if (!created.ok)
 		{
 			app.status_line = created.message;
@@ -1219,7 +1234,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 
 	if (branch_id_out != nullptr) *branch_id_out = branch.id;
 	app.status_line = replacement_content.has_value() ? "Edited message opened in a new branch." : "Chat reverted in a new branch.";
-	app.status_line += original_ack_warning;
+	app.status_line += branch_base_warning + original_ack_warning;
 	return true;
 }
 

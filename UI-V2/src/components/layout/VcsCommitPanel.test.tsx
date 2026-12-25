@@ -325,6 +325,17 @@ describe('branch merge', () => {
     expect(button('Merge')).toBeUndefined()
   })
 
+  it('says when the branch had nothing left to merge', async () => {
+    const merge = vi.fn(async (_id: string, _type: string, request: object) => 'sources' in request ? listed : { ok: true, conflicts: false, upToDate: true, conflictedFiles: [], revision: '', output: '', error: '' })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never, mergeVcsBranch: merge })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
+    await act(async () => dialogButton('Merge')!.click())
+    expect(host.querySelector('[role="status"]')?.textContent).toContain('main is already up to date with feature. Nothing was merged.')
+  })
+
   it('confirms the chosen local branch, then reports the merge without pushing', async () => {
     const merge = vi.fn(async (_id: string, _type: string, request: object) => 'sources' in request ? listed : { ok: true, conflicts: false, conflictedFiles: [], revision: 'abc1234', output: 'Merge made', error: '' })
     useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => gitStatus([])) as never, mergeVcsBranch: merge })

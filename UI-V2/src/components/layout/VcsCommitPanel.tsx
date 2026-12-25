@@ -777,6 +777,7 @@ export function VcsCommitPanel() {
       : target.mode === 'commit' ? `Merge committed to SVN${result.revision ? ` as r${result.revision}` : ''}.${known?.reintegrate ? ` ${known.source} can now be deleted, or kept for reference; UAM does not delete it.` : ''}`
       : skipped.length > 0 ? `This merge is not complete. SVN left out ${skipped.length} incoming path${skipped.length === 1 ? '' : 's'}, because something it does not track is already there. Abort the merge, move what is in the way, then merge again.`
       : result.conflicts ? `Merging ${target.branch} stopped with conflicts. Resolve them and commit, or abort the merge.`
+      : result.upToDate ? `${into} is already up to date with ${target.branch}. Nothing was merged.`
       : svn ? `Merged ${target.branch} into ${into}. Commit the merge to record it in SVN; nothing has reached the server yet.`
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)

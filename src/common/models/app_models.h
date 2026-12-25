@@ -400,6 +400,9 @@ struct Message
 	bool priority_steer = false;
 	std::string checkpoint_sha;
 	std::string checkpoint_parent_sha;
+	/// Isolated Git worktree: its commit when this message was sent (user) or when its turn finished (assistant), so a
+	/// branch from here gets the agent's own commits too. Separate from the checkpoint, which is what Roll back turn undoes.
+	std::string workspace_head_sha;
 	std::vector<ToolCall> tool_calls;
 	std::string thoughts;
 	std::string plan_summary;
@@ -1230,6 +1233,8 @@ struct AppSettings
 	bool git_auto_worktree = true;
 	bool git_snapshot_svn = true;
 	bool git_snapshot_plain_folders = true;
+	/// Whether Roll back turn starts with undoing the commits made during the turn selected.
+	bool git_rollback_undo_commits = true;
 	bool git_pull_before_chat = false;
 	GitPortMethod git_port_method = GitPortMethod::Patch;
 	std::string git_default_base_branch;

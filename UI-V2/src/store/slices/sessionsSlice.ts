@@ -657,6 +657,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     gitAutoWorktree: true,
     gitSnapshotSvn: true,
     gitSnapshotPlainFolders: true,
+    gitRollbackUndoCommits: true,
     gitDefaultBaseBranch: '',
     gitPullBeforeChat: false,
     svnUpdateBeforeChat: false,
@@ -1572,11 +1573,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return response.data ?? null
     },
 
-    rollbackChatTurn: async (id: string, messageIndex: number): Promise<GitTurnCheckpointResult | null> => {
+    rollbackChatTurn: async (id: string, messageIndex: number, undoCommits: boolean): Promise<GitTurnCheckpointResult | null> => {
       if (!isCefContext()) return null
       const response = await sendToCEF<GitTurnCheckpointResult>({
         action: 'rollbackChatTurn',
-        payload: { chatId: id, messageIndex },
+        payload: { chatId: id, messageIndex, undoCommits },
       })
       if (!response.ok) {
         console.error('[CEF] rollbackChatTurn failed:', response.error)
@@ -1774,6 +1775,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return {
         ok: true,
         conflicts: data.conflicts === true,
+        ...(data.upToDate === true ? { upToDate: true } : {}),
         conflictedFiles: Array.isArray(data.conflictedFiles) ? data.conflictedFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         remainingFiles: Array.isArray(data.remainingFiles) ? data.remainingFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         revision: stringOr(data.revision),

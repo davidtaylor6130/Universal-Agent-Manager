@@ -185,12 +185,12 @@ namespace uam
 	inline MessageFingerprint FingerprintMessage(const Message& message)
 	{
 		const auto& [role, content, created_at, provider, tokens_input, tokens_output, estimated_cost_usd, time_to_first_token_ms,
-		    processing_time_ms, interrupted, stop_reason, priority_steer, checkpoint_sha, checkpoint_parent_sha, tool_calls, thoughts,
+		    processing_time_ms, interrupted, stop_reason, priority_steer, checkpoint_sha, checkpoint_parent_sha, workspace_head_sha, tool_calls, thoughts,
 		    plan_summary, plan_entries, blocks, markdown_store_files, markdown_store_prompt_blocks, attachments, model_id, continues_turn,
 		    acp_prompt_not_sent, acp_prompt_discarded, provider_event_ids, managed_origin_run_id, native_input_id, input_write_completed,
 		    input_delivery_tracked, origin_request_id] = message;
 		message_fingerprint_detail::Hasher hasher;
-		for (const std::string* text : {&content, &created_at, &provider, &stop_reason, &checkpoint_sha, &checkpoint_parent_sha, &thoughts,
+		for (const std::string* text : {&content, &created_at, &provider, &stop_reason, &checkpoint_sha, &checkpoint_parent_sha, &workspace_head_sha, &thoughts,
 		         &plan_summary, &model_id})
 			hasher.Text(std::string_view(*text));
 		for (const int number : {tokens_input, tokens_output, time_to_first_token_ms, processing_time_ms})

@@ -2073,7 +2073,7 @@ namespace
 			return std::tie(message.role, message.content, message.created_at, message.provider,
 			    message.tokens_input, message.tokens_output, message.estimated_cost_usd, message.time_to_first_token_ms,
 			    message.processing_time_ms, message.interrupted, message.stop_reason, message.priority_steer,
-			    message.checkpoint_sha, message.checkpoint_parent_sha, message.thoughts, message.plan_summary,
+			    message.checkpoint_sha, message.checkpoint_parent_sha, message.workspace_head_sha, message.thoughts, message.plan_summary,
 			    message.plan_entries, message.blocks, message.markdown_store_files, message.markdown_store_prompt_blocks,
 			    message.attachments, message.model_id, message.continues_turn, message.acp_prompt_not_sent,
 			    message.acp_prompt_discarded, message.provider_event_ids, message.managed_origin_run_id,

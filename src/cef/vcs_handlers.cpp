@@ -142,7 +142,9 @@ namespace
 
 	nlohmann::json SerializeTurnCheckpointResult(const uam::GitTurnCheckpointResult& result)
 	{
-		return {{"message", result.message}, {"diff", result.diff}, {"checkpointSha", result.checkpoint_sha}, {"parentSha", result.parent_sha}};
+		return {{"message", result.message}, {"diff", result.diff}, {"checkpointSha", result.checkpoint_sha}, {"parentSha", result.parent_sha},
+		    {"commits", result.commits}, {"commitCount", result.commit_count}, {"undoCommitsBlocked", result.undo_commits_blocked}, {"diffKeepingCommits", result.diff_keeping_commits},
+		    {"reachesTurnStart", result.reaches_turn_start}};
 	}
 
 	std::string FilePreviewWorkspace(const uam::AppState& app, const ChatSession& chat)
@@ -727,6 +729,12 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 		cb->Failure(400, "messageIndex must be a non-negative integer.");
 		return;
 	}
+	const std::optional<bool> undo_commits = uam::nlohmann_json::BoolFieldStrict(payload, "undoCommits");
+	if (payload.contains("undoCommits") && !undo_commits)
+	{
+		cb->Failure(400, "undoCommits must be a boolean.");
+		return;
+	}
 	if (ChatRuntimeBusy(m_app, chat->id) || m_app.worktree_operation_chat_ids.contains(chat->id))
 	{
 		cb->Failure(409, "Stop the chat runtime and wait for the current worktree operation before rollback.");
@@ -755,7 +763,7 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 	uam::AppState* live_app = &m_app;
 	// A query that could not be queued never runs its completion, so its gate entry is released below.
 	const bool queued = RunAsyncCefQuery(SlowQueryRunner(*chat), m_asyncLifetime, cb,
-		[snapshot_inputs = std::move(snapshot_inputs), chat_id, index, rollback_snapshot, loaded_checkpoint_snapshot, result_state, persisted_after]() mutable {
+		[snapshot_inputs = std::move(snapshot_inputs), chat_id, index, undo_commits = undo_commits.value_or(false), rollback_snapshot, loaded_checkpoint_snapshot, result_state, persisted_after]() mutable {
 			uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
 			std::string warning;
 			std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(snapshot.data_root, chat_id, true, &warning);
@@ -763,7 +771,7 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 			if (!uam::MatchesGitTurnRollbackSnapshot(*loaded, rollback_snapshot))
 				return AsyncFailure(409, "Chat history or workspace changed before rollback; refresh and try again.");
 			*loaded_checkpoint_snapshot = uam::CaptureGitTurnRollbackSnapshot(*loaded, index);
-			*result_state = uam::GitWorktreeService().RollbackTurn(snapshot, *loaded, index);
+			*result_state = uam::GitWorktreeService().RollbackTurn(snapshot, *loaded, index, undo_commits);
 			if (!result_state->ok) return AsyncFailure(409, result_state->message);
 			*persisted_after = ChatRepository::LoadLocalChat(snapshot.data_root, chat_id, false, &warning);
 			if (!persisted_after->has_value())
@@ -776,7 +784,7 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 			ChatSession* live_chat = ChatDomainService().FindChatById(*live_app, chat_id);
 			if (live_chat == nullptr || !persisted_after->has_value() ||
 			    !uam::ApplyGitTurnRollbackSnapshot(*live_chat, *loaded_checkpoint_snapshot,
-			                                      **persisted_after, result_state->checkpoint_sha))
+			                                      **persisted_after, result_state->checkpoint_sha, result_state->head_sha))
 			{
 				result = AsyncFailure(409, "The chat changed while its rollback was running; refresh its history.");
 				return;
@@ -1561,7 +1569,7 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 			                 sources.push_back({{"path", source.path}, {"reintegrate", source.reintegrate}, {"eligible", source.eligible}, {"blocked", source.blocked}});
 		                 nlohmann::json previewed = nlohmann::json::array();
 		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
+		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"upToDate", result.up_to_date}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
 		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"skipped", result.skipped}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)

@@ -630,6 +630,8 @@ void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, Chat
 /// queued behind it is held, an active goal is blocked and the error stays.
 void RecordAcpStartupFailure(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message, bool retry = true);
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state);
+/// Keeps the worktree's commit from before the turn with the message that started it, and returns it once.
+std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat);
 bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSession& chat,
                              const std::string& prompt, bool review_turn,
                              const std::string& model_id = {}, bool fresh_session = false, std::function<bool()> continuation_owned = {},

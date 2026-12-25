@@ -20,6 +20,12 @@ namespace uam
 	bool SettleGitWorktreeCleanupRequest(AppState& app, const std::string& chat_id,
 	    const std::shared_ptr<AppState::GitPortRequest>& request);
 
+	/// SVN's ignore rules tell `build` from `Build`. Git does not on a disk that ignores case, the usual one on macOS and Windows,
+	/// so in UAM's copy of an SVN working copy it would leave out a new `Build` without a word. Records what only Git ignores as
+	/// exceptions to the copy's rules, for UAM and for the agent's own Git; does nothing for any other folder. Call it before
+	/// new files are looked for. False, with the reason, when they could not be checked.
+	bool ShowNewFilesOnlyGitIgnores(const std::filesystem::path& worktree, std::string* error_out, std::stop_token stop = {});
+
 	enum class GitWorktreeCleanupStage { BeforeWorktreeRemoval, AfterWorktreeRemoval, AfterBranchRemoval, AfterMetadataPublication };
 
 	struct GitChatBranch
@@ -55,6 +61,8 @@ namespace uam
 		std::string message;
 		/// Merge or squash was requested for a UAM-owned local snapshot, which ports back only as a patch. Nothing was changed.
 		bool requires_patch_port = false;
+		/// The commit a branch should start from no longer exists. Nothing was changed.
+		bool base_unavailable = false;
 	};
 
 	enum class LocalSnapshotSourceKind { None, Svn, Folder };
@@ -73,12 +81,32 @@ namespace uam
 		bool changed = false;
 		std::string checkpoint_sha;
 		std::string parent_sha;
+		/// What rolling back changes, as `git diff --numstat` prints it: a row of added lines, removed lines and path per file.
 		std::string diff;
 		std::string message;
+		/// Commits made during the turn by the agent or the user, newest first, each as "<short id> <subject>".
+		std::vector<std::string> commits;
+		/// How many there are; `commits` names at most the newest 50.
+		std::size_t commit_count = 0;
+		/// Whether undoing everything returns the worktree to where the turn started. False when UAM did not record that, or
+		/// when the turn rewrote history or changed branch: then only the changes it left uncommitted can be rolled back.
+		bool reaches_turn_start = false;
+		/// Why undoing those commits is not offered; empty when it is.
+		std::string undo_commits_blocked;
+		/// What rolling back changes when those commits are kept; empty when the turn left nothing else.
+		std::string diff_keeping_commits;
+		/// After a rollback: the commit the worktree went back to.
+		std::string head_sha;
 	};
 
 	/// A plain-folder snapshot being deleted is first renamed to `<bucket>/<prefix><id hash>`; retention finishes any it finds.
 	inline constexpr std::string_view kManagedSnapshotTombstonePrefix = "removing-managed-repository-";
+
+	/// Likewise a managed worktree retention is deleting, renamed to `<bucket>/<prefix><digits>`.
+	inline constexpr std::string_view kWorktreeTombstonePrefix = "removing-worktree-";
+	bool IsWorktreeTombstoneName(std::string_view name);
+	/// Drops the renamed worktree's Git record and deletes its files; false when some are left for a later try.
+	bool FinishWorktreeTombstone(const std::filesystem::path& tombstone, std::stop_token stop_token = {});
 
 	struct GitWorktreeRetentionCandidate
 	{
@@ -112,7 +140,7 @@ namespace uam
 	GitTurnRollbackSnapshot CaptureGitTurnRollbackSnapshot(const ChatSession& chat, int message_index);
 	bool MatchesGitTurnRollbackSnapshot(const ChatSession& chat, const GitTurnRollbackSnapshot& snapshot);
 	bool ApplyGitTurnRollbackSnapshot(ChatSession& live_chat, const GitTurnRollbackSnapshot& before,
-	                                  const ChatSession& persisted_after, const std::string& checkpoint_sha);
+	                                  const ChatSession& persisted_after, const std::string& checkpoint_sha, const std::string& head_sha = {});
 
 	struct GitWorktreeCreationIntent
 	{
@@ -150,7 +178,7 @@ namespace uam
 		/// Requires the live data-root gate's exclusive lease and freshly captured references. Keeps the branch and its commits.
 		bool RemoveRetentionCandidate(const std::filesystem::path& data_root, const std::filesystem::path& source_root,
 		    const GitWorktreeRetentionCandidate& candidate, const std::vector<std::filesystem::path>& protected_paths,
-		    const WorkspaceLeaseGate::Lease& lease, std::stop_token stop_token = {}, int retention_days = 14) const;
+		    const WorkspaceLeaseGate::Lease& lease, std::stop_token stop_token = {}, int retention_days = 14, std::filesystem::path* tombstone_out = nullptr) const;
 		/// Background-only inspection of a plain-folder snapshot repository (`worktrees/<key>/managed-repository-<id>`) that has no
 		/// linked worktree, no uncommitted or ignored files, no ref with commits beyond its snapshot and no activity within the retention period.
 		/// The caller also refuses snapshots that belong to a known chat.
@@ -190,9 +218,12 @@ namespace uam
 		GitWorktreeOperationResult PortCommittedChanges(AppState& app, const ChatSession& chat, std::stop_token stop) const;
 		bool CanCheckpointTurn(const AppState& app, const ChatSession& chat, std::string* reason_out = nullptr, std::stop_token stop_token = {}) const;
 		/// Async snapshots set persist_chat=false; the UI owner merges and saves checkpoint metadata.
-		GitTurnCheckpointResult CreateTurnCheckpoint(AppState& app, ChatSession& chat, int assistant_message_index, std::stop_token stop_token = {}, bool persist_chat = true) const;
+		GitTurnCheckpointResult CreateTurnCheckpoint(AppState& app, ChatSession& chat, int assistant_message_index, std::stop_token stop_token = {}, bool persist_chat = true, const std::string& turn_start_sha = {}) const;
+		/// The isolated worktree's current commit; empty when there is none or it cannot be read.
+		std::string WorktreeHead(const AppState& app, const ChatSession& chat, std::stop_token stop_token = {}) const;
 		GitTurnCheckpointResult PreviewTurnRollback(const AppState& app, const ChatSession& chat, int assistant_message_index) const;
-		GitTurnCheckpointResult RollbackTurn(AppState& app, ChatSession& chat, int assistant_message_index) const;
+		/// `undo_commits` also removes the commits made during the turn, where the preview allows it.
+		GitTurnCheckpointResult RollbackTurn(AppState& app, ChatSession& chat, int assistant_message_index, bool undo_commits = false) const;
 	  private:
 		std::function<void(GitWorktreeCleanupStage)> m_cleanup_hook_for_tests;
 		GitWorktreeOperationResult CreateForChatCore(AppState& app, ChatSession& chat, bool persist, const GitWorktreeIntentRecorder& record, std::stop_token stop, bool automatic_unborn_snapshot = false) const;

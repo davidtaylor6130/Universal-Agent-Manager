@@ -125,6 +125,7 @@ namespace uam::settings_frontend_json
 		settings_json["gitAutoWorktree"] = settings.git_auto_worktree;
 		settings_json["gitSnapshotSvn"] = settings.git_snapshot_svn;
 		settings_json["gitSnapshotPlainFolders"] = settings.git_snapshot_plain_folders;
+		settings_json["gitRollbackUndoCommits"] = settings.git_rollback_undo_commits;
 		settings_json["gitPullBeforeChat"] = settings.git_pull_before_chat;
 		settings_json["gitPortMethod"] = settings.git_port_method == GitPortMethod::Merge ? "merge" : settings.git_port_method == GitPortMethod::Squash ? "squash" : "patch";
 		settings_json["gitDefaultBaseBranch"] = settings.git_default_base_branch;
