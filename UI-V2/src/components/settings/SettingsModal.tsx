@@ -16,6 +16,7 @@ import { PhonePairingPanel } from './PhonePairingPanel'
 import { PhoneTokenRegenerateRow } from './PhoneTokenRegenerateRow'
 import { PhoneRestartButton } from './PhoneRestartButton'
 import { AutomationSettings } from './AutomationSettings'
+import { PERMISSION_DEFAULT_OPTIONS, completeProviderDefaults } from '../../utils/permissionDefaults'
 import { SETTINGS_ALL_ENVIRONMENTS } from '../../utils/settingsScope'
 import { ProviderConnections } from './ProviderConnections'
 import { CustomAcpAgentSettings, type CustomAcpAgentSettingsHandle } from './CustomAcpAgentSettings'
@@ -97,6 +98,7 @@ import { buildProviderReasoningOptions, buildCodexSpeedOptions, buildModelOption
 import './settings-motion.css'
 import './settings-shell.css'
 import { isSshHost } from '../../utils/remoteWorkspace'
+import { getTopmostModal } from '../../utils/modalFocus'
 import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 
 /** The 15-minute stepper shared by the provider turn timeout and the tool call limit. */
@@ -279,13 +281,6 @@ interface MemoryModelOption {
   label: string
   detail: string
 }
-
-const PERMISSION_DEFAULT_OPTIONS: MemoryModelOption[] = [
-  { id: 'off', label: 'Ask every time', detail: 'Leave every permission request for you.' },
-  { id: 'acceptEdits', label: 'Accept edits', detail: 'Approve workspace file edits; ask for everything else.' },
-  { id: 'aiReview', label: 'AI review', detail: 'An AI reviewer decides. Failures and doubts return to you.' },
-  { id: 'yolo', label: 'YOLO', detail: 'Automatically approve commands and file changes.' },
-]
 
 function providerDisplayName(provider?: Provider, fallbackId = '') {
   return providerShortName(provider, fallbackId)
@@ -660,7 +655,7 @@ const UAM_CONTROL_PROTOCOLS = [
 // Terms name controls inside each page so searches work beyond sidebar titles.
 const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   permissions: 'privacy local network microphone speech recording accessibility authorization',
-  'permission-rules': 'command rules allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test',
+  'permission-rules': `command rules${CODEX_ENABLED ? ' saved codex' : ''} allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test`,
   vcs: 'git svn source control version control worktrees checkpoints commits revisions base branch merge squash patch pull',
   'storage-cleanup': 'data folder directory storage migration restart cleanup retention backup logs cache days',
   appearance: 'themes colours colors palettes dark light import export sidebar icons worktree paths compact working activity typography font fonts size text code monospace terminal message input',
@@ -681,7 +676,7 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   'shell-actions': 'finder explorer context menus shell actions groups save',
   'compute-pools': 'compute pools limit concurrency slots queue gpu models local inference',
   'chat-data': 'chat data native provider history discovery storage import export backup automatic cleanup retention unused worktrees setup copies patches weeks',
-  about: 'version build release updates app information',
+  about: 'version build release updates app information getting started guide first run onboarding help',
 }
 
 const WINDOWS_POWERSHELL_OPTIONS: { value: WindowsPowerShellPreference; label: string }[] = [
@@ -960,6 +955,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const updateChecksEnabled = useAppStore((s) => s.updateChecksEnabled)
   const automaticProviderUpdates = useAppStore((s) => s.automaticProviderUpdates)
   const setUpdateSettings = useAppStore((s) => s.setUpdateSettings)
+  const openGettingStarted = useAppStore((s) => s.openGettingStarted)
   const customThemes = useAppStore(useShallow((s) => s.customThemes))
   const saveCustomTheme = useAppStore((s) => s.saveCustomTheme)
   const deleteCustomTheme = useAppStore((s) => s.deleteCustomTheme)
@@ -1092,7 +1088,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [chatDataFolder, setChatDataFolder] = useState('')
   const steerActiveTurnOnSend = useAppStore((state) => state.steerActiveTurnOnSend)
   const setSteerActiveTurnOnSend = useAppStore((state) => state.setSteerActiveTurnOnSend)
-  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>('appearance')
+  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(() => useAppStore.getState().requestedSettingsSection ?? 'appearance')
   // Measure the active nav item so one indicator (tint + line) can glide between items.
   useLayoutEffect(() => {
     const nav = navRef.current
@@ -1107,6 +1103,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     observer.observe(nav)
     return () => observer.disconnect()
   }, [selectedSection, visibleSettingsGroups.length])
+  // A link can select a page further down the list than the part on screen.
+  useLayoutEffect(() => {
+    navRef.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView?.({ block: 'nearest' })
+  }, [selectedSection])
   const memoryRef = useRef<MemoryLibraryHandle>(null)
   const markdownStoreRef = useRef<MarkdownStoreHandle>(null)
   const shellRef = useRef<ShellActionsHandle>(null)
@@ -1248,12 +1248,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const changeSectionRef = useRef(changeSection)
   changeSectionRef.current = changeSection
   selectedSectionRef.current = selectedSection
-  const requestedSection = useAppStore((state) => state.requestedSettingsSection)
-  useEffect(() => {
-    if (!requestedSection) return
-    useAppStore.setState({ requestedSettingsSection: null })
-    changeSectionRef.current(requestedSection)
-  }, [requestedSection])
 
   useImperativeHandle(ref, () => ({ requestClose, showMemory: () => changeSection('memory-store') }))
 
@@ -1389,8 +1383,18 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     dialogRef.current?.focus()
-    return () => openerRef.current?.focus()
+    // A window that opened as Settings closed, such as New chat, keeps the focus.
+    return () => { if (!getTopmostModal()) openerRef.current?.focus() }
   }, [])
+
+  // A link from another surface (the getting started guide, a notice) moves an open Settings through the usual unsaved-changes checks.
+  const requestedSection = useAppStore((s) => s.requestedSettingsSection)
+  useEffect(() => {
+    if (!requestedSection) return
+    useAppStore.setState({ requestedSettingsSection: null })
+    dialogRef.current?.focus()
+    changeSectionRef.current(requestedSection)
+  }, [requestedSection])
 
   useEffect(() => {
     if (!themeDraft) return
@@ -1461,23 +1465,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     if (activeSessionId) void refreshUamAgents(activeSessionId)
   }, [activeSessionId, refreshUamAgents])
 
-  const defaultsForProvider = (provider: Provider): ProviderChatDefaults => {
-    const saved = providerChatDefaults[provider.id]
-    return {
-      modelId: saved?.modelId ?? '',
-      reviewerModelId: saved?.reviewerModelId ?? '',
-      featurePreference: saved?.featurePreference === 'provider' ? 'provider' : 'uam',
-      hiddenModelIds: saved?.hiddenModelIds ?? [],
-      hiddenProviderIds: saved?.hiddenProviderIds ?? [],
-      approvalMode: saved?.approvalMode ?? 'default',
-      commandSafetyTier: saved?.commandSafetyTier ?? 'off',
-      memoryLevel: saved?.memoryLevel ?? 'default',
-      memoryEnabled: saved?.memoryEnabled ?? memoryEnabledDefault,
-      smallModelMode: saved?.smallModelMode ?? false,
-      reasoningEffort: saved?.reasoningEffort ?? '',
-      serviceTier: saved?.serviceTier ?? '',
-    }
-  }
+  const defaultsForProvider = (provider: Provider) => completeProviderDefaults(providerChatDefaults[provider.id], memoryEnabledDefault)
 
   const updateProviderDefaults = (providerId: string, defaults: ProviderChatDefaults) => {
     void setProviderChatDefaults({
@@ -3361,6 +3349,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           <SettingRow
             title="Check for updates automatically"
             control={<Switch hideLabel label="Automatically check for updates" checked={updateChecksEnabled} onChange={(event) => { void setUpdateSettings({ updateChecksEnabled: event.target.checked }) }} />}
+          />
+        </SettingsSection>
+        <SettingsSection title="Help">
+          <SettingRow
+            title="Getting started guide"
+            description="Set up UAM step by step."
+            control={<Button size="sm" onClick={openGettingStarted}>Open guide</Button>}
           />
         </SettingsSection>
       </div>

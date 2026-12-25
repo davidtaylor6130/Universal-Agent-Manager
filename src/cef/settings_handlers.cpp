@@ -886,6 +886,21 @@ void UamQueryHandler::HandleTestPermissionCommandRules(CefRefPtr<CefBrowser>, co
 	cb->Success(nlohmann::json{{"outcome", outcome}, {"ruleId", decision.rule_id}, {"reason", decision.reason}, {"readOnly", read_only}, {"remoteCommit", decision.remote_commit}}.dump());
 }
 
+void UamQueryHandler::HandleDismissGettingStarted(CefRefPtr<CefBrowser> browser, const nlohmann::json&, CefRefPtr<Callback> cb)
+{
+	const bool previous = m_app.settings.getting_started_pending;
+	m_app.settings.getting_started_pending = false;
+	if (!PersistenceCoordinator().SaveSettings(m_app))
+	{
+		m_app.settings.getting_started_pending = previous;
+		cb->Failure(500, FailureDetailOrFallback(m_app.status_line, "Failed to save that the getting started guide was closed."));
+		return;
+	}
+
+	uam::PushStateUpdateIfChanged(browser, m_app);
+	cb->Success("{}");
+}
+
 void UamQueryHandler::HandleSetUpdateSettings(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	const AppSettings previous = m_app.settings;

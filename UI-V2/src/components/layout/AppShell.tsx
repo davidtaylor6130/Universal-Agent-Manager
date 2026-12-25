@@ -3,6 +3,7 @@ import { listedSessions } from '../../utils/listedSessions'
 import { shallow } from 'zustand/shallow'
 import { SettingsLoading } from '../settings/SettingsPrimitives'
 import { StartupNativeImportChooser } from '../modals/StartupNativeImportChooser'
+import { GettingStartedGuide, isFirstRunGuideOpen } from '../modals/GettingStartedGuide'
 import { LegacyChatImportPrompt } from '../modals/LegacyChatImportPrompt'
 import { LeftoverShellActionPrompt } from '../modals/LeftoverShellActionPrompt'
 import { CompanionConfirmationPrompt } from '../modals/CompanionConfirmationPrompt'
@@ -866,6 +867,12 @@ export function AppShell() {
   const refreshCustomThemes = useAppStore((state) => state.refreshCustomThemes)
   const isNewChatModalOpen = useAppStore((s) => s.isNewChatModalOpen)
   const isSettingsOpen = useAppStore((s) => s.isSettingsOpen)
+  const firstRunGuideOpen = useAppStore(isFirstRunGuideOpen)
+  // The first-run guide can end in Settings or New chat, so the startup questions also wait until that is closed.
+  const startupQuestionsHeld = useRef(false)
+  startupQuestionsHeld.current = firstRunGuideOpen || (startupQuestionsHeld.current && (isSettingsOpen || isNewChatModalOpen))
+  // Settings has its own button to review existing history; that request is answered at once.
+  const historyReviewRequested = useAppStore((state) => state.startupNativeImportReviewSequence > 0)
   const [usageOpen, setUsageOpen] = useState(false)
   const isMemoryScanModalOpen = useAppStore((s) => s.isMemoryScanModalOpen)
   const isMarkdownStoreOpen = useAppStore((s) => s.isMarkdownStoreOpen)
@@ -1144,6 +1151,14 @@ export function AppShell() {
     else setSettingsOpen(!isSettingsOpen)
   }
 
+  // Opened from Settings › About, the guide still has Settings under it, which would cover the new chat. Unsaved edits
+  // there keep their question; New chat then waits for another click.
+  const newChatFromGuide = () => {
+    if (isSettingsOpen && settingsRef.current) settingsRef.current.requestClose()
+    else setSettingsOpen(false)
+    if (!useAppStore.getState().isSettingsOpen) useAppStore.getState().setNewChatModalOpen(true)
+  }
+
   const openNotifications = () => {
     setAlertsOpen(true)
     setCommitPanelOpen(false)
@@ -1331,8 +1346,10 @@ export function AppShell() {
         }}
       />
 
-      <StartupNativeImportChooser />
-      <LegacyChatImportPrompt />
+      <GettingStartedGuide onNewChat={newChatFromGuide} />
+      {/* The startup questions about existing history wait for the first-run guide and the Settings page or New chat window it opened. */}
+      {(!startupQuestionsHeld.current || historyReviewRequested) && <StartupNativeImportChooser />}
+      {!startupQuestionsHeld.current && <LegacyChatImportPrompt />}
       <LeftoverShellActionPrompt />
       {MOBILE_COMPANION_ENABLED && <CompanionConfirmationPrompt />}
       <TransientAlertSurface alerts={alertSuppressed ? [] : transientAlerts} notice={alertNotice} fallbackId={alertFallbackId} onFallbackChange={setAlertFallback} onAction={(action) => action === 'updates' ? openUpdates() : openNotifications()} onDismiss={dismissTransientAlert} />

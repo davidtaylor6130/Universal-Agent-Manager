@@ -1279,6 +1279,8 @@ struct AppSettings
 	int goal_token_budget = 0;
 	int acp_setup_inactivity_timeout_seconds = 600;
 	int acp_turn_output_limit_mib = 1024;
+	/// <summary>True from a first run (no settings file yet) until the getting started guide is closed.</summary>
+	bool getting_started_pending = false;
 	bool update_checks_enabled = true;
 	bool automatic_provider_updates = false;
 	std::string update_last_checked_at;

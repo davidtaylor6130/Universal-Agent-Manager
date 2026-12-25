@@ -7397,6 +7397,15 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(useAppStore.getState().steerActiveTurnOnSend).toBe(false)
   })
 
+  it('hydrates the first-run guide state and treats an older native build as already seen', () => {
+    const firstRun = makeCppState(1)
+    firstRun.settings.gettingStartedPending = true
+    useAppStore.getState().loadFromCef(firstRun)
+    expect(useAppStore.getState().gettingStartedPending).toBe(true)
+    useAppStore.getState().loadFromCef(makeCppState(2))
+    expect(useAppStore.getState().gettingStartedPending).toBe(false)
+  })
+
   it('hydrates and saves the manual Pinned and Active chat order through native settings', async () => {
     // Until a list is saved the sidebar keeps its default order.
     expect(useAppStore.getState().sidebarPinnedChatOrder).toEqual([])

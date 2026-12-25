@@ -19,7 +19,7 @@ import {
 } from '../cpp/reconcile'
 import { DEFAULT_NATIVE_IMPORT_STARTUP_MAX_AGE_DAYS, sanitizeVcsStorageSettings, sanitizeProviderAvailability, sanitizeVoiceInputSettings } from '../cpp/sanitizers'
 import type { NewChatWorktreeContext, VcsSettingsRequest, StorageSettingsRequest, ProviderAvailabilityRequest, VoiceInputSettingsRequest } from '../cpp/types'
-import type { AppState, ZustandSet, ZustandGet } from '../storeTypes'
+import type { AppState, LinkedSettingsSection, ZustandSet, ZustandGet } from '../storeTypes'
 import type { PermissionCommandRule, PermissionRuleTestResult } from '../../types/permissionRules'
 
 export function readDocumentTheme(): StoredTheme {
@@ -151,6 +151,9 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     sidebarPinnedChatOrder: [] as string[],
     sidebarActiveChatOrder: [] as string[],
     steerActiveTurnOnSend: false,
+    gettingStartedPending: false,
+    gettingStartedView: 'auto' as const,
+    requestedSettingsSection: null,
     permissionCommandRules: [],
     permissionAiReviewEnabled: true,
     permissionAiReviewOutsideReads: false,
@@ -163,7 +166,6 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     newChatFolderId: null as string | null,
     newChatWorktreeContext: null as NewChatWorktreeContext | null,
     isSettingsOpen: false,
-    requestedSettingsSection: null,
     settingsScopeHostId: '*',
     sidebarCollapsed: storedShellLayout.sidebarCollapsed,
     commitPanelOpen: storedShellLayout.commitPanelOpen,
@@ -433,7 +435,15 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
       if (!open && get().isSettingsOpen) get().closeMemoryLibrary()
       set({ isSettingsOpen: open, ...(!open && { requestedSettingsSection: null }) })
     },
-    openSettingsSection: (section: 'chat-data') => set({ isSettingsOpen: true, requestedSettingsSection: section }),
+    openSettingsSection: (section: LinkedSettingsSection) => set({ isSettingsOpen: true, requestedSettingsSection: section }),
+    openGettingStarted: () => set({ gettingStartedView: 'open' }),
+    closeGettingStarted: () => set({ gettingStartedView: 'closed' }),
+    finishGettingStarted: async () => {
+      set({ gettingStartedView: 'closed' })
+      if (!get().gettingStartedPending || !isCefContext()) return
+      const response = await sendToCEF({ action: 'dismissGettingStarted', requestId: createRequestId('dismissGettingStarted') })
+      if (!response.ok) reportAppFailure('Could not save that setup is finished.', 'It opens again the next time you start UAM.')
+    },
     setWorkingDisplayMode: (workingDisplayMode: 'compact' | 'verbose') => set((state: AppState) => {
       writeStoredAppShellLayout({ ...state, workingDisplayMode })
       return { workingDisplayMode }

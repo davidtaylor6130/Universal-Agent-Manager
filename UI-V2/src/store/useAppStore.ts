@@ -146,6 +146,7 @@ function deserializeState(
     sidebarPinnedChatOrder: string[]
     sidebarActiveChatOrder: string[]
     steerActiveTurnOnSend: boolean
+    gettingStartedPending: boolean
     permissionCommandRules: PermissionCommandRule[]
     permissionAiReviewEnabled: boolean
     permissionAiReviewOutsideReads: boolean
@@ -352,6 +353,7 @@ function deserializeState(
     sidebarPinnedChatOrder: cpp.settings.sidebarPinnedChatOrder ?? [],
     sidebarActiveChatOrder: cpp.settings.sidebarActiveChatOrder ?? [],
     steerActiveTurnOnSend: cpp.settings.steerActiveTurnOnSend ?? false,
+    gettingStartedPending: cpp.settings.gettingStartedPending ?? false,
     permissionCommandRules: cpp.settings.permissionCommandRules ?? [],
     permissionAiReviewEnabled: cpp.settings.permissionAiReviewEnabled ?? true,
     permissionAiReviewOutsideReads: cpp.settings.permissionAiReviewOutsideReads ?? false,
@@ -609,6 +611,7 @@ function applyStatePatch(patch: CppStatePatch, current: AppState): Partial<AppSt
     sidebarPinnedChatOrder: patch.settings?.sidebarPinnedChatOrder ?? current.sidebarPinnedChatOrder,
     sidebarActiveChatOrder: patch.settings?.sidebarActiveChatOrder ?? current.sidebarActiveChatOrder,
     steerActiveTurnOnSend: patch.settings?.steerActiveTurnOnSend ?? current.steerActiveTurnOnSend,
+    gettingStartedPending: patch.settings?.gettingStartedPending ?? current.gettingStartedPending,
     permissionCommandRules: patch.settings?.permissionCommandRules ?? current.permissionCommandRules,
     permissionAiReviewEnabled: patch.settings?.permissionAiReviewEnabled ?? current.permissionAiReviewEnabled,
     permissionAiReviewOutsideReads: patch.settings?.permissionAiReviewOutsideReads ?? current.permissionAiReviewOutsideReads,
@@ -903,6 +906,7 @@ export const useAppStore = create<AppState>((set, get) => {
           sidebarPinnedChatOrder: current.sidebarPinnedChatOrder,
           sidebarActiveChatOrder: current.sidebarActiveChatOrder,
           steerActiveTurnOnSend: current.steerActiveTurnOnSend,
+          gettingStartedPending: current.gettingStartedPending,
           permissionCommandRules: current.permissionCommandRules,
           permissionAiReviewEnabled: current.permissionAiReviewEnabled,
           permissionAiReviewOutsideReads: current.permissionAiReviewOutsideReads,
@@ -1509,6 +1513,7 @@ export const useAppStore = create<AppState>((set, get) => {
       sidebarPinnedChatOrder: current.sidebarPinnedChatOrder,
       sidebarActiveChatOrder: current.sidebarActiveChatOrder,
       steerActiveTurnOnSend: current.steerActiveTurnOnSend,
+      gettingStartedPending: current.gettingStartedPending,
       permissionCommandRules: current.permissionCommandRules,
       permissionAiReviewEnabled: current.permissionAiReviewEnabled,
       permissionAiReviewOutsideReads: current.permissionAiReviewOutsideReads,

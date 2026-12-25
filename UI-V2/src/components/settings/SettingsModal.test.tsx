@@ -2156,6 +2156,30 @@ describe('SettingsModal memory settings', () => {
     useAppStore.setState({ appVersion: previous.appVersion, uiBuildId: previous.uiBuildId })
   })
 
+  it('opens the getting started guide from About and follows its page links', () => {
+    useAppStore.setState({ requestedSettingsSection: 'permission-rules', gettingStartedView: 'auto' })
+    const scrolled: Array<string | null> = []
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.getAttribute('aria-label')) }
+    const { host, root } = renderModal()
+    const active = () => host.querySelector('.uam-settings-nav-item[data-active="true"]')?.getAttribute('aria-label')
+    // A link opens Settings on its page, then is used up.
+    expect(active()).toBe('Permission rules')
+    expect(useAppStore.getState().requestedSettingsSection).toBeNull()
+    act(() => (host.querySelector('button[aria-label="About"]') as HTMLButtonElement).click())
+    act(() => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Open guide')!.click())
+    expect(useAppStore.getState().gettingStartedView).toBe('open')
+    // A link used while Settings is open moves it there.
+    act(() => useAppStore.getState().openSettingsSection('agents'))
+    expect(active()).toBe('Agents')
+    expect(useAppStore.getState().requestedSettingsSection).toBeNull()
+    // The page list keeps the selected page on screen.
+    expect(scrolled).toEqual(['Permission rules', 'About', 'Agents'])
+    delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView
+    act(() => root.unmount())
+    host.remove()
+    useAppStore.setState({ gettingStartedView: 'auto' })
+  })
+
   it('does not render native selects in settings', () => {
     const { host, root } = renderModal()
 

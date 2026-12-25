@@ -168,6 +168,94 @@ describe('AppShell', () => {
     }
   })
 
+  it('asks about existing history only after the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const { action } = JSON.parse(request)
+      actions.push(action)
+      onSuccess(action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    }
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto', startupNativeImports: { ...importsBefore, generation: 'scan-1', phase: 'ready', totalCount: 1 } })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
+      expect(actions).not.toContain('getLegacyChatImports')
+      expect(actions).not.toContain('getStartupNativeImports')
+      await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Skip setup')!.click())
+      expect(actions).toContain('dismissGettingStarted')
+      expect(actions).toContain('getStartupNativeImports')
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the Settings page opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const { action } = JSON.parse(request)
+      actions.push(action)
+      onSuccess(action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    }
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto', startupNativeImports: { ...importsBefore, generation: 'scan-1', phase: 'ready', totalCount: 1 } })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
+      expect(actions).not.toContain('getLegacyChatImports')
+      expect(actions).not.toContain('getStartupNativeImports')
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[aria-label="Open Agents"]')!.click())
+      expect(actions).toContain('dismissGettingStarted')
+      expect(useAppStore.getState().isSettingsOpen).toBe(true)
+      expect(actions).not.toContain('getStartupNativeImports')
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().openStartupNativeImportReview())
+      expect(actions).toContain('getStartupNativeImports')
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setSettingsOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isSettingsOpen: false, requestedSettingsSection: null, startupNativeImportReviewSequence: 0, startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the New chat window opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    window.cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto' })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('.uam-dialog__footer button')).find((button) => button.textContent === 'New chat')!.click())
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(true)
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setNewChatModalOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isNewChatModalOpen: false, startupNativeImports: importsBefore })
+    }
+  })
+
   it('shows the update count and opens a full sidebar panel', async () => {
     window.localStorage.setItem('uam-update-catalog-v1', JSON.stringify({
       checkedAt: '2026-07-13T20:00:00.000Z',
@@ -479,6 +567,48 @@ describe('AppShell', () => {
     expect(host.querySelector('[aria-label="Settings workspace"]')).toBeNull()
     act(() => root.unmount())
     host.remove()
+  })
+
+  it('opens New chat from the guide in Settings with the cursor in it, and only after unsaved edits are settled', async () => {
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: false, gettingStartedView: 'closed', isNewChatModalOpen: false, refreshCustomThemes: vi.fn(async () => true), mcpServers: [] })
+    const host = document.body.appendChild(document.createElement('div'))
+    const outside = document.body.appendChild(document.createElement('input'))
+    const root = createRoot(host)
+    const button = (label: string, scope: ParentNode = document.body) => Array.from(scope.querySelectorAll<HTMLButtonElement>('button')).find((item) => item.textContent === label)!
+    const newChatFromGuide = async () => {
+      await act(async () => useAppStore.getState().openGettingStarted())
+      for (let step = 0; step < 4; step++) await act(async () => button('Next').click())
+      await act(async () => button('New chat', document.body.querySelector('.uam-dialog__footer')!).click())
+    }
+    try {
+      await act(async () => root.render(<AppShell />))
+      outside.focus()
+      await act(async () => { useAppStore.getState().setSettingsOpen(true); await import('../settings/SettingsModal') })
+      act(() => host.querySelector<HTMLButtonElement>('[aria-label="MCP servers"]')!.click())
+      act(() => button('JSON', host).click())
+      const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="MCP JSON"]')!
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '[{"name":"draft"}]')
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await newChatFromGuide()
+      expect(document.body.querySelector('[aria-label="Discard unsaved MCP changes"]')).toBeTruthy()
+      expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: true, isNewChatModalOpen: false })
+      await act(async () => button('Discard changes').click())
+
+      outside.focus()
+      await act(async () => useAppStore.getState().setSettingsOpen(true))
+      await newChatFromGuide()
+      await vi.waitFor(() => expect(host.querySelector('[aria-label="Settings workspace"]')).toBeNull())
+      expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: false, isNewChatModalOpen: true })
+      expect(document.activeElement).not.toBe(outside)
+      expect(document.activeElement?.closest('[aria-modal="true"]')?.getAttribute('aria-label') ?? document.activeElement?.closest('[aria-modal="true"]')?.textContent).toContain('New chat')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      outside.remove()
+      useAppStore.setState({ gettingStartedView: 'auto', isSettingsOpen: false, isNewChatModalOpen: false })
+    }
   })
 
   it('offers notification-specific actions for missing workspace folders', async () => {

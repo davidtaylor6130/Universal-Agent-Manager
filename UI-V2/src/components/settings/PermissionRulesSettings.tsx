@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Ban, CircleCheck, CircleHelp, Lock, Pencil, Plus, X } from 'lucide-react'
+import { CODEX_ENABLED } from '../../config/buildFeatures'
 import { useAppStore } from '../../store/useAppStore'
 import { COMMAND_GROUPS, commandGroupRule, commandPatternLabel, isCommandGroupSwitch, permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
 import { providerShortName } from '../../utils/providerMetadata'
 import { ProviderLogo } from '../shared/ProviderLogo'
+import { SavedCodexRulesText } from '../shared/SavedCodexRulesText'
 import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, Switch, motionAllowed, scaledMs, FieldError } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 import './provider-settings.css'
@@ -194,6 +196,10 @@ export function PermissionRulesSettings() {
         control={<Switch hideLabel label={group.label} checked={!rules.some((rule) => rule.id === group.id && isCommandGroupSwitch(rule))} disabled={busy} onChange={(event) => void toggleGroup(group, event.target.checked)} />} />)}
       <Reveal open={Boolean(groupError)}><FieldError>{groupError}</FieldError></Reveal>
     </SettingsSection>
+
+    {CODEX_ENABLED && <SettingsSection title="Saved Codex rules">
+      <SavedCodexRulesText />
+    </SettingsSection>}
 
     <SettingsSection title="Rules"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing(newRule(), true)}>Add rule</Button>}>
