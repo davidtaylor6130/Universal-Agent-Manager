@@ -5340,7 +5340,16 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session.model_discovery_only = true;
 		session.ephemeral_model_discovery = true;
 		if (admission.lease.Holds()) session.host_admission_lease = std::make_shared<host_admission::HeldLease>(std::move(admission.lease));
-		if (StartAcpProcessForChat(app, session, discovery_chat, error_out)) return true;
+		try
+		{
+			if (StartAcpProcessForChat(app, session, discovery_chat, error_out)) return true;
+		}
+		catch (const std::exception& exception)
+		{
+			// A waiting retry stays queued until this returns, so a launch that throws would throw again every poll.
+			uam::diagnostics::Write(std::string("[acp] Model discovery could not start: ") + exception.what());
+			if (error_out != nullptr) *error_out = "Provider model discovery could not start.";
+		}
 
 		const std::string failed_id = discovery_chat.id;
 		app.acp_sessions.erase(std::remove_if(app.acp_sessions.begin(), app.acp_sessions.end(), [&failed_id](const auto& item) { return item != nullptr && item->chat_id == failed_id; }), app.acp_sessions.end());

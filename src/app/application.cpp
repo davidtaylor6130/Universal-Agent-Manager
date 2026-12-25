@@ -764,6 +764,9 @@ bool Application::InitializeState()
 	}
 	(void)uam::env::SetString("UAM_DATA_DIR", uam::paths::Utf8PathString(m_app.data_root));
 
+	// Requests already waiting here belong to an earlier run that quit or crashed. They are asked about, never run unattended.
+	const fs::path launch_root = m_app.data_root;
+	const std::vector<std::string> leftover_shell_actions = ShellActionService::PendingRequestNames(launch_root);
 	std::string shell_action_error;
 	if (!ShellActionService::QueueLaunchRequest(m_app.data_root, m_launchArguments, &m_shellActionInvocation, &shell_action_error))
 	{
@@ -806,6 +809,7 @@ bool Application::InitializeState()
 	}
 	m_app.data_root = m_app.data_folder_settings->StartupRoot();
 	m_dataRootLock = std::static_pointer_cast<uam::platform::DataRootLock>(m_app.data_folder_settings->StartupLease());
+	ShellActionService::HoldLeftoverRequests(m_app, m_app.data_root == launch_root ? leftover_shell_actions : ShellActionService::PendingRequestNames(m_app.data_root));
 	if (m_app.data_root.empty() || !PersistenceCoordinator().EnsureDataRootLayout(m_app.data_root, &data_root_error))
 	{
 		std::fprintf(stderr, "Failed to initialize the requested application data root. UAM will not open a fallback database: %s\n", data_root_error.c_str());

@@ -1236,6 +1236,28 @@ describe('useAppStore Gemini CLI slice', () => {
     } finally { vi.unstubAllGlobals() }
   })
 
+  it('keeps a pushed terminal wait through a partial update and drops it for another launch', async () => {
+    const testWindow = ensureTestWindow()
+    vi.resetModules()
+    testWindow.dispatchEvent = vi.fn(() => true)
+    const initial = makeCppState(1)
+    const hostAdmissionWait = { message: '8 of 8 agents are running on this computer. This one starts when one finishes.', runAnyway: true }
+    initial.chats[0].cliTerminal = {
+      terminalId: 'term-chat-1', startupTime: 0, sourceChatId: 'chat-1', running: false,
+      lifecycleState: 'stopped', turnState: 'idle', processing: false,
+      active: false, readySinceLastSelect: false, lastError: '', hostAdmissionWait,
+    }
+    testWindow.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify(initial))
+    const { useAppStore: cefStore } = await import('./useAppStore')
+    await new Promise((resolve) => setTimeout(resolve, 0))
+    const wait = () => cefStore.getState().cliBindingBySessionId['chat-1']?.hostAdmissionWait
+    expect(wait()).toEqual(hostAdmissionWait)
+    cefStore.getState().setCliBinding('chat-1', { terminalId: 'term-chat-1', startupTime: 0, lastError: '' })
+    expect(wait()).toEqual(hostAdmissionWait)
+    cefStore.getState().setCliBinding('chat-1', { terminalId: 'term-other', startupTime: 0 })
+    expect(wait()).toBeUndefined()
+  })
+
   it('merges statePatch updates without dropping existing messages', async () => {
     const testWindow = ensureTestWindow()
     vi.resetModules()

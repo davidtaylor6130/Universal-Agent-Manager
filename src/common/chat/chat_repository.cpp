@@ -139,6 +139,7 @@ namespace
 	constexpr std::string_view kChatNativeSessionIdField = "native_session_id";
 	constexpr std::string_view kChatOpenCodeV2SessionIdField = "opencode_v2_session_id";
 	constexpr std::string_view kChatRemoteClaudeSessionUnstartedField = "remote_claude_session_unstarted";
+	constexpr std::string_view kChatClaudeNamedSessionField = "claude_named_session";
 	constexpr std::string_view kChatRemoteTurnReconnectPendingField = "remote_turn_reconnect_pending";
 	constexpr std::string_view kChatRemoteProcessExistsField = "remote_process_exists";
 	constexpr std::string_view kChatRemoteStopCleanupPendingField = "remote_stop_cleanup_pending";
@@ -2234,6 +2235,7 @@ namespace
 		}
 		chat.remote_claude_session_unstarted = JsonBoolOrDefault(
 		    root.Find(kChatRemoteClaudeSessionUnstartedField), false);
+		chat.claude_named_session = JsonStringOrEmpty(root.Find(kChatClaudeNamedSessionField));
 		chat.remote_turn_reconnect_pending = JsonBoolOrDefault(
 		    root.Find(kChatRemoteTurnReconnectPendingField), false);
 		chat.remote_process_exists = JsonBoolOrDefault(
@@ -4427,6 +4429,7 @@ try
 	}
 	uam::json::SetBool(root, kChatRemoteClaudeSessionUnstartedField,
 	                   chat.remote_claude_session_unstarted);
+	if (!chat.claude_named_session.empty()) uam::json::SetString(root, kChatClaudeNamedSessionField, chat.claude_named_session);
 	uam::json::SetBool(root, kChatRemoteTurnReconnectPendingField,
 	                   chat.remote_turn_reconnect_pending);
 	uam::json::SetBool(root, kChatRemoteProcessExistsField,

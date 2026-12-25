@@ -4,6 +4,7 @@ import { shallow } from 'zustand/shallow'
 import { SettingsLoading } from '../settings/SettingsPrimitives'
 import { StartupNativeImportChooser } from '../modals/StartupNativeImportChooser'
 import { LegacyChatImportPrompt } from '../modals/LegacyChatImportPrompt'
+import { LeftoverShellActionPrompt } from '../modals/LeftoverShellActionPrompt'
 import { CompanionConfirmationPrompt } from '../modals/CompanionConfirmationPrompt'
 import { ProviderMcpWarning } from '../shared/ProviderMcpWarning'
 import { nextAttentionSession } from '../../utils/nextAttention'
@@ -1316,6 +1317,7 @@ export function AppShell() {
 
       <StartupNativeImportChooser />
       <LegacyChatImportPrompt />
+      <LeftoverShellActionPrompt />
       {MOBILE_COMPANION_ENABLED && <CompanionConfirmationPrompt />}
       <TransientAlertSurface alerts={alertSuppressed ? [] : transientAlerts} notice={alertNotice} fallbackId={alertFallbackId} onFallbackChange={setAlertFallback} onAction={(action) => action === 'updates' ? openUpdates() : openNotifications()} onDismiss={dismissTransientAlert} />
 

@@ -581,6 +581,7 @@ namespace
 		c.routing_reservation_pending = true; c.routing_reservation_runner_version = "1.2.3"; c.routing_identity_current_format = true;
 		c.claude_quota_continuation.id = "quota-1"; c.claude_quota_continuation.state = "waiting";
 		c.remote_claude_session_unstarted = c.remote_turn_reconnect_pending = c.remote_process_exists = c.remote_prompt_image_supported = true;
+		c.claude_named_session = "session-1 /home/fixture/.claude";
 		c.remote_structured_protocol = "claude-stream-json"; c.remote_manual_compaction_pending = true; c.remote_manual_compaction_boundary_json = "{\"a\":1}";
 		c.remote_stop_cleanup_pending = c.remote_restart_pending = c.remote_recovery_enabled = true; c.remote_recovery_state = "recovering";
 		c.remote_process_control_token = "token-1"; c.remote_launch_agent_policy = uam::AcpRemoteLaunchAgentPolicy{"token-1", "reviewer", "snapshot", "read"};

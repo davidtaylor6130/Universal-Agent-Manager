@@ -722,6 +722,9 @@ struct ChatSession
 	// New Claude chats may assign an owned CLI ID on first local or remote launch.
 	// Keep the persisted legacy field name; older unbound chats may already have history.
 	bool remote_claude_session_unstarted = false;
+	// The Claude session UAM last named for a local CLI View launch and the Claude folder it was started in.
+	// Only that folder can show whether the session was ever created; see ClaudeNamedSessionKey.
+	std::string claude_named_session;
 	// Persisted only while a remote structured turn is active. A GUI restart uses
 	// this to reattach to the existing runner process without replaying the prompt.
 	bool remote_turn_reconnect_pending = false;

@@ -151,6 +151,14 @@ namespace uam
 	struct PendingAgentInputPreparation;
 	struct PendingQueuedHistoryPreparation;
 	struct ClaudeQuotaHistoryTask;
+	/// <summary>A shell action request found at launch, waiting for the user to run or forget it.</summary>
+	struct LeftoverShellAction
+	{
+		std::string id; // The request's file name.
+		std::string action_id;
+		std::vector<std::string> paths;
+	};
+
 	struct CliTerminalState : public platform::CliTerminalPlatformFields
 	{
 		std::shared_ptr<OpenCodeTerminalActivityObserver> opencode_activity_observer;
@@ -165,6 +173,11 @@ namespace uam
 		std::shared_ptr<std::stop_source> repository_baseline_cancel;
 		std::string attached_chat_id;
 		std::string attached_session_id;
+		/// The --session-id a first Claude launch will use, kept while its context is prepared. The chat is linked to
+		/// it only when the launch is ready, so an abandoned preparation never leaves a session that was not created.
+		std::string pending_claude_session_id;
+		/// The provider, computer and workspace the pending ID was made for.
+		std::string pending_claude_session_owner;
 		std::vector<std::string> session_ids_before;
 		bool native_session_discovery_ambiguous = false;
 		bool native_identity_requires_owned_reply = false;
@@ -1770,6 +1783,8 @@ namespace uam
 		/// The saved shell actions file existed but could not be read on the last load, so the next save sets it aside first.
 		bool shell_actions_unreadable = false;
 		std::string shell_action_notification;
+		/// Shell actions an earlier run of UAM did not finish. Their request files stay until the user answers for each one.
+		std::vector<LeftoverShellAction> leftover_shell_actions;
 		std::vector<ProviderProfile> provider_profiles;
 
 		/// Stamped, so a poll or a state push can skip every chat nothing has written since it last looked.

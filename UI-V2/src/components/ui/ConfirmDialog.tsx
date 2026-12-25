@@ -20,7 +20,7 @@ export interface ConfirmDialogProps {
   busy?: boolean
   /** The action goes on without the dialog: while busy, Cancel reads Close and it, Escape and backdrop clicks close the dialog. */
   background?: boolean
-  error?: string
+  error?: ReactNode
   /** Defaults to Cancel. */
   cancelLabel?: string
   /** Optional middle action between cancel and confirm. */

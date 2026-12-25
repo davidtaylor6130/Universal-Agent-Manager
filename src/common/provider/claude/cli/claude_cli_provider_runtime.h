@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/provider/claude_named_session.h"
 #include "common/provider/provider_runtime.h"
 #include <stop_token>
 
