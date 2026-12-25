@@ -629,7 +629,7 @@ namespace
 		    session.pending_request_methods != task.cold_methods || ColdRuntimeRequests(session) != task.cold_runtime_requests) return "turn";
 		if (!ColdLaunchQueueOwned(session, chat, task)) return "queue";
 		if (!std::ranges::all_of(task.cold_rows, [&chat](const auto& row)
-		    { return row.first < chat.messages.size() && chat.messages[row.first] == row.second; })) return "transcript";
+		    { return row.first < chat.messages.size() && SameUnsentMessage(chat.messages[row.first], row.second); })) return "transcript";
 		return nullptr;
 	}
 
@@ -673,7 +673,7 @@ namespace
 					if (!task->cold_recovery && task->cold_processing && task->cold_input_first >= 0 &&
 					    row.first >= static_cast<std::size_t>(task->cold_input_first) &&
 					    row.first <= static_cast<std::size_t>(task->cold_input_last) &&
-					    row.first < chat.messages.size() && chat.messages[row.first] == row.second)
+					    row.first < chat.messages.size() && SameUnsentMessage(chat.messages[row.first], row.second))
 						chat.messages[row.first].acp_prompt_not_sent = chat.messages[row.first].interrupted = true;
 				if (!task->cold_recovery && task->cold_processing && chat.execution_host_id == execution_hosts::kLocalHostId &&
 				    session.managed_agent_run_id.empty() && session.processing && session.turn_serial == task->cold_serial)
@@ -5307,6 +5307,12 @@ std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat)
 	if (!head_sha.empty() && index >= 0 && index < static_cast<int>(chat.messages.size()) && chat.messages[static_cast<std::size_t>(index)].role == MessageRole::User)
 		chat.messages[static_cast<std::size_t>(index)].workspace_head_sha = head_sha;
 	return head_sha;
+}
+
+bool SameUnsentMessage(const Message& live, Message captured)
+{
+	captured.workspace_head_sha = live.workspace_head_sha;
+	return live == captured;
 }
 
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state)
