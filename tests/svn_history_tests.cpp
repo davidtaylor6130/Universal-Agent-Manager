@@ -1,3 +1,4 @@
+#include "common/runtime/acp/acp_session_internal.h"
 #include "test_harness.h"
 #include "app/chat_domain_service.h"
 #include "app/chat_lifecycle_service.h"
@@ -1500,9 +1501,18 @@ UAM_TEST(BranchSwitchClosesOnlyItsOwnFolderToOtherChats)
 		if (!deletable("elsewhere-remote")) throw TestFailure(app.status_line);
 		held.reset();
 		UAM_ASSERT(host.idle());
+		// A chat that lost its connection takes its process back only after the switch.
+		uam::AcpSessionState dropped;
+		dropped.chat_id = "below-remote";
+		dropped.recovering_remote_process = true;
+		UAM_ASSERT(uam::acp_detail::PrepareAcpWorkspaceForLaunch(app, dropped, chat("below-remote")) == uam::WorktreeLaunchPreparationState::Pending);
+		dropped.chat_id = "elsewhere-remote";
+		UAM_ASSERT(uam::acp_detail::PrepareAcpWorkspaceForLaunch(app, dropped, chat("elsewhere-remote")) == uam::WorktreeLaunchPreparationState::Ready);
 		const std::shared_ptr<void> fence = host.Fence();
 		UAM_ASSERT(!host.HoldForSwitch() && host.idle());
 		app.branch_switch_folders.erase("switching-remote");
+		dropped.chat_id = "below-remote";
+		UAM_ASSERT(uam::acp_detail::PrepareAcpWorkspaceForLaunch(app, dropped, chat("below-remote")) == uam::WorktreeLaunchPreparationState::Ready);
 	}
 
 	app.worktree_operation_chat_ids.clear();
