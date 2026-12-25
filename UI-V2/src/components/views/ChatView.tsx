@@ -1,6 +1,7 @@
 import { sessionById } from '../../utils/sessionIndex'
 import { useListedSessions } from '../../hooks/useListedSessions'
 import { AutomationStartQuestion } from '../chat/AutomationStartQuestion'
+import { ComputerUseHistoryDialog, describeComputerUseEntry } from '../chat/ComputerUseHistoryDialog'
 import { LinkedPullRequests, WatchPullRequestDialog } from '../chat/LinkedPullRequests'
 import type { AcpPromptPresentationObserver } from '../../store/storeTypes'
 import { subagentParentFor, subscribeSubagentNavigation, subagentNavigationRevision } from '../../utils/subagentNavigation'
@@ -34,7 +35,7 @@ import { ClipboardEvent, DragEvent, FormEvent, KeyboardEvent, type ReactElement,
 import { createPortal } from 'react-dom'
 import { useShallow } from 'zustand/react/shallow'
 import { shallow } from 'zustand/shallow'
-import type { ComputerUseActionResult, Session } from '../../types/session'
+import type { ComputerUseActionResult, ComputerUseHistoryEntry, Session } from '../../types/session'
 import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore, type ChatAttachmentInput, type DictationPushMessage, type VcsChangedFile, type VcsCommitStatus, type UamAgentCycleShortcut, type UamAgentSummary } from '../../store/useAppStore'
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
@@ -58,7 +59,7 @@ import { MenuItem, Notice, ViewportMenu, type NoticeTone } from '../ui'
 import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
-import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pencil, Shield, Square, Target, X } from 'lucide-react'
+import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, History, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pause, Pencil, Play, Shield, Square, Target, X } from 'lucide-react'
 import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
 import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
@@ -371,6 +372,8 @@ function setRepositoryReview(sessionId: string, review: VcsCommitStatus | null) 
   })
 }
 
+
+const EMPTY_COMPUTER_USE_HISTORY: ComputerUseHistoryEntry[] = []
 
 function ProviderHandoffDialog({
   sourceName,
@@ -1180,6 +1183,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const setSessionComputerUseEnabled = useAppStore((s) => s.setSessionComputerUseEnabled)
   const setSessionComputerUseControl = useAppStore((s) => s.setSessionComputerUseControl)
   const computerUseMode = COMPUTER_USE_ENABLED && Boolean(session.computerUseEnabled)
+  const computerUseControlledByUam = COMPUTER_USE_ENABLED && (session.computerUseEffectiveBackend ?? 'uam') === 'uam'
+  const computerUsePaused = computerUseMode && computerUseControlledByUam && session.computerUse?.state === 'paused'
+  const computerUseHistory = (COMPUTER_USE_ENABLED && session.computerUse?.history) || EMPTY_COMPUTER_USE_HISTORY
+  const [computerUseHistoryOpen, setComputerUseHistoryOpen] = useState(false)
   const remoteComputerUseDisabled = SSH_ENABLED && (session.executionHostId ?? 'local') !== 'local'
   const recoveryHost = useAppStore((s) => s.executionHosts.find((host) => host.id === session.executionHostId))
   const workspaceFolders = useAppStore((s) => s.folders)
@@ -3136,6 +3143,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     return result
   }
 
+  const toggleComputerUsePause = async () => {
+    if (!COMPUTER_USE_ENABLED) return
+    const result = await setSessionComputerUseControl(session.id, computerUsePaused ? 'running' : 'paused')
+    // The toast shows only the message, so a refused control carries its reason there.
+    if (!result.ok) reportAppFailure(`Computer use could not be ${computerUsePaused ? 'resumed' : 'paused'}. ${failureDetail(result.error) || 'Try again.'}`, '')
+  }
+
   // Slash command palette: typing "/" at the start of an empty-ish draft opens
   // a traversable menu of UAM actions (Codex-style), filtered by what follows.
   const currentMemoryLevel: MemoryLevel = session.memoryLevel ?? ((session.memoryEnabled ?? true) ? 'strict' : 'off')
@@ -3997,6 +4011,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             : <span style={{ color: 'var(--text-3)' }}>Started by a chat that is no longer available</span>}
         </nav>}
         <LinkedPullRequests chatId={session.id} />
+        {COMPUTER_USE_ENABLED && <ComputerUseHistoryDialog open={computerUseHistoryOpen} history={computerUseHistory} onClose={() => setComputerUseHistoryOpen(false)} returnFocusTo={() => composerInputRef.current} />}
         <WatchPullRequestDialog chatId={session.id} open={watchPullRequestOpen} onClose={() => setWatchPullRequestOpen(false)} />
         <div className="uam-chat-viewport relative flex-1 min-h-0" data-message-navigation={messageNavigationVisible || undefined}>
           <div ref={scrollRef} className="uam-chat-transcript relative z-0 h-full overflow-auto" data-copy-surface="chat" onScroll={handleScroll}>
@@ -4524,6 +4539,19 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 <IconButton size="sm" icon={<Square size={11} aria-hidden />} label="Stop goal" disabled={goalSubmitting} onClick={handlePauseGoal} />}
             </div>}
             <div className="uam-composer-tabs__end">
+              {/* Leftmost, so the tabs beside it keep their place when Computer Use starts or ends. */}
+              {COMPUTER_USE_ENABLED && <ComposerTab open={showComposer && computerUseMode && computerUseControlledByUam}>
+                <div className="uam-composer-side-controls uam-composer-side-controls--neutral" role="group" aria-label="Computer use">
+                  <span className="uam-composer-side-controls__pill">
+                    <MousePointer2 size={12} aria-hidden />
+                    <span className="truncate">{computerUsePaused ? 'Computer use paused' : 'Computer use'}</span>
+                  </span>
+                  <Tooltip label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'}>
+                    <Button type="button" size="sm" variant="ghost" className="uam-composer-pause" leadingIcon={computerUsePaused ? <Play size={12} aria-hidden /> : <Pause size={12} aria-hidden />} aria-label={computerUsePaused ? 'Resume computer use' : 'Pause computer use'} onClick={() => void toggleComputerUsePause()}>{computerUsePaused ? 'Resume' : 'Pause'}</Button>
+                  </Tooltip>
+                  <IconButton size="sm" icon={<History size={14} aria-hidden />} label="Computer use history" onClick={() => setComputerUseHistoryOpen(true)} />
+                </div>
+              </ComposerTab>}
               <ComposerTab open={questionInComposer}>
                 <div className="uam-composer-side-controls" role="group" aria-label="Question">
                   <span className="uam-composer-side-controls__pill" title="The agent is waiting for your answer">
@@ -4827,6 +4855,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onSelectUamAgent={(agentId) => void setSessionUamAgent(session.id, agentId)}
               onSelectPermissionMode={(modeId) => void selectPermissionMode(modeId)}
               onToggleComputerUseMode={() => void setComputerUseActive(!computerUseMode)}
+              {...(COMPUTER_USE_ENABLED ? {
+                onOpenComputerUseHistory: computerUseControlledByUam && (computerUseMode || computerUseHistory.some(describeComputerUseEntry)) ? () => setComputerUseHistoryOpen(true) : undefined,
+              } : {})}
               onSelectMemoryLevel={(level) => void setSessionMemoryLevel(session.id, level)}
               onToggleSmallModelMode={() => void setSessionSmallModelMode(session.id, !(session.smallModelMode ?? false))}
               goalArmed={goalArmNextMessage}

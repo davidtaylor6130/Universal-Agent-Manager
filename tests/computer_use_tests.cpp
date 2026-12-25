@@ -1,8 +1,11 @@
 #include "test_harness.h"
 #include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "computer_use/computer_use_cursor_timer.h"
+#include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_install_staging.h"
 
+#include <atomic>
 #include <stdexcept>
 
 #if defined(_WIN32)
@@ -651,10 +654,120 @@ UAM_TEST(ComputerUseControlStateIsIsolatedPerChat)
 	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("second-chat").state, std::string("running"));
 	UAM_ASSERT(app.chats[1].computer_use_enabled);
 
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("running"));
+	const auto pause_count = [&temp]() {
+		return nlohmann::json::parse(ReadFile(temp.root / "computer-use" / "first-chat" / "control.json")).value(uam::computer_use::kPauseCountField, 0);
+	};
+	UAM_ASSERT_EQ(pause_count(), 1);
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "paused", &error));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
+	UAM_ASSERT_EQ(pause_count(), 2);
+	UAM_ASSERT_EQ(app.chats[0].computer_use_target_id, std::string("11"));
+
 	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "stopped", &error));
 	UAM_ASSERT(!app.chats[0].computer_use_enabled);
 	UAM_ASSERT(app.chats[1].computer_use_enabled);
+
+	// Neither button turns control on again after it ended.
+	for (const char* state : {"paused", "running"})
+	{
+		UAM_ASSERT(!uam::ComputerUseService::SetControlState(app, "first-chat", state, &error));
+		UAM_ASSERT(error.find("Turn it on again") != std::string::npos);
+		UAM_ASSERT(!app.chats[0].computer_use_enabled);
+	}
+
+	// Control can be paused before the agent has selected a window, and goes back to waiting for one.
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "armed", &error));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "paused", &error));
+	UAM_ASSERT(app.chats[0].computer_use_enabled);
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("paused"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "running", &error));
+	UAM_ASSERT(app.chats[0].computer_use_enabled);
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at("first-chat").state, std::string("armed"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, "first-chat", "stopped", &error));
 	UAM_ASSERT_EQ(app.chats[1].computer_use_target_id, std::string("22"));
+}
+
+UAM_TEST(ComputerUseScrollsTheSameWayOnEveryComputer)
+{
+	using namespace uam::computer_use;
+	// Down and right are positive for the agent; the macOS wheels count up and left, the Windows ones up and right.
+	UAM_ASSERT_EQ(MacScrollDelta(300), -300);
+	UAM_ASSERT_EQ(MacScrollDelta(-12.6), 13);
+	UAM_ASSERT_EQ(WindowsVerticalWheel(300), -360);
+	UAM_ASSERT_EQ(WindowsVerticalWheel(-300), 360);
+	UAM_ASSERT_EQ(WindowsHorizontalWheel(300), 360);
+	UAM_ASSERT_EQ(WindowsHorizontalWheel(-2000), -2400);
+	// A small scroll still moves, because many Windows applications ignore less than one wheel step.
+	UAM_ASSERT_EQ(WindowsVerticalWheel(5), -120);
+	UAM_ASSERT_EQ(WindowsVerticalWheel(0), 0);
+	for (const nlohmann::json& tool : ToolDefinitionsForTests())
+	{
+		if (tool["name"] != "computer_action") continue;
+		const nlohmann::json& properties = tool["inputSchema"]["properties"];
+		UAM_ASSERT(properties["deltaY"]["description"].get<std::string>().find("positive moves down") != std::string::npos);
+		UAM_ASSERT(properties["deltaX"]["description"].get<std::string>().find("positive moves right") != std::string::npos);
+		UAM_ASSERT(properties["keys"]["description"].get<std::string>().find("Supported keys:") != std::string::npos);
+	}
+}
+
+UAM_TEST(ComputerUseWindowsChordsPressTheRealKeys)
+{
+	using namespace uam::computer_use;
+	const auto pressed = [](const std::vector<std::uint16_t>& keys) {
+		std::string result;
+		for (const WindowsChordKey& key : WindowsChord(keys).value_or(std::vector<WindowsChordKey>{}))
+			result += std::to_string(key.virtual_key) + (key.extended ? "e " : " ");
+		return result;
+	};
+	constexpr std::uint16_t shift = 0x10, control = 0x11, plus = 0x1BB, letter_a = 0x41, left = 0x25, delete_key = 0x2E;
+	UAM_ASSERT_EQ(pressed({control, letter_a}), std::string("17 65 "));
+	UAM_ASSERT_EQ(pressed({control, plus}), std::string("17 16 187 "));
+	UAM_ASSERT_EQ(pressed({control, shift, plus}), std::string("17 16 187 "));
+	UAM_ASSERT_EQ(pressed({shift, left}), std::string("16 37e "));
+	UAM_ASSERT_EQ(pressed({delete_key}), std::string("46e "));
+	// Ctrl+1 is the digit's own key on a layout that types 1 with Shift; 1 alone still needs that Shift.
+	std::vector<std::uint16_t> shortcut = {control, std::uint16_t{0x131}};
+	PressShortcutDigitsWithoutShift({"ctrl", "1"}, shortcut);
+	UAM_ASSERT_EQ(pressed(shortcut), std::string("17 49 "));
+	std::vector<std::uint16_t> digit = {std::uint16_t{0x131}};
+	PressShortcutDigitsWithoutShift({"1"}, digit);
+	UAM_ASSERT_EQ(pressed(digit), std::string("16 49 "));
+	// AltGr characters need Ctrl and Alt; other modifiers cannot be sent.
+	UAM_ASSERT_EQ(pressed({std::uint16_t{0x651}}), std::string("17 18 81 "));
+	UAM_ASSERT(!WindowsChord({std::uint16_t{0x841}}));
+}
+
+UAM_TEST(ComputerUseCursorHidesWhenIdleOrStopped)
+{
+	using namespace std::chrono_literals;
+	std::atomic<bool> running = true;
+	std::atomic<int> hidden = 0;
+	const auto hidden_reaches = [&hidden](int count) {
+		for (int attempt = 0; attempt < 500 && hidden < count; ++attempt) std::this_thread::sleep_for(10ms);
+		return hidden == count;
+	};
+	{
+		uam::computer_use::CursorTimer cursor(50ms, [&running]() { return running.load(); }, [&hidden]() { ++hidden; }, 10ms);
+		cursor.HideNow();
+		UAM_ASSERT_EQ(hidden.load(), 0);
+		// An action may take longer than the idle time without losing its cursor.
+		cursor.ActionStarted();
+		std::this_thread::sleep_for(150ms);
+		UAM_ASSERT_EQ(hidden.load(), 0);
+		cursor.ActionFinished();
+		UAM_ASSERT(hidden_reaches(1));
+		cursor.ActionStarted();
+		running = false;
+		UAM_ASSERT(hidden_reaches(2));
+		running = true;
+		cursor.ActionStarted();
+		cursor.HideNow();
+		UAM_ASSERT_EQ(hidden.load(), 3);
+		cursor.ActionStarted();
+	}
+	UAM_ASSERT_EQ(hidden.load(), 4);
 }
 
 UAM_TEST(ComputerUseActionResultsPreventDuplicateInput)
@@ -740,6 +853,9 @@ UAM_TEST(ComputerUseMcpCannotReenableStoppedControl)
 	const fs::path directory = temp.root / "computer-use" / "stopped-chat";
 	UAM_ASSERT(fs::create_directories(directory));
 	UAM_ASSERT(uam::io::WriteTextFile(directory / "control.json", R"({"state":"stopped"})" "\n"));
+	AppSettings settings;
+	settings.computer_use_globally_enabled = true;
+	UAM_ASSERT(SettingsStore::Save(AppPaths::SettingsFilePath(temp.root), settings));
 	std::istringstream input(
 	    R"({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"computer_observe","arguments":{"target":"anything"}}})"
 	    "\n");
@@ -755,7 +871,7 @@ UAM_TEST(ComputerUseMcpCannotReenableStoppedControl)
 	UAM_ASSERT_EQ(exit_code, 0);
 	const nlohmann::json response = nlohmann::json::parse(output.str());
 	UAM_ASSERT(response["result"].value("isError", false));
-	UAM_ASSERT(response["result"]["content"][0].value("text", "").find("stopped") != std::string::npos);
+	UAM_ASSERT(response["result"]["content"][0].value("text", "").starts_with("Computer Use is off for this chat."));
 	UAM_ASSERT_EQ(nlohmann::json::parse(ReadFile(directory / "control.json")).value("state", ""),
 	    std::string("stopped"));
 }
@@ -788,6 +904,13 @@ UAM_TEST(ComputerUseControlStateAndRedactedHistoryAreBounded)
 	    ReadFile(temp.root / "computer-use" / chat.id / "control.json"));
 	UAM_ASSERT_EQ(stopped_control.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(stopped_control.value("state", ""), std::string("stopped"));
+
+	// A reason the companion saved when it ended control belongs to that stop only.
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "computer-use" / chat.id / "control.json",
+	    R"({"state":"stopped","reason":"The approved window closed or now belongs to another application."})" "\n"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, chat.id, "armed", &error));
+	UAM_ASSERT_EQ(ReadFile(temp.root / "computer-use" / chat.id / "control.json"), std::string("{\"state\":\"armed\"}\n"));
+	UAM_ASSERT(uam::ComputerUseService::SetControlState(app, chat.id, "stopped", &error));
 
 	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "computer-use" / chat.id / "history.jsonl",
 	    R"({"time":"now","action":"type","status":"completed","detail":"Typed text (content redacted)."})" "\n"));

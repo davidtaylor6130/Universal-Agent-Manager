@@ -2418,9 +2418,9 @@ void UamQueryHandler::HandleSetComputerUseControl(CefRefPtr<CefBrowser> browser,
 		cb->Failure(409, "Use the provider's controls for provider computer use.");
 		return;
 	}
-	if (requested == "running" && !chat->computer_use_enabled)
+	if (requested != "stopped" && !chat->computer_use_enabled)
 	{
-		cb->Failure(409, "Enable computer use before resuming it.");
+		cb->Failure(409, "Computer Use is off for this chat. Turn it on before pausing or resuming it.");
 		return;
 	}
 

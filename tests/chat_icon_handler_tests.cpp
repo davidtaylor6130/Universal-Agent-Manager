@@ -1479,6 +1479,22 @@ UAM_TEST(ComputerUseHandlerOffWriteFailureCannotRestoreConsent)
 	CefRefPtr<RecordingIconCallback> enabled = new RecordingIconCallback;
 	ChatIconHandlerTestAccess::ComputerUseEnabled(handler, chat.id, true, enabled);
 	UAM_ASSERT_EQ(enabled->successes, 1); UAM_ASSERT_EQ(enabled->failures, 0);
+	const auto control = [&](const char* state) {
+		CefRefPtr<RecordingIconCallback> result = new RecordingIconCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(handler, "setComputerUseControl", {{"chatId", chat.id}, {"state", state}}, result));
+		return result->successes == 1 && result->failures == 0;
+	};
+	UAM_ASSERT(control("paused"));
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at(chat.id).state, std::string("paused"));
+	UAM_ASSERT(app.chats.front().computer_use_enabled);
+	UAM_ASSERT(control("running"));
+	UAM_ASSERT_EQ(app.computer_use_by_chat_id.at(chat.id).state, std::string("armed"));
+	// The pause buttons never turn on a chat that has Computer Use off.
+	CefRefPtr<RecordingIconCallback> off = new RecordingIconCallback;
+	ChatIconHandlerTestAccess::ComputerUseEnabled(handler, chat.id, false, off);
+	UAM_ASSERT_EQ(off->successes, 1);
+	for (const char* state : {"armed", "running", "paused"}) UAM_ASSERT(!control(state));
+	UAM_ASSERT(!app.chats.front().computer_use_enabled);
 	for (const std::string state : {"armed", "running", "paused"})
 	{
 		TempDir map_temp("uam-cu-handler-map-owner");

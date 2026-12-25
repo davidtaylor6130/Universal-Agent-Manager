@@ -8922,6 +8922,27 @@ describe('useAppStore Gemini CLI slice', () => {
     ])
   })
 
+  it('resumes a chat without a window as waiting for one, and keeps control that ended meanwhile off', async () => {
+    const now = new Date()
+    const session = {
+      id: 'chat-1', name: 'Chat', viewMode: 'chat' as const, folderId: 'default', createdAt: now, updatedAt: now,
+      computerUseEnabled: true, computerUseEffectiveBackend: 'uam' as const, computerUse: { enabled: true, state: 'paused' as const, history: [] },
+    }
+    let endedMeanwhile = false
+    window.cefQuery = ({ onSuccess }) => {
+      if (endedMeanwhile) useAppStore.setState({ sessions: [{ ...session, computerUseEnabled: false, computerUse: { enabled: false, state: 'stopped', history: [] } }] })
+      onSuccess('{}')
+    }
+    useAppStore.setState({ sessions: [session] })
+    await useAppStore.getState().setSessionComputerUseControl('chat-1', 'running')
+    expect(useAppStore.getState().sessions[0].computerUse?.state).toBe('armed')
+
+    endedMeanwhile = true
+    useAppStore.setState({ sessions: [session] })
+    await useAppStore.getState().setSessionComputerUseControl('chat-1', 'running')
+    expect(useAppStore.getState().sessions[0].computerUse).toMatchObject({ enabled: false, state: 'stopped' })
+  })
+
   it('allows UAM computer use to be enabled before target approval', async () => {
     const requests: Array<{ action: string }> = []
     window.cefQuery = ({ request, onSuccess }) => {

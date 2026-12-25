@@ -1,3 +1,4 @@
+#include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_platform.h"
 
 #include "common/utils/string_utils.h"
@@ -818,8 +819,12 @@ namespace uam::computer_use
 			}
 
 			CFTypeRef children_value = nullptr;
-			if (AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_value) != kAXErrorSuccess || children_value == nullptr || CFGetTypeID(children_value) != CFArrayGetTypeID())
+			const AXError children_error = AXUIElementCopyAttributeValue(element, kAXChildrenAttribute, &children_value);
+			if (children_error != kAXErrorSuccess || children_value == nullptr || CFGetTypeID(children_value) != CFArrayGetTypeID())
 			{
+				// The application did not answer; other errors only mean that this element has no children.
+				if (children_error == kAXErrorCannotComplete)
+					truncated = true;
 				if (children_value != nullptr)
 					CFRelease(children_value);
 				return;
@@ -879,6 +884,8 @@ namespace uam::computer_use
 				AppendAxElements(window, window_bounds, result, 0, visited_nodes, truncated);
 				CFRelease(window);
 			}
+			else
+				truncated = true;
 			if (application != nullptr)
 				CFRelease(application);
 			if (truncated_out != nullptr)
@@ -988,6 +995,14 @@ namespace uam::computer_use
 	void ConfigureVirtualCursorIdentity(const std::string& label, const std::string& chat_id)
 	{
 		ConfigureVirtualCursorIdentityImpl(label, chat_id);
+	}
+
+	void HideVirtualCursor()
+	{
+		// Not waited for: the caller may be ending while the main thread is busy.
+		dispatch_async(dispatch_get_main_queue(), ^{
+		  [cursor_panel orderOut:nil];
+		});
 	}
 
 	std::optional<ApplicationIdentity> ResolveApplication(std::string_view query, std::string* error_out)
@@ -1321,7 +1336,7 @@ namespace uam::computer_use
 			if (element == nullptr)
 			{
 				if (error_out != nullptr)
-					*error_out = "The selected accessibility element is no longer available. Observe again before retrying.";
+					*error_out = "The selected control is gone. Observe again before retrying.";
 				return false;
 			}
 			const auto reference_element = std::ranges::find_if(reference.elements, [id = click_element_id](const Element& candidate) { return candidate.id == id; });
@@ -1330,7 +1345,7 @@ namespace uam::computer_use
 			{
 				CFRelease(element);
 				if (error_out != nullptr)
-					*error_out = "The selected accessibility element changed or is no longer describable. Observe again before retrying.";
+					*error_out = "The selected control changed. Observe again before retrying.";
 				return false;
 			}
 			Element normalized_description = *reacquired_description;
@@ -1344,7 +1359,7 @@ namespace uam::computer_use
 			{
 				CFRelease(element);
 				if (error_out != nullptr)
-					*error_out = "The selected accessibility element changed before input. Observe again before retrying.";
+					*error_out = "The selected control changed. Observe again before retrying.";
 				return false;
 			}
 			if (!prepare_pointer_input())
@@ -1365,7 +1380,7 @@ namespace uam::computer_use
 					CFRelease(action_names);
 				CFRelease(element);
 				if (error_out != nullptr)
-					*error_out = "The selected accessibility element could not be queried safely for actions.";
+					*error_out = "The selected control did not answer.";
 				return false;
 			}
 			const bool supports_press = CFArrayContainsValue(action_names, CFRangeMake(0, CFArrayGetCount(action_names)), kAXPressAction);
@@ -1389,7 +1404,7 @@ namespace uam::computer_use
 				if (result == kAXErrorSuccess)
 					return true;
 				if (error_out != nullptr)
-					*error_out = "The selected accessibility element press failed after input began.";
+					*error_out = "Pressing the selected control failed.";
 				return false;
 			}
 		}
@@ -1595,7 +1610,7 @@ namespace uam::computer_use
 
 		if (action.kind == "scroll")
 		{
-			CGEventRef event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, static_cast<std::int32_t>(std::llround(action.delta_y)), static_cast<std::int32_t>(std::llround(action.delta_x)));
+			CGEventRef event = CGEventCreateScrollWheelEvent(nullptr, kCGScrollEventUnitPixel, 2, MacScrollDelta(action.delta_y), MacScrollDelta(action.delta_x));
 			if (event == nullptr)
 			{
 				if (error_out != nullptr)

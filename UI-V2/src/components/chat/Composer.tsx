@@ -2,7 +2,7 @@ import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../..
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
 import { KeyboardEvent as ReactKeyboardEvent, RefObject, type ReactNode, type CSSProperties, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
-import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Target, ClipboardList, Cpu, Brain, ShieldAlert, ShieldCheck, Sparkles, Mic, MousePointer2, Square, Paperclip, ChevronRight, CornerUpRight, ListPlus } from 'lucide-react'
+import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Target, ClipboardList, Cpu, Brain, ShieldAlert, ShieldCheck, Sparkles, Mic, MousePointer2, Square, Paperclip, ChevronRight, CornerUpRight, History, ListPlus } from 'lucide-react'
 import { useAppStore, type AcpBinding, type AcpConfigOption } from '../../store/useAppStore'
 import type { Provider } from '../../types/provider'
 import {
@@ -233,6 +233,7 @@ export function ComposerToolbar({
   onSelectUamAgent,
   onSelectPermissionMode,
   onToggleComputerUseMode,
+  onOpenComputerUseHistory,
   onSelectMemoryLevel,
   onToggleSmallModelMode,
   goalArmed,
@@ -309,6 +310,8 @@ export function ComposerToolbar({
   onSelectUamAgent: (agentId: string) => void
   onSelectPermissionMode: (modeId: string) => void
   onToggleComputerUseMode: () => void
+  /** Absent when this chat has no Computer Use history. */
+  onOpenComputerUseHistory?: () => void
   onSelectMemoryLevel: (level: MemoryLevel) => void
   onToggleSmallModelMode: () => void
   goalArmed: boolean
@@ -516,6 +519,11 @@ export function ComposerToolbar({
               checked={computerUseMode}
               onChange={() => { setOptionsOpen(false); onToggleComputerUseMode() }}
             />}
+            {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
+            {COMPUTER_USE_ENABLED && onOpenComputerUseHistory && <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onOpenComputerUseHistory() }}>
+              <History size={15} aria-hidden className="uam-cmenu__icon" />
+              <span className="uam-cmenu__text"><span>Computer use history</span></span>
+            </button>}
             {featurePreference === 'uam' && <ComposerToggleRow
               id={architectToggleId}
               title="Plan first, then run and review one verified step at a time"
@@ -806,7 +814,7 @@ export function ComposerToolbar({
           style={{ borderRadius: 6 }}
         />}
         {running && !editing && (holdSend || !canSend) && (
-          <IconButton title="Cancel turn" icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" tooltip={false} onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
+          <IconButton icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
         )}
         {(holdSend || editing || !running || canSend) && <ComposerSendButton canSend={canSend} running={running} editing={editing} steer={steerByDefault} label={sendLabel ?? (steerByDefault ? steerLabel : undefined)} title={sendTitle ?? (steerByDefault ? `${steerLabel}: ${steerDetail}` : undefined)} />}
     </div>
