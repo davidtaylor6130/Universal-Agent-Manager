@@ -439,7 +439,8 @@ namespace uam
 		{
 			bool owns = false;
 			const std::filesystem::path folder = ChatWorkFolder(chat, owns);
-			if (folder.empty()) continue;
+			// Every worktree asked about is in UAM's own folder. Resolving others could wait for a drive that is offline.
+			if (folder.empty() || paths::Utf8PathString(folder).find("worktrees") == std::string::npos) continue;
 			std::string& key = keys[folder];
 			if (key.empty()) key = WorktreeFolderKey(folder);
 			Users& users = users_by_folder[key];
