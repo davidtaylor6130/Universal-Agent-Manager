@@ -114,6 +114,19 @@ void ClearAcpModelChangeRequest(AcpSessionState& session)
 	session.model_change_requested_id.clear();
 }
 
+void ClearAcpSetupRequests(AcpSessionState& session)
+{
+	session.initialize_request_id = 0;
+	session.session_setup_request_id = 0;
+	ClearAcpStartupModelRequest(session);
+	ClearAcpReasoningChangeRequest(session);
+	ClearAcpConfigOptionChangeRequest(session);
+	ClearAcpModeChangeRequest(session);
+	ClearAcpModelChangeRequest(session);
+	session.awaiting_model_config_options = false;
+	session.pending_request_methods.clear();
+}
+
 void BeginAcpPendingWait(AcpSessionState& session, std::string_view lifecycle_state)
 {
 	const double now = GetAppTimeSeconds();

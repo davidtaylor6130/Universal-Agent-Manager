@@ -7586,15 +7586,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session.reconnect_pending = false;
 		session.reconnect_attempts = 0;
 		session.reconnect_not_before_time_s = 0.0;
-		ClearAcpStartupModelRequest(session);
-		ClearAcpReasoningChangeRequest(session);
-		ClearAcpConfigOptionChangeRequest(session);
-		ClearAcpModeChangeRequest(session);
-		ClearAcpModelChangeRequest(session);
-		session.awaiting_model_config_options = false;
+		ClearAcpSetupRequests(session);
 		session.prompt_request_id = 0;
 		session.cancel_request_id = 0;
-		session.pending_request_methods.clear();
 		session.pending_steer_requests.clear();
 		session.stdout_buffer.clear();
 		session.stderr_buffer.clear();
@@ -9242,6 +9236,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					// The relaunch attempt above may itself have returned the undelivered prompt as unsent.
 					if (remote_source_exit || remote_startup_rejected || (undelivered_prompt && remote_turn_recovery && !session.processing))
 					{
+						acp_detail::ClearAcpSetupRequests(session);
 						session.reconnect_pending = false;
 						session.reconnect_not_before_time_s = 0.0;
 					}

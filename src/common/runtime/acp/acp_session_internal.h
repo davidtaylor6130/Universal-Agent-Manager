@@ -393,6 +393,8 @@ void ClearAcpConfigOptionChangeRequest(AcpSessionState& session);
 void ClearAcpModeChangeRequest(AcpSessionState& session);
 bool RollbackAcpModeChange(AcpSessionState& session, ChatSession& chat);
 void ClearAcpModelChangeRequest(AcpSessionState& session);
+/// Forgets what a provider process that has ended never answered: its setup, mode, model and option requests.
+void ClearAcpSetupRequests(AcpSessionState& session);
 bool UpdateAcpConfigOptions(AcpSessionState& session, const nlohmann::json& config_options);
 void BeginAcpPendingWait(AcpSessionState& session, std::string_view lifecycle_state);
 void ClearAcpPendingWait(AcpSessionState& session);

@@ -12868,7 +12868,8 @@ namespace
 			    "id=$(printf '%s' \"$line\" | sed -n 's/^{\"id\":\\([0-9]*\\),.*/\\1/p')\n" +
 			    (failure.starts_with("exit") ? std::string{} : "if [ $failing = 1 ]; then " + failure + "; continue; fi\n") +
 			    "case \"$line\" in\n"
-			    "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"promptCapabilities\":{\"image\":true}}}}\\n' \"$id\";;\n"
+			    "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true}}}}\\n' \"$id\";;\n"
+			    "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\";;\n"
 			    "*'\"method\":\"session/new\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"sessionId\":\"started-session\"}}\\n' \"$id\";;\n"
 			    "*'\"method\":\"session/prompt\"'*) printf '%s\\n' \"$line\" >> '" + received.string() + "';;\n"
 			    "esac\ndone\n"));
@@ -13021,6 +13022,45 @@ UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
 		UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error));
 		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received); }));
 		UAM_ASSERT_EQ(fixture.Launches(), 1);
+	}
+}
+
+UAM_TEST(AcpMessageReturnedAfterAFailedStartCanBeEditedAndRetried)
+{
+	// A provider that exits and one that never answers, given up by the start limit or by a user's Stop.
+	struct Case { std::string failure; int failing_launches; bool stopped; };
+	for (const Case& test : {Case{"exit 1", 2, false}, Case{":", 3, false}, Case{":", 1, true}})
+	for (const bool existing_chat : {false, true})
+	{
+		StartingProviderFixture fixture(test.failure, test.failing_launches);
+		if (existing_chat)
+		{
+			fixture.Chat().native_session_id = "started-session";
+			fixture.Chat().messages.push_back({.role = MessageRole::User, .content = "First question."});
+			fixture.Chat().messages.push_back({.role = MessageRole::Assistant, .content = "First answer."});
+			UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+		}
+		const int index = existing_chat ? 2 : 0;
+		if (!test.stopped) fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Describe the photo.", &fixture.error));
+		if (test.stopped)
+		{
+			UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().initialize_request_id != 0; }));
+			(void)uam::StopAcpSession(fixture.app, fixture.Chat().id);
+		}
+		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing && !fixture.Session().reconnect_pending && !fixture.Session().running &&
+		    !fixture.Session().local_stop_pending && fixture.app.pending_chat_save_tasks.empty() && fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		// Nothing from the ended process counts as waiting, so model options and CLI View are free as well.
+		UAM_ASSERT(!uam::AcpSessionHasPendingRuntimeRequest(fixture.Session()));
+		UAM_ASSERT(fixture.PollUntil([&] { return uam::RecoverableUnsentAcpMessageIndices(fixture.app, fixture.Chat()) == std::vector<int>{index}; }, 5.0));
+		UAM_ASSERT(uam::EditableUnsentAcpMessageIndices(fixture.app, fixture.Chat()) == std::vector<int>{index});
+		std::uint64_t digest = uam::hashing::kFnv1a64OffsetBasis;
+		for (const Message& message : fixture.Chat().messages) uam::chat_pages::AppendMessageDigest(digest, message);
+		UAM_ASSERT(uam::EditUnsentAcpMessage(fixture.app, fixture.Chat().id, index, uam::chat_pages::FinishMessageDigest(digest, fixture.Chat().messages.size()), "Describe the drawing.", &fixture.error));
+		UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, index, &fixture.error));
+		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received) && ReadFile(fixture.received).ends_with('\n'); }));
+		UAM_ASSERT(ReadFile(fixture.received).find("Describe the drawing.") != std::string::npos);
+		UAM_ASSERT_EQ(fixture.Launches(), test.failing_launches + 1);
 	}
 }
 
@@ -13914,6 +13954,8 @@ UAM_TEST(AcpConfirmedRemoteConfigurationFailurePreservesCauseWithoutReattach)
 		owned_session->remote_output_delivery_token = chat.remote_process_control_token;
 		owned_session->turn_user_message_index = 0;
 		owned_session->turn_first_user_message_index = 0;
+		owned_session->initialize_request_id = 1;
+		owned_session->pending_request_methods[1] = uam::acp_methods::kInitialize;
 		uam::AcpSessionState* session = owned_session.get();
 		// Older runners print the previous two-sentence text; UAM still recognizes it and shows the current one line.
 		const std::string legacy_stderr = "Codex central instructions exceed the OS launch limit. Move reference material into skills.";
@@ -13969,6 +14011,8 @@ UAM_TEST(AcpConfirmedRemoteConfigurationFailurePreservesCauseWithoutReattach)
 		UAM_ASSERT(unsent.role == MessageRole::User && unsent.acp_prompt_not_sent && unsent.interrupted);
 		UAM_ASSERT_EQ(unsent.content, std::string("Start the remote task."));
 		UAM_ASSERT_EQ(uam::KnownUnsentAcpMessageIndices(app, app.chats.front()), (std::vector<int>{0}));
+		// The ended process's own requests no longer count as waiting, which refused Retry, Edit and CLI View.
+		UAM_ASSERT(!uam::AcpSessionHasPendingRuntimeRequest(*session));
 		UAM_ASSERT(app.chats.front().acp_queued_prompts.empty() && session->queued_user_prompts.empty());
 		UAM_ASSERT(!app.chats.front().acp_queue_held && !session->queue_held);
 		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(app.data_root, chat.id);

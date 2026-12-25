@@ -1617,14 +1617,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.turn_start_head_sha.clear();
 	session.turn_checkpoint_preflight_pending = false;
 	session.turn_checkpoint_commit_pending = false;
-	session.initialize_request_id = 0;
-	session.session_setup_request_id = 0;
-	ClearAcpStartupModelRequest(session);
-	ClearAcpReasoningChangeRequest(session);
-	ClearAcpConfigOptionChangeRequest(session);
-	ClearAcpModeChangeRequest(session);
-	ClearAcpModelChangeRequest(session);
-	session.awaiting_model_config_options = false;
+	ClearAcpSetupRequests(session);
 	session.prompt_request_id = 0;
 	session.cancel_request_id = 0;
 	session.current_assistant_message_index = -1;
@@ -1701,7 +1694,6 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.codex_model_discovery = {};
 	session.available_commands.clear();
 	session.available_config_options.clear();
-	session.pending_request_methods.clear();
 	session.pending_steer_requests.clear();
 	ResetAcpTurnStreamState(session);
 	// A transport reset retains the current turn ownership; a new turn clears it.
@@ -5565,6 +5557,8 @@ void ReturnUnwrittenPromptAsUnsent(AppState& app, AcpSessionState& session, Chat
 {
 	const std::string prompt = session.queued_prompt;
 	const bool turn_unwritten = session.prompt_request_id == 0 && (!prompt.empty() || session.pending_prompt_delivery);
+	// An ended process answers nothing more, and a request still waiting for it would refuse Retry and Edit.
+	if (!session.running) ClearAcpSetupRequests(session);
 	session.reconnect_pending = false;
 	session.reconnect_not_before_time_s = 0.0;
 	session.goal_resume_suppressed = true;
