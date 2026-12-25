@@ -1483,21 +1483,20 @@ UAM_TEST(GitCommitIgnoresOnlyWhatStatusLeavesOut)
 }
 
 #if !defined(_WIN32) && UAM_ENABLE_SSH
-UAM_TEST(GitCommitKeepsACommitMadeAtAnyMomentDuringIt)
+namespace
 {
-	if (!GitAvailableForTests()) return;
-	TempDir tools("uam-vcs-other-commits");
-	ScopedEnvVar path("PATH", tools.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
-	const auto check = [&](const uam::AppState& app, ChatSession& chat, const fs::path& root, const std::vector<bool>& whole_indexes)
+	/// Commits from the panel once for every gap between two of its Git commands, with someone else's commit in that gap; that one takes
+	/// only its own file, or everything staged with `whole_index`. `tools` is on PATH.
+	void CheckOtherCommitsAreKept(const uam::AppState& app, ChatSession& chat, const fs::path& root, const fs::path& tools, const std::vector<bool>& whole_indexes)
 	{
 		const fs::path repository = root / "other-commits";
-		fs::remove(tools.root / "git");
+		fs::remove(tools / "git");
 		StartGitRepository(repository, {{"ours.txt", "0\n"}, {"theirs.txt", "0\n"}});
 		chat.workspace_directory = uam::paths::Utf8PathString(repository);
 		// Someone else commits right before the command that `turn` numbers, so each round tries the next gap between two commands.
 		// The commands counted run from the check for a merge in progress to the summary of the new commit.
 		const std::string turn = ShellQuoteForTest((root / "turn").string()), count = ShellQuoteForTest((root / "count").string()), all = ShellQuoteForTest((root / "all").string()), begun = ShellQuoteForTest((root / "begun").string());
-		WriteGitWrapper(tools.root,
+		WriteGitWrapper(tools,
 		    "*) case \"$*\" in *'--quiet --verify MERGE_HEAD') : > " + begun + ";; esac; if [ -e " + turn + " ] && [ -e " + begun + " ]; then n=$(($(cat " + count + ") + 1)); echo $n > " + count + "; if [ $n = $(cat " + turn + ") ]; then "
 		    "(unset GIT_INDEX_FILE; cd " + ShellQuoteForTest(repository.string()) + " || exit; echo $n > theirs.txt; \"$real\" add theirs.txt; "
 		    "if [ -e " + all + " ]; then \"$real\" commit -q -m theirs; else \"$real\" commit -q -m theirs -- theirs.txt; fi) || exit 99; fi; case \"$*\" in *--shortstat*) rm " + turn + ";; esac; fi;;");
@@ -1527,18 +1526,27 @@ UAM_TEST(GitCommitKeepsACommitMadeAtAnyMomentDuringIt)
 			}
 			UAM_ASSERT(gaps > 8);
 		}
-	};
-	{
-		TempDir temp("uam-vcs-commit");
-		uam::AppState app;
-		ChatSession chat;
-		app.data_root = temp.root / "data";
-		chat.id = "local-commit-chat";
-		check(app, chat, temp.root, {false, true});
 	}
-	fs::remove(tools.root / "git");
-	RemoteVcsHost host;
-	check(host.app, host.chat, host.temp.root, {false}); // The steps are the same code; each round is slower.
+}
+
+UAM_TEST(GitCommitKeepsACommitMadeAtAnyMomentDuringIt)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-other-commits"), temp("uam-vcs-commit");
+	ScopedEnvVar path("PATH", tools.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or("/usr/bin:/bin"));
+	uam::AppState app;
+	ChatSession chat;
+	app.data_root = temp.root / "data";
+	chat.id = "local-commit-chat";
+	CheckOtherCommitsAreKept(app, chat, temp.root, tools.root, {false, true});
+}
+
+UAM_TEST(RemoteGitCommitKeepsACommitMadeAtAnyMomentDuringIt)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir tools("uam-vcs-other-commits");
+	RemoteVcsHost host(tools.root);
+	CheckOtherCommitsAreKept(host.app, host.chat, host.temp.root, tools.root, {false}); // The steps are the same code; each round is slower.
 }
 #endif
 
