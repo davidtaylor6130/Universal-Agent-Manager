@@ -430,6 +430,13 @@ void UamCefApp::OnBeforeCommandLineProcessing(const CefString& process_type, Cef
 	}
 #endif
 
+	if (process_type.empty())
+	{
+		// Merged like the feature above; the frame's sandbox and policy cannot stop focus(), select() or showModal().
+		const std::string enabled_features = command_line->GetSwitchValue("enable-features").ToString();
+		command_line->AppendSwitchWithValue("enable-features", uam::cef::AddFeatureToList(enabled_features, uam::cef::kFrameFocusFeature));
+	}
+
 #if defined(__APPLE__)
 	// Disable Chromium features that trigger an EXC_BREAKPOINT / SIGTRAP crash
 	// on macOS 26.x (beta).  The crash manifests as NSApplication receiving a

@@ -77,6 +77,30 @@ describe('Cleanup policy controls', () => {
       expect(requests).toBe(0)
     } finally { act(() => root.unmount()) }
   })
+  it.each([
+    ['Weeks unused before cleanup', 'Unsaved cleanup settings', AutomaticCleanupSettingsSection],
+    ['Backup log retention', 'Discard unsaved storage changes?', StorageCleanupSettingsSection],
+  ])('asks about text still being typed in %s before leaving the page or closing the window', (label, title, Section) => {
+    const host = document.createElement('div'); document.body.appendChild(host)
+    const root = createRoot(host)
+    const handle = createRef<{ requestLeave: (next: () => void) => void }>()
+    act(() => root.render(<Section ref={handle} />))
+    const left = vi.fn()
+    const typing = () => { const field = host.querySelector<HTMLInputElement>(`[aria-label="${label}"]`)!; act(() => field.focus()); act(() => input(field, '7')) }
+    try {
+      typing()
+      act(() => handle.current!.requestLeave(left))
+      expect(left).not.toHaveBeenCalled()
+      expect(document.body.textContent).toContain(title)
+      act(() => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((item) => item.textContent!.startsWith('Discard'))!.click())
+      expect(left).toHaveBeenCalledTimes(1)
+
+      typing()
+      const closing = new Event('beforeunload', { cancelable: true })
+      act(() => { window.dispatchEvent(closing) })
+      expect(closing.defaultPrevented).toBe(true)
+    } finally { act(() => root.unmount()) }
+  })
   it('shows saved days as whole weeks, saves only the cleanup policy and guards unsaved changes', async () => {
     useAppStore.setState({ worktreeRetentionDays: 10 })
     const requests: { action: string; payload: unknown }[] = []

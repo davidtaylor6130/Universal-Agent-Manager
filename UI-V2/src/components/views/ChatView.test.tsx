@@ -7,6 +7,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
 import { buildUamAgentCycle, buildVisibleWorkSections, ChatView, matchesUamAgentCycleShortcut, projectUnsentPrompts, reviewAssistantLabel } from './ChatView'
+import { startSvnSwitch } from '../../store/svnSwitches'
 import { useAppStore, type VcsCommitStatus } from '../../store/useAppStore'
 import type { Message } from '../../types/message'
 import { acpBindingFromCppChat, reconcileCppMessages } from '../../store/cpp/reconcile'
@@ -8621,6 +8622,32 @@ describe('ChatView', () => {
     } finally { act(() => root.unmount()); host.remove() }
   })
 
+  it('keeps the branch control of a chat opened again while its SVN switch runs, so it can be stopped', async () => {
+    const original = window.cefQuery
+    const requests: { action: string; payload?: unknown }[] = []
+    let finish!: () => void
+    // Native refuses every other read of the working copy until the switch ends.
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      requests.push(JSON.parse(request))
+      if (requests.at(-1)!.action === 'switchChatBranch') finish = () => onFailure(499, 'Canceled.')
+      else if (requests.at(-1)!.action === 'cancelVcsRequest') onSuccess('{}')
+      else onFailure(409, 'Wait for the chat worktree operation to finish.')
+    }
+    const switching = startSvnSwitch('chat-1', '42', { branch: '^/trunk' }, 'rid')
+    useAppStore.setState({ branchSwitching: true, getVcsCommitStatus: vi.fn(async () => null) })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
+      expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')?.textContent).toBe('SVN r42')
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Stop switching SVN folder"]')!.click())
+      expect(requests).toContainEqual(expect.objectContaining({ action: 'cancelVcsRequest', payload: { requestId: 'switch:chat-1' } }))
+      await act(async () => { finish(); await switching })
+      expect(host.querySelector('button[aria-label="Stop switching SVN folder"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); window.cefQuery = original }
+  })
+
   it('greys SVN folder selection when the SVN declaration has no branch switching', async () => {
     useAppStore.setState({
       branchSwitching: true,
@@ -10987,6 +11014,30 @@ describe('ChatView', () => {
     } finally {
       act(() => root.unmount()); host.remove()
       useAppStore.setState({ restoreChatWorktree: original, worktreeCleanup: { questions: [], saved: [] } })
+    }
+  })
+
+  it('keeps every notice in one scrollable area above the message box, Restore worktree first', () => {
+    useAppStore.setState((state) => ({
+      worktreeCleanup: { questions: [], saved: [{ folder: '/data/worktrees/one', savedAt: '', fileCount: 3, chatIds: ['chat-1'] }] },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, processing: false, lifecycleState: 'error', lastError: 'The provider stopped.', pendingPermission: null, pendingUserInput: null, turnEvents: [], queueHeld: true,
+        queuedPrompts: [1, 2, 3, 4].map((id) => ({ id: `held-${id}`, revision: 1, text: `Held ${id}`, uamAgentId: 'build', markdownStoreFiles: [], attachments: [], goalMode: false, goalId: '' })) } },
+    }))
+    const host = document.createElement('div'); document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      const notices = host.querySelector<HTMLElement>('.uam-composer-notices')!
+      const names = Array.from(notices.querySelectorAll('button'), (button) => button.getAttribute('aria-label') ?? button.textContent)
+      expect(names[0]).toBe('Restore worktree')
+      expect(names).toEqual(expect.arrayContaining(['Dismiss composer error', 'Resume queue']))
+      expect(names.filter((name) => name === 'Remove queued prompt')).toHaveLength(4)
+      // The message box stays outside, so it never scrolls away.
+      expect(notices.querySelector('.uam-composer-surface')).toBeNull()
+      expect(notices.parentElement!.querySelector(':scope > .uam-composer-surface')).toBeTruthy()
+    } finally {
+      act(() => root.unmount()); host.remove()
+      useAppStore.setState({ worktreeCleanup: { questions: [], saved: [] } })
     }
   })
 

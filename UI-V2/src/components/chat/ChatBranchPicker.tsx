@@ -1,10 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { AlertTriangle, Check, GitBranch, GitBranchPlus, LoaderCircle, Plus, Search } from 'lucide-react'
-import { createRequestId, sendToCEF } from '../../ipc/cefBridge'
+import { AlertTriangle, Check, GitBranch, GitBranchPlus, LoaderCircle, Plus, Search, Square } from 'lucide-react'
+import { createRequestId, sendToCEF, type CEFResponse } from '../../ipc/cefBridge'
+import type { SvnBranchContext } from '../../store/cpp/types'
+import { runningSvnSwitch, startSvnSwitch, stopSvnSwitch, type SwitchBranchReply } from '../../store/svnSwitches'
 import { useAppStore } from '../../store/useAppStore'
 import { chatWorktreeBranches, rankBranches } from '../../utils/branchRecency'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
-import { Badge, Button, RowButton, SegmentedControl, Tooltip, ViewportMenu, FieldError } from '../ui'
+import { Badge, Button, IconButton, RowButton, SegmentedControl, Tooltip, ViewportMenu, FieldError } from '../ui'
 
 export interface ChatBranch {
   name: string
@@ -13,16 +15,6 @@ export interface ChatBranch {
   path?: string
   /** SVN: the folder's last-changed revision; native lists newest first. */
   revision?: string
-}
-
-interface SvnBranchContext {
-  directory: string
-  url: string
-  repository: string
-  uuid: string
-  revision: string
-  parent: string
-  repositoryRevision: string
 }
 
 function svnDisplayPath(context?: SvnBranchContext): string {
@@ -102,19 +94,21 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const [svnMessage, setSvnMessage] = useState('')
   const [svnMessageEdited, setSvnMessageEdited] = useState(false)
   const requestEpoch = useRef(0)
-  const busyRef = useRef(false)
+  // A switch this chat started before it was last left is still running: show it and let it be stopped.
+  const [busy, setBusy] = useState(() => initialVcsType === 'svn' && Boolean(runningSvnSwitch(chatId)))
+  const busyRef = useRef(busy)
   const mountedRef = useRef(true)
   const [query, setQuery] = useState('')
   const [highlight, setHighlight] = useState(0)
   const [creating, setCreating] = useState(false)
   const [newName, setNewName] = useState('')
-  const [busy, setBusy] = useState(false)
   const [switchError, setSwitchError] = useState('')
   const triggerRef = useRef<HTMLButtonElement>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const searchRef = useRef<HTMLInputElement>(null)
   const svnParentRef = useRef<HTMLInputElement>(null)
   const svnConfirmRef = useRef<HTMLButtonElement>(null)
+  const stopRef = useRef<HTMLButtonElement>(null)
   const restoreFocusRef = useRef(false)
   const listRef = useRef<HTMLDivElement>(null)
   const listboxId = useId()
@@ -131,7 +125,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   }, [])
 
   useEffect(() => {
-    if (initialVcsType !== 'svn' || disabled) return
+    // While a switch runs its working copy cannot be read; the end of the switch reads it again.
+    if (initialVcsType !== 'svn' || disabled || busy) return
     let cancelled = false
     const epoch = requestEpoch.current
     void sendToCEF<ListChatBranchesResponse>({ action: 'listChatBranches', payload: { chatId, vcsType: 'svn', svnParent: '' }, requestId: createRequestId('svn-context') }).then((response) => {
@@ -146,7 +141,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
       }
     })
     return () => { cancelled = true }
-  }, [chatId, initialVcsType, disabled, branch])
+  }, [chatId, initialVcsType, disabled, busy, branch])
 
   useEffect(() => {
     if (disabled) { setOpen(false); ++requestEpoch.current }
@@ -251,7 +246,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const switchTo = async (name: string, create = false) => {
     if (busyRef.current || disabled || (vcsType === 'svn' && (!svnContext || !svnContext.parent))) return
     // Reselecting the checked-out branch withdraws a pending one, so only skip native when nothing is pending.
-    if (!create && !pendingBranch && branches.find((item) => (item.path || item.name) === name)?.current) {
+    // An SVN one is asked again: native finishes a switch that stopped part way, and otherwise has nothing to do.
+    if (vcsType !== 'svn' && !create && !pendingBranch && branches.find((item) => (item.path || item.name) === name)?.current) {
       closeToTrigger()
       return
     }
@@ -259,23 +255,33 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     busyRef.current = true
     setBusy(true)
     setSwitchError('')
-    const response = await sendToCEF<{ branch: string; pending?: boolean; vcsType?: 'git' | 'svn'; svnContext?: SvnBranchContext }>({
-      action: 'switchChatBranch',
-      payload: vcsType === 'svn' ? { chatId, vcsType: 'svn', branch: name, svnContext } : create ? { chatId, branch: name, create: true } : { chatId, branch: name },
-      requestId: createRequestId('switch-branch'),
-    })
+    finishSwitch(await (vcsType === 'svn'
+      ? startSvnSwitch(chatId, displayedRevision, { branch: name, svnContext }, createRequestId('switch-branch'))
+      : sendToCEF<SwitchBranchReply>({
+        action: 'switchChatBranch',
+        payload: create ? { chatId, branch: name, create: true } : { chatId, branch: name },
+        requestId: createRequestId('switch-branch'),
+      })), name, hadDialogFocus)
+  }
+
+  /** Focus is still where the switch left it: nowhere, in the picker, or on the Stop that goes away with the switch. */
+  const focusInPicker = () => document.activeElement === document.body || document.activeElement === stopRef.current || Boolean(menuRef.current?.contains(document.activeElement))
+
+  const finishSwitch = (response: CEFResponse<SwitchBranchReply>, name: string, hadDialogFocus: boolean) => {
     busyRef.current = false
     if (!mountedRef.current) return
     setBusy(false)
-    const focusStillInPicker = document.activeElement === document.body || Boolean(menuRef.current?.contains(document.activeElement))
-    restoreFocusRef.current &&= focusStillInPicker
+    const focusStillInPicker = focusInPicker()
+    restoreFocusRef.current = (restoreFocusRef.current && focusStillInPicker) || document.activeElement === stopRef.current
     if (!response.ok) {
+      // A stopped switch may have moved the working copy, and native refuses a context read before it.
+      if (vcsType === 'svn' && menuRef.current) void openPicker()
       setSwitchError(response.error || 'Branch could not be switched.')
       return
     }
     // Return keyboard users when the focused dialog disappears, while preserving
     // focus deliberately moved elsewhere during the asynchronous switch.
-    restoreFocusRef.current = hadDialogFocus && focusStillInPicker
+    restoreFocusRef.current ||= hadDialogFocus && focusStillInPicker
     setOpen(false)
     if (response.data?.pending) return
     if (vcsType === 'svn') {
@@ -285,6 +291,12 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     }
     else onSwitched(response.data?.branch || name)
   }
+
+  useEffect(() => {
+    const running = busy ? runningSvnSwitch(chatId) : undefined
+    if (running) void running.reply.then((response) => finishSwitch(response, '', false))
+    // Only on arriving at the chat; a switch started here is followed where it starts.
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   // The source is asked each time (working copy by default) and the commit message is UAM's editable default.
   // A working copy of the repository root cannot be copied into its own branches folder, so only the main line is offered.
@@ -313,11 +325,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
     busyRef.current = true
     setBusy(true)
     setSwitchError('')
-    const response = await sendToCEF<{ branch: string; vcsType?: 'git' | 'svn'; svnContext?: SvnBranchContext }>({
-      action: 'switchChatBranch',
-      payload: { chatId, vcsType: 'svn', branch: name, create: true, svnContext, svnSource: svnEffectiveSource, svnMessage: message },
-      requestId: createRequestId('create-svn-branch'),
-    })
+    const response = await startSvnSwitch(chatId, displayedRevision, { branch: name, create: true, svnContext, svnSource: svnEffectiveSource, svnMessage: message }, createRequestId('create-svn-branch'))
     busyRef.current = false
     if (!mountedRef.current) return
     setBusy(false)
@@ -326,8 +334,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
       reportAppFailure(`SVN branch ${name}: ${response.error || 'It could not be created. Try again.'}`, '')
       return
     }
-    const focusStillInPicker = document.activeElement === document.body || Boolean(menuRef.current?.contains(document.activeElement))
-    restoreFocusRef.current = hadDialogFocus && focusStillInPicker
+    restoreFocusRef.current = (hadDialogFocus && focusInPicker()) || document.activeElement === stopRef.current
     setOpen(false)
     const created = `${svnLocations.branches}/${name}`
     reportAppNotice(`Created SVN branch ${created} and switched this working copy to it.`, 'success')
@@ -338,7 +345,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
 
   const chooseBranch = (choice: ChatBranch) => {
     if (busyRef.current || disabled || (vcsType === 'svn' && svnRefusal && !choice.current)) return
-    if (vcsType === 'svn' && !choice.current) setSvnSelection(choice)
+    if (vcsType === 'svn' && svnRefusal) closeToTrigger()
+    else if (vcsType === 'svn') setSvnSelection(choice)
     else void switchTo(choice.path || choice.name)
   }
 
@@ -368,6 +376,8 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
   const canCreate = !loading && (vcsType === 'git' ? !loadError : Boolean(svnContext && svnLocations) && !svnRefusal)
 
   const displayedRevision = svnRevision || branch
+  /** A running SVN switch or creation; Git's are over before one could stop them. */
+  const svnSwitching = busy && vcsType === 'svn'
   const pendingHint = pendingBranch ? `Created from ${branch} on first send. Select ${branch} to cancel.` : ''
   const triggerTitle = vcsType === 'svn' ? [`${svnPath || 'SVN'} r${displayedRevision}`, svnContextError].filter(Boolean).join(' · ') : pendingBranch ? `${pendingBranch}, created on first send (from ${branch})` : branch
 
@@ -395,7 +405,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
         : 'inline-flex min-w-0 items-center gap-1 truncate rounded-sm px-1 text-xs hover:bg-[var(--surface-up)] disabled:opacity-50'}
       style={{ color: 'inherit', cursor: disabled ? 'default' : 'pointer' }}
     >
-      {pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : !(displayOnly && vcsType === 'svn') && <GitBranch size={12} aria-hidden />}
+      {svnSwitching ? <LoaderCircle size={12} className="animate-spin" aria-hidden /> : pendingBranch && vcsType !== 'svn' ? <GitBranchPlus size={12} aria-hidden /> : !(displayOnly && vcsType === 'svn') && <GitBranch size={12} aria-hidden />}
       <span className="truncate font-mono">{vcsType === 'svn' ? `${svnPath || 'SVN'} r${displayedRevision}` : pendingBranch || branch}</span>
     </button>
   )
@@ -406,6 +416,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
         <span className="inline-flex min-w-0">{trigger}</span>
       </Tooltip>
       {disabled && <span id={`${dialogId}-disabled-reason`} hidden>{disabledReason}</span>}
+      {!open && svnSwitching && <IconButton ref={stopRef} size="sm" style={{ flexShrink: 0 }} icon={<Square size={11} aria-hidden />} label="Stop switching SVN folder" onClick={() => stopSvnSwitch(chatId)} />}
       {!open && switchError && <Tooltip label={switchError}>
         <span role="alert" aria-label="Branch switch needs attention" tabIndex={0} className="ml-1 inline-flex shrink-0 rounded-sm" style={{ color: 'var(--error)', cursor: 'help' }}>
           <AlertTriangle size={14} aria-hidden />
@@ -425,6 +436,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
           onKeyDown={(event) => {
             if (event.key !== 'Escape') return
             if (svnSelection && !busy) { event.stopPropagation(); setSvnSelection(null); searchRef.current?.focus(); return }
+            event.stopPropagation()
             closeToTrigger()
           }}
           onBlur={(event) => {
@@ -512,9 +524,9 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
               </div>
               </>}
               {svnSelection && <div className="animate-fade-in space-y-2 border-t px-2 py-2 text-xs" style={{ borderColor: 'var(--border)', color: 'var(--text-2)' }}>
-                <p>Switch this working copy to <span className="break-all font-mono">{svnSelection.path || svnSelection.name}</span>? Existing local changes must be resolved first.</p>
+                <p>{svnSelection.current ? 'This working copy is already on ' : 'Switch this working copy to '}<span className="break-all font-mono">{svnSelection.path || svnSelection.name}</span>{svnSelection.current ? '. Switch again to finish a switch that stopped part way.' : '? Existing local changes must be resolved first.'}</p>
                 <Button ref={svnConfirmRef} size="sm" variant="secondary" loading={busy} disabled={busy || !svnContext?.parent} onClick={() => void switchTo(svnSelection.path || svnSelection.name)}>Switch folder</Button>
-                <Button size="sm" variant="ghost" disabled={busy} onClick={() => { setSvnSelection(null); searchRef.current?.focus() }}>Cancel</Button>
+                <Button size="sm" variant="ghost" onClick={() => { if (busy) { stopSvnSwitch(chatId); return } setSvnSelection(null); searchRef.current?.focus() }}>{busy ? 'Stop' : 'Cancel'}</Button>
               </div>}
               {canCreate && (
                 <div className="mt-1 border-t pt-1" style={{ borderColor: 'var(--border)' }}>
@@ -561,7 +573,7 @@ export function ChatBranchPicker({ chatId, branch, pendingBranch, disabled, disa
                       </label>
                       <div className="flex items-center gap-2">
                         <Button size="sm" variant="secondary" aria-describedby={`${dialogId}-svn-create-hint`} disabled={!newName.trim() || !svnMessageValue.trim() || busy} loading={busy} onClick={() => void createSvnBranch(newName.trim())}>Create and switch</Button>
-                        <Button size="sm" variant="ghost" disabled={busy} onClick={closeSvnCreate}>Cancel</Button>
+                        <Button size="sm" variant="ghost" onClick={() => { if (busy) stopSvnSwitch(chatId); else closeSvnCreate() }}>{busy ? 'Stop' : 'Cancel'}</Button>
                       </div>
                     </div>
                   ) : creating ? (

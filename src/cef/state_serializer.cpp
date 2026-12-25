@@ -2332,7 +2332,8 @@ namespace uam
 					? "question"
 					: AcpAttentionKindForFrontend(*session);
 			acp_json["attentionKind"] = uam::nlohmann_json::StringOrNull(attention_kind);
-			acp_json["lifecycleState"] = chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : session->lifecycle_state;
+			// The record stays held while Claude works on by itself, for example after a background task; that work keeps its own state.
+			acp_json["lifecycleState"] = chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" && !session->processing ? "quota_held" : session->lifecycle_state;
 			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, session); resets_at > 0)
 			{
 				acp_json["lifecycleState"] = "waiting_quota"; // A goal's refused turn ended in an error, but the goal is only waiting.
