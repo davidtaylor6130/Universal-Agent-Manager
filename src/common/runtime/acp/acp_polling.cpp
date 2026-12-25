@@ -613,6 +613,15 @@ bool ProcessAcpLine(AppState& app, AcpSessionState& session, ChatSession& chat, 
 			(void)uam::StopAcpSession(app, chat.id);
 			return true;
 		}
+		if (session.remote_setup_unfinished)
+		{
+			session.recovering_remote_turn = false;
+			session.recovering_remote_process = false;
+			AppendAcpDiagnostic(session, "reconnect", "remote_setup_restarted", "", "", false, 0,
+			                    "The connection dropped during provider setup; replacing the half-started process.");
+			(void)StopAcpProcessForRestart(app, session, chat);
+			return true;
+		}
 		if (remote_process_attach_pending) session.last_error.clear();
 		session.recovering_remote_process = false;
 		ReactivateConfirmedRemoteGoal(app, chat);
@@ -1077,6 +1086,11 @@ void MarkAcpProcessExited(AcpSessionState& session, ChatSession* chat,
 	{
 		(void)SettleClaudeBackgroundTasks(session, chat, uam::acp_statuses::kFailed);
 	}
+	// Nothing was given to a process that had not finished its setup, so it holds no turn that a reattach could continue.
+	if (remote_process && chat != nullptr && !session.session_ready && !session.remote_source_exit_reported &&
+	    !session.recovering_remote_turn && !session.recovering_remote_process &&
+	    session.prompt_request_id == 0 && chat->remote_prompt_delivery_id.empty() && !chat->remote_turn_reconnect_pending)
+		session.remote_setup_unfinished = true;
 	session.running = false;
 	session.initialized = false;
 	session.session_ready = false;

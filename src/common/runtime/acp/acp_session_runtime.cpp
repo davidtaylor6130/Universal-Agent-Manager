@@ -1,5 +1,6 @@
 #include "app/host_admission_integration.h"
 #include "common/runtime/acp/compute_pool_gate.h"
+#include "common/provider/copilot_protocol.h"
 #include "common/provider/provider_setup.h"
 #include "app/managed_parent_continuation_service.h"
 #include "common/platform/background_thread_priority.h"
@@ -803,7 +804,8 @@ namespace uam
 			// stop is still owed (runtime flag or saved marker), keep the unbounded recovery.
 			const bool untransported_prompt = session.recovering_remote_turn && session.processing && session.prompt_request_id == 0 &&
 			    !session.queued_prompt.empty() && !session.pending_prompt_delivery && chat.remote_prompt_delivery_id.empty() &&
-			    !session.recovering_remote_process && !session.remote_stop_unconfirmed && !chat.remote_stop_cleanup_pending;
+			    (!session.recovering_remote_process || (session.claude_live_background_task_ids.empty() && session.codex_live_background_thread_ids.empty())) &&
+			    !session.remote_stop_unconfirmed && !chat.remote_stop_cleanup_pending;
 			const bool recovering_helper_process = untransported_prompt
 			    ? now_seconds - session.reconnect_first_failure_time_s < kUntransportedPromptReconnectBudgetSeconds
 			    : session.recovering_remote_turn || session.recovering_remote_process;
@@ -9029,21 +9031,35 @@ For desktop observation and input, use only the provider's built-in controller; 
 				const std::optional<std::string> remote_startup_error = chat.execution_host_id != uam::execution_hosts::kLocalHostId
 				    ? ConfirmedRemoteConfigurationStartupError(session, exit_code) : std::nullopt;
 				const bool remote_startup_rejected = remote_startup_error.has_value();
-				const bool remote_turn_recovery = turn_was_active &&
+				// An idle provider that owes nothing is replaced once its helper has no record of it. Asking the host as well
+				// is for stops and turns: a host that cannot be checked must not leave this chat without a provider.
+				const bool idle_process_gone = session.recovering_remote_process && !child_tasks_were_live &&
+				    (!turn_was_active || !session.queued_prompt.empty()) && session.prompt_request_id == 0 && !session.pending_prompt_delivery &&
+				    chat.remote_prompt_delivery_id.empty() && !chat.remote_turn_reconnect_pending && !session.remote_stop_pending &&
+				    !session.remote_stop_unconfirmed && !chat.remote_stop_cleanup_pending && !chat.remote_restart_pending &&
+				    !uam::copilot::NeedsNativeWireMigration(chat, session.provider_id) &&
+				    session.recent_stderr.find("The remote process does not exist.") != std::string::npos;
+				const bool remote_process_missing = exit_code == 70 &&
+				    (idle_process_gone || RemoteProxyExitConfirmsMissingProcess(session.recent_stderr));
+				// The helper confirms that no process is left, and this turn's message was never written or staged for one:
+				// a new process can take it without sending anything twice.
+				const bool unwritten_turn_lost_process = remote_process_missing && session.processing && session.prompt_request_id == 0 &&
+				    !session.queued_prompt.empty() && !session.pending_prompt_delivery && chat.remote_prompt_delivery_id.empty() &&
+				    !chat.remote_turn_reconnect_pending && !session.remote_stop_unconfirmed && !chat.remote_stop_cleanup_pending &&
+				    session.managed_agent_run_id.empty();
+				const bool remote_turn_recovery = turn_was_active && !unwritten_turn_lost_process &&
 				    chat.execution_host_id != uam::execution_hosts::kLocalHostId &&
 				    !remote_source_exit && !remote_startup_rejected;
-				const bool remote_process_missing = exit_code == 70 &&
-				    RemoteProxyExitConfirmsMissingProcess(session.recent_stderr);
 				const bool remote_process_duplicate =
 				    chat.execution_host_id != uam::execution_hosts::kLocalHostId &&
 				    exit_code == 70 &&
 				    RemoteProxyExitLine(session.recent_stderr) ==
 				        "A remote process already uses this sessionId.";
-				// An idle parent can still own native background tasks. Reattach their surviving
-				// helper process instead of resetting ownership for a fresh launch.
-				if (!turn_was_active && !remote_source_exit && !remote_process_missing &&
-				    chat.execution_host_id != uam::execution_hosts::kLocalHostId &&
-				    chat.remote_process_exists && child_tasks_were_live)
+				// The helper keeps an idle provider and its background tasks through a dropped connection. Reattach to it
+				// for as long as the host is away; a fresh launch would give up and hold the chat's input.
+				if (!turn_was_active && !remote_source_exit && !remote_startup_rejected && !remote_process_missing &&
+				    chat.execution_host_id != uam::execution_hosts::kLocalHostId && chat.remote_process_exists &&
+				    (child_tasks_were_live || (!model_discovery_only && session.managed_agent_run_id.empty())))
 					session.recovering_remote_process = true;
 				const bool recovering_remote_process = session.recovering_remote_process;
 				const bool remote_turn_missing = remote_turn_recovery && remote_process_missing;
@@ -9117,7 +9133,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 						// The helper confirmed no process is left to reattach, so an idle chat starts fresh with the
 						// fresh-launch budget. Failed reattaches (a broken pipe or SSH timeout before a reboot) were
 						// counted toward a different recovery and must not exhaust it before its first try.
-						if (session.recovering_remote_process) session.reconnect_attempts = 0;
+						if (session.recovering_remote_process || unwritten_turn_lost_process) session.reconnect_attempts = 0;
+						session.recovering_remote_turn = false;
 						session.recovering_remote_process = false;
 					}
 				}
@@ -9130,6 +9147,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 						// This initialize went to the rejected proxy, not the surviving provider.
 						session.pending_request_methods.erase(session.initialize_request_id);
 						session.initialize_request_id = 0;
+						session.remote_setup_unfinished = false;
 					}
 					chat.remote_process_exists = true;
 					session.processing = remote_turn_recovery;
@@ -9228,7 +9246,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 
 				std::string restart_error;
 				bool restarted = false;
-				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < 1 &&
+				// The reattach that found the process gone already used one restart; its replacement is allowed once more.
+				const int restart_limit = unwritten_turn_lost_process ? 2 : 1;
+				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < restart_limit &&
 				    (remote_turn_recovery || (session.managed_agent_run_id.empty() && session.reconnect_attempts + 1 < kAcpReconnectMaxAttempts)))
 				{
 					// The exit settled the turn; the restarted process takes over the same turn, its attachments and its review.
@@ -9239,7 +9259,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				}
 				if (restarted)
 				{
-					session.crash_restart_attempts = 1;
+					session.crash_restart_attempts = restart_limit;
 					if (!remote_turn_recovery) CountAcpReconnectFailure(session);
 					session.turn_assistant_message_index = -1;
 					session.turn_serial = turn.turn_serial + 1;

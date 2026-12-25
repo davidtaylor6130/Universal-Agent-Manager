@@ -941,6 +941,8 @@ namespace uam
 		std::string manual_compaction_instructions;
 		bool recovering_remote_turn = false;
 		bool recovering_remote_process = false;
+		/// The SSH proxy ended before provider setup finished, so a surviving provider process can only be stopped and replaced.
+		bool remote_setup_unfinished = false;
 		bool waiting_for_permission = false;
 		bool waiting_for_user_input = false;
 		bool cancel_requested = false;

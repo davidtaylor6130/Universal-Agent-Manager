@@ -793,7 +793,8 @@ bool StageAcpColdLaunch(AppState& app, AcpSessionState& session, ChatSession& ch
 	CaptureLaunchControlReservation(app, session, *task);
 	session.pending_local_launch = task;
 	session.lifecycle_state = kAcpLifecycleStarting;
-	if (task->cold_recovery || (session.processing && !session.queued_prompt.empty())) BindPendingAcpColdLaunch(app, session, chat);
+	// A Send stages its reattach before it adds the turn, and binds the launch once that turn exists.
+	if (session.processing && (task->cold_recovery || !session.queued_prompt.empty())) BindPendingAcpColdLaunch(app, session, chat);
 	return true;
 }
 
@@ -1608,6 +1609,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.manual_compaction_pending = false;
 	session.context_compaction_in_progress = false;
 	session.recovering_remote_turn = false;
+	session.remote_setup_unfinished = false;
 	session.restart_marker_save_pending = false;
 	session.restart_after_remote_stop_cleanup = false;
 	session.cancel_requested = false;
@@ -1938,6 +1940,15 @@ bool WriteCommittedRemotePrompt(AppState& app, AcpSessionState& session, const C
 WorktreeLaunchPreparationState PrepareAcpWorkspaceForLaunch(AppState& app, AcpSessionState& session, ChatSession& chat, std::string* error_out)
 {
 	if (session.running) return WorktreeLaunchPreparationState::Ready;
+	// A reattach starts nothing in the workspace: its process already runs there. Preparing it again needs the host, which
+	// can still be away, and that failure would hold the chat's input for good.
+	if (chat.execution_host_id != uam::execution_hosts::kLocalHostId && (session.recovering_remote_turn || session.recovering_remote_process) &&
+	    chat.workspace_isolation_kind != uam::paths::kPendingGitWorktreeIsolationKind && !chat.svn_update_pending)
+	{
+		session.worktree_launch_pending = false;
+		session.worktree_launch_cancellation.reset();
+		return WorktreeLaunchPreparationState::Ready;
+	}
 	// Poll the captured operation before the service can replace a revoked task.
 	if (session.worktree_launch_pending && session.worktree_launch_cancellation)
 	{
@@ -3153,6 +3164,13 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 				if (error_out)
 					*error_out = app.status_line;
 				return false;
+			}
+			if (session.remote_setup_unfinished)
+			{
+				// This process never finished its setup, so it cannot take the message. The attach only finds it again; the
+				// helper's answer then stops it, and a new process takes the same message.
+				session.lifecycle_state = kAcpLifecycleStarting;
+				return true;
 			}
 			session.prompt_image_supported = chat.remote_process_exists && !chat.remote_process_control_token.empty() && session.process_execution_host_id == chat.execution_host_id && session.provider_id == chat.provider_id && chat.remote_prompt_image_supported;
 			// The remote provider never stopped. Resume its existing byte stream without

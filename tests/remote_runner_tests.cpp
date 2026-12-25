@@ -9986,7 +9986,8 @@ UAM_TEST(AcpRemoteReattachOnlyToStopNeverReplaysTheSavedPrompt)
 UAM_TEST(AcpRemoteUntransportedPromptStopsReconnectingAfterElapsedBudget)
 {
 	// written: the delivery marker exists, so the prompt may have reached the provider and recovery stays unbounded.
-	for (const bool written : {false, true})
+	// reattaching: the prompt was sent while an idle chat was still reattaching, which gives it no longer wait.
+	for (const auto& [written, reattaching] : std::to_array<std::pair<bool, bool>>({{false, false}, {false, true}, {true, false}}))
 	{
 		TempDir temp("uam-remote-untransported");
 		uam::AppState app;
@@ -10016,6 +10017,7 @@ UAM_TEST(AcpRemoteUntransportedPromptStopsReconnectingAfterElapsedBudget)
 		session.process_execution_host_id = "private-host";
 		session.processing = true;
 		session.recovering_remote_turn = true;
+		session.recovering_remote_process = reattaching;
 		session.queued_prompt = written ? std::string{} : std::string("Never reached the connection");
 		session.turn_serial = 1;
 		session.turn_first_user_message_index = 0;
@@ -10256,6 +10258,250 @@ UAM_TEST(AcpRemoteStagedPromptIsDeliveredOnceAfterItsProxyDiesAndTheHelperSurviv
 	UAM_ASSERT(session.running && session.processing && !session.pending_prompt_delivery && session.queued_prompt.empty());
 	UAM_ASSERT(std::ranges::none_of(chat.messages, [](const Message& row) { return row.acp_prompt_not_sent; }));
 	UAM_ASSERT(chat.acp_queued_prompts.empty());
+}
+
+namespace
+{
+	/// <summary>An answering stand-in for the provider, first on PATH so that the helper never starts a real one.</summary>
+	struct AnsweringProvider
+	{
+		TempDir bin{"uam-answering-provider"};
+		ScopedEnvVar path{"PATH", bin.root.string() + ":/usr/bin:/bin"};
+		AnsweringProvider()
+		{
+			UAM_ASSERT(uam::io::WriteTextFile(bin.root / "gemini", R"(#!/bin/sh
+[ "$1" = --version ] && { echo 0.41.0; exit 0; }
+while IFS= read -r line; do
+	printf '%s\n' "$line" >> "${0%/*}/received"
+	id=${line#*'"id":'}
+	id=${id%%[!0-9]*}
+	case "$line" in
+	*'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentInfo":{"name":"stand-in","title":"Stand-in","version":"1"},"agentCapabilities":{"loadSession":true}}}\n' "$id" ;;
+	*'"method":"session/new"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"private-native-session"}}\n' "$id" ;;
+	*'"method":"session/prompt"'*)
+		printf '%s\n' '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private-native-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Answer to the message."}}}}'
+		printf '{"jsonrpc":"2.0","id":%s,"result":{"stopReason":"end_turn"}}\n' "$id" ;;
+	*'"id":'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id" ;;
+	esac
+done
+)"));
+			fs::permissions(bin.root / "gemini", fs::perms::owner_all);
+		}
+	};
+
+	struct RemoteDropFixture
+	{
+		AnsweringProvider provider;
+		RemoteAdmissionFixture remote;
+		RemoteRelaunchEnvironment relaunch{remote};
+		uam::AppState& app = remote.app;
+		uam::AcpSessionState& session = *remote.session;
+		ChatSession& chat = remote.app.chats.front();
+		std::string process_check{uam::remote::kRemoteHelperNotRunningToken};
+
+		/// <param name="before_reading">Shell the helper's process runs before the stand-in takes over in it.</param>
+		explicit RemoteDropFixture(const std::string& before_reading = {}) : remote(before_reading + "exec gemini --acp; ")
+		{
+			chat.remote_process_control_token = remote.token;
+			chat.remote_process_exists = true;
+			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+			session.last_process_id = uam::acp_detail::AcpProcessHandleLabel(session);
+			session.launch_uam_agent_id = "build";
+			session.initialized = true;
+			session.lifecycle_state = "ready";
+			SetHostAway(false);
+		}
+		/// <summary>While the host is there, it also answers whether a process of the chat survived its helper: none did, unless a test says otherwise.</summary>
+		void SetHostAway(bool away)
+		{
+			UAM_ASSERT(uam::io::WriteTextFile(remote.temp.root / "ssh", away ? std::string("#!/bin/sh\nexit 255\n")
+			    : "#!/bin/sh\ncase \"$*\" in *" + std::string(uam::remote::kRemoteHelperNotRunningToken) + "*) echo " + process_check + "; exit 0 ;; esac\n"
+			        "exec \"$UAM_TEST_RUNNER\" bridge --socket \"$UAM_TEST_SOCKET\"\n"));
+			fs::permissions(remote.temp.root / "ssh", fs::perms::owner_all);
+		}
+		/// Ends only this computer's proxy, as a dropped connection does. The helper keeps the provider.
+		void DropConnection()
+		{
+			IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
+			service.CloseStdioProcessInput(session);
+			int code = -1;
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			while (!service.PollStdioProcessExited(session, &code) && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			// The process may already be reaped here, so hand its exit to the poll.
+			session.process_exit_observed = true;
+			session.observed_process_exit_code = 70;
+		}
+		/// The helper starts again without its processes, as after a restart of the host.
+		void RestartHelper()
+		{
+			IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
+			service.StopStdioProcess(remote.runner_service.process, true);
+			service.CloseStdioProcessHandles(remote.runner_service.process);
+			std::error_code ignored;
+			fs::remove(remote.socket, ignored);
+			std::string error;
+			UAM_ASSERT(service.StartStdioProcess(remote.runner_service.process, remote.temp.root,
+			    {remote.runner.string(), "serve", "--socket", remote.socket.string()}, &error));
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			while (!fs::exists(remote.socket) && std::chrono::steady_clock::now() < deadline)
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			UAM_ASSERT(fs::exists(remote.socket));
+		}
+		void Tick()
+		{
+			// The waits between reconnects are not under test.
+			if (session.reconnect_pending) session.reconnect_not_before_time_s = 0.0;
+			(void)uam::PollAllAcpSessions(app);
+			(void)uam::FlushPendingChatSaves(app);
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		bool PollUntil(const std::function<bool()>& done, int seconds = 20)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+			while (!done() && std::chrono::steady_clock::now() < deadline) Tick();
+			return done();
+		}
+		int TimesReceived(const std::string& text) const
+		{
+			const fs::path received = provider.bin.root / "received";
+			std::istringstream lines(fs::exists(received) ? ReadFile(received) : std::string{});
+			int count = 0;
+			for (std::string line; std::getline(lines, line);) count += line.find("session/prompt") != std::string::npos && line.find(text) != std::string::npos;
+			return count;
+		}
+		/// The message reached the provider exactly once, and its own answer follows it.
+		void AssertAnswered(const std::string& text)
+		{
+			const auto answered = [&]
+			{
+				return !session.processing && !session.reconnect_pending && session.running && chat.messages.size() >= 2 &&
+				    chat.messages.back().role == MessageRole::Assistant && chat.messages[chat.messages.size() - 2].content == text;
+			};
+			if (!PollUntil(answered))
+			{
+				std::string state = "Not answered: " + text + "; error=" + session.last_error + "; state=" + session.lifecycle_state +
+				    "; held=" + std::to_string(session.queue_held) + "; received=" + std::to_string(TimesReceived(text));
+				for (const uam::AcpDiagnosticEntryState& entry : session.diagnostics) state += "\n  " + entry.event + "/" + entry.reason + " " + entry.message + " " + entry.detail;
+				throw std::runtime_error(state);
+			}
+			if (chat.messages.back().content != "Answer to the message.") throw std::runtime_error("Wrong answer to " + text + ": " + chat.messages.back().content);
+			UAM_ASSERT_EQ(TimesReceived(text), 1);
+			UAM_ASSERT(!session.queue_held && !chat.acp_queue_held);
+			// A setup request left from a dead process never gets an answer, and Claude Code and Codex refuse every message while one is waiting.
+			UAM_ASSERT(!uam::AcpSessionHasPendingRuntimeRequest(session) && session.pending_request_methods.empty());
+			UAM_ASSERT(std::ranges::none_of(chat.messages, [](const Message& row) { return row.acp_prompt_not_sent; }));
+		}
+		void SendAndAssertAnswered(const std::string& text)
+		{
+			std::string error;
+			const bool accepted = uam::SendAcpPrompt(app, chat.id, text, &error);
+			if (!accepted) throw std::runtime_error("Refused: " + text + "; " + error);
+			AssertAnswered(text);
+		}
+	};
+}
+
+UAM_TEST(AcpIdleRemoteWorktreeChatReattachesAfterTheHostWasAwayAtTheFirstReconnect)
+{
+	// The helper keeps the provider, or was started again without it on a host whose other processes cannot be checked.
+	for (const bool provider_survives : {true, false})
+	{
+		RemoteDropFixture fixture;
+		if (!provider_survives) fixture.process_check = "unreadable";
+		// The chat's own worktree was prepared in this UAM session, so nothing is left that could answer for it without the host.
+		fixture.chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+		fixture.chat.workspace_source_directory = fixture.chat.workspace_directory;
+		fixture.chat.workspace_worktree_directory = fixture.chat.workspace_directory;
+		fixture.chat.workspace_branch_name = "private-branch";
+		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.chat));
+		fixture.SetHostAway(true);
+		fixture.DropConnection();
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= 3 || fixture.session.queue_held; }));
+		UAM_ASSERT(!fixture.session.queue_held && !fixture.chat.acp_queue_held);
+		UAM_ASSERT(!fixture.session.processing);
+		if (!provider_survives)
+		{
+			fixture.RestartHelper();
+			// A new process needs its worktree checked on the host, which this stand-in cannot answer.
+			fixture.chat.workspace_isolation_kind.clear();
+		}
+		fixture.SetHostAway(false);
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.running && fixture.session.session_ready && !fixture.session.recovering_remote_process; }));
+		fixture.SendAndAssertAnswered("Sent after the host returned");
+		fixture.SendAndAssertAnswered("Sent as the next message");
+	}
+}
+
+UAM_TEST(AcpSendRightAfterAnIdleRemoteDropIsDeliveredByItsOwnReattach)
+{
+	// An idle provider that still owns background work was already reattached before; every idle provider is now.
+	for (const bool background_work : {true, false})
+	{
+		RemoteDropFixture fixture;
+		if (background_work) fixture.session.claude_live_background_task_ids.insert("background-task");
+		fixture.DropConnection();
+		(void)uam::PollAllAcpSessions(fixture.app);
+		UAM_ASSERT(!fixture.session.running && fixture.session.reconnect_pending); // Noticed, and the reattach is not due yet.
+		fixture.SendAndAssertAnswered("Sent before the reattach was due");
+		fixture.SendAndAssertAnswered("Sent as the next message");
+	}
+}
+
+UAM_TEST(AcpRemoteDropDuringProviderSetupStillDeliversTheFirstMessage)
+{
+	// The half-started provider either survives in the helper, or went away with it.
+	for (const bool provider_survives : {true, false})
+	{
+		RemoteDropFixture fixture;
+		fixture.session.initialized = fixture.session.session_ready = false;
+		fixture.session.lifecycle_state = "starting";
+		fixture.session.initialize_request_id = 1;
+		fixture.session.next_request_id = 2;
+		fixture.session.pending_request_methods[1] = "initialize";
+		std::string error;
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.chat.id, "First message", &error));
+		fixture.remote.AwaitSave();
+		UAM_ASSERT(fixture.session.processing && fixture.session.prompt_request_id == 0 && fixture.chat.remote_prompt_delivery_id.empty());
+		if (!provider_survives) fixture.RestartHelper();
+		fixture.DropConnection();
+		fixture.AssertAnswered("First message");
+		fixture.SendAndAssertAnswered("Sent as the next message");
+	}
+}
+
+UAM_TEST(AcpRemoteMessageSentWhileTheHostIsAwayLeavesTheChatUsable)
+{
+	// The host returns while the message still waits, or after the minute that a message never written is kept waiting.
+	for (const bool returns_in_time : {true, false})
+	{
+		RemoteDropFixture fixture;
+		fixture.SetHostAway(true);
+		fixture.DropConnection();
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= 1; }));
+		std::string error;
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.chat.id, "Sent while the host was away", &error));
+		const int attempts = fixture.session.reconnect_attempts;
+		if (returns_in_time) UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= attempts + 2; }));
+		else
+		{
+			// The minute is treated as spent. The preflight holds delivery, so no relaunched proxy is given the message.
+			UAM_ASSERT(fixture.PollUntil([&]
+			{
+				fixture.session.reconnect_first_failure_time_s = -1.0e6;
+				fixture.session.turn_checkpoint_preflight_pending = fixture.session.processing;
+				return !fixture.session.processing;
+			}));
+			UAM_ASSERT(fixture.chat.messages.back().acp_prompt_not_sent && !fixture.session.queue_held);
+			// Only the row's own state is dropped here, so the checks below read the next messages alone.
+			fixture.chat.messages.pop_back();
+		}
+		UAM_ASSERT_EQ(fixture.TimesReceived("Sent while the host was away"), 0);
+		fixture.SetHostAway(false);
+		if (returns_in_time) fixture.AssertAnswered("Sent while the host was away");
+		else fixture.SendAndAssertAnswered("Sent after the host returned");
+		fixture.SendAndAssertAnswered("Sent as the next message");
+	}
 }
 
 UAM_TEST(AcpModelDiscoveryRefusesKnownIncompatibleVersionWithoutStartingASession)
