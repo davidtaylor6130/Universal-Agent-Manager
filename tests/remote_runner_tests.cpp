@@ -10020,7 +10020,7 @@ UAM_TEST(AcpRemoteUnwrittenGoalTurnWithNoRowKeepsNoCopy)
 	session.queued_prompt = "Private goal wire text";
 	session.turn_serial = 1;
 	app.acp_sessions.push_back(std::move(owned));
-	uam::acp_detail::ReturnUnwrittenRemotePromptAsUnsent(app, session, app.chats.front(), "The remote runner bridge closed.");
+	uam::acp_detail::ReturnUnwrittenPromptAsUnsent(app, session, app.chats.front(), "The remote runner bridge closed.");
 	const ChatSession& ended = app.chats.front();
 	// No copy of the prompt remains and no row was invented or marked; the error is what the goal is blocked with.
 	UAM_ASSERT(ended.acp_queued_prompts.empty() && ended.acp_dispatched_queued_prompt_count == 0 && !ended.acp_queue_held);

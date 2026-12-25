@@ -786,7 +786,7 @@ namespace uam
 
 		void RecordAcpReconnectFailure(AppState& app, AcpSessionState& session,
 		                               ChatSession& chat, double now_seconds,
-		                               const std::string& error)
+		                               const std::string& error, bool retry = true)
 		{
 			CountAcpReconnectFailure(session);
 			// Stamped once per turn and withdrawn when a launch or reattach succeeds; never inferred from the attempt
@@ -807,8 +807,8 @@ namespace uam
 			const bool recovering_helper_process = untransported_prompt
 			    ? now_seconds - session.reconnect_first_failure_time_s < kUntransportedPromptReconnectBudgetSeconds
 			    : session.recovering_remote_turn || session.recovering_remote_process;
-			if (recovering_helper_process ||
-			    (!untransported_prompt && session.reconnect_attempts < kAcpReconnectMaxAttempts))
+			if (retry && (recovering_helper_process ||
+			    (!untransported_prompt && session.reconnect_attempts < kAcpReconnectMaxAttempts)))
 			{
 				session.reconnect_pending = true;
 				const double delay_seconds = recovering_helper_process
@@ -824,14 +824,22 @@ namespace uam
 			chat.remote_turn_reconnect_pending = false;
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
 			// A never-sent prompt returns exactly as one returned while staged, with input queued behind it held.
-			if (untransported_prompt) ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, message);
-			else
-			{
-				(void)PersistQueuedAcpUserPromptsAsInterrupted(session, chat);
-				FailAcpTurnOrSession(session, &chat, message);
-			}
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, message);
+			session.reconnect_attempts = 0; // The next start is the user's own, with the full number of attempts.
 			AppendAcpDiagnostic(session, "reconnect", "exhausted", "", "", false, 0, message);
 			BlockActiveGoalForSetupFailure(app, session, chat, message);
+			if (chat.execution_host_id == uam::execution_hosts::kLocalHostId)
+			{
+				// Nothing here gates a remote process, so the transcript is written off the poll.
+				if (session.queue_held && !session.queued_user_prompts.empty())
+				{
+					chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+					chat.acp_dispatched_queued_prompt_count = 0;
+				}
+				ScheduleChatSave(app, chat, 0.0);
+				MarkAcpChatUnseenIfBackground(app, chat, true);
+				return;
+			}
 			MarkAcpChatUnseenIfBackground(app, chat);
 			acp_detail::SaveChatQuietly(app, chat, session.queue_held && !session.queued_user_prompts.empty()
 			    ? AcpChatSavePurpose::PreserveQueuedIntent : AcpChatSavePurpose::SettleFailedDirect);
@@ -1099,8 +1107,8 @@ namespace uam
 				return true;
 			}
 			const bool active_turn = uam::AcpSessionHasActiveTurn(session);
-			const bool undelivered_prompt = session.processing && session.prompt_request_id == 0 && !session.queued_prompt.empty();
-			const std::string pending_prompt = session.queued_prompt;
+			const AcpTurnSnapshot turn = CaptureAcpTurn(session);
+			const bool undelivered_prompt = turn.processing && turn.undelivered;
 			const bool model_discovery_only = session.model_discovery_only;
 			const std::string message = std::string(RuntimeDisplayName(session)) + " setup timed out after " + std::to_string(app.settings.acp_setup_inactivity_timeout_seconds) + " seconds without runtime activity.";
 			const std::string detail = "pending_requests=" + PendingRequestSummary(session) +
@@ -1110,20 +1118,12 @@ namespace uam
 			session.last_error = message;
 			if (session.restart_marker_save_pending)
 			{
-				if (undelivered_prompt)
-				{
-					session.queued_prompt = pending_prompt;
-					session.processing = true;
-				}
+				if (undelivered_prompt) RestoreAcpTurn(session, chat, turn);
 				return true;
 			}
 			MarkAcpProcessExited(session, &chat, false, 0);
 
-			if (undelivered_prompt)
-			{
-				session.queued_prompt = pending_prompt;
-				session.processing = true;
-			}
+			if (undelivered_prompt) RestoreAcpTurn(session, chat, turn);
 
 			if (model_discovery_only)
 			{
@@ -1138,7 +1138,10 @@ namespace uam
 			}
 			else
 			{
-				if (stopped) ScheduleAcpReconnect(session, now_seconds);
+				// Remote recovery and managed runs keep their own relaunch rules.
+				if (stopped && !session.recovering_remote_turn && !session.recovering_remote_process && session.managed_agent_run_id.empty())
+					RecordAcpReconnectFailure(app, session, chat, now_seconds, message);
+				else if (stopped) ScheduleAcpReconnect(session, now_seconds);
 				if (active_turn && !session.remote_stop_pending &&
 				    (!stopped || !session.reconnect_pending))
 				{
@@ -1255,6 +1258,11 @@ namespace uam
 		}
 
 	} // namespace
+
+	void acp_detail::RecordAcpStartupFailure(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& message, bool retry)
+	{
+		RecordAcpReconnectFailure(app, session, chat, GetAppTimeSeconds(), message, retry);
+	}
 
 	bool HandleAcpTurnInactivityTimeout(AppState& app, AcpSessionState& session, ChatSession& chat, double now_seconds)
 	{
@@ -1660,7 +1668,7 @@ namespace uam
 			    chat.workspace_branch_name, chat.routing_mode, chat.active_goal_id, chat.goal_command_revision,
 			    chat.uam_agent_id, provider.interactive_command, provider.runtime_flags, provider.resume_argument,
 			    provider.supports_structured, provider.structured_protocol, AcpProcessHandleLabel(session),
-			    settings_frontend_json::SerializeFingerprintSettingsFields(app.settings), app.settings.git_auto_worktree,
+			    settings_frontend_json::SerializeLaunchSettingsFields(app.settings, chat.provider_id, chat.execution_host_id), app.settings.git_auto_worktree,
 			    PromptDeliveryConfiguration(app, session, chat)}).dump();
 		}
 
@@ -3140,8 +3148,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 			const ChatSession* goal_owner = ChatDomainService().FindChatById(app, uam::strings::NonEmptyOrFallback(chat.goal_owner_chat_id, chat.id));
 			session.goal_command_revision = goal_owner != nullptr ? goal_owner->goal_command_revision : "";
-			RememberAssistantReplayPrefixes(session, chat, session.turn_user_message_index);
-			RememberLoadHistoryReplayUpdates(session, chat, session.turn_user_message_index);
+			// Only a conversation that is still loading can replay its history; a reply on a ready one is always new text.
+			session.assistant_replay_prefixes.clear();
+			session.load_history_replay_updates.clear();
+			if (session.ignore_session_updates_until_ready)
+			{
+				RememberAssistantReplayPrefixes(session, chat, session.turn_user_message_index);
+				RememberLoadHistoryReplayUpdates(session, chat, session.turn_user_message_index);
+			}
 			ResetAcpTurnStreamState(session);
 			session.queued_skill_spans = std::move(skill_spans);
 			session.claude_quota_delivery_id = app.claude_quota_dispatch_id;
@@ -3264,7 +3278,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (error_out != nullptr) *error_out = "Wait for context compaction to finish before steering.";
 				return false;
 			}
-			if (!session.running || !session.session_ready || !session.processing || AcpSessionHasPendingCancel(session))
+			// A turn whose own message is still waiting to be written would receive the steer first.
+			if (!session.running || !session.session_ready || !session.processing || AcpSessionHasPendingCancel(session) ||
+			    !session.queued_prompt.empty() || session.pending_prompt_delivery)
 			{
 				if (error_out != nullptr) *error_out = "Wait for the provider to start the turn before steering.";
 				return false;
@@ -5637,6 +5653,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			return false;
 		}
 		session.reconnect_first_failure_turn_serial = -1; // The provider answered session setup: a later failure starts a new budget.
+		// With a message waiting, only its completed turn ends the count: a provider can become ready and still fail before it.
+		if (!session.processing && (session.queue_held || session.queued_user_prompts.empty())) session.reconnect_attempts = 0;
 		if (session.processing)
 		{
 			return SendQueuedPromptIfReady(app, session, chat);
@@ -7128,21 +7146,31 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return true;
 	}
 
+	/** Stops a turn that will not end by itself. Input queued behind it stays held, in the session and in the saved chat. */
+	static void StopAcpTurnHoldingQueue(AppState& app, AcpSessionState& session, ChatSession& chat)
+	{
+		if (!session.queued_user_prompts.empty())
+		{
+			session.queue_held = chat.acp_queue_held = true;
+			chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+			chat.acp_dispatched_queued_prompt_count = 0;
+		}
+		(void)StopAcpSession(app, session.chat_id, AcpStopPurpose::Interrupt, session.queue_held);
+	}
+
 	void FinalizeAcpTurnInactivityTimeout(AppState& app, AcpSessionState& session, ChatSession& chat, bool maintenance_operation)
 	{
 		maintenance_operation = maintenance_operation || session.manual_compaction_pending;
 		const std::string message = uam::strings::NonEmptyOrFallback(session.last_error, std::string(RuntimeDisplayName(session)) + " turn stopped after provider inactivity.");
 		const bool marked = !session.timeout_stop_error.empty() && session.timeout_stop_error == session.last_error;
-		std::deque<AcpQueuedUserPromptState> queued = std::move(session.queued_user_prompts);
-		(void)StopAcpSession(app, session.chat_id);
-		session.queued_user_prompts = std::move(queued);
+		StopAcpTurnHoldingQueue(app, session, chat);
 		session.inactivity_timeout_pending = false;
 		session.last_error = message;
 		if (marked) session.timeout_stop_error = message;
 		session.lifecycle_state = kAcpLifecycleError;
 		if (!maintenance_operation) BlockActiveGoalForInactivityTimeout(app, session, chat, message);
 		chat.remote_turn_reconnect_pending = false;
-		acp_detail::SaveChatQuietly(app, chat);
+		acp_detail::SaveChatQuietly(app, chat, session.queue_held ? acp_detail::AcpChatSavePurpose::PreserveQueuedIntent : acp_detail::AcpChatSavePurpose::SettleFailedDirect);
 		MarkAcpChatUnseenIfBackground(app, chat);
 	}
 
@@ -8661,7 +8689,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 						session.reconnect_pending = false;
 						ScheduleChatSave(app, *launch_chat, 0.0);
 					}
-					else acp_detail::CompletePromptTurn(session, kAcpLifecycleError);
+					else if (session.model_discovery_only || !session.managed_agent_run_id.empty()) acp_detail::CompletePromptTurn(session, kAcpLifecycleError);
+					else
+					{
+						// The launch already said why it can't start, so nothing waiting for it is left behind without a state.
+						session.pending_local_launch.reset();
+						acp_detail::RecordAcpStartupFailure(app, session, *launch_chat,
+						    uam::strings::NonEmptyOrFallback(session.last_error, "The provider could not be started."), false);
+					}
 				}
 				else if (session.running) session.pending_referenced_queue_launch_fingerprint.clear();
 				acp_detail::ScheduleCompletedAcpPromptRecoverySaveIfReady(app, session.chat_id);
@@ -8811,6 +8846,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 			}
 			if (uam::AcpSessionHasPendingCancel(session) && session.cancel_requested_time_s > 0.0 && now_seconds - session.cancel_requested_time_s >= kAcpCancelTimeoutSeconds)
 			{
+				if (session.queue_held)
+				{
+					// The person cancelled with input queued: the provider is stopped and that input waits for Resume.
+					AppendAcpDiagnostic(session, "cancel", "timeout_stop", "", "", false, 0, "Cancellation timed out; stopping the structured runtime and keeping queued input held.");
+					StopAcpTurnHoldingQueue(app, session, chat);
+					changed = true;
+					continue;
+				}
 				if (chat.execution_host_id != uam::execution_hosts::kLocalHostId &&
 				    !session.queued_user_prompts.empty())
 				{
@@ -8960,19 +9003,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 				// The helper's answer that the process is gone settles a stop however it was recorded: runtime flag or saved marker.
 				const bool remote_stop_cleanup_missing =
 				    (session.remote_stop_unconfirmed || chat.remote_stop_cleanup_pending) && remote_process_missing;
-				const bool undelivered_prompt = session.processing && session.prompt_request_id == 0 && !session.queued_prompt.empty();
-				const std::string pending_prompt = session.queued_prompt;
-				const std::vector<attached_skills::Span> pending_skill_spans = session.queued_skill_spans;
-				const int turn_first_user_message_index = session.turn_first_user_message_index;
-				const int turn_user_message_index = session.turn_user_message_index;
-				const int turn_serial = session.turn_serial;
-				const std::string goal_turn_kind = session.goal_turn_kind;
-				const bool goal_review_turn = session.goal_review_turn;
-				const bool goal_review_scheduled = session.goal_review_scheduled;
-				const std::string goal_review_goal_id = session.goal_review_goal_id;
-				const std::string goal_review_user_prompt = session.goal_review_user_prompt;
-				const std::string goal_review_assistant_text = session.goal_review_assistant_text;
-				const auto goal_review_decision = session.goal_review_decision;
+				const AcpTurnSnapshot turn = CaptureAcpTurn(session);
+				const bool undelivered_prompt = turn.processing && turn.undelivered;
+				const bool goal_review_turn = turn.goal_review_turn;
+				// The process ended before it was ready, or before it was given the message that waits for it.
+				const bool startup_failed = !session.session_ready || undelivered_prompt ||
+				    (!turn_was_active && !session.queue_held && !session.queued_user_prompts.empty());
 
 				if (remote_startup_rejected)
 				{
@@ -9144,27 +9180,27 @@ For desktop observation and input, use only the provider's built-in controller; 
 				}
 
 				std::string restart_error;
-				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < 1 && StartAcpProcessForChat(app, session, chat, &restart_error, nullptr, false, goal_review_turn))
+				bool restarted = false;
+				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < 1 &&
+				    (remote_turn_recovery || session.reconnect_attempts + 1 < kAcpReconnectMaxAttempts))
+				{
+					// The exit settled the turn; the restarted process takes over the same turn, its attachments and its review.
+					if (!remote_turn_recovery) RestoreAcpTurn(session, chat, turn);
+					restarted = StartAcpProcessForChat(app, session, chat, &restart_error);
+					if (!restarted && !remote_turn_recovery && session.processing)
+						FailAcpTurnOrSession(session, &chat, uam::strings::NonEmptyOrFallback(session.last_error, restart_error));
+				}
+				if (restarted)
 				{
 					session.crash_restart_attempts = 1;
-					session.queued_prompt = pending_prompt;
-					session.queued_skill_spans = pending_skill_spans;
-					session.processing = true;
-					session.turn_first_user_message_index = turn_first_user_message_index;
-					session.turn_user_message_index = turn_user_message_index;
+					if (!remote_turn_recovery) CountAcpReconnectFailure(session);
 					session.turn_assistant_message_index = -1;
-					session.turn_serial = turn_serial + 1;
-					session.goal_turn_kind = goal_turn_kind;
-					session.goal_review_turn = goal_review_turn;
-					session.goal_review_scheduled = goal_review_scheduled;
-					session.goal_review_goal_id = goal_review_goal_id;
-					session.goal_review_user_prompt = goal_review_user_prompt;
-					session.goal_review_assistant_text = goal_review_assistant_text;
-					session.goal_review_decision = goal_review_decision;
+					session.turn_serial = turn.turn_serial + 1;
 					// A replacement process can resume native history; do not infer a zero cumulative baseline.
 					if (!session.goal_turn_kind.empty()) BeginGoalReviewUsage(session, false);
 					session.last_error.clear();
-					AppendGoalLoopDiagnostic(session, "auto_restart_after_startup_crash", goal_review_goal_id, pending_prompt);
+					AppendGoalLoopDiagnostic(session, "auto_restart_after_startup_crash", turn.goal_review_goal_id, turn.queued_prompt);
+					if (!remote_turn_recovery) ScheduleChatSave(app, chat, 0.0);
 				}
 				else
 				{
@@ -9184,6 +9220,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 						// Counted so a proxy that keeps exiting backs off. Only a never-sent prompt is ever given up.
 						RecordAcpReconnectFailure(app, session, chat, GetAppTimeSeconds(),
 						                          session.last_error);
+					}
+					else if (startup_failed && session.managed_agent_run_id.empty())
+					{
+						// The turn already had its immediate restart, so it ends here; otherwise the wait for the next start grows.
+						RecordAcpReconnectFailure(app, session, chat, GetAppTimeSeconds(),
+						    uam::strings::NonEmptyOrFallback(session.last_error, std::string(RuntimeDisplayName(session)) + " exited while it was starting."),
+						    !undelivered_prompt);
 					}
 					else
 					{

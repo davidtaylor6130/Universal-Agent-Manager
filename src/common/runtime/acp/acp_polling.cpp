@@ -129,19 +129,10 @@ namespace uam::acp_detail
 				SaveChatQuietly(app, chat);
 				return;
 			}
-			const bool undelivered_prompt = session.prompt_request_id == 0 && !session.queued_prompt.empty();
+			// An undelivered turn waits for the fresh transport as the same turn: its own messages, attachments and,
+			// for a goal review, the same private review.
+			const AcpTurnSnapshot turn = CaptureAcpTurn(session);
 			const bool model_discovery_only = session.model_discovery_only;
-			std::string queued_prompt = undelivered_prompt ? session.queued_prompt : std::string{};
-			// An undelivered review waits for the fresh transport as the same private review, not as an ordinary prompt.
-			const bool undelivered_review = undelivered_prompt && session.goal_review_turn;
-			const bool goal_internal_session = session.goal_internal_session;
-			const std::string goal_turn_kind = session.goal_turn_kind;
-			const std::string goal_turn_model_id = session.goal_turn_model_id;
-			const bool goal_review_scheduled = session.goal_review_scheduled;
-			const std::string goal_review_goal_id = session.goal_review_goal_id;
-			const std::string goal_review_user_prompt = session.goal_review_user_prompt;
-			const std::string goal_review_assistant_text = session.goal_review_assistant_text;
-			const auto goal_review_decision = session.goal_review_decision;
 			std::deque<AcpQueuedUserPromptState> queued_prompts = std::move(session.queued_user_prompts);
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
 			FailAcpTurnOrSession(session, &chat, message);
@@ -153,11 +144,7 @@ namespace uam::acp_detail
 			if (session.restart_marker_save_pending)
 			{
 				session.queued_user_prompts = std::move(queued_prompts);
-				if (undelivered_prompt)
-				{
-					session.queued_prompt = std::move(queued_prompt);
-					session.processing = true;
-				}
+				if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
 				session.last_error = message;
 				session.lifecycle_state = kAcpLifecycleError;
 				MarkAcpChatUnseenIfBackground(app, chat);
@@ -165,18 +152,6 @@ namespace uam::acp_detail
 			}
 			session.running = false;
 			ResetAcpRuntimeState(app, session, chat);
-			if (undelivered_review)
-			{
-				session.goal_internal_session = goal_internal_session;
-				session.goal_review_turn = true;
-				session.goal_turn_kind = goal_turn_kind;
-				session.goal_turn_model_id = goal_turn_model_id;
-				session.goal_review_scheduled = goal_review_scheduled;
-				session.goal_review_goal_id = goal_review_goal_id;
-				session.goal_review_user_prompt = goal_review_user_prompt;
-				session.goal_review_assistant_text = goal_review_assistant_text;
-				session.goal_review_decision = goal_review_decision;
-			}
 			if (model_discovery_only)
 			{
 				session.model_discovery_only = false;
@@ -189,18 +164,23 @@ namespace uam::acp_detail
 				}
 			}
 			session.queued_user_prompts = std::move(queued_prompts);
-			if (undelivered_prompt)
-			{
-				session.queued_prompt = std::move(queued_prompt);
-				session.processing = true;
-			}
+			if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
 			session.last_error = message;
 			session.lifecycle_state = kAcpLifecycleError;
-			if (!hold_for_explicit_recovery && (undelivered_prompt || !session.queued_user_prompts.empty()) && session.managed_agent_run_id.empty() &&
+			if (!hold_for_explicit_recovery && (turn.undelivered || !session.queued_user_prompts.empty()) && session.managed_agent_run_id.empty() &&
 			    restart_safe)
 			{
-				session.reconnect_pending = true;
-				session.reconnect_not_before_time_s = GetAppTimeSeconds() + kFatalTransportReconnectDelaySeconds;
+				if (model_discovery_only)
+				{
+					// The waiting message has not had its own start yet.
+					session.reconnect_pending = true;
+					session.reconnect_not_before_time_s = GetAppTimeSeconds() + kFatalTransportReconnectDelaySeconds;
+				}
+				else
+				{
+					RecordAcpStartupFailure(app, session, chat, message);
+					if (!session.reconnect_pending) return;
+				}
 				AppendAcpDiagnostic(session, "reconnect", "scheduled_after_transport_failure", "", "", false, 0,
 				                    "Queued prompts will resume on a fresh structured transport.");
 			}

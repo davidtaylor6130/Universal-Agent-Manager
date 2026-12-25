@@ -4252,20 +4252,24 @@ describe('ChatView', () => {
     }
   })
 
-  it.each(['restart', 'output', 'refused'] as const)('presents a timeout stop as a notice and restarts it after saving the raised limit (%s)', async (branch) => {
+  it.each(['restart', 'output', 'queued', 'queue-changed', 'refused'] as const)('presents a timeout stop as a notice and restarts it after saving the raised limit (%s)', async (branch) => {
     const order: string[] = []
     const setMemorySettings = vi.fn(async () => { order.push('save'); return true })
     const retryFailedMessage = vi.fn(async () => { order.push('retry'); return branch === 'refused' ? { ok: false, error: 'Wait for pending runtime work.' } : { ok: true } })
+    const queued = branch === 'queued' || branch === 'queue-changed'
+    const resumeQueuedAcpPrompts = vi.fn(async () => { order.push('resume'); if (branch === 'queue-changed') throw new Error('The queue changed.'); return true })
     const user = { ...useAppStore.getState().messages['chat-1'][0] }
     useAppStore.setState((state) => ({
       setMemorySettings,
       retryFailedMessage,
+      resumeQueuedAcpPrompts,
       activeTurnInactivityTimeoutSeconds: 1800,
       messages: { ...state.messages, 'chat-1': branch === 'output' ? [user, { ...user, id: 'partial', role: 'assistant', content: 'Partial answer' }] : [user] },
       acpBindingBySessionId: {
         ...state.acpBindingBySessionId,
         'chat-1': { ...state.acpBindingBySessionId['chat-1'], lifecycleState: 'error', processing: false, running: true,
           lastError: 'Internal error: The operation timed out.', timeoutStop: { label: 'OpenCode request timeout', seconds: 1800 },
+          queueHeld: queued, queuedPrompts: queued ? [{ id: 'waiting', revision: 1, text: 'Next message', attachments: [], uamAgentId: '', markdownStoreFiles: [], goalMode: false, goalId: '' }] : [],
           pendingPermission: null, pendingUserInput: null, turnEvents: [] },
       },
     }))
@@ -4276,12 +4280,34 @@ describe('ChatView', () => {
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
       expect(host.querySelector('[aria-label="Dismiss composer error"]')).toBeNull()
       expect(host.textContent).toContain('OpenCode request timeout (30 min) expired')
-      const restart = Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Restart with +15 min')!
+      const buttonNamed = (name: string) => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === name)
+      const restart = buttonNamed(queued ? 'Resume queue with +15 min' : 'Restart with +15 min')!
+      // One notice at a time: its own action resumes the queue.
+      expect(host.querySelector('.uam-queue-held')).toBeNull()
       await act(async () => { restart.click() })
       expect(setMemorySettings).toHaveBeenCalledWith({ activeTurnInactivityTimeoutSeconds: 2700 })
       if (branch === 'output') {
         expect(retryFailedMessage).not.toHaveBeenCalled()
-        expect(host.textContent).toContain('This turn already produced output')
+        // Only a new message goes on from here, so the notice closes and says so once.
+        expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).toBeNull()
+        expect(reportedText()).toContain('Timeout raised to 45 min. Send a message to continue.')
+      } else if (queued) {
+        expect(retryFailedMessage).not.toHaveBeenCalled()
+        expect(order).toEqual(branch === 'queued' ? ['save', 'resume'] : ['save', 'resume', 'save'])
+        expect(resumeQueuedAcpPrompts).toHaveBeenCalledExactlyOnceWith('chat-1', [{ id: 'waiting', revision: 1 }])
+        if (branch === 'queue-changed') expect(host.querySelector('[role="alert"]')?.textContent).toContain('The queue changed.')
+        if (branch === 'queued') {
+          // The queue goes on, so the notice closes before the provider clears its error; a later timeout shows again.
+          expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).toBeNull()
+          const stopped = useAppStore.getState().acpBindingBySessionId['chat-1']
+          const show = (binding: Partial<typeof stopped>) => act(() => useAppStore.setState((state) => ({ acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...stopped, ...binding } } })))
+          show({ lifecycleState: 'processing', processing: true, lastError: '', timeoutStop: undefined, queueHeld: false, queuedPrompts: [] })
+          show({ queueHeld: false, queuedPrompts: [] })
+          expect(host.querySelector('[aria-label="Dismiss timeout notice"]')).not.toBeNull()
+        } else {
+          act(() => host.querySelector<HTMLButtonElement>('[aria-label="Dismiss timeout notice"]')!.click())
+          expect(buttonNamed('Resume queue')).toBeDefined()
+        }
       } else {
         // A refused restart saves the previous limit back, so the setting is not left raised.
         expect(order).toEqual(branch === 'refused' ? ['save', 'retry', 'save'] : ['save', 'retry'])

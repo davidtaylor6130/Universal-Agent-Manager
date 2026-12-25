@@ -2294,6 +2294,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const timeoutStop = acp?.timeoutStop && currentAcpError && !acp.promptActionError ? acp.timeoutStop : undefined
   // While the stop's cancel is still settling, the turn is not yet restartable.
   const timeoutStopShown = Boolean(timeoutStop) && !acp?.processing && currentAcpErrorKey !== dismissedAcpErrorKey
+  const queueHeld = Boolean(acp?.queueHeld && acp.queuedPrompts?.length)
   const liveDividerOpen = Boolean(acp?.compacting) || isWaitingOnSubagents(acp) || waitingForLimit || Boolean(stoppedStatusLabel) || timeoutStopShown
   useEffect(() => {
     // Live dividers sit at the end of the transcript; bring them into view as a new message would.
@@ -2434,20 +2435,30 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Decide whether an in-place restart is possible before any side effect.
     const chatMessages = useAppStore.getState().messages[session.id] ?? []
     const lastUser = lastUserMessageIndex(chatMessages)
-    const queued = (acp?.queuedPrompts?.length ?? 0) > 0
-    const retryable = lastUser >= 0 && canRetryMessageInPlace(chatMessages, lastUser) && !queued
+    // Messages waiting behind the stopped turn go on from it, so they are resumed instead of sending its own message again.
+    const queue = acp?.queueHeld ? acp.queuedPrompts ?? [] : []
+    const retryable = queue.length > 0 || (lastUser >= 0 && canRetryMessageInPlace(chatMessages, lastUser))
     // A tool-call limit stop raises that limit; any other owned timeout raises the turn timeout.
     const toolLimit = timeoutStop?.kind === 'tool'
     const previous = useAppStore.getState()[toolLimit ? 'toolCallTimeoutSeconds' : 'activeTurnInactivityTimeoutSeconds']
-    return restartWithRaisedTimeout({
+    const outcome = await restartWithRaisedTimeout({
       previous,
       raised: Math.min(MAX_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, previous + TIMEOUT_RESTART_STEP_SECONDS),
-      queued,
       retryable,
       saveTimeout: (seconds) => setMemorySettings(toolLimit ? { toolCallTimeoutSeconds: seconds } : { activeTurnInactivityTimeoutSeconds: seconds }),
-      retry: () => retryFailedMessage(session.id, lastUser + historyStartIndex),
+      retry: async () => queue.length === 0
+        ? retryFailedMessage(session.id, lastUser + historyStartIndex)
+        : resumeQueuedAcpPrompts(session.id, queue.map((prompt) => ({ id: prompt.id!, revision: prompt.revision! })))
+          .then((ok) => ({ ok, error: 'The queue may have changed.' }), (error) => ({ ok: false, error: failureDetail(error) })),
       limitName: toolLimit ? 'Tool call limit' : 'Timeout',
     })
+    if (outcome?.tone === 'error') return outcome
+    // The turn or its queue goes on, or only a new message continues it: the notice has nothing left to offer.
+    setDismissedAcpErrorKey(currentAcpErrorKey)
+    if (!outcome) return undefined
+    reportAppNotice(outcome.message, 'info')
+    composerInputRef.current?.focus({ preventScroll: true })
+    return undefined
   }
   const retryUnsent = async (index: number) => {
     if (session.importedReadOnly || !canChangeProvider || branchingMessageIndex !== null || editingMessageIndex !== null) return false
@@ -4096,6 +4107,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   timeoutStop={timeoutStop}
                   onRestart={timeoutStop.kind === 'loop' ? restartLoopedTurn : restartTimedOutTurn}
                   restartLabel={loopRestartsInNewChat ? 'Continue in new chat' : 'Restart'}
+                  queueHeld={queueHeld}
                   onDismiss={() => setDismissedAcpErrorKey(currentAcpErrorKey)}
                   copyAction={<CopyTextButton text={buildAcpErrorCopyText({ ...acp, lastError: currentAcpError }, currentErrorTitle)} label="Copy error" title="Copy error details" />}
                 />
@@ -4249,7 +4261,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               {claudePlanPrompt && claudePlanPrompt.context.references.length > 0 && <> The prompt keeps the reference snapshots selected when you pressed Send; new selections belong to your next message.</>}
             </ConfirmDialog>}
             <InlinePromptQueue key={session.id} steerUnavailable={Boolean(acp?.computePoolWait)}
-              held={Boolean(acp?.queueHeld && acp.queuedPrompts?.length)} onResume={(expected) => resumeQueuedAcpPrompts(session.id, expected)} prompts={acp?.queuedPrompts ?? []} disabled={steering || session.importedReadOnly}
+              held={queueHeld} resumeElsewhere={timeoutStopShown && timeoutStop?.kind !== 'loop' && (timeoutStop?.seconds ?? 0) > 0} onResume={(expected) => resumeQueuedAcpPrompts(session.id, expected)} prompts={acp?.queuedPrompts ?? []} disabled={steering || session.importedReadOnly}
               onEdit={(id, revision, text, retainedAttachmentIds) => editQueuedAcpPrompt(session.id, id, revision, text, retainedAttachmentIds)}
               onReorder={(expected, orderedIds) => reorderQueuedAcpPrompts(session.id, expected, orderedIds)}
               onRemove={(index, expected) => expected ? removeQueuedAcpPrompt(session.id, index, expected) : removeQueuedAcpPrompt(session.id, index)}
