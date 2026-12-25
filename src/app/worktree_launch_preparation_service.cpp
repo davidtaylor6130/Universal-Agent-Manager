@@ -192,6 +192,7 @@ namespace uam
 			};
 			if (!command("SVN status", source, {"status"}, status)) return false;
 			if (conflicts(status)) { error = "Resolve SVN conflicts before starting the chat."; return false; }
+			if (svn_history::UnfinishedSwitch(status)) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
 			const auto locked = [](const std::string& value)
 			{
 				std::istringstream lines(value);
@@ -853,6 +854,8 @@ namespace uam
 			return {WorktreeLaunchPreparationState::Failed, scope_error, {}};
 		if (app.worktree_operation_chat_ids.contains(chat.id) && !app.worktree_launch_preparations.contains(chat.id))
 			return {WorktreeLaunchPreparationState::Pending, {}, {}};
+		// A chat created or moved here since the switch began has no operation of its own, yet its files are being replaced.
+		if (VcsWorkingCopyBeingSwitched(app, chat)) return {WorktreeLaunchPreparationState::Pending, {}, {}};
 		const std::unordered_map<std::string, std::shared_ptr<WorktreeLaunchPreparationTask>>::iterator found = app.worktree_launch_preparations.find(chat.id);
 		if (found != app.worktree_launch_preparations.end())
 		{

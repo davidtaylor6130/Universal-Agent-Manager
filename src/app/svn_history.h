@@ -47,6 +47,11 @@ namespace uam::svn_history
 	/// <summary>One "External 'x' could not be updated." line per external svn reported (W205011), in order.</summary>
 	std::vector<std::string> ExternalUpdateWarnings(std::string_view output);
 
+	/// <summary>True for `svn status` output of a working copy a stopped `svn switch` left part way: the folder itself is
+	/// incomplete and paths below it still follow the previous branch. An update would drop that mark and keep the mix, and a
+	/// commit could go to both branches; switching again from the branch picker completes it.</summary>
+	bool UnfinishedSwitch(std::string_view status_output);
+	inline constexpr std::string_view kUnfinishedSwitch = "A branch switch did not finish, so some files here are still from the previous branch. Choose a branch in the branch picker to finish it first.";
 	/// <summary>True for the row of a file that comes from `svn:externals` (column 5), changed here or not.</summary>
 	bool IsExternalFile(const VcsChangedFile& file);
 	/// <summary>True when a status row is text- (column 1), property- (column 2) or tree- (column 7) conflicted.</summary>

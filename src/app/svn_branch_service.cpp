@@ -290,6 +290,7 @@ namespace uam
 			}
 			return count > 0;
 		}
+		bool Attribute(const std::string& tag, const std::string& name, std::string& value);
 		class Probe
 		{
 		  public:
@@ -379,6 +380,13 @@ namespace uam
 				static const std::regex empty_status(R"(\s*<\?xml[^?]*\?>\s*<status>\s*<target\s+path="[^"<>]*"\s*>\s*</target>\s*</status>\s*)");
 				return std::regex_match(output, empty_status);
 			}
+			/// Clean, or left part way by a switch that was stopped, which switching again completes.
+			bool ReadyToSwitch(const SvnBranchContext& context, bool& unfinished)
+			{
+				unfinished = false;
+				if (Clean(context)) return true;
+				return m_failure.empty() && (unfinished = Unfinished(context));
+			}
 			bool NoExternals(const std::string& target, const std::string& revision = {})
 			{
 				std::vector<std::string> args{"propget", "--non-interactive", "--xml", "--recursive", "svn:externals"};
@@ -390,6 +398,33 @@ namespace uam
 			}
 			static bool Numeric(const std::string& value) { return !value.empty() && value.size() <= 20 && std::all_of(value.begin(), value.end(), [](unsigned char c) { return c >= '0' && c <= '9'; }); }
 		  private:
+			/// How svn leaves a stopped switch after a cleanup: the root is incomplete at its new URL, and what was not reached
+			/// still follows the old one. Any change, untracked path, conflict, external, lock or missing file refuses as Clean does.
+			bool Unfinished(const SvnBranchContext& context)
+			{
+				std::string output, root, path, item, props, value;
+				if (!RunTree({"status", "--non-interactive", "--xml", "--no-ignore", "--", context.directory + "@"}, output, kInventoryLimit))
+				{
+					if (output.size() > kInventoryLimit) m_failure.clear();
+					return false;
+				}
+				const auto tag_at = [&](const std::size_t at) { return output.substr(at, output.find('>', at) - at + 1); };
+				const auto target = output.find("<target");
+				if (target == std::string::npos || !Attribute(tag_at(target), "path", root)) return false;
+				bool root_incomplete = false;
+				for (auto at = output.find("<entry"); at != std::string::npos; at = output.find("<entry", at + 1))
+				{
+					const auto status = output.find("<wc-status", at), end = output.find("</entry>", at);
+					if (status == std::string::npos || end == std::string::npos || status > end || !Attribute(tag_at(at), "path", path)) return false;
+					const std::string tag = tag_at(status);
+					if (!Attribute(tag, "item", item) || (Attribute(tag, "props", props) && props != "none" && props != "normal")) return false;
+					for (const char* other : {"wc-locked", "copied", "tree-conflicted", "file-external", "moved-to", "moved-from"})
+						if (Attribute(tag, other, value)) return false;
+					if (item != "incomplete" && (item != "normal" || !Attribute(tag, "switched", value) || value != "true")) return false;
+					root_incomplete = root_incomplete || (item == "incomplete" && path == root);
+				}
+				return root_incomplete;
+			}
 			/// svnversion's one-line summary of the whole working copy (`5`, `3:5MSP`): its size does not grow with the copy.
 			bool WorkingCopyRange(const std::string& directory, std::string& range)
 			{
@@ -463,9 +498,10 @@ namespace uam
 	namespace
 	{
 		constexpr int kCopyTimeoutMs = 120000;
-		/// A switch downloads whatever differs, so this only ends one that hangs: stopping a working one leaves the working
-		/// copy half switched and locked.
+		/// A switch downloads whatever differs, so this only ends one that hangs.
 		constexpr int kSwitchTimeoutMs = 60 * 60 * 1000;
+		/// Also the longest a quit waits after stopping a switch.
+		constexpr int kCleanupTimeoutMs = 60000;
 
 		/// A command allowed longer than a probe's reads: the commit, the main line's externals and the switch.
 		bool RunLong(const SvnBranchRunner& runner, const std::vector<std::string>& args, const int timeout_ms, std::string& output, std::string& failure)
@@ -475,8 +511,8 @@ namespace uam
 			return runner(args, timeout_ms, output, failure) && output.size() <= kOutputLimit;
 		}
 
-		/// The one switch command, for a chosen folder and for a branch just created; `failure` ends with a full stop.
-		/// Deliberate switch only: no checkout, --force, --ignore-ancestry, cleanup or rollback. --quiet, because one line per
+		/// The one switch command, for a chosen folder and for a branch just created; `failure` says why it did not finish and
+		/// how to go on. Deliberate switch only: no checkout, --force, --ignore-ancestry or rollback. --quiet, because one line per
 		/// changed file would pass the output limit on a large switch and end it midway.
 		/// switch keeps a destination's "@" suffix as part of the path, so a trailing "/" stops SVN's peg-revision split instead:
 		/// on Windows "copy @rev" otherwise loses the space before "@" and names a different folder.
@@ -485,6 +521,18 @@ namespace uam
 			std::string output;
 			if (RunLong(runner, {"switch", "--quiet", "--non-interactive", "--ignore-externals", "--accept", "postpone", "--depth", "infinity", "-r", revision, "--", target_url + "@" + revision, directory + "/"}, kSwitchTimeoutMs, output, failure)) return true;
 			if (!failure.empty() && failure.back() != '.') failure += '.';
+			if (!failure.empty()) failure += ' ';
+			// Another svn command holds this working copy: nothing was switched, and a cleanup would break that command's lock.
+			if (failure.find("E155004") != std::string::npos || failure.find("E155037") != std::string::npos)
+			{
+				failure += "Nothing was rolled back; inspect the working copy before retrying.";
+				return false;
+			}
+			// A stopped svn leaves its own lock and unfinished steps behind; cleanup completes and clears them, so the working
+			// copy can be used again. What was not reached yet still follows the previous folder.
+			std::string ignored;
+			if (!RunLong(runner, {"cleanup", "--non-interactive", "--", directory + "@"}, kCleanupTimeoutMs, output, ignored)) failure += "Run svn cleanup in the working copy first. ";
+			failure += "Nothing was rolled back, so some files may still be from the previous folder. Choose the new folder again to finish, or the previous one to go back.";
 			return false;
 		}
 	}
@@ -504,8 +552,9 @@ namespace uam
 		if (expected.parent.empty() || result.context != expected) { result.error = "The SVN working copy or repository changed; discover the folders again."; return result; }
 		const auto choice = std::find_if(result.branches.begin(), result.branches.end(), [&](const auto& item) { return item.path == path; });
 		if (choice == result.branches.end()) { result.error = "Choose a directory from the current SVN discovery."; return result; }
-		if (!probe.Clean(result.context)) { result.error = probe.Explain("Resolve changes, ignored/untracked paths, conflicts, externals and switched children before switching SVN folders.", "Could not read the working copy's status."); return result; }
-		if (choice->current) { result.ok = true; return result; }
+		bool unfinished = false;
+		if (!probe.ReadyToSwitch(result.context, unfinished)) { result.error = probe.Explain("Resolve changes, ignored/untracked paths, conflicts, externals and switched children before switching SVN folders.", "Could not read the working copy's status."); return result; }
+		if (choice->current && !unfinished) { result.ok = true; return result; }
 		const auto target = result.context.repository + UrlPath(path.substr(1));
 		std::string uuid, kind, failure;
 		if (!probe.NoExternals(expected.directory) || !probe.NoExternals(target, expected.repository_revision))
@@ -515,13 +564,11 @@ namespace uam
 		{ result.error = probe.Explain("The selected SVN folder no longer belongs to this repository.", "Could not read the selected SVN folder."); return result; }
 		SvnBranchContext current;
 		if (!VerifyScope(scope, result.error) || !probe.Read(scope, current) || current.url != expected.url || current.revision != expected.revision ||
-		    current.uuid != expected.uuid || current.repository != expected.repository || !probe.Clean(current))
+		    current.uuid != expected.uuid || current.repository != expected.repository || !probe.ReadyToSwitch(current, unfinished))
 		{ result.error = probe.Explain("The working copy changed before switching; discover the folders again.", "Could not recheck the working copy before switching."); return result; }
 		if (!RunSwitch(runner, target, expected.repository_revision, expected.directory, failure))
 		{
-			result.error = "SVN did not confirm the switch.";
-			if (!failure.empty()) result.error += " " + failure;
-			result.error += " Nothing was rolled back; inspect the working copy before retrying.";
+			result.error = "SVN did not confirm the switch. " + failure;
 			return result;
 		}
 		// A long switch has used up the first probe's time; the confirmation gets its own.
@@ -645,6 +692,11 @@ namespace uam
 	bool SvnCommandChangesRepository(const std::vector<std::string>& args)
 	{
 		return !args.empty() && (args.front() == "copy" || args.front() == "switch");
+	}
+
+	bool SvnCommandRunsToItsEnd(const std::vector<std::string>& args)
+	{
+		return !args.empty() && (args.front() == "copy" || args.front() == "log" || args.front() == "cleanup");
 	}
 
 	namespace
@@ -772,7 +824,7 @@ namespace uam
 		if (target.starts_with(source + "/")) return refuse("A branch cannot be created inside the folder it copies. Check the repository's layout in Settings.");
 
 		// One server-side commit; no --parents, so a missing branches folder can never be created by accident. A stoppable
-		// runner must let it finish (SvnCommandChangesRepository).
+		// runner must let it finish (SvnCommandRunsToItsEnd).
 		std::string output, failure;
 		const bool copied = RunLong(runner, {"copy", "--non-interactive", "--force-log", "-m", request.message, "--", source_url + "@" + source_revision, target_url}, kCopyTimeoutMs, output, failure);
 		const std::string printed = copied ? PrintedRevision(output) : std::string{};
@@ -807,9 +859,9 @@ namespace uam
 		SvnBranchContext current;
 		std::string scope_error;
 		if (!VerifyScope(scope, scope_error) || !settle.Read(scope, current) || !SameSvnWorkingCopy(current, working) || !settle.Clean(current))
-			return refuse(created + "The working copy changed meanwhile. Switch to the branch from the picker once it is clean.");
+			return refuse(created + settle.Explain("The working copy changed meanwhile. Switch to the branch from the picker once it is clean.", "Could not recheck the working copy before switching."));
 		if (!RunSwitch(runner, target_url, committed, working.directory, failure))
-			return refuse(created + "SVN did not confirm switching." + (failure.empty() ? "" : " " + failure) + " Inspect the working copy before retrying; no automatic rollback was attempted.");
+			return refuse(created + "SVN did not confirm switching. " + failure);
 		Probe verify(runner);
 		if (!verify.Read(scope, current) || Location(current) != target || current.uuid != working.uuid ||
 		    current.repository != working.repository || current.revision != committed || !verify.Clean(current))

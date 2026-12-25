@@ -76,7 +76,7 @@ namespace
 				commands.push_back(args);
 				// Reads stay within a probe's 10 seconds; the commit, the switch and reads of every file get longer.
 				const bool tree = args[0] == "svnversion" || args[0] == "status" || args[0] == "propget" || (args[0] == "info" && args[4] == "--depth" && args[5] == "infinity");
-				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : args[0] == "copy" || tree ? 120000 : 10000), "command timeout is bounded");
+				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : args[0] == "copy" || tree ? 120000 : args[0] == "cleanup" ? 60000 : 10000), "command timeout is bounded");
 				output.clear();
 				const std::string target = args.back();
 				const bool local = !target.starts_with("file:");

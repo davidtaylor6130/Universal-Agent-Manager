@@ -2024,6 +2024,8 @@ namespace uam
 		std::optional<PendingDeletion> pending_deletion;
 		std::uint64_t pending_deletion_attempts = 0;
 		std::unordered_set<std::string> worktree_operation_chat_ids;
+		/// Workspace folders whose branch is being switched, by switching chat: only these are closed to other chats meanwhile.
+		std::unordered_map<std::string, std::filesystem::path> branch_switch_folders;
 		std::shared_ptr<const ManagedWorktreeFamily> worktree_cleanup_family;
 		std::unordered_map<std::string, std::shared_ptr<ChatBaselinePreparation>> repository_baseline_preparations;
 		std::vector<std::shared_ptr<ChatBaselinePreparation>> retired_repository_baseline_preparations;

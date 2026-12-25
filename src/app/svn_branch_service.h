@@ -51,8 +51,8 @@ namespace uam
 	/// The adapter runs `svn args...` (argv only; a first argument `svnversion` runs that tool instead) within `timeout_ms`, fills `output` and returns true on success. On failure
 	/// it may set `failure` to one line for the person, which the service adds to its own refusal.
 	using SvnBranchRunner = std::function<bool(const std::vector<std::string>& args, int timeout_ms, std::string& output, std::string& failure)>;
-	/// RunSvn-backed adapter: the shared SVN environment, `stop` ends a read in flight (never a command
-	/// SvnCommandChangesRepository names once started), failures read as SvnFailureMessage and are logged.
+	/// RunSvn-backed adapter: the shared SVN environment, `stop` ends a read or a switch in flight (never a command
+	/// SvnCommandRunsToItsEnd names), failures read as SvnFailureMessage and are logged.
 	SvnBranchRunner CreateSvnBranchRunner(std::stop_token stop = {});
 
 	/// Captures local workspace ownership using the same projection as the composer bridge.
@@ -65,7 +65,8 @@ namespace uam
 	SvnBranchResult DiscoverSvnBranches(const SvnBranchScope&, const std::string& parent, const SvnBranchRunner&,
 	    const std::vector<SvnRepositoryLayout>* layouts = nullptr);
 	/// Rechecks working-copy identity, clean status, foreign users and pinned discovery before switch. Foreign users refuse
-	/// before any svn command runs.
+	/// before any svn command runs. A switch that fails or is stopped is followed by `svn cleanup`, never a rollback: the
+	/// working copy is then unlocked but part way, and choosing either folder again here finishes the switch or goes back.
 	SvnBranchResult SwitchSvnBranch(const SvnBranchScope&, const SvnBranchContext& expected,
 	    const std::string& path, const SvnBranchRunner&, const std::vector<SvnRepositoryLayout>* layouts = nullptr);
 
@@ -126,7 +127,9 @@ namespace uam
 	    const std::vector<SvnRepositoryLayout>&, const SvnBranchRunner&);
 
 	/// <summary>True for the svn commands branch selection and creation run that change the repository or the working copy
-	/// (`copy` commits, `switch` rewrites the working copy). A runner that can be stopped must let these finish once started:
-	/// stopping one midway leaves an unconfirmed commit or a locked, half-switched working copy.</summary>
+	/// (`copy` commits, `switch` rewrites the working copy). A runner that can be stopped never starts one after the stop.</summary>
 	bool SvnCommandChangesRepository(const std::vector<std::string>& args);
+	/// <summary>True for the svn commands a stop must not end: a `copy` commit, the `log` read that confirms it and the
+	/// `cleanup` that unlocks the working copy after a stopped switch. All have short limits, unlike a `switch`.</summary>
+	bool SvnCommandRunsToItsEnd(const std::vector<std::string>& args);
 }

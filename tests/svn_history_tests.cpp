@@ -1,11 +1,23 @@
 #include "test_harness.h"
+#include "app/chat_domain_service.h"
+#include "app/chat_lifecycle_service.h"
 #include "app/svn_branch_service.h"
 #include "app/svn_history.h"
 #include "app/vcs_provider.h"
+#include "app/worktree_launch_preparation_service.h"
+#include "cef/pending_operation_gate.h"
 #include "common/platform/platform_services.h"
 
 #include <algorithm>
+#include <regex>
 #include <stop_token>
+#include <thread>
+
+#if !defined(_WIN32)
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
 
 using namespace uam_test;
 
@@ -1200,8 +1212,7 @@ UAM_TEST(SvnBranchRunnerReadsANonAsciiWorkingCopyWithoutALaunchLocale)
 
 UAM_TEST(SvnBranchRunnerNeverStartsACommandThatChangesTheRepositoryAfterAStop)
 {
-	// The stoppable runner never stops a copy commit or a switch once started, so a stop that came first means it never
-	// starts; no svn is needed, because neither command reaches the client.
+	// A stop that came first means a copy commit or a switch never starts; no svn is needed, because neither reaches the client.
 	std::stop_source stopped;
 	stopped.request_stop();
 	const uam::SvnBranchRunner run = uam::CreateSvnBranchRunner(stopped.get_token());
@@ -1214,4 +1225,202 @@ UAM_TEST(SvnBranchRunnerNeverStartsACommandThatChangesTheRepositoryAfterAStop)
 		UAM_ASSERT_EQ(failure, std::string("Canceled."));
 	}
 	UAM_ASSERT(!uam::SvnCommandChangesRepository({"info", "--show-item", "revision"}));
+}
+
+UAM_TEST(SvnBranchStopEndsASwitchButNeverACommitOrTheCleanup)
+{
+	for (const char* command : {"copy", "log", "cleanup"}) UAM_ASSERT(uam::SvnCommandRunsToItsEnd({command, "--non-interactive"}));
+	for (const char* command : {"switch", "info", "status", "list", "propget"}) UAM_ASSERT(!uam::SvnCommandRunsToItsEnd({command, "--non-interactive"}));
+	UAM_ASSERT(!uam::SvnCommandRunsToItsEnd({}));
+	if (!RealSvnAvailable()) return;
+	const SvnHistoryRepository svn;
+	const std::string directory = uam::paths::Utf8PathString(svn.checkout);
+	std::string output, failure;
+#if !defined(_WIN32)
+	// A server that takes the connection and never answers holds svn for as long as it is allowed to run.
+	const int listener = socket(AF_INET, SOCK_STREAM, 0);
+	UAM_ASSERT(listener >= 0);
+	struct Guard { int socket; ~Guard() { close(socket); } } guard{listener};
+	sockaddr_in address{};
+	address.sin_family = AF_INET;
+	address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	socklen_t size = sizeof(address);
+	UAM_ASSERT(bind(listener, reinterpret_cast<const sockaddr*>(&address), size) == 0 && listen(listener, 4) == 0 && getsockname(listener, reinterpret_cast<sockaddr*>(&address), &size) == 0);
+	std::stop_source stop;
+	const uam::SvnBranchRunner run = uam::CreateSvnBranchRunner(stop.get_token());
+	std::jthread stopper([&stop] { std::this_thread::sleep_for(std::chrono::milliseconds(500)); stop.request_stop(); });
+	UAM_ASSERT(!run({"switch", "--quiet", "--non-interactive", "--", "svn://127.0.0.1:" + std::to_string(ntohs(address.sin_port)) + "/repository/trunk", directory}, 20000, output, failure));
+	UAM_ASSERT_EQ(failure, std::string("Canceled."));
+#endif
+	// The cleanup that unlocks the working copy still runs after that stop, or it would stay locked.
+	std::stop_source stopped;
+	stopped.request_stop();
+	const bool cleaned = uam::CreateSvnBranchRunner(stopped.get_token())({"cleanup", "--non-interactive", "--", directory + "@"}, 60000, output, failure);
+	if (!cleaned) throw TestFailure("cleanup after a stop failed: " + failure);
+}
+
+UAM_TEST(SvnInterruptedSwitchCanBeFinishedOrUndoneFromThePicker)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir temp{"uam-svn-interrupted-switch"};
+	const fs::path root = fs::canonical(temp.root), repository = root / "repository", checkout = root / "wc @1", other = root / "other";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(uam::paths::Utf8PathString(repository))));
+	const std::string generic = repository.generic_string();
+	const std::string url = "file://" + std::string(generic.starts_with('/') ? "" : "/") + generic;
+	Svn(root, {"mkdir", url + "/trunk", url + "/branches", "-m", "layout"});
+	Svn(root, {"checkout", url + "/trunk", uam::paths::Utf8PathString(checkout)});
+	for (const char* folder : {"a", "m", "z"})
+	{
+		fs::create_directories(checkout / folder);
+		for (const char* file : {"1.txt", "2.txt", "3.txt"}) UAM_ASSERT(uam::io::WriteTextFile(checkout / folder / file, "trunk\n"));
+		Svn(checkout, {"add", folder});
+	}
+	Svn(checkout, {"commit", "-m", "files"});
+	Svn(checkout, {"update"});
+	Svn(root, {"copy", url + "/trunk", url + "/branches/x", "-m", "branch"});
+	Svn(root, {"checkout", url + "/branches/x", uam::paths::Utf8PathString(other)});
+	// Revision 4 holds one changed file and revision 5 the others, so damaging revision 4 ends a switch part way, as a
+	// stopped download does, at the same place every time.
+	UAM_ASSERT(uam::io::WriteTextFile(other / "m" / "2.txt", "branch\n"));
+	Svn(other, {"commit", "-m", "middle"});
+	UAM_ASSERT(uam::io::WriteTextFile(other / "a" / "1.txt", "branch\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(other / "z" / "3.txt", "branch\n"));
+	Svn(other, {"commit", "-m", "edges"});
+	const fs::path revision = repository / "db" / "revs" / "0" / "4";
+	const std::string intact = ReadFile(revision);
+	std::string damaged = intact;
+	std::smatch digest;
+	UAM_ASSERT(std::regex_search(intact, digest, std::regex(R"(type: file[^]*?text: \d+ \d+ \d+ \d+ ([0-9a-f]{32}))")));
+	char& first = damaged[static_cast<std::size_t>(digest.position(1))];
+	first = first == '0' ? '1' : '0';
+	fs::permissions(revision, fs::perms::owner_write, fs::perm_options::add);
+	const auto write_revision = [&](const std::string& bytes)
+	{
+		std::ofstream(revision, std::ios::binary | std::ios::trunc) << bytes;
+	};
+
+	const uam::SvnBranchScope scope{checkout, checkout, {}, true};
+	const std::vector<SvnRepositoryLayout> svn_layouts;
+	int cleanups = 0;
+	const uam::SvnBranchRunner run = [&cleanups, svn = uam::CreateSvnBranchRunner()](const std::vector<std::string>& args, const int timeout, std::string& output, std::string& failure)
+	{
+		if (args.front() == "cleanup") ++cleanups;
+		return svn(args, timeout, output, failure);
+	};
+	const auto switch_to = [&](const std::string& path)
+	{
+		const uam::SvnBranchResult found = uam::DiscoverSvnBranches(scope, "^/branches", run, &svn_layouts);
+		if (!found.ok) throw TestFailure("an interrupted working copy is still listed: " + found.error);
+		return uam::SwitchSvnBranch(scope, found.context, path, run, &svn_layouts);
+	};
+	const auto interrupt = [&]()
+	{
+		write_revision(damaged);
+		const uam::SvnBranchResult stopped = switch_to("^/branches/x");
+		write_revision(intact);
+		UAM_ASSERT(!stopped.ok);
+		UAM_ASSERT(stopped.error.find("Choose the new folder again to finish, or the previous one to go back.") != std::string::npos);
+		UAM_ASSERT_EQ(uam::DiscoverSvnBranches(scope, {}, run).context.url, url + "/branches/x");
+	};
+
+	interrupt();
+	UAM_ASSERT_EQ(cleanups, 1);
+	// An update or a commit would settle the mix of two branches instead of finishing the switch.
+	uam::AppState app;
+	app.settings.svn_enabled = true;
+	ChatSession chat;
+	chat.workspace_directory = uam::paths::Utf8PathString(checkout);
+	UAM_ASSERT_EQ(uam::VcsCommitService().Update(app, chat, uam::VcsType::Svn).error, std::string(uam::svn_history::kUnfinishedSwitch));
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "z" / "1.txt", "mine\n"));
+	UAM_ASSERT_EQ(uam::VcsCommitService().Commit(app, chat, uam::VcsType::Svn, "mixed", {"z/1.txt"}).error, std::string(uam::svn_history::kUnfinishedSwitch));
+	// The person's own edit still refuses, as in any other working copy.
+	UAM_ASSERT(!switch_to("^/branches/x").ok);
+	UAM_ASSERT_EQ(ReadFile(checkout / "z" / "1.txt"), std::string("mine\n"));
+	Svn(checkout, {"revert", "z/1.txt"});
+
+	const uam::SvnBranchResult finished = switch_to("^/branches/x");
+	if (!finished.ok) throw TestFailure("choosing the new folder again finishes the switch: " + finished.error);
+	for (const char* file : {"a/1.txt", "m/2.txt", "z/3.txt"}) UAM_ASSERT(ReadFile(checkout / file).starts_with("branch"));
+
+	UAM_ASSERT(switch_to("^/trunk").ok);
+	interrupt();
+	const uam::SvnBranchResult back = switch_to("^/trunk");
+	if (!back.ok) throw TestFailure("choosing the previous folder goes back: " + back.error);
+	for (const char* file : {"a/1.txt", "m/2.txt", "z/3.txt"}) UAM_ASSERT(ReadFile(checkout / file).starts_with("trunk"));
+}
+
+UAM_TEST(BranchSwitchClosesOnlyItsOwnFolderToOtherChats)
+{
+	TempDir temp{"uam-branch-switch-folder"};
+	const fs::path switched = temp.root / "switched", elsewhere = temp.root / "elsewhere", moved = temp.root / "moved";
+	for (const fs::path& folder : {switched, elsewhere, moved}) fs::create_directories(folder);
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	const auto add = [&](const std::string& id, const fs::path& directory)
+	{
+		ChatFolder folder;
+		folder.id = "folder-" + id;
+		folder.title = id;
+		folder.directory = uam::paths::Utf8PathString(directory);
+		app.folders.push_back(folder);
+		ChatSession chat;
+		chat.id = id;
+		chat.folder_id = folder.id;
+		chat.workspace_directory = folder.directory;
+		app.chats.push_back(chat);
+	};
+	add("switching", switched);
+	add("other", elsewhere);
+	// Created while the switch runs: one below the same folder, one at the same path on another computer.
+	ChatSession added;
+	added.id = "added";
+	added.workspace_directory = uam::paths::Utf8PathString(switched / "below");
+	app.chats.push_back(added);
+	added.id = "remote";
+	added.execution_host_id = "ssh-host";
+	app.chats.push_back(added);
+	const auto chat = [&](const std::string& id) -> ChatSession& { return *ChatDomainService().FindChatById(app, id); };
+
+	const std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = app.worktree_retention_gate.TryAcquireMutation();
+	app.worktree_operation_chat_ids.insert("switching");
+	app.branch_switch_folders["switching"] = switched;
+	// What a commit, an update or a new chat elsewhere needs stays available; only worktree cleanup waits.
+	UAM_ASSERT(app.worktree_retention_gate.TryAcquireMutation());
+	UAM_ASSERT(!app.worktree_retention_gate.TryAcquireCleanup());
+	UAM_ASSERT(!uam::VcsWorkingCopyBeingSwitched(app, chat("other")));
+	UAM_ASSERT(!uam::VcsWorkingCopyBeingSwitched(app, chat("remote")));
+	UAM_ASSERT(uam::VcsWorkingCopyBeingSwitched(app, chat("added")));
+	UAM_ASSERT(uam::PrepareWorktreeForLaunch(app, chat("other")).state == uam::WorktreeLaunchPreparationState::Ready);
+	UAM_ASSERT(uam::PrepareWorktreeForLaunch(app, chat("added")).state == uam::WorktreeLaunchPreparationState::Pending);
+	for (const char* action : {"commitVcsChanges", "updateVcsWorkspace", "createSession"})
+		UAM_ASSERT(uam::cef::PendingOperationRefusal(action, uam::VcsWorkingCopyBeingSwitched(app, chat("other")), true, false).empty());
+	UAM_ASSERT(uam::cef::PendingOperationRefusal("cancelVcsRequest", true, true, false).empty());
+	// Neither the switched folder's own record nor another one can be pointed at different files meanwhile.
+	UAM_ASSERT(!RenameFolderById(app, "folder-switching", "switching", uam::paths::Utf8PathString(moved)));
+	UAM_ASSERT(!RenameFolderById(app, "folder-other", "other", uam::paths::Utf8PathString(switched / "below")));
+
+	app.worktree_operation_chat_ids.clear();
+	app.branch_switch_folders.clear();
+	UAM_ASSERT(uam::PrepareWorktreeForLaunch(app, chat("added")).state == uam::WorktreeLaunchPreparationState::Ready);
+	UAM_ASSERT(RenameFolderById(app, "folder-other", "other", uam::paths::Utf8PathString(moved)));
+}
+
+UAM_TEST(BranchSwitchRunsOnItsOwnThreadAndCanBeCanceled)
+{
+	// The handler needs a browser, so its wiring is read from the source; the services above are run for real.
+	const std::string source = ReadFile(fs::path(__FILE__).parent_path().parent_path() / "src/cef/chat_branch_handlers.cpp");
+	const auto body = [&](const std::string& name)
+	{
+		const std::size_t begin = source.find("void UamQueryHandler::" + name + "(");
+		UAM_ASSERT(begin != std::string::npos);
+		return source.substr(begin, source.find("\nvoid UamQueryHandler::", begin + 1) - begin);
+	};
+	const std::string submitted = body("HandleSwitchChatBranch"), switching = body("ContinueSwitchChatBranch"), ended = body("EndBranchSwitch");
+	UAM_ASSERT(submitted.find("TrackVcsRequest(request_id, stop_source, cb") < submitted.find("RunAsyncCefQuery"));
+	UAM_ASSERT(switching.find("TryAcquireCleanup") == std::string::npos);
+	UAM_ASSERT(switching.find("worktree_retention_gate.TryAcquireMutation()") < switching.find("RunAsyncCefQuery"));
+	UAM_ASSERT(switching.find("branch_switch_folders[chat->id]") < switching.find("RunAsyncCefQuery"));
+	UAM_ASSERT(switching.find("CefThread::CreateThread(\"uam-svn-switch\")") < switching.find("RunAsyncCefQuery"));
+	UAM_ASSERT(switching.find("worktree_operation_chat_ids.erase") == std::string::npos);
+	for (const char* state : {"worktree_operation_chat_ids", "branch_switch_folders", "m_branchSwitches"}) UAM_ASSERT(ended.find(std::string(state) + ".erase(chat_id)") != std::string::npos);
 }

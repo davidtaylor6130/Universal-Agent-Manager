@@ -29,11 +29,18 @@ namespace uam::diagnostics
 namespace
 {
 	void Check(bool condition, const std::string& message) { if (!condition) throw std::runtime_error(message); }
+	/// The exclusive lease now belongs to worktree cleanup alone; a branch switch holds a shared one, and
+	/// AppState::branch_switch_folders keeps others out of the switched folder (svn_history_tests.cpp).
 	void WorkspaceRemapLeaseCase()
 	{
 		uam::WorkspaceLeaseGate gate;
+		{
+			const auto switching = gate.TryAcquireMutation();
+			Check(static_cast<bool>(switching) && static_cast<bool>(gate.TryAcquireMutation()), "a new chat, a commit or an update runs beside a branch switch");
+			Check(!gate.TryAcquireCleanup(), "worktree cleanup waits for a branch switch");
+		}
 		auto exclusive = gate.TryAcquireCleanup();
-		Check(static_cast<bool>(exclusive), "switch owns an exclusive workspace lease");
+		Check(static_cast<bool>(exclusive), "cleanup owns an exclusive workspace lease");
 		bool remapped = false;
 		// Same dispatch guard as the CEF router; the directory mutation is injected.
 		const auto dispatch = [&](std::string_view action)
@@ -47,10 +54,10 @@ namespace
 			remapped = true;
 			return true;
 		};
-		Check(!dispatch("createSession") && !remapped, "new workspace users wait for the switch lease");
-		Check(!dispatch("renameFolder") && !remapped, "folder remapping cannot add a foreign working-copy user during switch");
+		Check(!dispatch("createSession") && !remapped, "new workspace users wait for the cleanup lease");
+		Check(!dispatch("renameFolder") && !remapped, "folder remapping waits for the cleanup lease");
 		exclusive.reset();
-		Check(dispatch("renameFolder") && remapped, "folder remapping resumes after the switch lease releases");
+		Check(dispatch("renameFolder") && remapped, "folder remapping resumes after the cleanup lease releases");
 	}
 	void BranchDispatchFailureCases()
 	{
@@ -62,7 +69,7 @@ namespace
 			const auto attempt = [&](int failure)
 			{
 				if (operations.contains("chat")) return false;
-				auto lease = gate.TryAcquireCleanup();
+				auto lease = gate.TryAcquireMutation();
 				if (!lease) return false;
 				operations.insert("chat");
 				const auto post = [&](int stage)
@@ -79,7 +86,7 @@ namespace
 			Check(!attempt(failed_stage), "injected first/second branch post failure returns failure");
 			Check(responses == 1 && switches == 0, "dispatcher sends only its single failure, no switch command");
 			Check(operations.empty(), "failed branch dispatch clears the chat operation marker");
-			{ auto next_lease = gate.TryAcquireCleanup(); Check(static_cast<bool>(next_lease), "failed request releases its existing exclusive lease"); }
+			{ auto next_lease = gate.TryAcquireCleanup(); Check(static_cast<bool>(next_lease), "failed request releases its lease"); }
 			Check(attempt(0) && switches == 1 && operations.empty(), "later request remains eligible after either post failure");
 		}
 	}
@@ -104,7 +111,7 @@ namespace
 		bool switch_ok = true, verify_switch = true;
 		/// Report URLs after a switch as svn does, with these characters unescaped.
 		bool plain_urls = false;
-		int switches = 0, reads = 0;
+		int switches = 0, reads = 0, cleanups = 0;
 		std::vector<std::string> switch_args;
 		/// Set to make one command fail the way RunSvn reports it: no output, and svn's reason as the failure line.
 		std::function<bool(const std::vector<std::string>&)> fails;
@@ -124,7 +131,8 @@ namespace
 				++reads;
 				// Reads that visit every file have their own limit; the switch only ends when it hangs.
 				const bool tree = args[0] == "svnversion" || args[0] == "status" || args[0] == "propget" || std::find(args.begin(), args.end(), "infinity") != args.end();
-				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : tree ? 120000 : 10000), "command timeout is bounded");
+				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : tree ? 120000 : args[0] == "cleanup" ? 60000 : 10000), "command timeout is bounded");
+				if (args[0] == "cleanup") ++cleanups;
 				if (fails && fails(args)) { failure = failure_text; return false; }
 				if (args[0] == "svnversion")
 				{
@@ -172,7 +180,7 @@ namespace
 							for (auto at = url.find(escaped); at != std::string::npos; at = url.find(escaped)) url.replace(at, 3, plain);
 					return switch_ok;
 				}
-				return false;
+				return args[0] == "cleanup";
 			};
 		}
 	};
@@ -284,6 +292,49 @@ namespace
 		Check(std::find(f.switch_args.begin(), f.switch_args.end(), "--quiet") != f.switch_args.end(), "a line per changed file cannot reach the output limit and end the switch");
 		std::cout << "PASS: a switch has time to finish\n";
 	}
+	/// A stopped switch is unlocked, never rolled back, and choosing either folder again carries on from where it stopped.
+	void InterruptedSwitchCases()
+	{
+		const std::string guidance = "Nothing was rolled back, so some files may still be from the previous folder. Choose the new folder again to finish, or the previous one to go back.";
+		const auto entry = [](const std::string& path, const std::string& attributes) { return "<entry\n   path=\"" + path + "\">\n<wc-status\n   " + attributes + "\n   revision=\"3\">\n</wc-status>\n</entry>\n"; };
+		const auto status = [](const std::string& entries) { return "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<status>\n<target\n   path=\"working-copy\">\n" + entries + "</target>\n</status>\n"; };
+		const std::string root = entry("working-copy", "item=\"incomplete\"\n   props=\"none\""), behind = entry("working-copy/z", "props=\"none\"\n   switched=\"true\"\n   item=\"normal\"");
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.failure_text = "Canceled.";
+			f.fails = [](const std::vector<std::string>& args) { return args[0] == "switch"; };
+			auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!result.ok && f.cleanups == 1 && result.error == "SVN did not confirm the switch. Canceled. " + guidance, "a stopped switch is unlocked and says how to go on: " + result.error);
+			f.fails = [](const std::vector<std::string>& args) { return args[0] == "switch" || args[0] == "cleanup"; };
+			result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!result.ok && result.error == "SVN did not confirm the switch. Canceled. Run svn cleanup in the working copy first. " + guidance, "a failed cleanup is named: " + result.error);
+		}
+		for (const char* chosen : {"^/lines/main", "^/lines/feature & fix"})
+		{
+			Fixture f; f.status = status(root + behind);
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(found.ok, "an interrupted working copy is listed: " + found.error);
+			// The finished switch leaves nothing behind.
+			const auto run = [&f, runner = f.Runner(), clean = status({})](const std::vector<std::string>& args, const int timeout, std::string& output, std::string& failure)
+			{
+				if (args[0] == "switch") f.status = clean;
+				return runner(args, timeout, output, failure);
+			};
+			const auto result = uam::SwitchSvnBranch(f.scope, found.context, chosen, run);
+			Check(result.ok && f.switches == 1, "the folder shown as current finishes it as another one does: " + result.error);
+		}
+		// Only what the stopped switch left behind is accepted; anything of the person's refuses as before.
+		for (const std::string& entries : {behind, root + entry("working-copy/a", "item=\"modified\" props=\"none\""), root + entry("working-copy/a", "item=\"unversioned\" props=\"none\""),
+		         root + entry("working-copy/a", "item=\"normal\" props=\"modified\" switched=\"true\""), root + entry("working-copy/a", "item=\"missing\" props=\"none\""), root + entry("working-copy/a", "item=\"normal\" props=\"none\" switched=\"true\" tree-conflicted=\"true\""),
+		         root + entry("working-copy/a", "item=\"normal\" props=\"none\" switched=\"true\" wc-locked=\"true\""), entry("working-copy/a", "item=\"incomplete\" props=\"none\"")})
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.status = status(entries);
+			const auto refused = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!refused.ok && f.switches == 0 && refused.error.starts_with("Resolve changes"), "a change beside an interrupted switch refuses: " + entries);
+		}
+		std::cout << "PASS: an interrupted switch is unlocked and can be finished or undone\n";
+	}
 	/// svn reports `+`, `(` and `@` unescaped, so the folder in use is recognised and a finished switch is confirmed.
 	void SpecialCharacterCases()
 	{
@@ -335,6 +386,7 @@ namespace
 			const auto result = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
 			Check(!result.ok && result.error == "SVN did not confirm the switch. E155004: Run 'svn cleanup' to remove locks (type 'svn help cleanup' for details). Nothing was rolled back; inspect the working copy before retrying.", "switch failure keeps the inspection warning and adds svn's reason: " + result.error);
 			Check(result.error.find('\n') == std::string::npos, "one line");
+			Check(f.cleanups == 0, "another svn command's lock on the working copy is never cleaned up");
 		}
 		{
 			Fixture f; f.fails = [](const std::vector<std::string>& args) { return args[0] == "list"; };
@@ -474,6 +526,7 @@ namespace
 		SparseDescendantCases();
 		LargeWorkingCopyCases();
 		SlowSwitchCases();
+		InterruptedSwitchCases();
 		SpecialCharacterCases();
 		WorkspaceRemapLeaseCase();
 		{

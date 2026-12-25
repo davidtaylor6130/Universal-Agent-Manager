@@ -4,6 +4,7 @@
 #include "cef/uam_bridge_request.h"
 #include "cef/pending_operation_gate.h"
 #include "app/uam_control_service.h"
+#include "app/vcs_commit_service.h"
 #include "cef/uam_cef_security.h"
 #include "common/chat/attachment_payload.h"
 #include "common/companion/protocol.h"
@@ -328,7 +329,9 @@ bool UamQueryHandler::DispatchAction(std::string_view action, CefRefPtr<CefBrows
 		return true;
 	}
 	const bool waits_for_deletion = m_workspaceDeletionPending && !(action == "createSession" && CreatesChatInKeptWorkspace(payload));
-	if (const std::string_view refusal = uam::cef::PendingOperationRefusal(action, !chat_id.empty() && m_app.worktree_operation_chat_ids.contains(chat_id),
+	const ChatSession* switching_chat = chat_id.empty() || m_app.branch_switch_folders.empty() ? nullptr : ChatDomainService().FindChatById(m_app, chat_id);
+	const bool chat_has_operation = !chat_id.empty() && (m_app.worktree_operation_chat_ids.contains(chat_id) || (switching_chat && uam::VcsWorkingCopyBeingSwitched(m_app, *switching_chat)));
+	if (const std::string_view refusal = uam::cef::PendingOperationRefusal(action, chat_has_operation,
 	        !m_app.worktree_operation_chat_ids.empty(), waits_for_deletion, !chat_id.empty() && m_app.pending_deletion && m_app.pending_deletion->open_chat_ids.contains(chat_id)); !refusal.empty())
 	{
 		cb->Failure(409, std::string(refusal));

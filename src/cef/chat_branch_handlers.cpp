@@ -9,6 +9,7 @@
 #include "app/git_worktree_service.h"
 #include "app/vcs_provider.h"
 #include "common/paths/path_utils.h"
+#include "common/paths/workspace_root.h"
 #include "common/config/execution_host_config.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/acp/acp_session_internal.h"
@@ -301,18 +302,25 @@ void UamQueryHandler::HandleSwitchChatBranch(CefRefPtr<CefBrowser> browser, cons
 		cb->Success(nlohmann::json{{"branch", branch}}.dump());
 		return;
 	}
+	// Registered from here to the answer, so cancelVcsRequest and quitting reach the checks, the wait for an idle runtime and the switch.
+	const std::shared_ptr<std::stop_source> stop_source = std::make_shared<std::stop_source>();
+	std::string request_id = payload.value("requestId", "");
+	if (request_id.empty()) request_id = "switch:" + chat->id;
+	cb = TrackVcsRequest(request_id, stop_source, cb, "This chat is already switching branches.");
+	if (!cb) return;
 	const std::shared_ptr<BranchRequest> request = CaptureBranchRequest(m_app, *chat);
 	const uam::query_handler_internal::RemoteVcsQueuedWork remote_vcs = uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id);
-	uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, remote_vcs, stop = m_svnBranchDiscoveryStop.get_token()]()
+	uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, remote_vcs, stop = stop_source->get_token()]()
 	{
 		std::shared_ptr<void> remote_vcs_lease;
 		if (!remote_vcs.Hold(remote_vcs_lease)) return uam::query_handler_async::AsyncFailure(409, uam::query_handler_internal::kRemoteHelperSetupRunning);
 		const uam::remote::ScopedRunnerQueuedWork queued(remote_vcs.queued_at);
 		const uam::AppState snapshot = BranchSnapshot(*request);
 		const uam::VcsBranchOutcome checked = provider->CheckBranchSelection(snapshot, request->chat, selection, stop);
+		if (stop.stop_requested()) return uam::query_handler_async::AsyncFailure(499, "Canceled.");
 		if (!checked.ok) return uam::query_handler_async::AsyncFailure(checked.conflict ? 409 : 400, checked.error);
 		return uam::query_handler_async::AsyncSuccess(nlohmann::json::object());
-	}, [this, browser, payload, cb, request, provider, branch, create](uam::query_handler_async::AsyncCefResult& result)
+	}, [this, browser, payload, cb, request, provider, branch, create, stop_source](uam::query_handler_async::AsyncCefResult& result)
 	{
 		if (!result.ok) return;
 		if (!BranchRequestCurrent(m_app, *request))
@@ -328,7 +336,7 @@ void UamQueryHandler::HandleSwitchChatBranch(CefRefPtr<CefBrowser> browser, cons
 			result = uam::query_handler_async::AsyncSuccess({{"branch", branch}, {"pending", true}});
 			return;
 		}
-		ContinueSwitchChatBranch(browser, payload, cb);
+		ContinueSwitchChatBranch(browser, payload, cb, stop_source);
 		result.callback_deferred = true;
 	});
 }
@@ -359,8 +367,17 @@ bool UamQueryHandler::ApplyPendingChatBranch(CefRefPtr<CefBrowser> browser, Chat
 	return true;
 }
 
-void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+void UamQueryHandler::EndBranchSwitch(const std::string& chat_id)
 {
+	m_app.worktree_operation_chat_ids.erase(chat_id);
+	m_app.branch_switch_folders.erase(chat_id);
+	m_branchSwitches.erase(chat_id);
+}
+
+void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb, std::shared_ptr<std::stop_source> stop_source)
+{
+	const std::stop_token stop = stop_source ? stop_source->get_token() : m_svnBranchDiscoveryStop.get_token();
+	if (stop.stop_requested()) { cb->Failure(499, "Canceled."); return; }
 	ChatSession* chat = uam::query_handler_internal::FindPayloadChatOrFail(m_app, payload, cb);
 	if (!chat) return;
 	if (m_app.worktree_operation_chat_ids.contains(chat->id))
@@ -389,12 +406,12 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 		if (uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat->id); session && session->running)
 			(void)uam::StopAcpSession(m_app, chat->id, uam::AcpStopPurpose::WorkspaceChange, true);
 		CefRefPtr<PendingBranchStopTask> task = new PendingBranchStopTask(m_asyncLifetime,
-		    [this, browser, payload, cb, waiting](bool expired)
+		    [this, browser, payload, cb, waiting, stop_source](bool expired)
 		    {
 			if (expired || !BranchRequestCurrent(m_app, *waiting))
 			{ cb->Failure(409, expired ? uam::AcpStopRefusalMessage(m_app, waiting->chat.id, "The idle runtime is still stopping; try again after it exits.") : "The chat changed while its idle runtime was stopping; open the branch picker again."); return true; }
 			if (!BranchRuntimeSettled(m_app, waiting->chat.id)) return false;
-			ContinueSwitchChatBranch(browser, payload, cb);
+			ContinueSwitchChatBranch(browser, payload, cb, stop_source);
 			return true;
 		    });
 		if (!CefPostDelayedTask(TID_UI, task, 50)) cb->Failure(409, "The runtime stop queue is unavailable; try again after the runtime exits.");
@@ -407,37 +424,51 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 	const uam::VcsBranchSelection selection = ParseBranchSelection(*provider, payload);
 	if (RefuseUndeclaredBranchCreation(*provider, selection, cb)) return;
 	const std::shared_ptr<BranchRequest> request = CaptureBranchRequest(m_app, *chat);
-	// Unlike the shared mutation lease, exclusivity prevents adding a worktree user during checkout.
-	request->lease = m_app.worktree_retention_gate.TryAcquireCleanup();
-	if (!request->lease) { cb->Failure(409, "A workspace operation is finishing; try again shortly."); return; }
+	// As an update does, this only holds worktree cleanup back. The switched folder alone is closed to other chats, through
+	// branch_switch_folders, because an SVN switch can take an hour.
+	request->lease = m_app.worktree_retention_gate.TryAcquireMutation();
+	if (!request->lease) { cb->Failure(409, "Workspace cleanup is finishing; try again shortly."); return; }
 	if (!uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id).Hold(request->remote_vcs_lease))
 	{ cb->Failure(409, uam::query_handler_internal::kRemoteHelperSetupRunning); return; }
 	m_app.worktree_operation_chat_ids.insert(chat->id);
-	uam::query_handler_async::DispatchBranchOperation(m_app.worktree_operation_chat_ids, request->chat.id, [&]()
+	m_app.branch_switch_folders[chat->id] = uam::paths::ResolveWorkspaceRootPath(m_app, *chat);
+	CefRefPtr<CefTaskRunner> runner = SlowQueryRunner(request->chat);
+	if (provider->BranchesAreLocated())
+		if (CefRefPtr<CefThread> thread = CefThread::CreateThread("uam-svn-switch"))
+		{
+			m_branchSwitches[chat->id] = thread;
+			runner = thread->GetTaskRunner();
+		}
+	if (!uam::query_handler_async::DispatchBranchOperation(m_app.worktree_operation_chat_ids, request->chat.id, [&]()
 	{
-		return uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, stop = m_svnBranchDiscoveryStop.get_token()]()
+		return uam::query_handler_async::RunAsyncCefQuery(runner, m_asyncLifetime, cb, [request, provider, selection, stop]()
 		{
 			const uam::remote::ScopedRunnerQueuedWork queued(request->remote_vcs_queued_at);
 			const uam::AppState snapshot = BranchSnapshot(*request);
 			const uam::VcsBranchOutcome checked = provider->CheckBranchSwitch(snapshot, request->chat, selection, stop);
+			if (stop.stop_requested()) return uam::query_handler_async::AsyncFailure(499, "Canceled.");
 			if (!checked.ok) return uam::query_handler_async::AsyncFailure(checked.conflict ? 409 : 400, checked.error);
 			return uam::query_handler_async::AsyncSuccess(nlohmann::json::object());
-		}, [this, browser, cb, request, provider, selection](uam::query_handler_async::AsyncCefResult& result)
+		}, [this, browser, cb, request, provider, selection, runner, stop](uam::query_handler_async::AsyncCefResult& result)
 		{
 			if (!result.ok || !BranchRequestCurrent(m_app, *request) || !BranchRuntimeSettled(m_app, request->chat.id))
 			{
-				m_app.worktree_operation_chat_ids.erase(request->chat.id);
+				EndBranchSwitch(request->chat.id);
 				if (result.ok) result = uam::query_handler_async::AsyncFailure(409, "The chat changed before branch switching.");
 				return;
 			}
-			uam::query_handler_async::DispatchBranchOperation(m_app.worktree_operation_chat_ids, request->chat.id, [&]()
+			if (!uam::query_handler_async::DispatchBranchOperation(m_app.worktree_operation_chat_ids, request->chat.id, [&]()
 			{
-				return uam::query_handler_async::RunAsyncCefQuery(SlowQueryRunner(request->chat), m_asyncLifetime, cb, [request, provider, selection, stop = m_svnBranchDiscoveryStop.get_token()]()
+				return uam::query_handler_async::RunAsyncCefQuery(runner, m_asyncLifetime, cb, [request, provider, selection, stop]()
 				{
 					const uam::remote::ScopedRunnerQueuedWork queued(request->remote_vcs_queued_at);
 					uam::AppState snapshot = BranchSnapshot(*request);
 					const uam::VcsBranchOutcome outcome = provider->SwitchBranch(snapshot, request->chat, selection, stop);
-					if (!outcome.ok) return uam::query_handler_async::AsyncFailure(409, outcome.error);
+					if (!outcome.ok)
+					{
+						if (stop.stop_requested()) uam::diagnostics::Write("[vcs] Branch switch stopped before it finished.");
+						return uam::query_handler_async::AsyncFailure(stop.stop_requested() ? 499 : 409, outcome.error);
+					}
 					request->chat_updated = outcome.chat_updated;
 					nlohmann::json reply = {{"branch", outcome.branch}};
 					if (provider->BranchesAreLocated())
@@ -448,7 +479,7 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 					return uam::query_handler_async::AsyncSuccess(std::move(reply));
 				}, [this, browser, request](uam::query_handler_async::AsyncCefResult& switched)
 				{
-					m_app.worktree_operation_chat_ids.erase(request->chat.id);
+					EndBranchSwitch(request->chat.id);
 					if (!switched.ok) return;
 					ChatSession* current = ChatDomainService().FindChatById(m_app, request->chat.id);
 					if (!current || m_app.data_root != request->root || current->metadata_incarnation != request->chat.metadata_incarnation ||
@@ -462,8 +493,8 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 					}
 					uam::PushStateUpdateIfChanged(browser, m_app);
 				});
-			});
+			})) EndBranchSwitch(request->chat.id);
 			result.callback_deferred = true;
 		});
-	});
+	})) EndBranchSwitch(request->chat.id);
 }
