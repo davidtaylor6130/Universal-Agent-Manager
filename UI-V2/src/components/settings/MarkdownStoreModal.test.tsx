@@ -61,7 +61,7 @@ async function openProviderImports(provider = 'Codex CLI') {
   await act(async () => { button('Review imports').click(); await Promise.resolve() })
 }
 async function confirmSave() {
-  click('Save')
+  click('Save skill')
   await act(async () => { button('Overwrite').click(); await Promise.resolve() })
 }
 afterEach(() => {
@@ -126,6 +126,15 @@ describe('MarkdownStoreModal', () => {
     expect(useAppStore.getState().closeMarkdownStore).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps keyboard focus in the page when a failed read is retried', async () => {
+    useAppStore.setState({ markdownStoreEntries: [], markdownStoreError: 'The folder could not be read.', refreshMarkdownStore: vi.fn(() => new Promise<boolean>(() => {})) })
+    const { host } = mountSkills()
+    const retry = button('Retry', host)
+    retry.focus()
+    await act(async () => retry.click())
+    expect(document.activeElement?.getAttribute('aria-label')).toBe('Search skills')
+  })
+
   it('keeps the preview and actions on the visible filtered entry', () => {
     const { host } = mountSkills()
 
@@ -171,6 +180,21 @@ describe('MarkdownStoreModal', () => {
     expect(useAppStore.getState().refreshMarkdownStore).toHaveBeenCalledTimes(1)
   })
 
+  it('names the step that failed when the folder changes but the library does not load', async () => {
+    useAppStore.setState({
+      markdownStoreEntries: [],
+      browseMarkdownStoreDirectory: vi.fn(() => Promise.resolve('/tmp/new-store')),
+      refreshMarkdownStore: vi.fn(() => Promise.resolve(false)),
+      markdownStoreDirectory: '',
+    })
+    useAppStore.setState({ setMarkdownStoreDirectory: vi.fn((directory: string) => { useAppStore.setState({ markdownStoreDirectory: directory }); return Promise.resolve(true) }) })
+    const { host } = mountSkills()
+    await act(async () => { Array.from(host.querySelectorAll('button')).find((item) => item.textContent === 'Choose folder')!.click() })
+    const alert = host.querySelector('[role="alert"]')!
+    expect(alert.textContent).toContain('Skills did not load')
+    expect(alert.textContent).not.toContain('Could not set the Skills folder')
+  })
+
   it('filters by favorites and provider and updates favorites inline', async () => {
     const { host } = mountSkills()
 
@@ -198,14 +222,14 @@ describe('MarkdownStoreModal', () => {
     const { host } = mountSkills()
     openSkill('Review code')
     click('Edit Review code in app')
-    expect(button('Save').disabled).toBe(true)
-    click('Save')
+    expect(button('Save skill').disabled).toBe(true)
+    click('Save skill')
     expect(host.querySelector('[aria-label="Overwrite skill"]')).toBeNull()
     expect(useAppStore.getState().updateMarkdownStoreEntry).not.toHaveBeenCalled()
     changeField('Entry title', 'Review changed')
-    expect(button('Save').disabled).toBe(false)
+    expect(button('Save skill').disabled).toBe(false)
     changeField('Entry title', 'Review code')
-    expect(button('Save').disabled).toBe(true)
+    expect(button('Save skill').disabled).toBe(true)
     click('Cancel')
     expect(host.querySelector('[aria-label="Unsaved skill changes"]')).toBeNull()
     expect(host.querySelector('[aria-label="Edit skill"]')).toBeNull()
@@ -259,7 +283,7 @@ describe('MarkdownStoreModal', () => {
     expect(editor.contains(document.activeElement)).toBe(true)
     changeField('Entry title', 'Changed review')
     await confirmSave()
-    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed', 'Disk is read only.')
+    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed.', 'Disk is read only.')
 
     changeField('Entry title', 'Review code')
     act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })))
@@ -291,7 +315,7 @@ describe('MarkdownStoreModal', () => {
     expect(document.activeElement).toBe(importTrigger)
 
     await openProviderImports()
-    act(() => (host.querySelector('button[role="combobox"][aria-label="If a skill with this name exists"]') as HTMLButtonElement).click())
+    act(() => (host.querySelector('button[role="combobox"][aria-label^="If “"]') as HTMLButtonElement).click())
     act(() => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((item) => item.textContent === 'Keep both')!.click())
     await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Import selected')?.click(); await new Promise((resolve) => setTimeout(resolve, 0)) })
     expect(importEntries).toHaveBeenCalledWith([{ sourceProvider: 'codex', sourcePath: '/tmp/source.md', conflictAction: 'separate' }])
@@ -325,7 +349,7 @@ describe('MarkdownStoreModal', () => {
     let child = host.querySelector('[role="group"][aria-label="Edit skill"]') as HTMLElement
     expect(useAppStore.getState().markdownStoreError).toBe('')
     act(() => useAppStore.setState({ markdownStoreError: 'Edit failed.' }))
-    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed', 'Edit failed.')
+    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed.', 'Edit failed.')
     act(() => Array.from(child.querySelectorAll('button')).find((button) => button.textContent === 'Cancel')?.click())
     expect(useAppStore.getState().markdownStoreError).toBe('')
 
@@ -340,7 +364,7 @@ describe('MarkdownStoreModal', () => {
       await Promise.resolve()
     })
     child = host.querySelector('[role="group"][aria-label="Import skills"]') as HTMLElement
-    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed', 'Import failed.')
+    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed.', 'Import failed.')
     act(() => Array.from(child.querySelectorAll('button')).find((button) => button.textContent === 'Cancel')?.click())
     expect(useAppStore.getState().markdownStoreError).toBe('')
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeNull()
@@ -374,13 +398,16 @@ describe('MarkdownStoreModal', () => {
     expect(preview).toBeTruthy()
     expect(preview.querySelector('[data-step-scroll]')?.className).toContain('overflow-y-auto')
     expect(preview.querySelector('[data-import-candidates]')?.className).toContain('min-h-0')
+    expect(preview.querySelector('.uam-set-field__label')?.textContent).toBe('If “Skill 0” exists')
+    expect(preview.querySelector('[role="combobox"][aria-label="If “Skill 39” exists"]')).toBeTruthy()
 
     await act(async () => {
       Array.from(preview.querySelectorAll('button')).find((button) => button.textContent === 'Import selected')?.click()
       await Promise.resolve()
     })
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeNull()
-    expect(reportAppNotice).toHaveBeenCalledWith('Already exists', 'info')
+    expect(reportAppNotice).toHaveBeenCalledOnce()
+    expect(reportAppNotice).toHaveBeenCalledWith('Skipped 40 skills, already in the library.', 'info', { detail: expect.stringContaining('“Skill 0”, “Skill 1”') })
   })
 
   it('keeps the most recently requested import preview', async () => {
@@ -420,7 +447,7 @@ describe('MarkdownStoreModal', () => {
     openSkill('Review code')
     act(() => (host.querySelector('button[aria-label="Edit Review code in app"]') as HTMLButtonElement).click())
     changeField('Entry title', 'Changed review')
-    click('Save')
+    click('Save skill')
     expect(update).not.toHaveBeenCalled()
     const save = button('Overwrite')
 
@@ -574,15 +601,15 @@ describe('MarkdownStoreModal', () => {
     useAppStore.setState({ createMarkdownStoreEntry: vi.fn().mockRejectedValueOnce(new Error('Disk full')).mockResolvedValueOnce(true) })
     const { host } = mountSkills()
     click('New skill'); click('Create')
-    expect(button('Save').disabled).toBe(true)
+    expect(button('Save skill').disabled).toBe(true)
     changeField('Entry title', 'New skill')
     changeField('Entry Markdown body', 'New body')
-    expect(button('Save').disabled).toBe(false)
-    await act(async () => { button('Save').click(); await Promise.resolve() })
-    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed', 'Disk full')
+    expect(button('Save skill').disabled).toBe(false)
+    await act(async () => { button('Save skill').click(); await Promise.resolve() })
+    expect(reportAppFailure).toHaveBeenLastCalledWith('Skills action failed.', 'Disk full')
     expect((host.querySelector('textarea') as HTMLTextAreaElement).value).toBe('New body')
     click('Cancel'); click('Keep editing')
-    await act(async () => { button('Save').click(); await Promise.resolve() })
+    await act(async () => { button('Save skill').click(); await Promise.resolve() })
     expect(useAppStore.getState().createMarkdownStoreEntry).toHaveBeenCalledWith({ title: 'New skill', maker: '', review: '', body: 'New body', group: '' })
     expect(host.querySelector('[aria-label="Create skill"]')).toBeNull()
     click('New skill'); click('Create'); changeField('Entry title', 'Discard me'); click('Cancel'); click('Discard')
@@ -684,11 +711,24 @@ describe('MarkdownStoreModal', () => {
     await openProviderImports()
     await act(async () => { button('Import selected').click(); await Promise.resolve() })
     expect(host.querySelector('[role="group"][aria-label="Import skills"]')).toBeTruthy()
-    expect(reportAppFailure).toHaveBeenCalledWith('Could not import two.md.', 'Permission denied')
+    expect(reportAppFailure).toHaveBeenCalledWith('Could not import “two”. Permission denied', 'Imported “one”.')
+    expect(reportAppFailure).toHaveBeenCalledOnce()
+    expect(reportAppNotice).not.toHaveBeenCalled()
     expect(host.querySelectorAll('[data-import-candidates] input').length).toBe(1)
     await act(async () => { button('Import selected').click(); await Promise.resolve() })
     expect(importEntries).toHaveBeenLastCalledWith([{ sourceProvider: 'codex', sourcePath: '/tmp/two.md', conflictAction: 'skip' }])
     expect(host.querySelector('[aria-label="Import skills"]')).toBeNull()
+  })
+
+  it('names every failed skill and its reason in one notice', async () => {
+    const candidates = ['one', 'two', 'three', 'four', 'five'].map((id) => ({ id, title: id, maker: '', review: '', preview: '', sourceProvider: 'codex', sourcePath: `/tmp/${id}.md`, supported: true, validationError: '', collisionPath: '' }))
+    useAppStore.setState({ previewMarkdownStoreImports: vi.fn(async () => candidates), importMarkdownStoreEntries: vi.fn(async () => candidates.map(({ id, sourcePath }) => id === 'one' ? { sourcePath, status: 'imported' as const, message: '' } : { sourcePath, status: 'error' as const, message: 'Cannot be read.' })) })
+    mountSkills()
+    await openProviderImports()
+    await act(async () => { button('Import selected').click(); await Promise.resolve() })
+    expect(reportAppFailure).toHaveBeenCalledOnce()
+    expect(reportAppFailure).toHaveBeenCalledWith('Could not import 4 of 5 skills. “two”: Cannot be read. “three”: Cannot be read. “four”: Cannot be read. And 1 more.', expect.stringMatching(/“five”: Cannot be read\. Imported “one”\.$/))
+    expect(reportAppNotice).not.toHaveBeenCalled()
   })
 
   it('ignores a native picker result after its chooser closes and preserves picker cancellation', async () => {

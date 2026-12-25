@@ -200,7 +200,7 @@ async function mutateOneCurrentIdentity(dimension: Dimension) {
 function expectNoInputOrGlobalNavigation(allowNativeRefresh = false) {
     const state = useAppStore.getState()
     expect(state.activeSessionId).toBe(parent.id); expect(state.chatSearchNavigation).toBeNull()
-    expect(host.querySelector('textarea, input, form')).toBeNull()
+    expect(host.querySelector('textarea, input, form, .uam-composer-input')).toBeNull()
     expect([...host.querySelectorAll('button')].some(button => /^(Follow up|Stop|Retry message|Resume)/i.test(button.getAttribute('aria-label') || button.textContent?.trim() || ''))).toBe(false)
     expect(state.sendAcpPrompt).not.toHaveBeenCalled(); expect(state.startAcpSession).not.toHaveBeenCalled()
     expect(state.stopAcpSession).not.toHaveBeenCalled(); expect(state.retryFailedMessage).not.toHaveBeenCalled()

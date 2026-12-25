@@ -17,25 +17,22 @@ import { defaultsForExecutionHost, withSettingsScope } from '../../utils/setting
 import type { Attachment, Message, MessageBranchWitness } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
-import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
+import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, WorktreeCleanupAnswer, WorktreeCleanupQuestion, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
-import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, isCompanionContext, createRequestId } from '../../ipc/cefBridge'
-import { COMPUTER_USE_ENABLED, MOBILE_COMPANION_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
+import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
+import { COMPUTER_USE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import {
-  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
+  BUILT_IN_PROVIDERS,
   DEFAULT_PROVIDER_ID,
-  GEMINI_CLI_PROVIDER_ID,
-  OPENCODE_CLI_PROVIDER_ID,
-  SUPPORTED_CLI_PROVIDER_IDS,
-  fallbackProviderForId,
   normalizeCliProviderIdAlias,
   permissionTierForProvider,
   providerCapabilities,
   providerMetadataForId,
 } from '../../utils/providerMetadata'
-import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, sanitizeSvnMirrorPublishResult, sanitizeSvnMirrorPullResult, sanitizeSvnMirrorState, stringOr } from '../cpp/sanitizers'
+import { AGENT_MODE_IDS, cefPayloadOrRawResponse, clampedFiniteNumberOr, DEFAULT_GOAL_MAX_LOOP_ITERATIONS, DEFAULT_ACP_SETUP_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, DEFAULT_TOOL_CALL_TIMEOUT_SECONDS, DEFAULT_STREAM_LOOP_REPEAT_LIMIT, DEFAULT_ACP_TURN_OUTPUT_LIMIT_MIB, DEFAULT_MEMORY_IDLE_DELAY_SECONDS, DEFAULT_MEMORY_RECALL_BUDGET_BYTES, defaultEditorFileAssociations, emptyCliVersionManager, emptyMemoryActivity, failedGitWorktreeResult, isAllowedAcpModelId, isRecord, messageAttachments, MAX_MEMORY_IDLE_DELAY_SECONDS, MAX_MEMORY_RECALL_BUDGET_BYTES, MIN_MEMORY_IDLE_DELAY_SECONDS, MIN_MEMORY_RECALL_BUDGET_BYTES, normalizeAcpApprovalMode, normalizeCodexReasoningEffort, normalizeCodexServiceTier, normalizeMemoryLevel, normalizeGoalMaxLoopIterations, normalizeAcpSetupInactivityTimeoutSeconds, normalizeAcpTurnOutputLimitMiB, providerChatDefaultsForNewChat, sanitizeAttachment, sanitizeCppMessage, sanitizeManagedOriginRunId, sanitizeEditorFileAssociations, sanitizeEditorPresetId, sanitizeWindowsPowerShell, sanitizeGitBaseBranch, sanitizeGitWorktreeResult, sanitizeGitWorktreeStatus, sanitizeProviderChatDefaults, sanitizeProviderChatDefaultsMap, sanitizeVcsCommitResult, sanitizeVcsCommitStatus, sanitizeVcsHistoryPage, sanitizeVcsOriginReply, sanitizeSvnMirrorPublishResult, sanitizeSvnMirrorPullResult, sanitizeSvnMirrorState, stringList, stringOr } from '../cpp/sanitizers'
+import { agentPermissionSummary } from '../../types/permissionRules'
 import {
   acpBindingsEquivalent,
   attachmentsEquivalent,
@@ -94,6 +91,7 @@ import type {
 import type { AppState, AcceptedHistoryPage, AcpPromptPresentationObserver, ZustandSet, ZustandGet } from '../storeTypes'
 import { removeChatsFromGrid, writeChatViewMode } from '../../utils/chatGridStorage'
 import { removeComposerDrafts } from '../../utils/composerDraftStorage'
+import { authoredText, promptSkillEntries } from '../../utils/skillTokens'
 import { discardPendingPushesForChats, discardPendingTranscriptPushesForChat } from '../push/pushBuffers'
 
 const initialFolders = [
@@ -117,18 +115,6 @@ const initialSessions: Session[] = [
     updatedAt: new Date(),
   },
 ]
-
-function initialProvider(providerId: string, color: string): Provider {
-  return { ...fallbackProviderForId(providerId), color }
-}
-
-const initialProviders: Provider[] = [
-  initialProvider(GEMINI_CLI_PROVIDER_ID, '#f97316'),
-  initialProvider(CODEX_CLI_PROVIDER_ID, '#0ea5e9'),
-  initialProvider(CLAUDE_CLI_PROVIDER_ID, '#7c3aed'),
-  initialProvider(OPENCODE_CLI_PROVIDER_ID, '#14b8a6'),
-  initialProvider(COPILOT_CLI_PROVIDER_ID, '#22c55e'),
-].filter((provider) => SUPPORTED_CLI_PROVIDER_IDS.includes(provider.id))
 
 let sessionCounter = 10
 
@@ -631,7 +617,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     chatHistoryErrorWasRefreshBySessionId: {} as Record<string, boolean>,
     chatHistoryReadBySessionId: {} as Record<string, { requestId: string; birth: number; refreshNative?: boolean }>,
     chatHistoryPageBySessionId: {} as Record<string, AcceptedHistoryPage>,
-    providers: inCef ? [] : initialProviders,
+    providers: inCef ? [] : BUILT_IN_PROVIDERS,
     cliBindingBySessionId: {} as Record<string, CliBinding>,
     acpBindingBySessionId: {} as Record<string, AcpBinding>,
     providerModelCatalogs: [] as ProviderModelCatalog[],
@@ -672,16 +658,19 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     gitAutoWorktree: true,
     gitSnapshotSvn: true,
     gitSnapshotPlainFolders: true,
+    gitRollbackUndoCommits: true,
     gitDefaultBaseBranch: '',
     gitPullBeforeChat: false,
     svnUpdateBeforeChat: false,
     svnRepositoryLayouts: [],
     svnGitMirrorWorkspaces: [],
+    vcsWorkspaceChoices: [],
     gitPortMethod: 'patch' as VcsStorageSettings['gitPortMethod'],
     worktreeCleanupEnabled: true,
     worktreeRetentionDays: 14,
     backupLogRetentionDays: 14,
     httpCacheClearIntervalDays: 0,
+    worktreeCleanup: { questions: [], saved: [] },
     centralProviderConfiguration: DEFAULT_CENTRAL_PROVIDER_CONFIGURATION,
     mcpServers: [] as McpServerConfiguration[],
     hostScopedSettingsValues: {},
@@ -918,7 +907,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const binding = state.acpBindingBySessionId[id]
       // Remote reads can start a provider history read, and a chat with queued, held or running input can have its
       // admissions settled by the read, so only idle local chats are warmed.
-      if (!session || isCompanionContext() || (session.executionHostId || 'local') !== 'local' || id === state.activeSessionId ||
+      if (!session || (session.executionHostId || 'local') !== 'local' || id === state.activeSessionId ||
           state.messages[id] !== undefined || state.chatHistoryReadBySessionId[id] || state.chatHistoryErrorBySessionId[id] ||
           binding?.processing || binding?.queueHeld || binding?.queuedPrompts?.length || binding?.pendingDirectPrompts?.length ||
           binding?.unsentDirectPrompts?.length || state.cliBindingBySessionId[id]?.processing ||
@@ -1011,7 +1000,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       delete chatHistoryReadBySessionId[id]
       delete chatHistoryPageBySessionId[id]
       set({ messages, historyStartIndexBySessionId, cliTranscriptBySessionId, ...clearHistoryReadFailure(current, id), chatHistoryReadBySessionId, chatHistoryPageBySessionId })
-      if (isCefContext() && !isCompanionContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
+      if (isCefContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
     },
 
     addSession: async (name: string, folderId: string | null, providerId = '', modelId?: string, reasoningEffort?: string, viewMode: ViewMode = 'chat', executionHostId = 'local', workspaceDirectory = '', routingMode: 'explicit' | 'automatic' = 'explicit', options: CreateSessionOptions = {}) => {
@@ -1097,7 +1086,6 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 		if (chatId) writeChatViewMode(chatId, viewMode)
         let appliedViewMode = viewMode === 'chat'
         set((state) => ({
-          ...(isCompanionContext() && chatId ? { activeSessionId: chatId } : {}),
           isNewChatModalOpen: false,
           newChatFolderId: null,
           sessions: viewMode === 'chat' ? state.sessions : state.sessions.map((session) => {
@@ -1152,7 +1140,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const chat = state.sessions.find((session) => session.id === id)
       const binding = state.acpBindingBySessionId[id]
       const message = state.messages[id]?.[messageIndex - (state.historyStartIndexBySessionId[id] ?? 0)]
-      if (!isCefContext() || isCompanionContext() || !chat || chat.importedReadOnly || !expectedMessageId || message?.id !== expectedMessageId ||
+      if (!isCefContext() || !chat || chat.importedReadOnly || !expectedMessageId || message?.id !== expectedMessageId ||
           !Number.isSafeInteger(messageIndex) || messageIndex < 0 || !binding?.unsentMessageIndices?.includes(messageIndex) ||
           message.role !== 'user' || !message.acpPromptNotSent || message.acpPromptDiscarded) return false
       // Probe the clicked row without replacing a paged or search-anchored transcript with its tail.
@@ -1184,10 +1172,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 
     editUnsentMessage: async (id: string, messageIndex: number, expectedMessage: Message, text: string, retainedAttachments: Attachment[]) => {
       const changed = () => ({ ok: false, error: 'The unsent message changed. Your edit is kept; reopen it before saving.' })
-      if (!isCefContext() || isCompanionContext()) return { ok: false, error: 'Editing unsent messages requires the desktop runtime.' }
+      if (!isCefContext()) return { ok: false, error: 'Editing unsent messages requires the desktop runtime.' }
       const initialChat = get().sessions.find((session) => session.id === id)
       const ownsRow = (state: AppState, message = expectedMessage) => {
-        if (!isCefContext() || isCompanionContext()) return false
+        if (!isCefContext()) return false
         const chat = state.sessions.find((session) => session.id === id)
         const binding = state.acpBindingBySessionId[id]
         const cli = state.cliBindingBySessionId[id]
@@ -1559,6 +1547,18 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return failedGitWorktreeResult('Git worktree actions require the desktop runtime.')
     },
 
+    answerWorktreeCleanup: async (question: Pick<WorktreeCleanupQuestion, 'id' | 'state'>, answer: WorktreeCleanupAnswer) => {
+      if (!isCefContext()) return 'Worktree cleanup requires the desktop runtime.'
+      const response = await sendToCEF({ action: 'answerWorktreeCleanup', payload: { id: question.id, state: question.state, answer } })
+      return response.ok ? '' : response.error || 'UAM could not carry out your answer.'
+    },
+
+    restoreChatWorktree: async (id: string) => {
+      if (!isCefContext()) return 'Worktree cleanup requires the desktop runtime.'
+      const response = await sendToCEF({ action: 'restoreChatWorktree', payload: { chatId: id } })
+      return response.ok ? '' : response.error || 'UAM could not restore the worktree.'
+    },
+
     portChatWorktreeChanges: async (id: string): Promise<GitWorktreeResult> => {
       if (isCefContext()) {
         const response = await sendToCEF<GitWorktreeResult>({
@@ -1588,11 +1588,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return response.data ?? null
     },
 
-    rollbackChatTurn: async (id: string, messageIndex: number): Promise<GitTurnCheckpointResult | null> => {
+    rollbackChatTurn: async (id: string, messageIndex: number, undoCommits: boolean): Promise<GitTurnCheckpointResult | null> => {
       if (!isCefContext()) return null
       const response = await sendToCEF<GitTurnCheckpointResult>({
         action: 'rollbackChatTurn',
-        payload: { chatId: id, messageIndex },
+        payload: { chatId: id, messageIndex, undoCommits },
       })
       if (!response.ok) {
         console.error('[CEF] rollbackChatTurn failed:', response.error)
@@ -1661,7 +1661,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     },
 
     getWorkspaceFilePreview: async (id: string, path: string) => {
-      if (!isCefContext()) throw new Error(MOBILE_COMPANION_ENABLED ? 'File inspection requires the desktop app or its connected companion.' : 'File inspection requires the desktop app.')
+      if (!isCefContext()) throw new Error('File inspection requires the desktop app.')
       const response = await sendToCEF({ action: 'getWorkspaceFilePreview', payload: { chatId: id, path } }, false)
       if (!response.ok) throw new Error(response.error || 'Could not load this file.')
       const file = filePreviewResponse(response.data)
@@ -1796,12 +1796,16 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const abort = 'abort' in request
       if (!isCefContext()) return { ok: true, conflicts: false, conflictedFiles: [], revision: abort ? '' : 'abc1234', output: '', error: '' }
       const response = await sendToCEF({ action: 'mergeVcsBranch', payload: { chatId: id, vcsType, ...request } }, false)
-      if (!response.ok) return { ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: response.error || (abort ? 'Failed to abort the merge.' : 'commit' in request ? 'Failed to commit the merge.' : 'Failed to merge the branch.') }
+      const refusedMerge = (error: unknown, updateNeeded: boolean): VcsMergeResult => ({ ok: false, conflicts: false, conflictedFiles: [], revision: '', output: '', error: stringOr(error) || (abort ? 'Failed to abort the merge.' : 'commit' in request ? 'Failed to commit the merge.' : 'Failed to merge the branch.'), ...(updateNeeded ? { updateNeeded } : {}) })
+      // Native's refusal of a commit that needs an update first is a body with ok:false, which the bridge passes up whole.
+      if (!response.ok) return refusedMerge(response.error, isRecord(response) && response.updateNeeded === true)
       const data = cefPayloadOrRawResponse(response)
       if (!isRecord(data)) return { ok: true, conflicts: false, conflictedFiles: [], revision: '', output: '', error: '' }
+      if (data.ok === false) return refusedMerge(data.error, data.updateNeeded === true)
       return {
         ok: true,
         conflicts: data.conflicts === true,
+        ...(data.upToDate === true ? { upToDate: true } : {}),
         conflictedFiles: Array.isArray(data.conflictedFiles) ? data.conflictedFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         remainingFiles: Array.isArray(data.remainingFiles) ? data.remainingFiles.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
         revision: stringOr(data.revision),
@@ -1816,7 +1820,8 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         previewed: Array.isArray(data.previewed)
           ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
           : [],
-        added: Array.isArray(data.added) ? data.added.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        skipped: Array.isArray(data.skipped) ? data.skipped.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        revisionsLeft: data.revisionsLeft === true,
       }
     },
 
@@ -1858,9 +1863,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const response = await sendToCEF<VcsCommitMessageSuggestion>({
           action: 'generateVcsCommitMessage',
           payload: { chatId: id, vcsType, files },
-        })
+        }, false)
         if (!response.ok) {
-          console.error('[CEF] generateVcsCommitMessage failed:', response.error)
+          // The failure text can be the provider's own reply, and console errors reach the diagnostic log.
+          console.error(`[CEF] generateVcsCommitMessage failed (${response.code ?? 'no code'}, ${response.error?.length ?? 0} characters).`)
           return null
         }
         if (!isRecord(response.data)) {
@@ -2480,7 +2486,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
             if (!isRecord(entry)) return []
             const agentId = stringOr(entry.id).trim().toLowerCase()
             if (!agentId) return []
-            const agent: UamAgentSummary = { id: agentId, description: stringOr(entry.description), builtIn: Boolean(entry.builtIn) }
+            const permissions = entry.builtIn ? '' : agentPermissionSummary({
+              workspaceAccess: stringOr(entry.workspaceAccess, 'write'), allowCommands: stringList(entry.allowCommands), denyCommands: stringList(entry.denyCommands),
+            })
+            const agent: UamAgentSummary = { id: agentId, description: stringOr(entry.description), builtIn: Boolean(entry.builtIn), ...(permissions ? { permissions } : {}) }
             // Listed so an imported helper is visible; the picker shows it as unselectable and the backend refuses it as a chat agent.
             return [stringOr(entry.mode) === 'subagent' ? { ...agent, delegateOnly: true } : agent]
           })
@@ -2625,9 +2634,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         if (!response.ok) return computerUseFailure(response.error)
       }
       set((state) => ({
-        sessions: state.sessions.map((candidate) => candidate.id === id ? {
+        // Control may have ended while this was sent; a resumed chat without a window goes back to waiting for one.
+        sessions: state.sessions.map((candidate) => candidate.id === id && candidate.computerUseEnabled ? {
           ...candidate,
-          computerUse: { enabled: true, state: controlState, history: candidate.computerUse?.history ?? [] },
+          computerUse: { enabled: true, state: controlState === 'running' && !candidate.computerUseTargetId ? 'armed' : controlState, history: candidate.computerUse?.history ?? [] },
         } : candidate),
       }))
       return computerUseSuccess
@@ -2699,7 +2709,14 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const applyMemory = () => {
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, memoryLevel: requestedLevel, memoryEnabled: enabled, updatedAt: new Date() } : s
+            s.id === id ? {
+              ...s,
+              memoryLevel: requestedLevel,
+              memoryEnabled: enabled,
+              // Only the app knows what Default gives this chat; its next update says.
+              memoryLevelInForce: requestedLevel === 'default' ? undefined : requestedLevel,
+              updatedAt: new Date(),
+            } : s
           ),
         }))
       }
@@ -2726,6 +2743,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
               ...s,
               memoryLevel: previousSession.memoryLevel,
               memoryEnabled: previousSession.memoryEnabled,
+              memoryLevelInForce: previousSession.memoryLevelInForce,
             } : s)),
           }))
           pendingRequestIdsByKey.delete(requestKey)
@@ -2993,7 +3011,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return false
     },
 
-    applyCliProviderVersion: async (providerId: string, version: string, executionHostId?: string): Promise<boolean> => {
+    applyCliProviderVersion: async (providerId: string, version: string, executionHostId?: string, useOwnUpdater?: boolean): Promise<boolean> => {
       const targetProviderId = normalizeCliProviderIdAlias(providerId)
       const targetVersion = version.trim()
       if (!targetProviderId || !targetVersion) return false
@@ -3001,7 +3019,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       if (isCefContext()) {
         const response = await sendToCEF({
           action: 'applyCliProviderVersion',
-          payload: { providerId: targetProviderId, version: targetVersion, allowInteractiveElevation: true, ...(executionHostId?.trim() ? { executionHostId: executionHostId.trim() } : {}) },
+          payload: { providerId: targetProviderId, version: targetVersion, allowInteractiveElevation: true, ...(executionHostId?.trim() ? { executionHostId: executionHostId.trim() } : {}), ...(useOwnUpdater ? { useOwnUpdater } : {}) },
           requestId: createRequestId('applyCliProviderVersion'),
         })
         return response.ok
@@ -3056,6 +3074,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         const existingBinding = state.cliBindingBySessionId[sessionId]
         const resolvedTerminalId = binding.terminalId ?? existingBinding?.terminalId ?? ''
         const startupTime = binding.startupTime ?? (resolvedTerminalId === existingBinding?.terminalId ? existingBinding?.startupTime : undefined)
+        const sameLaunch = resolvedTerminalId === existingBinding?.terminalId && startupTime === existingBinding?.startupTime
         const running = binding.running ?? existingBinding?.running ?? false
         const turnState = binding.turnState ?? existingBinding?.turnState ?? 'idle'
         const processing = binding.processing ?? existingBinding?.processing ?? false
@@ -3092,6 +3111,9 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           cliBindingBySessionId: {
             ...state.cliBindingBySessionId,
             [sessionId]: {
+              // An answer about the same launch keeps what native state already reported, such as a wait for a free slot.
+              ...(sameLaunch ? existingBinding : {}),
+              hostAdmissionWait: running ? undefined : 'hostAdmissionWait' in binding ? binding.hostAdmissionWait : sameLaunch ? existingBinding?.hostAdmissionWait : undefined,
               terminalId: resolvedTerminalId,
               startupTime,
               boundChatId: binding.boundChatId ?? existingBinding?.boundChatId ?? sessionId,
@@ -3168,7 +3190,12 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           [sessionId]: { ...binding, promptActionError: undefined },
         } } : state
       })
-      const sentMarkdownEntries = new Set(get().markdownStoreAttachedBySessionId[sessionId] ?? [])
+      // The library loads lazily, so a restored, pasted or dictated draft can name a skill before anything has opened it.
+      // ponytail: a library that really is empty is listed again on each send with a `/`; keep a loaded flag if that ever shows in a profile.
+      if (authoredText(prompt).includes('/') && get().markdownStoreEntries.length === 0) await get().refreshMarkdownStore()
+      // Skills travel as `/command` tokens in the text the user wrote (never in quoted context appended after it);
+      // native puts each reference where its token was written.
+      const sentMarkdownEntries = new Set(promptSkillEntries(prompt, get().markdownStoreEntries, get().markdownStoreAttachedBySessionId[sessionId] ?? []))
       const markdownStoreFiles = [...sentMarkdownEntries].map((entry) => entry.filePath)
       const state = get()
       const stateAtAdmission = state
@@ -3369,7 +3396,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     },
 
     retryUnsentAcpPrompt: async (sessionId: string, expected: { id: string; revision: number }): Promise<boolean> => {
-      if (!isCefContext() || isCompanionContext() || !expected.id || !Number.isSafeInteger(expected.revision) || expected.revision < 1) return false
+      if (!isCefContext() || !expected.id || !Number.isSafeInteger(expected.revision) || expected.revision < 1) return false
       const state = get()
       const session = state.sessions.find(entry => entry.id === sessionId)
       const binding = state.acpBindingBySessionId[sessionId]
@@ -3528,14 +3555,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return Boolean(response.data?.started || response.data?.pending || response.data?.current)
     },
 
-    setAcpConfigOption: async (sessionId: string, configId: string, value: string): Promise<boolean> => {
+    setAcpConfigOption: async (sessionId: string, configId: string, value: string, onFailure?: (reason: string) => void): Promise<boolean> => {
       const option = get().acpBindingBySessionId[sessionId]?.configOptions?.find((candidate) => candidate.id === configId)
-      if (!option || !option.options.some((choice) => choice.value === value)) return false
-      if (!isCefContext()) return false
+      const title = `${option?.name || configId} was not changed`
+      if (!option || !option.options.some((choice) => choice.value === value)) {
+        reportRefusal(title, 'The provider no longer offers that choice.', onFailure)
+        return false
+      }
+      if (!isCefContext()) {
+        set((state) => ({ sessions: state.sessions.map((session) => session.id === sessionId ? { ...session, providerOptionChoices: { ...session.providerOptionChoices, [configId]: value } } : session) }))
+        return true
+      }
       const response = await sendToCEF({
         action: 'setAcpConfigOption',
         payload: { chatId: sessionId, configId, value },
       })
+      if (!response.ok) reportRefusal(title, response.error, onFailure)
       return response.ok
     },
 

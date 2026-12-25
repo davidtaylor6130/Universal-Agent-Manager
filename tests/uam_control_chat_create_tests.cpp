@@ -199,6 +199,38 @@ UAM_TEST(UamControlChatCreateInheritsCallerDefaultsAndRecordsProvenance)
 	UAM_ASSERT_EQ(claude->approval_mode, std::string("acceptEdits"));
 }
 
+UAM_TEST(UamControlChatCreateKeepsTheMemoryLevelOfTheCallingChat)
+{
+	for (const std::string& level : {"off", "readOnly", "default"})
+	{
+		ChatCreateFixture fixture;
+		fixture.app.settings.memory_level_default = "strict";
+		fixture.app.chats.front().memory_level = level;
+		fixture.app.chats.front().memory_enabled = level != "off";
+		const nlohmann::json created = fixture.Call("create", {{"task", "Implement the parser."}});
+		UAM_ASSERT(created.value("ok", false));
+		const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
+		UAM_ASSERT(chat != nullptr);
+		UAM_ASSERT_EQ(chat->memory_level, level);
+		UAM_ASSERT_EQ(chat->memory_enabled, level != "off");
+	}
+}
+
+UAM_TEST(UamControlChatCreateOnAnotherProviderKeepsTheLevelThatAppliedToTheCaller)
+{
+	ChatCreateFixture fixture;
+	fixture.Ready("claude-cli");
+	fixture.app.settings.memory_level_default = "strict";
+	fixture.app.settings.provider_chat_defaults["codex-cli"].memory_level = "off";
+	fixture.app.chats.front().memory_level = "default";
+	const nlohmann::json created = fixture.Call("create", {{"task", "Review it."}, {"providerId", "claude-cli"}});
+	UAM_ASSERT(created.value("ok", false));
+	const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
+	UAM_ASSERT(chat != nullptr);
+	UAM_ASSERT_EQ(chat->memory_level, std::string("off"));
+	UAM_ASSERT(!chat->memory_enabled);
+}
+
 UAM_TEST(UamControlChatCreateRefusesPlanReadOnlyAndEscalation)
 {
 	{
@@ -393,7 +425,7 @@ UAM_TEST(UamControlChatCreateBranchKeepsProvenanceAndDepth)
 	ChatCreateFixture fixture;
 	const nlohmann::json created = fixture.Call("create", {{"task", "Do work."}});
 	const std::string chat_id = created["result"].value("chatId", "");
-	ChatSession* chat = &*std::ranges::find(fixture.app.chats, chat_id, &ChatSession::id);
+	ChatSession* chat = &fixture.app.chats.Edit(*std::ranges::find(fixture.app.chats, chat_id, &ChatSession::id));
 	chat->messages.push_back(Message{MessageRole::User, "Do work."});
 	chat->messages.back().created_at = "2026-11-01 10:01:00";
 	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, *chat));
@@ -405,7 +437,7 @@ UAM_TEST(UamControlChatCreateBranchKeepsProvenanceAndDepth)
 	UAM_ASSERT_EQ(branch->created_by_chat_id, std::string("caller"));
 	UAM_ASSERT(branch->created_by_request_key.empty());
 	// Enable control on the branch so the refusal comes from the depth rule, not disabled control.
-	std::ranges::find(fixture.app.chats, branch_id, &ChatSession::id)->uam_control_enabled = true;
+	fixture.app.chats.Edit(*std::ranges::find(fixture.app.chats, branch_id, &ChatSession::id)).uam_control_enabled = true;
 	fixture.Issue("branch-capability", branch_id);
 	const nlohmann::json chained = fixture.Call("chain", {{"task", "Grandchild"}}, "branch-capability");
 	UAM_ASSERT(!chained.value("ok", true));
@@ -436,7 +468,7 @@ UAM_TEST(UamControlChatCreateProvenanceSurvivesDeletedCreatorReload)
 	const std::string chat_id = fixture.Call("create", {{"task", "Do work."}})["result"].value("chatId", "");
 	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.app.chats.front()));
 	(void)ChatRepository::DeleteChatStorageFiles(fixture.app.data_root, "caller", "test");
-	std::erase_if(fixture.app.chats, [](const ChatSession& chat) { return chat.id == "caller"; });
+	fixture.app.chats.erase_if([](const ChatSession& chat) { return chat.id == "caller"; });
 	std::optional<ChatSession> reloaded = ChatRepository::LoadLocalChat(fixture.app.data_root, chat_id, false);
 	UAM_ASSERT(reloaded.has_value());
 	UAM_ASSERT_EQ(reloaded->created_by_chat_id, std::string("caller"));
@@ -507,7 +539,7 @@ UAM_TEST(UamControlChatCreateFromAutomationChatCountsAgainstTheTokenLimit)
 	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{0});
 	UAM_ASSERT(fixture.sent.empty());
 
-	std::erase_if(fixture.app.chats, [](const ChatSession& chat) { return chat.id == "waiting-0"; });
+	fixture.app.chats.erase_if([](const ChatSession& chat) { return chat.id == "waiting-0"; });
 	const nlohmann::json started = fixture.Call("room", {{"task", "Do work."}});
 	UAM_ASSERT(started.value("ok", false));
 	const std::string started_id = started["result"].value("chatId", "");
@@ -522,7 +554,7 @@ UAM_TEST(UamControlChatCreateFromAutomationChatCountsAgainstTheTokenLimit)
 	UAM_ASSERT_EQ(retry["result"].value("chatId", ""), started_id);
 	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
 	// Deleting it frees the place.
-	std::erase_if(fixture.app.chats, [&](const ChatSession& chat) { return chat.id == started_id; });
+	fixture.app.chats.erase_if([&](const ChatSession& chat) { return chat.id == started_id; });
 	UAM_ASSERT(fixture.Call("after-delete", {{"task", "More work."}}).value("ok", false));
 	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
 }
@@ -580,7 +612,7 @@ UAM_TEST(AutomationTokenOpenChatsCountRunningTurnsButNotFailedLaunches)
 	UAM_ASSERT(!busy.value("ok", true));
 	UAM_ASSERT(busy.value("error", "").find("16 open chats") != std::string::npos);
 	// A launch that failed after acceptance keeps its queued prompt but waits for the user, not the token.
-	std::ranges::find(fixture.app.chats, std::string("token-branch"), &ChatSession::id)->acp_queue_held = true;
+	fixture.app.chats.Edit(*std::ranges::find(fixture.app.chats, std::string("token-branch"), &ChatSession::id)).acp_queue_held = true;
 	UAM_ASSERT(fixture.Call("held", {{"task", "Do work."}}).value("ok", false));
 	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{1});
 }
@@ -744,15 +776,17 @@ namespace
 	{
 		int started = 0;
 		std::string last_input;
+		std::string chat_provider;
 		bool available = true;
 		FakeToolReviewer()
 		{
-			uam::UamControlService::SetToolReviewStarterForTests([this](uam::AppState&, const uam::AcpPendingPermissionState& request,
+			uam::UamControlService::SetToolReviewStarterForTests([this](uam::AppState&, std::string_view chat_provider_id, const uam::AcpPendingPermissionState& request,
 			    std::shared_ptr<AsyncProcessTaskState>& state, std::unique_ptr<std::jthread>&, std::string* reason)
 			{
 				if (!available) { *reason = "No reviewer."; return false; }
 				++started;
 				last_input = request.provider_input_json;
+				chat_provider = chat_provider_id;
 				state = std::make_shared<AsyncProcessTaskState>();
 				return true;
 			});
@@ -794,6 +828,7 @@ UAM_TEST(UamControlChatCreateUnderAiReviewRunsRulesThenTheReviewer)
 	UAM_ASSERT(fixture.Call("reviewed", {{"task", "Do reviewed work."}}).value("pendingApproval", false));
 	UAM_ASSERT_EQ(reviewer.started, 1);
 	UAM_ASSERT(reviewer.last_input.find("Do reviewed work.") != std::string::npos);
+	UAM_ASSERT_EQ(reviewer.chat_provider, std::string("codex-cli"));
 	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(fixture.app, "caller").has_value());
 	std::string error;
 	UAM_ASSERT(!uam::UamControlService::ResolveApproval(fixture.app, "caller", "uam-control:caller-capability:reviewed", {{"chatCreate", {"Allow"}}}, &error));
@@ -884,12 +919,28 @@ UAM_TEST(UamControlGoalCreateFollowsThePermissionLadder)
 	UAM_ASSERT(Response(fixture, "reviewed-goal").value("ok", false));
 	UAM_ASSERT(uam::GoalService::FindActiveGoal(fixture.app, "caller") != nullptr);
 
-	// AI Review with no reviewer available falls back to the card.
+	// A reviewer that ran without a verdict, or was unsure, leaves the card with the reason.
 	UAM_ASSERT(uam::GoalService::ClearActiveGoal(fixture.app, "caller", true));
+	UAM_ASSERT(goal("failed-review").value("pendingApproval", false));
+	auto& failed = *fixture.app.uam_control_capabilities.front().pending_approval->review->state;
+	failed.result.error = "Sign in first.";
+	failed.completed = true;
+	UAM_ASSERT(uam::UamControlService::FinishToolReviews(fixture.app));
+	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value() && card->questions.front().question.find("Sign in first.") != std::string::npos);
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"goalCreate", {"Deny"}}}, &error));
+	UAM_ASSERT(goal("unsure-review").value("pendingApproval", false));
+	FakeToolReviewer::Finish(fixture.app, R"({"decision":"uncertain","reason":"The scope is unclear."})");
+	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
+	UAM_ASSERT(card.has_value() && card->questions.front().question.find("The scope is unclear.") != std::string::npos);
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "caller", card->request_id_json, {{"goalCreate", {"Deny"}}}, &error));
+
+	// AI Review with no reviewer available falls back to the card.
 	reviewer.available = false;
 	UAM_ASSERT(goal("unreviewed-goal").value("pendingApproval", false));
 	card = uam::UamControlService::PendingApprovalForChat(fixture.app, "caller");
 	UAM_ASSERT(card.has_value());
+	UAM_ASSERT(card->questions.front().question.find("No reviewer.") != std::string::npos);
 	UAM_ASSERT_EQ(card->questions.front().id, std::string("goalCreate"));
 }
 

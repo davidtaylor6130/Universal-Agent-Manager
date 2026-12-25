@@ -1,7 +1,6 @@
 import { applyTypography, useTypographyStore } from './store/typographyStore'
-import { MOBILE_COMPANION_ENABLED } from './config/buildFeatures'
 import { lazy, Suspense, useEffect } from 'react'
-import { isCompanionContext, isCefContext } from './ipc/cefBridge'
+import { isCefContext } from './ipc/cefBridge'
 import { preloadProviderAllowances } from './services/providerAllowances'
 import { useAppStore } from './store/useAppStore'
 import { installCopySelectionFallback } from './utils/copySelection'
@@ -9,7 +8,6 @@ import { trapModalTab } from './utils/modalFocus'
 import { useResolvedTheme } from './hooks/useTheme'
 import { applyDocumentTheme } from './utils/themeStorage'
 
-const CompanionShell = MOBILE_COMPANION_ENABLED ? lazy(() => import('./components/companion/CompanionShell').then(({ CompanionShell }) => ({ default: CompanionShell }))) : null
 const AppShell = lazy(() => import('./components/layout/AppShell').then(({ AppShell }) => ({ default: AppShell })))
 
 export default function App() {
@@ -37,7 +35,7 @@ export default function App() {
 
   return (
       <Suspense fallback={<div role="status" className="p-4 text-sm">Loading Universal Agent Manager…</div>}>
-        {isCompanionContext() && CompanionShell ? <CompanionShell /> : <AppShell />}
+        <AppShell />
       </Suspense>
   )
 }

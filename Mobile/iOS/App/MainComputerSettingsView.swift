@@ -1,5 +1,6 @@
 import SwiftUI
 import Observation
+import UAMKit
 
 enum MainComputerSettingsSection: String
 {
@@ -37,7 +38,7 @@ struct MainComputerSettingsView: View
 // All forms retain a local draft until one explicit acknowledgement. A changed
 // main-computer connection invalidates the form instead of retargeting the save.
 @MainActor @Observable
-private final class ComputerSettingsDraft
+final class ComputerSettingsDraft
 {
     var values: [String: String] = [:]
     var original: [String: String] = [:]
@@ -46,6 +47,11 @@ private final class ComputerSettingsDraft
     var saving = false
     var error: String?
     var saved = false
+    /// The computer holds this change for confirmation on its own screen (HTTP 428) until this deadline.
+    private(set) var heldUntil: Date?
+    /// Values before the held submission, restored at the deadline when the form cannot read current settings.
+    private var beforeHold: [String: String] = [:]
+    var awaitingConfirmation: Bool { heldUntil != nil }
 
     var changed: Bool { values != original }
     func load(_ values: [String: String], connectionID: String?)
@@ -83,7 +89,23 @@ private final class ComputerSettingsDraft
             await model.refresh(force: true)
         }
         catch is CancellationError { error = "The connection changed. Reopen these settings to confirm what was saved." }
+        catch CompanionError.http(428)
+        {
+            // Held, not failed: treat the submitted values as sent so Save cannot queue a duplicate
+            // and Back does not offer to discard a change the computer may still apply.
+            beforeHold = original
+            original = submitted
+            heldUntil = Date.now.addingTimeInterval(MobileAppModel.desktopConfirmationSeconds)
+        }
         catch { self.error = error.localizedDescription }
+    }
+    /// Settles a held submission against the computer's current settings: a match is saved; after the
+    /// deadline the form reloads what the computer has, so the unsaved difference and Save come back.
+    func reconcile(_ current: [String: String]?, now: Date = .now)
+    {
+        guard let heldUntil else { return }
+        if let current, current == original { self.heldUntil = nil; saved = !changed }
+        else if now >= heldUntil { self.heldUntil = nil; original = current ?? beforeHold }
     }
 }
 
@@ -94,6 +116,8 @@ private struct ComputerEditorChrome: ViewModifier
     let draft: ComputerSettingsDraft
     let action: String
     var valid = true
+    /// Reads the form's values from the computer's settings, so a held submission can settle.
+    var current: ((WireObject) -> [String: String])? = nil
     let save: () -> Void
     @State private var discardOpen = false
 
@@ -124,8 +148,17 @@ private struct ComputerEditorChrome: ViewModifier
                     if !sameComputer && draft.loaded { ErrorStrip(message: "The main computer changed. Reopen these settings before editing.") {} }
                     else if !model.supports(action) { Text("Update UAM on your computer to edit these settings from your phone.").font(.footnote).foregroundStyle(.secondary).padding() }
                     else if let error = draft.error { ErrorStrip(message: error) { draft.error = nil } }
+                    else if draft.awaitingConfirmation && !draft.changed { Label("Confirm this change on your computer. It waits there for 5 minutes.", systemImage: "desktopcomputer").font(.footnote).foregroundStyle(.secondary).padding(12).frame(maxWidth: .infinity).background(UAMTheme.background) }
                     else if draft.saved { Label("Saved on your computer", systemImage: "checkmark.circle").font(.footnote).foregroundStyle(.secondary).padding(12).frame(maxWidth: .infinity).background(UAMTheme.background) }
                 }
+            }
+            .onChange(of: current?(model.settings)) { _, values in draft.reconcile(values) }
+            .task(id: draft.heldUntil)
+            {
+                guard let deadline = draft.heldUntil else { return }
+                try? await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
+                guard !Task.isCancelled else { return }
+                draft.reconcile(current?(model.settings))
             }
             .confirmationDialog("Discard unsaved changes?", isPresented: $discardOpen, titleVisibility: .visible)
             {
@@ -164,7 +197,8 @@ private struct ComputerProvidersView: View
                     }.padding(.vertical, 4)
                     Toggle("Enabled", isOn: Binding(get: { availability(id) }, set: { enabled in
                         pendingAvailability = ["providerId": id, "executionHostId": hostID, "enabled": enabled]
-                    })).disabled(!model.connected || !model.supports("setProviderAvailability") || originID != model.activeConnectionID || !savingProvider.isEmpty)
+                    })).accessibilityLabel("\(provider.text("name", providerName(id))) enabled")
+                    .disabled(!model.connected || !model.supports("setProviderAvailability") || originID != model.activeConnectionID || !savingProvider.isEmpty)
                     if savingProvider == id { ProgressView("Saving provider preference") }
                     if savedProvider == id { Label("Saved on your computer", systemImage: "checkmark.circle").font(.footnote).foregroundStyle(.secondary) }
                     LabeledContent("Chat", value: provider.flag("supportsStructured") ? "Structured" : "Not advertised")
@@ -235,7 +269,9 @@ private struct ComputerHostPicker: View
             {
                 if allEnvironments { Text("All environments").tag("*") }
                 else { Text(model.connection?.name ?? "Main computer").tag("local") }
-                ForEach(model.settings.objects("executionHosts").filter { $0.text("transport") == "ssh" }, id: \.selfID) { host in
+                // Settings scopes (allEnvironments) save globally unless host-scoped settings are on, so SSH
+                // hosts are offered there only with that flag; per-host actions always list them.
+                ForEach(!allEnvironments || model.settings.flag("hostScopedSettings") ? model.settings.objects("executionHosts").filter { $0.text("transport") == "ssh" } : [], id: \.selfID) { host in
                     Text(host.text("label", host.text("id"))).tag(host.text("id"))
                 }
             }
@@ -256,6 +292,7 @@ private struct ComputerDefaultProviderView: View
     let scope: String
     let settings: WireObject
     @State private var draft = ComputerSettingsDraft()
+    static func values(_ settings: WireObject) -> [String: String] { ["provider": settings.text("defaultNewChatProviderId")] }
     var body: some View
     {
         List
@@ -269,8 +306,8 @@ private struct ComputerDefaultProviderView: View
             } footer: { Text("Used for new chats in \(scope == "*" ? "all environments" : model.hostName(scope)).") }
         }
         .navigationTitle("New chat provider").navigationBarTitleDisplayMode(.inline)
-        .task { draft.load(["provider": settings.text("defaultNewChatProviderId")], connectionID: model.activeConnectionID) }
-        .modifier(ComputerEditorChrome(draft: draft, action: "setProviderChatDefaults", valid: !draft.values["provider", default: ""].isEmpty, save: {
+        .task { draft.load(Self.values(settings), connectionID: model.activeConnectionID) }
+        .modifier(ComputerEditorChrome(draft: draft, action: "setProviderChatDefaults", valid: !draft.values["provider", default: ""].isEmpty, current: { [scope] in Self.values(effectiveSettings($0, scope: scope)) }, save: {
             Task { await draft.save(model: model, action: "setProviderChatDefaults", payload: scopedPayload(["defaultProviderId": draft.values["provider", default: ""]], scope: scope, model: model)) }
         }))
     }
@@ -294,6 +331,11 @@ private struct ComputerProviderDefaultsView: View
     @State private var yoloConfirmation = false
     @State private var advanced = false
     private var id: String { provider.text("id") }
+    static func values(_ settings: WireObject, _ id: String) -> [String: String]
+    {
+        let values = settings.object("providerChatDefaults").object(id)
+        return ["modelId": values.text("modelId"), "approvalMode": values.text("approvalMode", "default"), "commandSafetyTier": values.text("commandSafetyTier", "off"), "memoryLevel": values.text("memoryLevel", "default"), "reasoningEffort": values.text("reasoningEffort"), "serviceTier": values.text("serviceTier"), "featurePreference": values.text("featurePreference", "uam"), "reviewerModelId": values.text("reviewerModelId"), "smallModelMode": values.flag("smallModelMode") ? "true" : "false"]
+    }
     private var valid: Bool { ["modelId", "reviewerModelId"].allSatisfy { allowedModelID(draft.values[$0, default: ""]) } }
 
     var body: some View
@@ -346,12 +388,8 @@ private struct ComputerProviderDefaultsView: View
             if !valid { Text("Model IDs must be at most 160 characters and use letters, digits, dots, underscores, hyphens, colons or slashes.").font(.footnote).foregroundStyle(.red) }
         }
         .navigationTitle(provider.text("name", providerName(id))).navigationBarTitleDisplayMode(.inline)
-        .task
-        {
-            let values = settings.object("providerChatDefaults").object(id)
-            draft.load(["modelId": values.text("modelId"), "approvalMode": values.text("approvalMode", "default"), "commandSafetyTier": values.text("commandSafetyTier", "off"), "memoryLevel": values.text("memoryLevel", "default"), "reasoningEffort": values.text("reasoningEffort"), "serviceTier": values.text("serviceTier"), "featurePreference": values.text("featurePreference", "uam"), "reviewerModelId": values.text("reviewerModelId"), "smallModelMode": values.flag("smallModelMode") ? "true" : "false"], connectionID: model.activeConnectionID)
-        }
-        .modifier(ComputerEditorChrome(draft: draft, action: "setProviderChatDefaults", valid: valid, save: save))
+        .task { draft.load(Self.values(settings, id), connectionID: model.activeConnectionID) }
+        .modifier(ComputerEditorChrome(draft: draft, action: "setProviderChatDefaults", valid: valid, current: { [scope, id] in Self.values(effectiveSettings($0, scope: scope), id) }, save: save))
         .confirmationDialog("Use YOLO for new chats?", isPresented: $yoloConfirmation, titleVisibility: .visible)
         {
             Button("Use YOLO", role: .destructive) { draft.values["commandSafetyTier"] = "yolo"; draft.saved = false }
@@ -362,7 +400,8 @@ private struct ComputerProviderDefaultsView: View
     {
         var changes = draft.changedStringFields(["modelId", "approvalMode", "commandSafetyTier", "memoryLevel", "reasoningEffort", "serviceTier", "featurePreference", "reviewerModelId"])
         if draft.values["smallModelMode"] != draft.original["smallModelMode"] { changes["smallModelMode"] = draft.values["smallModelMode"] == "true" }
-        if let level = changes["memoryLevel"] as? String { changes["memoryEnabled"] = level == "default" ? model.settings.flag("memoryEnabledDefault") : level != "off" }
+        // The computer requires memoryEnabled == (memoryLevel != "off"), including for "default".
+        if let level = changes["memoryLevel"] as? String { changes["memoryEnabled"] = level != "off" }
         let payload = scopedPayload(["defaults": [id: changes]], scope: scope, model: model)
         Task { await draft.save(model: model, action: "setProviderChatDefaults", payload: payload) }
     }
@@ -534,7 +573,7 @@ private struct ComputerStorageView: View
             Section
             {
                 NavigationLink("Backup logs and HTTP cache") { ComputerStoragePolicyView() }
-                NavigationLink("Managed worktrees") { ComputerWorktreePolicyView() }
+                NavigationLink("Automatic cleanup") { ComputerWorktreePolicyView() }
             } footer: { Text("Cleanup policies keep their own save state. They do not delete chats or provider histories.") }
         }.scrollContentBackground(.hidden).background(UAMTheme.background)
     }
@@ -574,15 +613,15 @@ private struct ComputerWorktreePolicyView: View
         {
             Section
             {
-                Toggle("Clean up managed worktrees", isOn: draft.toggle("enabled"))
-                NumericSettingRow(title: "Keep worktrees, days", value: draft.string("days"), range: 1...3650)
-            } footer: { Text("Removes eligible old managed working directories after UAM’s ownership and safety checks. Branches, commits and active or unresolved work are retained.") }
-        }.navigationTitle("Managed worktrees").navigationBarTitleDisplayMode(.inline)
-        .task { draft.load(["enabled": model.settings.flag("worktreeCleanupEnabled") ? "true" : "false", "days": numberString(model.settings, "worktreeRetentionDays", 30)], connectionID: model.activeConnectionID) }
-        .modifier(ComputerEditorChrome(draft: draft, action: "setVcsSettings", valid: Int(draft.values["days", default: ""]).map { (1...3650).contains($0) } ?? false, save: {
+                Toggle("Remove unused worktrees and setup copies", isOn: draft.toggle("enabled"))
+                NumericSettingRow(title: "Unused for, weeks", value: draft.string("weeks"), range: 1...521)
+            } footer: { Text("Worktrees with unsaved or ignored files, branches and commits are kept.") }
+        }.navigationTitle("Automatic cleanup").navigationBarTitleDisplayMode(.inline)
+        .task { draft.load(["enabled": model.settings.flag("worktreeCleanupEnabled") ? "true" : "false", "weeks": String(min(521, (((model.settings["worktreeRetentionDays"] as? NSNumber)?.intValue ?? 14) + 6) / 7))], connectionID: model.activeConnectionID) }
+        .modifier(ComputerEditorChrome(draft: draft, action: "setVcsSettings", valid: Int(draft.values["weeks", default: ""]).map { (1...521).contains($0) } ?? false, save: {
             var payload: WireObject = [:]
             if draft.values["enabled"] != draft.original["enabled"] { payload["worktreeCleanupEnabled"] = draft.values["enabled"] == "true" }
-            if draft.values["days"] != draft.original["days"], let days = Int(draft.values["days", default: ""]) { payload["worktreeRetentionDays"] = days }
+            if draft.values["weeks"] != draft.original["weeks"], let weeks = Int(draft.values["weeks", default: ""]) { payload["worktreeRetentionDays"] = weeks * 7 }
             Task { await draft.save(model: model, action: "setVcsSettings", payload: payload) }
         }))
     }

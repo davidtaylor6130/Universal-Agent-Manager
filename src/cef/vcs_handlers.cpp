@@ -12,6 +12,7 @@
 #include "app/vcs_provider.h"
 #include "app/workspace_vcs_context_service.h"
 #include "app/worktree_launch_preparation_service.h"
+#include "app/worktree_retention_service.h"
 #include "cef/cef_push.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/execution_host_config.h"
@@ -76,33 +77,6 @@ namespace
 		std::chrono::steady_clock::time_point m_deadline;
 		IMPLEMENT_REFCOUNTING(PendingWorktreeCreationTask);
 	};
-
-	constexpr const char* kRemoteHelperSetupRunning = "This host's helper is being set up; try again shortly.";
-
-	/// Queued remote Git work. Reads count as running on their host only while they run, so a queue behind an
-	/// unreachable host does not block helper setup; a commit counts from the moment it is queued. Work that
-	/// would start during helper setup is refused instead.
-	struct RemoteVcsQueuedWork
-	{
-		std::optional<uam::RemoteVcsActivity> activity;
-		std::shared_ptr<void> queued;
-		std::chrono::steady_clock::time_point queued_at = std::chrono::steady_clock::now();
-
-		/// False while helper setup has the host fenced.
-		bool Hold(std::shared_ptr<void>& lease) const
-		{
-			if (!activity) return true;
-			lease = activity->Hold();
-			return lease != nullptr;
-		}
-	};
-
-	RemoteVcsQueuedWork QueueRemoteVcsWork(uam::AppState& app, const std::string& host_id)
-	{
-		if (host_id.empty() || host_id == uam::execution_hosts::kLocalHostId) return {};
-		const uam::RemoteVcsActivity& activity = app.remote_vcs_operation_leases_by_host_id[host_id];
-		return {activity, activity.Queue()};
-	}
 
 	uam::AppState BuildReadOnlyAppSnapshot(std::filesystem::path data_root, AppSettings settings, std::vector<ChatFolder> folders, std::vector<ProviderProfile> provider_profiles, std::unordered_map<std::string, uam::CliProviderVersionState> provider_versions)
 	{
@@ -169,7 +143,9 @@ namespace
 
 	nlohmann::json SerializeTurnCheckpointResult(const uam::GitTurnCheckpointResult& result)
 	{
-		return {{"message", result.message}, {"diff", result.diff}, {"checkpointSha", result.checkpoint_sha}, {"parentSha", result.parent_sha}};
+		return {{"message", result.message}, {"diff", result.diff}, {"checkpointSha", result.checkpoint_sha}, {"parentSha", result.parent_sha},
+		    {"commits", result.commits}, {"commitCount", result.commit_count}, {"undoCommitsBlocked", result.undo_commits_blocked}, {"diffKeepingCommits", result.diff_keeping_commits},
+		    {"reachesTurnStart", result.reaches_turn_start}};
 	}
 
 	std::string FilePreviewWorkspace(const uam::AppState& app, const ChatSession& chat)
@@ -213,12 +189,15 @@ namespace
 		target.updated_at = source.updated_at;
 	}
 
+	/// `carry_out` replaces what `operation` does with the same admission, fences and publication; `finished` runs last on the app thread.
 	void RunWorktreeOperationAsync(std::weak_ptr<void> lifetime, uam::AppState& app,
 	                               CefRefPtr<CefBrowser> browser,
 	                               CefRefPtr<CefMessageRouterBrowserSide::Callback> callback,
 	                               const std::string& chat_id,
 	                               WorktreeOperation operation,
-	                               std::string failure_fallback)
+	                               std::string failure_fallback,
+	                               std::function<uam::GitWorktreeOperationResult(uam::AppState&, ChatSession&)> carry_out = {},
+	                               std::function<void(bool)> finished_operation = {})
 	{
 		std::shared_ptr<const uam::ManagedWorktreeFamily> family;
 		std::vector<std::string> fenced_ids{chat_id};
@@ -257,7 +236,7 @@ namespace
 		// A query that could not be queued never runs its completion, so its gate entry is released here.
 		const bool queued = RunAsyncCefQuery(std::move(lifetime),
 		    callback,
-		    [snapshot_inputs = std::move(snapshot_inputs), state, family, family_request, chat_id, operation, failure_fallback = std::move(failure_fallback)]() mutable
+		    [snapshot_inputs = std::move(snapshot_inputs), state, family, family_request, chat_id, operation, failure_fallback = std::move(failure_fallback), carry_out = std::move(carry_out)]() mutable
 		    {
 			    struct FinishFamilyWorker
 			    {
@@ -292,7 +271,7 @@ namespace
 			    snapshot.chats.push_back(std::move(*chat));
 			    snapshot.worktree_cleanup_family = family;
 			    const uam::VcsProvider& provider = uam::IsolationProviderFor(snapshot, snapshot.chats.front());
-			    state->result = (provider.*operation)(snapshot, snapshot.chats.front());
+			    state->result = carry_out ? carry_out(snapshot, snapshot.chats.front()) : (provider.*operation)(snapshot, snapshot.chats.front());
 			    CaptureWorktreeFields(*state, snapshot.chats.front());
 			    if (!state->result.ok)
 			    {
@@ -303,10 +282,16 @@ namespace
 				    }
 				    return AsyncFailure(400, std::move(message));
 			    }
-			    return AsyncSuccess(SerializeGitWorktreeResult(state->result));
+			    return AsyncDisplaySuccess(SerializeGitWorktreeResult(state->result));
 		    },
-		    [live_app, browser, state, chat_id, fenced_ids, family_request](AsyncCefResult& result)
+		    [live_app, browser, state, chat_id, fenced_ids, family_request, finished_operation = std::move(finished_operation)](AsyncCefResult& result)
 		    {
+			    struct Finished
+			    {
+				    const std::function<void(bool)>& run;
+				    const AsyncCefResult& result;
+				    ~Finished() { if (run) run(result.ok); }
+			    } finished{finished_operation, result};
 			    bool owns_completion = true;
 			    if (family_request)
 			    {
@@ -341,6 +326,11 @@ namespace
 		}
 	}
 
+	nlohmann::json SerializeVcsConflict(const uam::VcsConflictStatus& conflict)
+	{
+		return {{"directory", conflict.directory}, {"gitPath", conflict.git_path}, {"svnPath", conflict.svn_path}, {"follow", conflict.follow}};
+	}
+
 	nlohmann::json SerializeVcsCommitStatus(const uam::VcsCommitStatus& status)
 	{
 		nlohmann::json types = nlohmann::json::array();
@@ -360,7 +350,13 @@ namespace
 			    {"deletions", file.deletions},
 			    {"binary", file.binary},
 			    {"contentFingerprint", file.content_fingerprint},
+			    {"external", file.external},
+			    {"blocksIncoming", file.blocks_incoming},
 			});
+			if (!file.commit_with.empty()) files.back()["commitWith"] = file.commit_with;
+			if (!file.commit_blocked.empty()) files.back()["commitBlocked"] = file.commit_blocked;
+			if (file.folder) files.back()["folder"] = true;
+			if (file.whole_folder) files.back()["wholeFolder"] = true;
 		}
 
 		nlohmann::json json;
@@ -385,6 +381,7 @@ namespace
 		json["capabilities"] = std::move(capabilities);
 		if (!status.snapshot_source_kind.empty())
 			json["localSnapshot"] = {{"sourceKind", status.snapshot_source_kind}, {"sourceDirectory", status.snapshot_source_directory}, {"sourceCapabilities", status.snapshot_source_capabilities}};
+		if (status.conflict) json["conflict"] = SerializeVcsConflict(*status.conflict);
 		return json;
 	}
 
@@ -495,7 +492,7 @@ void UamQueryHandler::HandleGetChatWorktreeStatus(CefRefPtr<CefBrowser> /*browse
 			        FailureDetailOrFallback(
 			            load_warning, "Failed to load chat worktree status."));
 		    }
-		    return AsyncSuccess(SerializeGitWorktreeStatus(
+		    return AsyncDisplaySuccess(SerializeGitWorktreeStatus(
 		        uam::IsolationProviderFor(snapshot, *chat).IsolationStatus(snapshot, *chat)));
 	    }, std::function<void(AsyncCefResult&)>{}, kVcsStatusThread);
 }
@@ -568,7 +565,7 @@ void UamQueryHandler::HandleCreateChatWorktree(CefRefPtr<CefBrowser> browser, co
 			operation.status.branch_name = current->workspace_branch_name;
 			operation.status.base_ref = current->workspace_base_ref;
 			uam::PushStateUpdateIfChanged(browser, *app);
-			cb->Success(SerializeGitWorktreeResult(operation).dump());
+			cb->Success(AsyncDisplaySuccess(SerializeGitWorktreeResult(operation)).body);
 			return true;
 		};
 		if (!resume(false))
@@ -618,6 +615,73 @@ void UamQueryHandler::HandleDiscardChatWorktreeChanges(CefRefPtr<CefBrowser> bro
 	                          chat->id,
 	                          &uam::VcsProvider::DiscardIsolatedChanges,
 	                          "Failed to discard worktree changes.");
+}
+
+namespace
+{
+	/// Runs one answer about an unused worktree, or a restore, with every chat of that folder fenced until it is done.
+	void RunWorktreeCleanupTask(std::weak_ptr<void> lifetime, uam::AppState& app, CefRefPtr<CefTaskRunner> runner, CefRefPtr<CefBrowser> browser,
+	    CefRefPtr<CefMessageRouterBrowserSide::Callback> cb, std::shared_ptr<uam::WorktreeRetentionService::AnswerTask> task)
+	{
+		app.worktree_operation_chat_ids.insert(task->chat_ids.begin(), task->chat_ids.end());
+		uam::AppState* live_app = &app;
+		const bool queued = RunAsyncCefQuery(runner, std::move(lifetime), cb,
+		    [task]
+		    {
+			    std::string error;
+			    if (!uam::WorktreeRetentionService::Run(*task, error)) return AsyncFailure(409, error);
+			    if (!task->tombstone.empty()) (void)uam::FinishWorktreeTombstone(task->tombstone);
+			    return AsyncSuccess(nlohmann::json::object());
+		    },
+		    [live_app, browser, task](AsyncCefResult& result)
+		    {
+			    for (const std::string& id : task->chat_ids) live_app->worktree_operation_chat_ids.erase(id);
+			    uam::WorktreeRetentionService::Finish(*live_app, *task, result.ok);
+			    uam::PushStateUpdateIfChanged(browser, *live_app);
+		    });
+		if (!queued) for (const std::string& id : task->chat_ids) app.worktree_operation_chat_ids.erase(id);
+	}
+}
+
+void UamQueryHandler::HandleAnswerWorktreeCleanup(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const std::string answer = payload.value("answer", "");
+	const std::string id = payload.value("id", "");
+	const std::optional<uam::WorktreeCleanupAnswer> choice = answer == "told" ? std::optional(uam::WorktreeCleanupAnswer::Told) : answer == "keep" ? std::optional(uam::WorktreeCleanupAnswer::Keep)
+	    : answer == "remove" ? std::optional(uam::WorktreeCleanupAnswer::Remove) : answer == "saveChanges" ? std::optional(uam::WorktreeCleanupAnswer::SaveChanges) : std::nullopt;
+	if (!choice || (id.empty() && *choice != uam::WorktreeCleanupAnswer::Told)) { cb->Failure(400, "An answer about a worktree needs its id and told, keep, remove or saveChanges."); return; }
+	std::string error;
+	const std::shared_ptr<uam::WorktreeRetentionService::AnswerTask> task = uam::WorktreeRetentionService::Begin(m_app, *choice, id, payload.value("state", ""), error);
+	if (!task) { cb->Failure(409, error); return; }
+	if (task->discard_chat_id.empty())
+	{
+		RunWorktreeCleanupTask(m_asyncLifetime, m_app, SlowQueryRunner("worktree-cleanup"), browser, cb, task);
+		return;
+	}
+	uam::AppState* live_app = &m_app;
+	RunWorktreeOperationAsync(m_asyncLifetime, m_app, browser, cb, task->discard_chat_id, &uam::VcsProvider::DiscardIsolatedChanges, "Failed to remove the worktree.",
+	    [task](uam::AppState& snapshot, ChatSession& chat)
+	    {
+		    uam::GitWorktreeOperationResult result;
+		    result.message = "This worktree changed since you were asked, or could not be checked. It was kept.";
+		    // Its commits stay on the branch, as with every other worktree cleanup removes.
+		    return uam::WorktreeRetentionService::StillAsShown(*task) ? uam::GitWorktreeService().DiscardChatChanges(snapshot, chat, task->questions.front().state) : result;
+	    },
+	    [live_app, browser, task](const bool done)
+	    {
+		    uam::WorktreeRetentionService::Finish(*live_app, *task, done);
+		    uam::PushStateUpdateIfChanged(browser, *live_app);
+	    });
+}
+
+void UamQueryHandler::HandleRestoreChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
+{
+	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
+	if (chat == nullptr) return;
+	std::string error;
+	const std::shared_ptr<uam::WorktreeRetentionService::AnswerTask> task = uam::WorktreeRetentionService::BeginRestore(m_app, *chat, error);
+	if (!task) { cb->Failure(409, error); return; }
+	RunWorktreeCleanupTask(m_asyncLifetime, m_app, SlowQueryRunner("worktree-cleanup"), browser, cb, task);
 }
 
 void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
@@ -684,11 +748,11 @@ void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browse
 			    if (port.requires_patch_port)
 			    {
 				    patch_fallback->store(true);
-				    return AsyncSuccess(nlohmann::json::object());
+				    return AsyncDisplaySuccess(nlohmann::json::object());
 			    }
 			    // Conflicts are a durable Git result and must retain their recovery receipt in the response.
 			    if (!port.ok && port.port_state.empty()) return AsyncFailure(400, port.message);
-			    return AsyncSuccess(SerializeGitWorktreeResult(port));
+			    return AsyncDisplaySuccess(SerializeGitWorktreeResult(port));
 		    },
 		    [this, browser, cb, expected, root, chat_id, request, patch_fallback](AsyncCefResult& result)
 		    {
@@ -761,7 +825,7 @@ void UamQueryHandler::HandlePreviewChatTurnRollback(CefRefPtr<CefBrowser> /*brow
 		std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(snapshot.data_root, chat_id, true, &warning);
 		if (!loaded) return AsyncFailure(500, FailureDetailOrFallback(warning, "Failed to load the checkpointed turn."));
 		const uam::GitTurnCheckpointResult result = uam::GitWorktreeService().PreviewTurnRollback(snapshot, *loaded, message_index);
-		return result.ok ? AsyncSuccess(SerializeTurnCheckpointResult(result)) : AsyncFailure(409, result.message);
+		return result.ok ? AsyncDisplaySuccess(SerializeTurnCheckpointResult(result)) : AsyncFailure(409, result.message);
 	});
 }
 
@@ -776,6 +840,12 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 	if (!message_index || *message_index < 0)
 	{
 		cb->Failure(400, "messageIndex must be a non-negative integer.");
+		return;
+	}
+	const std::optional<bool> undo_commits = uam::nlohmann_json::BoolFieldStrict(payload, "undoCommits");
+	if (payload.contains("undoCommits") && !undo_commits)
+	{
+		cb->Failure(400, "undoCommits must be a boolean.");
 		return;
 	}
 	if (ChatRuntimeBusy(m_app, chat->id) || m_app.worktree_operation_chat_ids.contains(chat->id))
@@ -806,7 +876,7 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 	uam::AppState* live_app = &m_app;
 	// A query that could not be queued never runs its completion, so its gate entry is released below.
 	const bool queued = RunAsyncCefQuery(SlowQueryRunner(*chat), m_asyncLifetime, cb,
-		[snapshot_inputs = std::move(snapshot_inputs), chat_id, index, rollback_snapshot, loaded_checkpoint_snapshot, result_state, persisted_after]() mutable {
+		[snapshot_inputs = std::move(snapshot_inputs), chat_id, index, undo_commits = undo_commits.value_or(false), rollback_snapshot, loaded_checkpoint_snapshot, result_state, persisted_after]() mutable {
 			uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
 			std::string warning;
 			std::optional<ChatSession> loaded = ChatRepository::LoadLocalChat(snapshot.data_root, chat_id, true, &warning);
@@ -814,12 +884,12 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 			if (!uam::MatchesGitTurnRollbackSnapshot(*loaded, rollback_snapshot))
 				return AsyncFailure(409, "Chat history or workspace changed before rollback; refresh and try again.");
 			*loaded_checkpoint_snapshot = uam::CaptureGitTurnRollbackSnapshot(*loaded, index);
-			*result_state = uam::GitWorktreeService().RollbackTurn(snapshot, *loaded, index);
+			*result_state = uam::GitWorktreeService().RollbackTurn(snapshot, *loaded, index, undo_commits);
 			if (!result_state->ok) return AsyncFailure(409, result_state->message);
 			*persisted_after = ChatRepository::LoadLocalChat(snapshot.data_root, chat_id, false, &warning);
 			if (!persisted_after->has_value())
 				return AsyncFailure(500, FailureDetailOrFallback(warning, "Rollback completed, but saved chat metadata could not be reloaded."));
-			return AsyncSuccess(SerializeTurnCheckpointResult(*result_state));
+			return AsyncDisplaySuccess(SerializeTurnCheckpointResult(*result_state));
 		},
 		[live_app, browser, chat_id, loaded_checkpoint_snapshot, result_state, persisted_after](AsyncCefResult& result) {
 			live_app->worktree_operation_chat_ids.erase(chat_id);
@@ -827,7 +897,7 @@ void UamQueryHandler::HandleRollbackChatTurn(CefRefPtr<CefBrowser> browser, cons
 			ChatSession* live_chat = ChatDomainService().FindChatById(*live_app, chat_id);
 			if (live_chat == nullptr || !persisted_after->has_value() ||
 			    !uam::ApplyGitTurnRollbackSnapshot(*live_chat, *loaded_checkpoint_snapshot,
-			                                      **persisted_after, result_state->checkpoint_sha))
+			                                      **persisted_after, result_state->checkpoint_sha, result_state->head_sha))
 			{
 				result = AsyncFailure(409, "The chat changed while its rollback was running; refresh its history.");
 				return;
@@ -858,7 +928,7 @@ void UamQueryHandler::HandleCaptureChatRepositoryBaseline(CefRefPtr<CefBrowser> 
 		    uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(inputs));
 		    std::string error;
 		    if (!uam::VcsCommitService().CaptureChatBaseline(snapshot, chat, &error)) return AsyncFailure(409, FailureDetailOrFallback(error, "Failed to save the chat repository baseline."));
-		    return AsyncSuccess({{"saved", true}});
+		    return AsyncDisplaySuccess({{"saved", true}});
 	    },
 	    [live_app, chat_id, workspace](AsyncCefResult& result)
 	    {
@@ -922,7 +992,7 @@ void UamQueryHandler::HandleGetVcsCommitStatus(CefRefPtr<CefBrowser> /*browser*/
 		                 // Listing reads only the saved registry; no adapter starts until the person chooses one.
 		                 if (!adapter_data_root.empty()) body["adapters"] = VcsAdapterChoicesForStatus(adapter_data_root, adapter_remote);
 #endif
-		                 return AsyncSuccess(WithOptionalRequestId(std::move(body), request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(std::move(body), request_id));
 	                 },
 	                 [live_app, chat_id = chat->id, expected_workspace, expected_host](AsyncCefResult& result)
 	                 {
@@ -946,7 +1016,7 @@ void UamQueryHandler::HandleCaptureChatReferenceContext(CefRefPtr<CefBrowser> /*
 	const std::string kind = payload.value("kind", "");
 	if ((kind != "branch" && kind != "worktree") || chat->imported_read_only || chat->created_at.empty())
 	{ cb->Failure(400, "Choose an editable chat and a branch or worktree reference."); return; }
-	if (m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(chat->id))
+	if (m_app.worktree_operation_chat_ids.contains(chat->id))
 	{ cb->Failure(409, "The workspace is changing; try again shortly."); return; }
 	if (kind == "worktree" && !uam::paths::HasGitWorktreeDirectory(*chat))
 	{ cb->Failure(400, "This chat has no configured Git worktree to reference."); return; }
@@ -980,7 +1050,7 @@ void UamQueryHandler::HandleCaptureChatReferenceContext(CefRefPtr<CefBrowser> /*
 		    const uam::VcsChatReference reference = uam::CaptureVcsChatReference(snapshot, captured, kind);
 		    if (!reference.ok) return AsyncFailure(reference.conflict ? 409 : 400, reference.error);
 		    // This is a historical observation of the configured association, never a checkout/control token.
-		    return AsyncSuccess({{"kind", kind}, {"vcsType", uam::VcsTypeToString(reference.type)}, {"chatId", captured.id}, {"chatCreatedAt", captured.created_at},
+		    return AsyncDisplaySuccess({{"kind", kind}, {"vcsType", uam::VcsTypeToString(reference.type)}, {"chatId", captured.id}, {"chatCreatedAt", captured.created_at},
 		        {"executionHostId", uam::strings::NonEmptyOrFallback(captured.execution_host_id, "local")},
 		        {"workspaceDirectory", reference.workspace_directory}, {"branchName", reference.branch_name},
 		        {"worktreeDirectory", reference.worktree_directory},
@@ -993,7 +1063,7 @@ void UamQueryHandler::HandleCaptureChatReferenceContext(CefRefPtr<CefBrowser> /*
 		    const ChatSession* current = ChatDomainService().FindChatById(m_app, captured.id);
 		    const ExecutionHost* current_host = current == nullptr ? nullptr : uam::execution_hosts::Find(m_app.settings.execution_hosts, current->execution_host_id);
 		    if (current == nullptr || current_host == nullptr || m_app.data_root != data_root ||
-		        m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(captured.id) ||
+		        m_app.worktree_operation_chat_ids.contains(captured.id) ||
 		        !uam::SameChatReferenceContext(*current, captured) ||
 		        !uam::execution_hosts::SameConnection(*current_host, expected_host) ||
 		        uam::paths::ResolveWorkspaceRootPath(m_app, *current) != workspace)
@@ -1009,7 +1079,7 @@ void UamQueryHandler::HandleGetWorkspaceFilePreview(CefRefPtr<CefBrowser> /*brow
 	if (chat == nullptr) return;
 	if (m_pendingFilePreviews >= 8)
 	{ cb->Failure(429, "File previews are busy; try again shortly."); return; }
-	if (m_workspaceDeletionPending || m_app.worktree_operation_chat_ids.contains(chat->id))
+	if (m_app.worktree_operation_chat_ids.contains(chat->id))
 	{ cb->Failure(409, "The workspace is changing; try again shortly."); return; }
 	const std::string path = payload["path"].get<std::string>();
 	const std::string workspace = FilePreviewWorkspace(m_app, *chat);
@@ -1045,7 +1115,7 @@ void UamQueryHandler::HandleGetWorkspaceFilePreview(CefRefPtr<CefBrowser> /*brow
 		    preview["executionHostId"] = host_id;
 		    preview["chatId"] = chat_id;
 		    preview["chatCreatedAt"] = chat_created_at;
-		    return AsyncSuccess(std::move(preview));
+		    return AsyncDisplaySuccess(std::move(preview));
 	    },
 	    [this, chat_id = chat->id, chat_created_at, chat_incarnation, workspace, host_id, expected_host, data_root](AsyncCefResult& result)
 	    {
@@ -1054,7 +1124,7 @@ void UamQueryHandler::HandleGetWorkspaceFilePreview(CefRefPtr<CefBrowser> /*brow
 		    const ChatSession* current = ChatDomainService().FindChatById(m_app, chat_id);
 		    const ExecutionHost* current_host = uam::execution_hosts::Find(m_app.settings.execution_hosts, host_id);
 		    if (current == nullptr || current->created_at != chat_created_at || current->metadata_incarnation != chat_incarnation ||
-		        m_app.data_root != data_root || m_workspaceDeletionPending ||
+		        m_app.data_root != data_root ||
 		        m_app.worktree_operation_chat_ids.contains(chat_id) ||
 		        uam::strings::NonEmptyOrFallback(current->execution_host_id, "local") != host_id || FilePreviewWorkspace(m_app, *current) != workspace ||
 		        (host_id != "local" && (!current_host || !expected_host || !uam::execution_hosts::SameConnection(*current_host, *expected_host))))
@@ -1094,7 +1164,7 @@ void UamQueryHandler::HandleGetVcsFileDiff(CefRefPtr<CefBrowser> /*browser*/, co
 		                 {
 			                 return AsyncFailure(400, error);
 		                 }
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"diff", diff}}, request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"diff", diff}}, request_id));
 	                 });
 }
 
@@ -1131,7 +1201,7 @@ void UamQueryHandler::HandleGetVcsHistory(CefRefPtr<CefBrowser> /*browser*/, con
 		                 const uam::VcsHistoryPage page = uam::VcsCommitService().History(snapshot, chat, type, request, stop->get_token());
 		                 if (stop->stop_requested()) return AsyncFailure(499, "Canceled.");
 		                 if (!page.error.empty()) return AsyncFailure(400, page.error);
-		                 return AsyncSuccess(WithOptionalRequestId(SerializeVcsHistoryPage(page), request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(SerializeVcsHistoryPage(page), request_id));
 	                 },
 	                 [this, request_id, stop](AsyncCefResult&)
 	                 {
@@ -1173,7 +1243,7 @@ void UamQueryHandler::HandleGetVcsRevisionDiff(CefRefPtr<CefBrowser> /*browser*/
 		                 const std::string diff = uam::VcsCommitService().RevisionDiff(snapshot, chat, type, revision, path, &error, stop->get_token());
 		                 if (stop->stop_requested()) return AsyncFailure(499, "Canceled.");
 		                 if (!error.empty()) return AsyncFailure(400, error);
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"diff", diff}}, request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"diff", diff}}, request_id));
 	                 },
 	                 [this, request_id, stop](AsyncCefResult&)
 	                 {
@@ -1220,7 +1290,7 @@ void UamQueryHandler::HandleGetVcsOrigin(CefRefPtr<CefBrowser> /*browser*/, cons
 		                 const uam::VcsOriginReply reply = uam::VcsCommitService().Origin(snapshot, chat, type, request, stop->get_token());
 		                 if (stop->stop_requested()) return AsyncFailure(499, "Canceled.");
 		                 if (!reply.error.empty()) return AsyncFailure(400, reply.error);
-		                 return AsyncSuccess(WithOptionalRequestId(SerializeVcsOriginReply(reply), request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(SerializeVcsOriginReply(reply), request_id));
 	                 },
 	                 [this, request_id, stop](AsyncCefResult&)
 	                 {
@@ -1255,7 +1325,7 @@ void UamQueryHandler::HandleGetVcsOpenIn(CefRefPtr<CefBrowser> /*browser*/, cons
 		    nlohmann::json actions = nlohmann::json::array();
 		    for (const uam::VcsOpenInAction& action : reply.actions)
 			    actions.push_back({{"id", action.id}, {"label", action.label}, {"url", action.url}, {"disabledReason", action.disabled_reason}});
-		    return AsyncSuccess({{"actions", std::move(actions)}});
+		    return AsyncDisplaySuccess({{"actions", std::move(actions)}});
 	    });
 }
 
@@ -1306,7 +1376,7 @@ void UamQueryHandler::HandleUpdateVcsWorkspace(CefRefPtr<CefBrowser> browser, co
 		                 uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
 		                 const uam::VcsUpdateResult update = uam::VcsCommitService().Update(snapshot, chat, type, stop->get_token());
 		                 if (!update.ok) return AsyncFailure(400, FailureDetailOrFallback(update.error, "Failed to update the working copy."));
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", update.conflicts}, {"revision", update.revision}, {"output", update.output}, {"warnings", update.warnings}}, request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", update.conflicts}, {"revision", update.revision}, {"output", update.output}, {"warnings", update.warnings}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)
 	                 {
@@ -1392,18 +1462,20 @@ void UamQueryHandler::HandleGetSvnMirrorState(CefRefPtr<CefBrowser> /*browser*/,
 	        {
 		        const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
 		        const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
-		        if (target.repository.empty()) return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", false}});
+		        if (target.repository.empty()) return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"mirror", false}});
 		        const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState({data_root, target.checkout, {}, stop->get_token()}, target.repository, target.branch, run);
 		        if (!state.ok)
 		        {
 			        nlohmann::json failed = SvnMirrorFailure(state, "Could not read the SVN mirror.");
 			        failed["mirror"] = true;
-			        return AsyncSuccess(std::move(failed));
+			        return AsyncDisplaySuccess(std::move(failed));
 		        }
 		        nlohmann::json commits = nlohmann::json::array();
 		        for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
-		        return AsyncSuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"branch", state.branch}, {"revision", state.revision},
-		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}});
+		        nlohmann::json left_out = nlohmann::json::array();
+		        for (const auto& item : state.left_out) left_out.push_back({{"path", item.path}, {"revision", item.revision}});
+		        return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"upstream", uam::SvnGitMirrorUpstreamName(state.svn_path)}, {"branch", state.branch}, {"revision", state.revision},
+		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}, {"leftOut", std::move(left_out)}});
 	        },
 	        [this, request_id, stop](AsyncCefResult&)
 	        {
@@ -1435,10 +1507,10 @@ void UamQueryHandler::HandlePullSvnMirror(CefRefPtr<CefBrowser> browser, const n
 	        {
 		        const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
 		        const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
-		        if (target.repository.empty()) return AsyncSuccess(nlohmann::json{{"ok", false}, {"error", "This chat does not work through the SVN mirror."}});
-		        const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({data_root, target.checkout, {}, stop->get_token()}, target.repository, run);
-		        if (!pulled.ok) return AsyncSuccess(WithOptionalRequestId(SvnMirrorFailure(pulled, "Pulling from SVN failed; the diagnostic log has the reason."), request_id));
-		        return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"imported", pulled.imported}, {"revision", pulled.revision}}, request_id));
+		        if (target.repository.empty()) return AsyncDisplaySuccess(nlohmann::json{{"ok", false}, {"error", "This chat does not work through the SVN mirror."}});
+		        const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({data_root, target.checkout, {}, stop->get_token()}, target.repository, target.branch, run);
+		        if (!pulled.ok) return AsyncDisplaySuccess(WithOptionalRequestId(SvnMirrorFailure(pulled, "Pulling from SVN failed; the diagnostic log has the reason."), request_id));
+		        return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"imported", pulled.imported}, {"revision", pulled.revision}, {"warning", pulled.warning}}, request_id));
 	        },
 	        [this, browser, request_id, stop](AsyncCefResult& result)
 	        {
@@ -1477,7 +1549,7 @@ void UamQueryHandler::HandlePublishSvnMirror(CefRefPtr<CefBrowser> browser, cons
 	        {
 		        const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
 		        const SvnMirrorChat target = FindSvnMirrorChat(data_root, chat, run);
-		        if (target.repository.empty()) return AsyncSuccess(nlohmann::json{{"ok", false}, {"error", "This chat does not work through the SVN mirror."}});
+		        if (target.repository.empty()) return AsyncDisplaySuccess(nlohmann::json{{"ok", false}, {"error", "This chat does not work through the SVN mirror."}});
 		        // The person's own Publish, from the dialog that listed these commits and the SVN path, is the approval
 		        // (David, 2026-12-15).
 		        uam::SvnGitPublishRequest request;
@@ -1489,7 +1561,7 @@ void UamQueryHandler::HandlePublishSvnMirror(CefRefPtr<CefBrowser> browser, cons
 		        nlohmann::json reply = published.ok ? nlohmann::json{{"ok", true}} : SvnMirrorFailure(published, "Publishing to SVN failed; the diagnostic log has the reason.");
 		        reply["published"] = std::move(revisions);
 		        reply["changed"] = published.changed;
-		        return AsyncSuccess(std::move(reply));
+		        return AsyncDisplaySuccess(std::move(reply));
 	        },
 	        [this, browser, request_id, stop](AsyncCefResult& result)
 	        {
@@ -1537,7 +1609,7 @@ void UamQueryHandler::HandleCommitVcsChanges(CefRefPtr<CefBrowser> browser, cons
 	std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = m_app.worktree_retention_gate.TryAcquireMutation();
 	if (!lease) { cb->Failure(409, "Workspace cleanup is finishing; try again shortly."); return; }
 
-	const std::vector<std::string> files = uam::nlohmann_json::TrimmedStringArrayField(payload, "files");
+	const std::vector<std::string> files = uam::nlohmann_json::StringArrayField(payload, "files");
 	const std::string message = payload.value("message", "");
 	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
 	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);
@@ -1555,7 +1627,7 @@ void UamQueryHandler::HandleCommitVcsChanges(CefRefPtr<CefBrowser> browser, cons
 		                 uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
 		                 const uam::VcsCommitResult result = uam::VcsCommitService().Commit(snapshot, chat, type, message, files);
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "Failed to commit changes."));
-		                 return AsyncSuccess(SerializeVcsCommitResult(result));
+		                 return AsyncDisplaySuccess(SerializeVcsCommitResult(result));
 	                 },
 	                 [live_app, browser, chat_id](AsyncCefResult& result)
 	                 {
@@ -1597,7 +1669,7 @@ void UamQueryHandler::HandleResolveVcsConflict(CefRefPtr<CefBrowser> browser, co
 		                 uam::AppState snapshot = BuildReadOnlyAppSnapshot(std::move(snapshot_inputs));
 		                 const uam::VcsResolveResult result = uam::VcsCommitService().Resolve(snapshot, chat, type, path, accept);
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "Failed to resolve the conflict."));
-		                 return AsyncSuccess(nlohmann::json{{"ok", true}, {"output", result.output}});
+		                 return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"output", result.output}});
 	                 },
 	                 [live_app, browser, fenced](AsyncCefResult& result)
 	                 {
@@ -1622,7 +1694,6 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 	request.branch = payload.value("branch", "");
 	request.message = payload.value("message", "");
 	request.revision = payload.value("revision", "");
-	request.added = uam::nlohmann_json::TrimmedStringArrayField(payload, "added");
 	const std::string_view step = request.kind == Kind::Abort ? "aborting a merge" : request.kind == Kind::Commit ? "committing a merge" : request.kind == Kind::Merge ? "merging" : "previewing a merge";
 	// The stop is always registered so quitting ends git; a merge without a request id gets its own key.
 	std::string request_id = payload.value("requestId", "");
@@ -1658,14 +1729,16 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 if (request.kind != Kind::Sources)
 			                 uam::diagnostics::Write(std::string("[vcs] ") + name + (!result.ok ? " failed." : result.conflicts ? " found conflicts in " + std::to_string(result.conflicted_files.size()) + " file(s)."
 			                     : request.kind == Kind::Preview ? " finished (" + std::to_string(result.previewed.size()) + " paths)." : " finished."));
+		                 // Refused for want of an update: the panel offers that update, which is otherwise off while a merge waits.
+		                 if (result.update_needed) return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"ok", false}, {"error", result.error}, {"updateNeeded", true}}, request_id));
 		                 if (!result.ok) return AsyncFailure(400, FailureDetailOrFallback(result.error, "The merge step failed."));
 		                 nlohmann::json sources = nlohmann::json::array();
 		                 for (const uam::VcsMergeSource& source : result.sources)
 			                 sources.push_back({{"path", source.path}, {"reintegrate", source.reintegrate}, {"eligible", source.eligible}, {"blocked", source.blocked}});
 		                 nlohmann::json previewed = nlohmann::json::array();
 		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
-		                 return AsyncSuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
-		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"added", result.added}}, request_id));
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"upToDate", result.up_to_date}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
+		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"skipped", result.skipped}, {"revisionsLeft", result.revisions_left}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)
 	                 {
@@ -1691,7 +1764,7 @@ void UamQueryHandler::HandleGenerateVcsCommitMessage(CefRefPtr<CefBrowser> /*bro
 		return;
 	}
 
-	std::vector<std::string> files = uam::nlohmann_json::TrimmedStringArrayField(payload, "files");
+	std::vector<std::string> files = uam::nlohmann_json::StringArrayField(payload, "files");
 	const uam::VcsType type = uam::VcsTypeFromString(payload.value("vcsType", "git"));
 	const std::string request_id = payload.value("requestId", "");
 	ChatSession chat_snapshot = uam::CaptureVcsChatContext(*chat);
@@ -1711,7 +1784,7 @@ void UamQueryHandler::HandleGenerateVcsCommitMessage(CefRefPtr<CefBrowser> /*bro
 			                 return AsyncFailure(400, FailureDetailOrFallback(suggestion.error, "Failed to generate commit message."));
 		                 }
 
-		                 return AsyncSuccess(WithOptionalRequestId(
+		                 return AsyncDisplaySuccess(WithOptionalRequestId(
 		                     nlohmann::json{
 		                         {"title", suggestion.title},
 		                         {"description", suggestion.description},
@@ -1728,34 +1801,39 @@ void UamQueryHandler::HandleGetWorkspaceVcsContext(CefRefPtr<CefBrowser> /*brows
 	{ cb->Failure(400, "Choose an existing workspace folder."); return; }
 	if (!folder->execution_host_id.empty() && folder->execution_host_id != "local")
 	{ cb->Failure(400, "Local repository context requires a local workspace."); return; }
-	if (m_workspaceDeletionPending)
-	{ cb->Failure(409, "The workspace is changing; try again shortly."); return; }
 	std::shared_ptr<void> slot = uam::AcquireWorkspaceVcsContextSlot(m_pendingWorkspaceVcsContexts);
 	if (!slot) { cb->Failure(429, "Repository context is busy; try again shortly."); return; }
 	const std::string directory = folder->directory;
 	const std::string host = folder->execution_host_id;
 	const std::filesystem::path root = m_app.data_root;
-	const bool git_enabled = m_app.settings.git_enabled;
-	const bool svn_enabled = m_app.settings.svn_enabled;
+	// Only what decides which system is read, not the whole settings.
+	AppSettings settings;
+	settings.git_enabled = m_app.settings.git_enabled;
+	settings.svn_enabled = m_app.settings.svn_enabled;
+	settings.vcs_workspace_choices = m_app.settings.vcs_workspace_choices;
+	settings.svn_git_mirror_workspaces = m_app.settings.svn_git_mirror_workspaces;
 	RunAsyncCefQuery(SlowQueryRunner(directory), m_asyncLifetime, cb,
-	    [directory, git_enabled, svn_enabled, slot = std::move(slot)]() mutable
+	    [directory, settings, slot = std::move(slot)]() mutable
 	    {
 		    const std::shared_ptr<void> active_slot = std::move(slot);
-		    const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(uam::paths::PathFromUtf8(directory), git_enabled, svn_enabled);
+		    const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(uam::paths::PathFromUtf8(directory), settings);
 		    if (!context.error.empty()) return AsyncFailure(409, context.error);
 		    nlohmann::json branches = nlohmann::json::array();
 		    for (const uam::WorkspaceGitBranch& branch : context.local_branches)
 			    branches.push_back({{"name", branch.name}, {"commit", branch.commit}});
-		    return AsyncSuccess({{"vcs", context.vcs}, {"currentBranch", context.current_branch},
+		    nlohmann::json reply = {{"vcs", context.vcs}, {"currentBranch", context.current_branch},
 		        {"currentCommit", context.current_commit}, {"detached", context.detached},
-		        {"localBranches", std::move(branches)}, {"checkoutUrl", context.checkout_url}, {"revision", context.revision}});
+		        {"localBranches", std::move(branches)}, {"checkoutUrl", context.checkout_url}, {"revision", context.revision}};
+		    if (context.conflict) reply["conflict"] = SerializeVcsConflict(*context.conflict);
+		    return AsyncDisplaySuccess(std::move(reply));
 	    },
-	    [this, folder_id, directory, host, root, git_enabled, svn_enabled](AsyncCefResult& result)
+	    [this, folder_id, directory, host, root, settings](AsyncCefResult& result)
 	    {
 		    const ChatFolder* current = ChatDomainService().FindFolderById(m_app, folder_id);
-		    if (!current || m_app.data_root != root || m_workspaceDeletionPending ||
+		    if (!current || m_app.data_root != root ||
 		        current->directory != directory || current->execution_host_id != host ||
-		        m_app.settings.git_enabled != git_enabled || m_app.settings.svn_enabled != svn_enabled)
+		        m_app.settings.git_enabled != settings.git_enabled || m_app.settings.svn_enabled != settings.svn_enabled ||
+		        m_app.settings.vcs_workspace_choices != settings.vcs_workspace_choices || m_app.settings.svn_git_mirror_workspaces != settings.svn_git_mirror_workspaces)
 			    result = AsyncFailure(409, "The workspace changed while its repository context was loading.");
 	    });
 }

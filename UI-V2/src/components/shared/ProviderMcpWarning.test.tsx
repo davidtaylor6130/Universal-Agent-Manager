@@ -5,7 +5,7 @@ import { ProviderMcpWarning } from './ProviderMcpWarning'
 import { useAppStore } from '../../store/useAppStore'
 
 const bridge = vi.hoisted(() => vi.fn())
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: bridge, isCompanionContext: () => false }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: bridge }))
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 let host: HTMLDivElement
 let root: Root
@@ -23,6 +23,13 @@ it('shows missing exact-chat connection and permits deliberate continuation', as
   expect(host.querySelector('[role="status"]')).not.toBeNull()
   await act(async () => [...host.querySelectorAll('button')].find(button => button.textContent === 'Continue without it')!.click())
   expect(host.textContent).toBe('')
+})
+it('says how to resume paused tools and offers nothing to enable or continue without', async () => {
+  bridge.mockResolvedValue({ ok: true, data: { executionHostId: 'local', providers: [{ providerId: 'claude-cli', status: 'missing', toolsPaused: true, detail: 'Send a message in the chat to resume them.' }] } })
+  await render()
+  expect(host.textContent).toContain('UAM tools are paused in this chat')
+  expect(host.textContent).toContain('Send a message in the chat to resume them.')
+  expect([...host.querySelectorAll('button')].map(button => button.textContent)).toEqual(['View settings'])
 })
 it.each(['connected', 'configured-unverified', 'unsupported', 'disabled'])('does not call %s a missing connection', async status => {
   bridge.mockResolvedValue({ ok: true, data: { executionHostId: 'local', providers: [{ providerId: 'claude-cli', status, detail: 'Status' }] } })

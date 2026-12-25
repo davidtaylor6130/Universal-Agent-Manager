@@ -64,7 +64,7 @@ UAM_TEST(HostAdmissionExplicitTurnQueuesAtTheSlotLimitWithRunAnyway)
 	const Decision held = admission.Admit(Ask("turn:explicit", "A", WorkClass::Interactive, 0.0));
 	UAM_ASSERT(!held.admitted);
 	UAM_ASSERT_EQ(held.reason, Reason::SlotsFull);
-	UAM_ASSERT_EQ(held.message, std::string("Waiting for host A (8/8)"));
+	UAM_ASSERT_EQ(held.message, std::string("8 of 8 agents are running on host A. This one starts when one finishes."));
 	UAM_ASSERT(held.run_anyway_offered);
 	UAM_ASSERT(held.message.find('\n') == std::string::npos);
 	// An agent at the same limit waits too, but is never offered Run anyway.
@@ -93,7 +93,7 @@ UAM_TEST(HostAdmissionServesWaitersFirstComeFirstServedPerHost)
 	// The freed slot is promised to the longest waiter, even when a later one asks first.
 	const Decision second = admission.Admit(Ask("second", "A", WorkClass::Interactive, 1.0));
 	UAM_ASSERT(!second.admitted);
-	UAM_ASSERT_EQ(second.message, std::string("Waiting for host A (1/1)"));
+	UAM_ASSERT_EQ(second.message, std::string("1 of 1 agent is running on host A. This one starts when one finishes."));
 	UAM_ASSERT(!admission.Admit(Ask("newcomer", "A", WorkClass::Interactive, 1.0)).admitted);
 	UAM_ASSERT(admission.Admit(Ask("first", "A", WorkClass::Interactive, 1.0)).admitted);
 	admission.SetLive({{"first", "A", WorkClass::Interactive}});
@@ -304,8 +304,10 @@ UAM_TEST(HostAdmissionLocalLimitAndPeekLeaveTheLineUnchanged)
 	admission.SetLive(Busy("local", 6));
 	const Decision peek = admission.Peek(Ask("turn", "local", WorkClass::Interactive, 0.0));
 	UAM_ASSERT(!peek.admitted);
-	UAM_ASSERT_EQ(peek.message, std::string("Waiting for this computer (6/6)"));
+	UAM_ASSERT_EQ(peek.message, std::string("6 of 6 agents are running on this computer. This one starts when one finishes."));
 	UAM_ASSERT(admission.QueuedKeys("local", 0.0).empty());
+	admission.SetLive(Busy("local", 7)); // Run anyway went over the limit.
+	UAM_ASSERT_EQ(admission.Peek(Ask("turn", "local", WorkClass::Interactive, 0.0)).message, std::string("7 agents are running on this computer, over its limit of 6. This one starts when there is room."));
 	admission.SetLive(Busy("local", 5));
 	UAM_ASSERT(admission.Peek(Ask("turn", "local", WorkClass::Interactive, 0.0)).admitted);
 	UAM_ASSERT(admission.QueuedKeys("local", 0.0).empty());

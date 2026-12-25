@@ -9,9 +9,11 @@
 #include "common/utils/base64.h"
 #include "common/utils/env_utils.h"
 #include "common/utils/io_utils.h"
+#include "common/utils/shell_escape.h"
 #include "common/utils/string_utils.h"
 #include "common/provider/provider_native_context.h"
 #include "common/provider/opencode_native_http.h"
+#include "remote/last_stderr_line.h"
 #include "remote/runner_client.h"
 #include "common/runtime/structured_framing.h"
 
@@ -25,7 +27,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <iostream>
-#include <streambuf>
 #include <optional>
 #include <string>
 #include <thread>
@@ -110,9 +111,16 @@ namespace uam::remote
 		class WindowsPipeInput
 		{
 		  public:
+			/// Appends what is waiting, one read per call. A full buffer that holds a complete line leaves the rest in the
+			/// pipe until the caller has used that line; without one, no later read could complete it.
 			void Drain(std::string& output)
 			{
 				if (m_closed || m_failed) return;
+				if (output.size() >= kMaxProxyInputBytes)
+				{
+					m_failed = output.find('\n') == std::string::npos;
+					return;
+				}
 				HANDLE input = GetStdHandle(STD_INPUT_HANDLE);
 				DWORD available = 0;
 				if (!PeekNamedPipe(input, nullptr, 0, nullptr, &available, nullptr))
@@ -123,13 +131,9 @@ namespace uam::remote
 					return;
 				}
 				if (available == 0) return;
-				if (output.size() + available > 1024 * 1024)
-				{
-					m_failed = true;
-					return;
-				}
 				std::array<char, 16 * 1024> buffer{};
-				const DWORD requested = std::min<DWORD>(available, static_cast<DWORD>(buffer.size()));
+				const DWORD requested = std::min<DWORD>(available, static_cast<DWORD>(std::min<std::size_t>(
+				    buffer.size(), kMaxProxyInputBytes - output.size())));
 				DWORD read = 0;
 				if (!ReadFile(input, buffer.data(), requested, &read, nullptr))
 				{
@@ -238,6 +242,7 @@ namespace uam::remote
 			if (!channel.OpenChannel(spec.session_id, &error, true, 0, {}, epoch)) return;
 			std::vector<std::pair<std::string, std::string>> environment = spec.environment;
 			if (resumed) environment.emplace_back(kUamControlResumedEnvironment, "1");
+			if (channel.SupportsHeldToolNotice()) environment.emplace_back(kUamControlHeldNoticeEnvironment, "1");
 			uam::platform::StdioProcessPlatformFields process;
 			if (!process_service.StartStdioProcess(process, spec.working_directory, spec.argv,
 			                                       &error, environment))
@@ -484,8 +489,8 @@ namespace uam::remote
 	    std::string_view delivery_token, std::string_view delivery_id,
 	    std::string_view payload)
 	{
-		if (!IsControlField(delivery_token, 256) || !IsControlField(delivery_id, 96) ||
-		    payload.empty() || payload.size() > 2 * 1024 * 1024)
+		if (!IsControlField(delivery_token, kMaxRemoteDeliveryTokenBytes) || !IsControlField(delivery_id, kMaxRemoteDeliveryIdBytes) ||
+		    payload.empty() || payload.size() > kMaxRemoteInputDeliveryBytes)
 			return {};
 		return std::string(kRemoteInputDeliveryPrefix) + std::string(delivery_token) + " " +
 		       std::string(delivery_id) + " " + uam::base64::Encode(payload) + "\n";
@@ -699,7 +704,7 @@ namespace uam::remote
 				}
 				const std::string name = tool_call && message.contains("params") && message["params"].is_object() && message["params"].contains("name") && message["params"]["name"].is_string()
 				    ? message["params"]["name"].get<std::string>() : std::string{};
-				// Same list as the desktop tool server's card methods: these wait for the user.
+				// These always wait for the user. The desktop says so when it holds any other call (kUamControlHeldNotice).
 				const bool card = name == "user_question" || name == "goal_create" || name == "chat_create" || name == "computer_use_request" ||
 				    name == "secret_request" || name == "chat_message" || name == "handoff";
 				m_pending[message["id"].dump()] = {message["id"], {}, tool_call, card, false};
@@ -731,6 +736,12 @@ namespace uam::remote
 			// The tool server writes whole JSON lines; anything else is the tail of a server that was replaced.
 			const nlohmann::json message = nlohmann::json::parse(line, nullptr, false);
 			if (!message.is_object()) return;
+			if (message.value("method", nlohmann::json{}) == nlohmann::json(kUamControlHeldNotice))
+			{
+				if (message.contains("params") && message["params"].is_object() && message["params"].contains("requestId"))
+					if (const auto held = m_pending.find(message["params"]["requestId"].dump()); held != m_pending.end()) held->second.card = true;
+				return;
+			}
 			if (message.contains("id") && !message.contains("method"))
 			{
 				const std::string key = message["id"].dump();
@@ -839,12 +850,7 @@ namespace uam::remote
 			// - a process marked for another session belongs to that session and is ignored;
 			// - a process that hides its details from its own account cannot be judged: only the SSH server's own session
 			//   process (sshd) and systemd's per-user PAM holder (sd-pam), present on every systemd login, are known to be harmless.
-			std::string script = R"SH(LC_ALL=C; export LC_ALL; R=@R@; w=@W@; readlink "$R/self/exe" >/dev/null 2>&1 || exit 3; w=$(d=$w; t=; while [ -n "$d" ] && ! cd "$d" 2>/dev/null; do t="/${d##*/}$t"; d=${d%/*}; done; [ -n "$d" ] || cd / || exit 3; r=$(pwd -P) || exit 3; printf '%s' "${r%/}$t") || exit 3; [ -n "$w" ] || w=/; for p in "$R"/[0-9]*; do [ -O "$p" ] || continue; [ -r "$p/status" ] || continue; grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null && continue; [ "${p##*/}" = "$$" ] && continue; if l=$(readlink "$p/exe" 2>/dev/null); then @HELPER_EXE@ else [ -d "$p" ] || continue; case "$(sed -n 's/^Name:[[:space:]]*//p' "$p/status" 2>/dev/null)" in sshd*|'(sd-pam)') continue;; uam-runner*) @HELPER_NAME@;; *) [ -d "$p" ] && exit 3; continue;; esac; fi; e=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; case "
-$e
-" in *"
-@M@=@S@
-"*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; *"
-@M@="*) continue;; esac; c=$(readlink "$p/cwd" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; c=${c% (deleted)}; case "$c" in "$w"|"${w%/}"/*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; esac; done; echo @TOKEN@)SH";
+			std::string script = R"SH(LC_ALL=C; export LC_ALL; n=$(printf '\nx'); n=${n%x}; R=@R@; w=@W@; readlink "$R/self/exe" >/dev/null 2>&1 || exit 3; w=$(d=$w; t=; while [ -n "$d" ] && ! cd "$d" 2>/dev/null; do t="/${d##*/}$t"; d=${d%/*}; done; [ -n "$d" ] || cd / || exit 3; r=$(pwd -P) || exit 3; printf '%s' "${r%/}$t") || exit 3; [ -n "$w" ] || w=/; for p in "$R"/[0-9]*; do [ -O "$p" ] || continue; [ -r "$p/status" ] || continue; grep -q '^State:[[:space:]]*Z' "$p/status" 2>/dev/null && continue; [ "${p##*/}" = "$$" ] && continue; if l=$(readlink "$p/exe" 2>/dev/null); then @HELPER_EXE@ else [ -d "$p" ] || continue; case "$(sed -n 's/^Name:[[:space:]]*//p' "$p/status" 2>/dev/null)" in sshd*|'(sd-pam)') continue;; uam-runner*) @HELPER_NAME@;; *) [ -d "$p" ] && exit 3; continue;; esac; fi; e=$(tr '\000' '\n' < "$p/environ" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; case "$n$e$n" in *"${n}@M@=@S@$n"*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; *"${n}@M@="*) continue;; esac; c=$(readlink "$p/cwd" 2>/dev/null) || { [ -d "$p" ] && exit 3; continue; }; c=${c% (deleted)}; case "$c" in "$w"|"${w%/}"/*) echo UAM_SESSION_PROCESS_RUNNING; exit 0;; esac; done; echo @TOKEN@)SH";
 			script = replace_all(std::move(script), "@HELPER_EXE@", check_helper
 			    ? "case \"$l\" in *" + version + "*/uam-runner|*" + version + "*\"/uam-runner (deleted)\") echo UAM_HELPER_RUNNING; exit 0;; esac;" : std::string(":;"));
 			script = replace_all(std::move(script), "@HELPER_NAME@", check_helper ? std::string("echo UAM_HELPER_RUNNING; exit 0") : std::string("continue"));
@@ -852,7 +858,8 @@ $e
 			script = replace_all(std::move(script), "@S@", session_id);
 			script = replace_all(std::move(script), "@TOKEN@", std::string(kRemoteHelperNotRunningToken));
 			script = replace_all(std::move(script), "@R@", quoted(proc_root));
-			return replace_all(std::move(script), "@W@", quoted(workspace));
+			script = replace_all(std::move(script), "@W@", quoted(workspace));
+			return uam::shell::PosixShellCommand(script); // Another login shell can read a pattern differently and miss a survivor.
 		}
 		if ((platform == "windows" || platform == "Windows") && check_helper)
 		{
@@ -899,29 +906,6 @@ $e
 			service.CloseStdioProcessHandles(probe);
 			return exited && exit_code == 0 ? std::string(uam::strings::TrimAsciiView(output)) : std::string();
 		}
-
-		/// Remembers the last complete line this process wrote to stderr, which is the line the app reads its outcome from.
-		class LastStderrLine final : public std::streambuf
-		{
-		  public:
-			LastStderrLine() : m_target(std::cerr.rdbuf(this)) {}
-			~LastStderrLine() override { std::cerr.rdbuf(m_target); }
-			const std::string& Line() const { return m_last; }
-		  protected:
-			int_type overflow(int_type value) override
-			{
-				if (traits_type::eq_int_type(value, traits_type::eof())) return traits_type::not_eof(value);
-				const char character = traits_type::to_char_type(value);
-				if (character == '\n') { if (!uam::strings::TrimAsciiView(m_current).empty()) m_last = std::string(uam::strings::TrimAsciiView(m_current)); m_current.clear(); }
-				else m_current.push_back(character);
-				return m_target->sputc(character);
-			}
-			int sync() override { return m_target->pubsync(); }
-		  private:
-			std::streambuf* m_target;
-			std::string m_current;
-			std::string m_last;
-		};
 
 		/// What an attach learned that decides whether the host must be asked about surviving processes.
 		struct ProxyAttachFacts
@@ -1026,7 +1010,39 @@ $e
 		// The newest cursor the app is known to hold: its saved cursor on attach, then each acknowledged batch.
 		// Only durable delivery (a delivery token) keeps it; otherwise the proxy acknowledges output itself.
 		std::optional<ProcessPollResult> delivered_cursor;
-		if (!client.Connect(&error))
+		#if defined(_WIN32)
+		WindowsPipeInput windows_input;
+		#else
+		const int previous_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
+		if (previous_flags < 0 || fcntl(STDIN_FILENO, F_SETFL, previous_flags | O_NONBLOCK) < 0)
+		{
+			std::cerr << "Remote process proxy could not configure stdin.\n";
+			return 70;
+		}
+		std::array<char, 16 * 1024> input{};
+		#endif
+		std::string pending_input;
+		const auto read_proxy_input = [&]() -> int
+		{
+		#if defined(_WIN32)
+			windows_input.Drain(pending_input);
+			if (windows_input.Failed()) return -1;
+			return windows_input.Closed() ? 0 : 1;
+		#else
+			const ssize_t count = read(STDIN_FILENO, input.data(), input.size());
+			if (count > 0) pending_input.append(input.data(), static_cast<std::size_t>(count));
+			if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
+			return count == 0 ? 0 : 1;
+		#endif
+		};
+		// The app gives up on this proxy when its input stops moving, and a large prompt does not fit in the pipe. So input
+		// is taken while the host is slow to answer; it is used, and any read failure reported, by the loop below.
+		const std::function<bool()> take_input = [&]
+		{
+			(void)read_proxy_input();
+			return false;
+		};
+		if (!client.Connect(&error, {}, take_input))
 		{
 			std::cerr << (error.empty() ? "Remote process could not start." : error) << '\n';
 			facts.bridge_failed = true;
@@ -1054,7 +1070,7 @@ $e
 			const bool resume_persisted_output = !spec->delivery_token.empty() ||
 			    persisted.stdout_cursor != 0 || persisted.stderr_cursor != 0;
 			ProcessPollResult existing;
-			if (!client.PollProcess(session_id, existing, &error, {}, nullptr,
+			if (!client.PollProcess(session_id, existing, &error, take_input, nullptr,
 			                        resume_persisted_output ? &persisted : nullptr))
 			{
 				std::cerr << (error.empty() ? "The remote process is no longer available." : error) << '\n';
@@ -1079,22 +1095,10 @@ $e
 			return 70;
 		}
 
-		#if defined(_WIN32)
-		WindowsPipeInput windows_input;
-		#else
-		const int previous_flags = fcntl(STDIN_FILENO, F_GETFL, 0);
-		if (previous_flags < 0 || fcntl(STDIN_FILENO, F_SETFL, previous_flags | O_NONBLOCK) < 0)
-		{
-			std::cerr << "Remote process proxy could not configure stdin.\n";
-			return 70;
-		}
-		#endif
 		bool input_closed = false;
 		const bool native_framing = std::ranges::find(spec->argv, "--headless") != spec->argv.end() &&
 		    std::ranges::find(spec->argv, "--stdio") != spec->argv.end();
-		std::string pending_input;
 		std::optional<std::jthread> mcp_relay;
-		std::array<char, 16 * 1024> input{};
 		bool stop_completed = false;
 		std::string pending_stdout;
 		std::string pending_stderr;
@@ -1176,24 +1180,11 @@ $e
 				const std::string chunk_delivery_id = std::string(delivery_id) + "." +
 				    std::to_string(chunk_index) + "." + std::to_string(chunk_count);
 				if (!client.WriteProcess(session_id, bytes.substr(0, size), &error,
-				                         chunk_delivery_id))
+				                         chunk_delivery_id, take_input))
 					return false;
 				bytes.remove_prefix(size);
 			}
 			return true;
-		};
-		const auto read_proxy_input = [&]() -> int
-		{
-		#if defined(_WIN32)
-			windows_input.Drain(pending_input);
-			if (windows_input.Failed()) return -1;
-			return windows_input.Closed() ? 0 : 1;
-		#else
-			const ssize_t count = read(STDIN_FILENO, input.data(), input.size());
-			if (count > 0) pending_input.append(input.data(), static_cast<std::size_t>(count));
-			if (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return -1;
-			return count == 0 ? 0 : 1;
-		#endif
 		};
 		const auto stop_owned_process = [&]
 		{
@@ -1299,7 +1290,7 @@ $e
 				{
 					if (native_framing && pending_input.front() != '\x1e')
 					{
-						const auto frame = uam::structured_framing::Read(pending_input, 4 * 1024 * 1024);
+						const auto frame = uam::structured_framing::Read(pending_input, kMaxRemoteNativeFrameBytes);
 						if (frame.status == uam::structured_framing::Status::Incomplete) break;
 						if (frame.status == uam::structured_framing::Status::Invalid)
 						{
@@ -1331,7 +1322,7 @@ $e
 					    line == expected_output_ack(*awaiting_output_ack))
 					{
 						if (!poll_channel->AcknowledgeProcessOutput(
-						        session_id, *awaiting_output_ack, &error))
+						        session_id, *awaiting_output_ack, &error, take_input))
 						{
 							std::cerr << error << '\n';
 							return 70;
@@ -1381,9 +1372,9 @@ $e
 						const std::string delivery_id(fields.substr(
 						    token_end + 1, id_end - token_end - 1));
 						std::string payload;
-						if (!IsControlField(delivery_id, 96) ||
+						if (!IsControlField(delivery_id, kMaxRemoteDeliveryIdBytes) ||
 						    !uam::base64::Decode(fields.substr(id_end + 1), payload) ||
-						    payload.empty() || payload.size() > 2 * 1024 * 1024)
+						    payload.empty() || payload.size() > kMaxRemoteInputDeliveryBytes)
 						{
 							std::cerr << (error.empty()
 							    ? "Remote input delivery is invalid.\n" : error + "\n");

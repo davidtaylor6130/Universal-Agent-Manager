@@ -8,7 +8,7 @@ import { ANTIGRAVITY_CLI_PROVIDER_ID, CLAUDE_CLI_PROVIDER_ID, CODEX_CLI_PROVIDER
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { Button, Card, Chip, Disclosure, IconButton, MenuSelect, Notice, RowButton, SegmentedControl, Tooltip, ViewportMenu, cx, usePresence, Reveal, FieldError } from '../ui'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
-import { PERIOD_PHRASE, UsageLimits } from './UsageLimits'
+import { PERIOD_PHRASE, UsageLimits, asSentence } from './UsageLimits'
 import './usage.css'
 
 const PRICE_KEY = 'uam-usage-prices-v1'
@@ -46,6 +46,7 @@ const providerColor: Record<UsageProviderId, string> = {
   ...(COPILOT_ENABLED ? { [COPILOT_CLI_PROVIDER_ID]: 'var(--usage-copilot)' } : {}),
   ...(ANTIGRAVITY_ENABLED ? { [ANTIGRAVITY_CLI_PROVIDER_ID]: 'var(--usage-antigravity)' } : {}),
 }
+const colourOf = (id: UsageProviderId) => providerColor[id] ?? 'var(--text-3)'
 
 /** Every provider row and chip uses the same states, so a provider without figures never reads as $0.00. Missing sources are not zero usage. */
 const providerState = (provider: UsageProvider, collecting = false) => provider.records > 0 || provider.totalTokens > 0 ? 'used'
@@ -121,7 +122,7 @@ export function niceTicks(peak: number): number[] {
 
 function StatTile({ label, value, detail, sub, title }: { label: string; value: string; detail?: string; sub?: string; title?: string }) {
   return <div className="uam-usage-tile">
-    <span className="uam-usage-label">{label}</span>
+    <span className="uam-label uam-usage-label">{label}</span>
     <span className="uam-usage-tile-value tabular-nums" title={title}>{value}{detail && <small>{detail}</small>}</span>
     <Reveal open={!!(sub)}><span className="uam-usage-muted text-xs">{sub}</span></Reveal>
   </div>
@@ -157,7 +158,7 @@ function PriceEditor({ model, prices, onSave, onClose }: { model: UsageModel; pr
       <input type="number" min="0" step="any" className="uam-field w-full" value={fields[index]} onChange={event => setFields(previous => previous.map((value, i) => i === index ? event.target.value : value))} />
     </label>)}</div>
     <Reveal open={errorNote.mounted}><FieldError>{shownError.current}</FieldError></Reveal>
-    <div className="flex gap-2"><Button size="sm" variant="primary" type="submit">Save prices</Button><Button size="sm" type="button" onClick={onClose}>Cancel</Button><Reveal as="span" open={!!existing}><Button size="sm" type="button" onClick={() => save(true)}>Remove override</Button></Reveal></div>
+    <div className="flex justify-end gap-2"><Button size="sm" type="button" onClick={onClose}>Cancel</Button><Reveal as="span" open={!!existing}><Button size="sm" type="button" onClick={() => save(true)}>Remove override</Button></Reveal><Button size="sm" variant="primary" type="submit">Save prices</Button></div>
   </form>
 }
 
@@ -269,7 +270,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   const axisValue = (value: number) => cost ? axisMoney(value) : formatUsageCount(value)
   /** Provider segments of a total: cost on Cost (an unpriced provider has no share and no segment), tokens on Tokens. */
   const providerParts = (rows: readonly (UsageTotals & { providerId: UsageProviderId })[], whole: UsageTotals): Part[] => rows.map(row => ({
-    key: row.providerId, label: providerLabel(row.providerId), color: providerColor[row.providerId], value: numeric(row), text: amount(row),
+    key: row.providerId, label: providerLabel(row.providerId), color: colourOf(row.providerId), value: numeric(row), text: amount(row),
     exact: cost ? amount(row) : row.totalTokens.toLocaleString(), share: !cost || usageCost(row) !== null ? percentOf(numeric(row), numeric(whole)) : '',
   }))
   const periodProviders = (period: (typeof periods)[number]) => providerParts(period.bands.filter(band => band.totalTokens > 0), period)
@@ -429,7 +430,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   }
   const historyRow = <div className={cx('uam-limits-group uam-tokens-group', history.loading && 'uam-progress-fill')} aria-busy={history.loading || undefined}
     data-indeterminate={readingPct === undefined && history.loading ? '' : undefined} style={history.loading && readingPct !== undefined ? { '--progress': readingPct / 100 } as CSSProperties : undefined}>
-    <h2 className="uam-usage-label">History · {machineName}</h2>
+    <h2 className="uam-label uam-usage-label">History · {machineName}</h2>
     {attentionSummary && <span className="uam-usage-reason is-warn">{attentionSummary}</span>}
     {progressText ? <span aria-hidden className="uam-limits-updated uam-tokens-group__end tabular-nums">{progressText}</span>
       : updatedText && <Tooltip label={shownAt}><span className="uam-limits-updated uam-tokens-group__end">{updatedText}</span></Tooltip>}
@@ -514,7 +515,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
   const chips = <div role="group" aria-label="Providers" className="uam-usage-chips">{(data?.providers ?? []).map(provider => {
     const off = hiddenProviders.has(provider.providerId)
     // Chip carries the toggle semantics (aria-pressed); usage.css keeps the provider colour dot, logo and value layout.
-    return <Chip key={provider.providerId} selected={!off} aria-label={`Include ${providerLabel(provider.providerId)} usage`} className={cx('uam-usage-chip', off && 'is-off')} style={{ '--c': providerColor[provider.providerId] } as CSSProperties} onClick={() => { setHiddenProviders(previous => { const next = new Set(previous); if (next.has(provider.providerId)) next.delete(provider.providerId); else next.add(provider.providerId); return next }); setSelectedModel(null); setEditingPrice(false) }}>
+    return <Chip key={provider.providerId} selected={!off} aria-label={`Include ${providerLabel(provider.providerId)} usage`} className={cx('uam-usage-chip', off && 'is-off')} style={{ '--c': colourOf(provider.providerId) } as CSSProperties} onClick={() => { setHiddenProviders(previous => { const next = new Set(previous); if (next.has(provider.providerId)) next.delete(provider.providerId); else next.add(provider.providerId); return next }); setSelectedModel(null); setEditingPrice(false) }}>
       <span className="uam-usage-chip-dot" aria-hidden />
       <ProviderLogo providerId={provider.providerId} size={14} />
       <span className="uam-usage-chip-name">{providerLabel(provider.providerId)}</span>
@@ -532,7 +533,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
       <Reveal as="span" open={infoLines.length > 0}><IconButton ref={infoRef} size="sm" icon={<Info size={14} />} label="Usage status" tooltip="About these figures" aria-haspopup="dialog" aria-expanded={infoOpen} aria-controls={infoOpen ? infoId : undefined}
         active={infoOpen} className={cx('uam-usage-status', attention && 'is-attention', infoOpen && 'is-open')} onClick={() => setInfoOpen(open => !open)} onKeyDown={closeInfo} /></Reveal>
       <ViewportMenu ref={infoPanelRef} open={infoOpen && infoLines.length > 0} anchorRef={infoRef} id={infoId} role="dialog" aria-label="About these figures" className="uam-usage-info" onKeyDown={closeInfo}>
-        <h2 className="uam-usage-label">About these figures</h2>
+        <h2 className="uam-label uam-usage-label">About these figures</h2>
         <ul>{infoLines.map((line, index) => <li key={index} className="uam-usage-reason">{line}</li>)}</ul>
       </ViewportMenu>
       {/* Only remote hosts make the machine choice meaningful; with this computer alone, "All machines" and "This computer" are the same data. */}
@@ -544,7 +545,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
     <div className="min-h-0 flex-1 overflow-y-auto p-4 md:p-6">
       <Reveal open={metric === 'limits'}><UsageLimits executionHostId={hostId} usage={{ providers: history.data?.providers ?? null, loading: history.loading, collecting: Boolean(history.data?.collecting), error: history.error, days }} /></Reveal>
       <Reveal open={metric !== 'limits'}><div className="mx-auto grid max-w-6xl gap-6" aria-busy={history.loading && !data}>
-        {errorNote.mounted && <div className="uam-presence" data-state={errorNote.closing ? 'closed' : 'open'}><Notice key={shownError.current} tone="error" title={shownError.current} dismissLabel="Dismiss usage error" dismissible={canDismissError} onDismiss={() => { history.dismissError(shownError.current); headingRef.current?.focus() }} actions={<Button size="sm" onClick={refresh}>Retry</Button>}>{shownAt && !history.kept ? `Showing figures from ${shownAt}.` : null}</Notice></div>}
+        {errorNote.mounted && <div className="uam-presence" data-state={errorNote.closing ? 'closed' : 'open'}><Notice key={shownError.current} tone="error" title={data ? 'Usage is not up to date' : 'Usage did not load'} dismissLabel="Dismiss usage error" dismissible={canDismissError} onDismiss={() => { history.dismissError(shownError.current); headingRef.current?.focus() }} actions={<Button size="sm" onClick={refresh}>Retry</Button>}>{asSentence(shownError.current)}{shownAt && !history.kept ? ` Showing figures from ${shownAt}.` : null}</Notice></div>}
         {!data && history.loading && !history.error && <div className="uam-usage-skeleton" aria-hidden><span className="uam-usage-skel-tile uam-usage-skel-label">Loading usage…</span><span className="uam-usage-skel-tile" /><span className="uam-usage-skel-tile" /><span className="uam-usage-skel-chart" /></div>}
         <Reveal open={!!data}>{data ? <div className="uam-usage-body grid gap-6" data-kept={history.kept || undefined}>
           <ul className="sr-only" aria-label="Usage status details">{notes.map((line, index) => <li key={index}>{line}</li>)}</ul>
@@ -557,7 +558,7 @@ export function UsagePage({ onClose }: { onClose: () => void }) {
             <Reveal open={visibleProviders.length === 0}><p className="uam-usage-empty">All providers are filtered out.</p></Reveal>
             <Reveal open={showFigures}><div className="uam-tokens grid">{headline}{chart}</div></Reveal>
             <Reveal open={providerRows.length > 0}><div className="uam-tokens grid">
-              <div className="uam-limits-group"><h2 className="uam-usage-label">By provider · models</h2><span className="uam-limits-updated">Bars share one scale across providers</span></div>
+              <div className="uam-limits-group"><h2 className="uam-label uam-usage-label">By provider · models</h2><span className="uam-limits-updated">Bars share one scale across providers</span></div>
               <div className="uam-limits-cards">{usedCards.map(providerCard)}{offCards.length > 1 ? <div className="uam-limits-off">{offCards.map(providerCard)}</div> : offCards.map(providerCard)}</div>
             </div></Reveal>
             <Reveal open={idleProviders.length > 0}><p className="uam-tokens-idle">{EMPTY_TEXT.idle}: {idleProviders.map(provider => providerLabel(provider.providerId)).join(', ')}</p></Reveal>

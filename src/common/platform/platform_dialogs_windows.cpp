@@ -144,7 +144,8 @@ class WindowsFileDialogService final : public IPlatformFileDialogService
 			return false;
 		}
 
-		const HINSTANCE result = ShellExecuteW(nullptr, L"open", executable.c_str(), folder_path.c_str(), nullptr, SW_SHOWNORMAL);
+		const std::wstring argument = WideFromUtf8(QuoteWindowsArg(uam::paths::Utf8PathString(folder_path)));
+		const HINSTANCE result = ShellExecuteW(nullptr, L"open", executable.c_str(), argument.c_str(), nullptr, SW_SHOWNORMAL);
 		if (reinterpret_cast<INT_PTR>(result) <= 32)
 		{
 			if (error_out != nullptr)

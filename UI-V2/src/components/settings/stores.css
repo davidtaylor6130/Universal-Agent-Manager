@@ -41,9 +41,11 @@
 .uam-store-nav { width: 220px; min-height: 0; overflow-y: auto; padding: var(--sp-2); border-right: 1px solid var(--border); }
 .uam-store-nav__row { display: flex; align-items: center; gap: 2px; min-width: 0; }
 .uam-store-nav__spacer { flex-shrink: 0; width: 26px; }
-.uam-store-nav__item { display: flex; flex: 1; align-items: center; gap: var(--sp-2); min-width: 0; height: 30px; padding: 0 var(--sp-2); border-radius: var(--r-md); color: var(--text-2); font-size: var(--fs-sm); text-align: left; }
+.uam-store-nav__item { position: relative; display: flex; flex: 1; align-items: center; gap: var(--sp-2); min-width: 0; height: 30px; padding: 0 var(--sp-2) 0 12px; border-radius: var(--r-md); color: var(--text-2); font-size: var(--fs-sm); text-align: left; }
 .uam-store-nav__item:hover { background: var(--surface-up); color: var(--text); }
-.uam-store-nav__item[aria-current="true"] { background: var(--accent-dim); color: var(--text); }
+.uam-store-nav__item[aria-current="true"] { color: var(--text); }
+/* A selected folder keeps its tint while hovered. */
+.uam-store-nav__item.uam-selected-item, .uam-store-nav__item.uam-selected-item:hover { background: var(--accent-dim); }
 .uam-store-nav__count { flex-shrink: 0; font-size: var(--fs-xs); color: var(--text-3); font-variant-numeric: tabular-nums; }
 .uam-store-chevron { transform: rotate(0deg); }
 .uam-store-chevron.is-open { transform: rotate(90deg); }
@@ -59,13 +61,13 @@
 .uam-store-row .uam-store-command { font-family: var(--font-mono); font-size: var(--fs-xs); color: var(--text-3); }
 .uam-chip.uam-store-command { font-family: var(--font-mono); color: var(--text-3); border-color: var(--border); }
 
-/* Add skill choices: one 44px line each (icon, label, muted hint, chevron), divided, top-aligned under the step header. */
-.uam-skill-choice { display: flex; align-items: center; gap: var(--sp-3); height: 44px; padding: 0 var(--sp-3); border-bottom: 1px solid var(--border); color: var(--text); font-size: var(--fs-sm); text-align: left; }
-.uam-skill-choice:last-child { border-bottom: 0; }
-.uam-skill-choice > svg { flex-shrink: 0; color: var(--text-3); }
-.uam-skill-choice__icon { display: inline-grid; flex-shrink: 0; place-items: center; width: 24px; height: 24px; border-radius: var(--r-md); background: var(--surface-high); color: var(--text-2); }
-.uam-skill-choice__label { flex-shrink: 0; font-weight: var(--fw-medium); white-space: nowrap; }
-.uam-skill-choice__hint { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-3); }
+/* Step choices (New skill, Add a server): one 44px line each (icon, label, muted hint, chevron), divided, top-aligned under the step header. */
+.uam-step-choice { display: flex; align-items: center; gap: var(--sp-3); height: 44px; padding: 0 var(--sp-3); border-bottom: 1px solid var(--border); color: var(--text); font-size: var(--fs-sm); text-align: left; }
+.uam-step-choice:last-child { border-bottom: 0; }
+.uam-step-choice > svg { flex-shrink: 0; color: var(--text-3); }
+.uam-step-choice__icon { display: inline-grid; flex-shrink: 0; place-items: center; width: 24px; height: 24px; border-radius: var(--r-md); background: var(--surface-high); color: var(--text-2); }
+.uam-step-choice__label { flex-shrink: 0; font-weight: var(--fw-medium); white-space: nowrap; }
+.uam-step-choice__hint { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--fs-xs); color: var(--text-3); }
 
 /* Detail: title, chips, body as the hero, then a collapsed Details list. */
 .uam-store-detail__title { margin: 0; font-size: var(--fs-lg); font-weight: var(--fw-semibold); color: var(--text); }

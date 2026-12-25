@@ -14,6 +14,7 @@
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_profile.h"
 #include "common/utils/diagnostic_log.h"
+#include "common/utils/log_redaction.h"
 #include "common/runtime/acp/acp_model_json.h"
 
 #include <cstring>
@@ -299,7 +300,7 @@ void UpdateAcpModesFromJson(AcpSessionState& session, const nlohmann::json& mode
 	const std::string current_mode_id = uam::nlohmann_json::TrimmedStringValue(modes, {"currentModeId"});
 	if (!current_mode_id.empty())
 	{
-		session.current_mode_id = AppApprovalModeId(current_mode_id);
+		SetReportedAcpMode(session, current_mode_id);
 	}
 }
 
@@ -364,7 +365,7 @@ bool UpdateAcpConfigOptions(AcpSessionState& session, const nlohmann::json& conf
 		}
 		if (!option.current_value.empty())
 		{
-			if (option.category == "mode" || option.id == "mode") session.current_mode_id = AppApprovalModeId(option.current_value);
+			if (option.category == "mode" || option.id == "mode") SetReportedAcpMode(session, option.current_value);
 		}
 		parsed.push_back(std::move(option));
 	}
@@ -469,6 +470,9 @@ void FinishAcpSessionLoad(AppState& app, AcpSessionState& session, ChatSession& 
 	session.load_replay_quiet_until_s = 0.0;
 	session.session_ready = true;
 	session.ignore_session_updates_until_ready = false;
+	// The replay is over, so text that repeats an earlier reply is now part of the new one.
+	session.assistant_replay_prefixes.clear();
+	session.load_history_replay_updates.clear();
 	session.lifecycle_state = kAcpLifecycleReady;
 	(void)ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpReconcileModelOptions(app, session, chat);
 	StopBackgroundModelDiscovery(app, session);
@@ -491,9 +495,10 @@ namespace
 	void FailRefusedAcpTransport(AppState& app, AcpSessionState& session, ChatSession& chat, const std::string& refusal)
 	{
 		if (session.prompt_request_id == 0 && !session.queued_prompt.empty())
-			ReturnUnwrittenRemotePromptAsUnsent(app, session, chat, refusal);
+			ReturnUnwrittenPromptAsUnsent(app, session, chat, refusal);
 		if (session.queued_user_prompts.empty()) InvalidateAcpTransport(app, session, chat, refusal);
 		else HoldAcpTransportForExplicitRecovery(app, session, chat, refusal);
+		RecordAcpStartupFailure(app, session, chat, refusal, false);
 	}
 }
 
@@ -623,8 +628,8 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 		// A refusal of the account or client is the same for every workspace on this computer: record it once for the
 		// provider and host so automatic launches stop asking until it expires or the user retries. Recorded only once
 		// the provider's own handler has declined the error, so a recovery it owns leaves no block behind.
-		if (const account_refusal::Kind refusal = account_refusal::ClassifyAcpError(method, has_code, code, error_message);
-		    refusal != account_refusal::Kind::None && app.provider_model_catalog != nullptr)
+		const account_refusal::Kind refusal = account_refusal::ClassifyAcpError(method, has_code, code, error_message);
+		if (refusal != account_refusal::Kind::None && app.provider_model_catalog != nullptr)
 		{
 			const ProviderProfile* profile = ProviderProfileStore::FindById(app.provider_profiles, session.provider_id);
 			const std::string notice = ProviderRuntimeRegistry::ResolveById(session.provider_id).AccountRefusalNotice(
@@ -648,7 +653,10 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 		if (method == uam::acp_methods::kInitialize ||
 		    (id != 0 && id == session.session_setup_request_id))
 		{
-			InvalidateAcpTransport(app, session, chat, formatted_error);
+			// A provider that is not signed in, or refuses this account, refuses every start until the user acts.
+			if (refusal != account_refusal::Kind::None && session.managed_agent_run_id.empty())
+				FailRefusedAcpTransport(app, session, chat, formatted_error);
+			else InvalidateAcpTransport(app, session, chat, formatted_error);
 			return;
 		}
 		if (method == uam::acp_methods::kSessionSetConfigOption && id == session.reasoning_change_request_id)
@@ -670,6 +678,12 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 		}
 		if (method == uam::acp_methods::kSessionSetConfigOption && id == session.config_option_change_request_id)
 		{
+			// A refused saved choice is forgotten, so the next message is not refused for it again.
+			if (const auto saved = chat.provider_option_choices.find(session.config_option_change_id); saved != chat.provider_option_choices.end() && saved->second == session.config_option_change_requested_value)
+			{
+				chat.provider_option_choices.erase(saved);
+				SaveChatQuietly(app, chat);
+			}
 			ClearAcpConfigOptionChangeRequest(session);
 		}
 		if (method == uam::acp_methods::kSessionSetMode && id == session.mode_change_request_id)
@@ -739,7 +753,7 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 	const nlohmann::json result = uam::nlohmann_json::ValueOrNull(uam::nlohmann_json::FindField(message, "result"));
 	if (uam::acp_methods::IsLifecycleResultMethod(method))
 	{
-		AppendAcpDiagnostic(session, "response", "jsonrpc_result", method, request_id, false, 0, "", "result=" + CapDiagnosticString(result.dump(), kMaxAcpDiagnosticDetailBytes));
+		AppendAcpDiagnostic(session, "response", "jsonrpc_result", method, request_id, false, 0, "", "result=" + uam::log_redaction::Outline(result));
 	}
 	else if (uam::acp_methods::IsSessionModeOrModelUpdateMethod(method))
 	{
@@ -767,7 +781,7 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 				RecoverDisconnectedRemoteAcpTransport(app, session, chat, session.last_error);
 				return;
 			}
-			// The provider answered and refused (Copilot without SDK protocol 3): the transport is healthy, so this is
+			// The provider answered and refused (Copilot with an SDK protocol UAM does not support): the transport is healthy, so this is
 			// not a disconnect. Remote recovery relaunched the same refusal and then read the replacement's reply as
 			// a broken frame, hiding the real message. Unlike an initialize error response, whose undelivered prompt
 			// is retried on a fresh process, this refusal is deterministic and nothing relaunches it.
@@ -921,20 +935,26 @@ void HandleAcpResponse(AppState& app, AcpSessionState& session, ChatSession& cha
 					(void)UpdateAcpConfigOptions(session, *config_options);
 				}
 			}
-			if (!received_config_options) return;
-			const auto confirmed = std::ranges::find_if(session.available_config_options, [&](const AcpConfigOptionState& option) {
-				return option.id == session.config_option_change_id && option.current_value == session.config_option_change_requested_value;
-			});
-			if (confirmed == session.available_config_options.end())
+			const auto changed = std::ranges::find(session.available_config_options, session.config_option_change_id, &AcpConfigOptionState::id);
+			if (!received_config_options)
+			{
+				// With no message waiting, the options update that follows confirms the change. A waiting message takes this answer as the confirmation.
+				if (session.queued_prompt.empty()) return;
+				if (changed != session.available_config_options.end()) changed->current_value = session.config_option_change_requested_value;
+			}
+			if (changed == session.available_config_options.end() || changed->current_value != session.config_option_change_requested_value)
 			{
 				session.last_error = "The provider did not confirm the requested model variant.";
+				if (chat.provider_option_choices.erase(session.config_option_change_id) > 0) SaveChatQuietly(app, chat);
+				ClearAcpConfigOptionChangeRequest(session);
 			}
 			else
 			{
 				session.last_error.clear();
+				KeepConfirmedConfigOption(app, session, chat);
 			}
-			ClearAcpConfigOptionChangeRequest(session);
-			session.lifecycle_state = kAcpLifecycleReady;
+			session.lifecycle_state = session.processing ? kAcpLifecycleProcessing : kAcpLifecycleReady;
+			(void)SendQueuedPromptIfReady(app, session, chat);
 		}
 		if (method == uam::acp_methods::kSessionSetMode && response_id == session.mode_change_request_id)
 		{

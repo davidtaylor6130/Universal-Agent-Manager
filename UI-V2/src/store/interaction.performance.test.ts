@@ -5,7 +5,6 @@ const bridge = vi.hoisted(() => ({ cef: false, send: vi.fn(async () => ({ ok: tr
 vi.mock('../ipc/cefBridge', async (importOriginal) => ({
   ...await importOriginal<typeof import('../ipc/cefBridge')>(),
   isCefContext: () => bridge.cef,
-  isCompanionContext: () => false,
   sendToCEF: bridge.send,
 }))
 import { useAppStore } from './useAppStore'

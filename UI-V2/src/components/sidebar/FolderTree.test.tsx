@@ -3,14 +3,21 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
-import { APP_FAILURE_EVENT } from '../../utils/appFailure'
+import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
 import type { Folder, Session } from '../../types/session'
 import { FolderTree } from './FolderTree'
+import { cancelNewChatComposerFocus, startNewChatInFolder } from './startNewChatInFolder'
+import { sanitizeProviderChatDefaults } from '../../store/cpp/sanitizers'
 
 const stubRect = (element: HTMLElement, top: number, height: number) =>
   vi.spyOn(element, 'getBoundingClientRect').mockReturnValue({ top, bottom: top + height, height, left: 0, right: 100, width: 100, x: 0, y: top, toJSON: () => ({}) })
 const pointer = (target: EventTarget, type: string, clientX: number, clientY: number) =>
   target.dispatchEvent(new MouseEvent(type, { bubbles: true, cancelable: true, clientX, clientY, button: 0, buttons: type === 'pointerup' ? 0 : 1 }))
+/** Answers the drag's hit-test with `under(x, y)` for the rest of the test; jsdom has no layout to hit. */
+const pointAt = (under: (x: number, y: number) => Element | null) => {
+  Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: under })
+  onTestFinished(() => { delete (document as { elementFromPoint?: unknown }).elementFromPoint })
+}
 /** A drag swallows the click that follows its release until the next task; let that pass before later clicks. */
 const releaseClickGuard = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)) })
 import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLeaf, splitChatLeaf, subscribeChatGridLayout, writeChatGridLayout, type ChatGridLayout } from '../../utils/chatGridStorage'
@@ -31,6 +38,7 @@ const originalSetActiveSession = useAppStore.getState().setActiveSession
 const originalSetSidebarChatOrder = useAppStore.getState().setSidebarChatOrder
 const originalDeleteFolder = useAppStore.getState().deleteFolder
 const originalDeleteFolders = useAppStore.getState().deleteFolders
+const originalAddSession = useAppStore.getState().addSession
 
 function makeFolder(): Folder {
   return {
@@ -84,6 +92,7 @@ describe('FolderTree', () => {
       workspaceFolderRecoveryError: '',
       workspaceDeletionError: '',
       addFolder: originalAddFolder,
+      addSession: originalAddSession,
       listRemoteDirectories: originalListRemoteDirectories,
     })
   })
@@ -193,27 +202,6 @@ describe('FolderTree', () => {
     host.remove()
   })
 
-  it('shows all chats in an expanded companion workspace', () => {
-    window.history.replaceState(null, '', '/companion')
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    try {
-      act(() => {
-        root.render(<FolderTree searchQuery="" />)
-      })
-
-      expect(host.textContent).toContain('Chat 6')
-      expect(host.textContent).toContain('Chat 7')
-      expect(host.textContent).not.toContain('Show 2 more')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      window.history.replaceState(null, '', '/')
-    }
-  })
-
   it('keeps workspace headers keyboard reachable while searching, without nesting the actions button', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
@@ -235,63 +223,6 @@ describe('FolderTree', () => {
     } finally {
       act(() => root.unmount())
       host.remove()
-    }
-  })
-
-  it('does not enable desktop folder dragging in the companion chat list', () => {
-    window.history.replaceState(null, '', '/companion')
-    const setActiveSession = vi.fn()
-    useAppStore.setState({ setActiveSession, activeSessionId: 'chat-2' })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-
-    try {
-      act(() => root.render(<FolderTree searchQuery="" />))
-      expect((host.querySelector('[data-testid="folder-row-project"]') as HTMLElement | null)?.draggable).toBe(false)
-      act(() => host.querySelector('[data-testid="session-row-chat-1"]')?.dispatchEvent(new MouseEvent('click', { bubbles: true })))
-      expect(setActiveSession).toHaveBeenCalledWith('chat-1')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      useAppStore.setState({ setActiveSession: originalSetActiveSession })
-      window.history.replaceState(null, '', '/')
-    }
-  })
-
-  it('hides unsupported folder actions and bulk selection in companion context', () => {
-    useAppStore.setState({
-      folders: ['a', 'b', 'c'].map((id) => ({ ...makeFolder(), id, name: id })),
-      sessions: ['a', 'b', 'c'].map((id, index) => ({ ...makeSession(index), folderId: id })),
-    })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    try {
-      act(() => root.render(<FolderTree searchQuery="" />))
-      act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-a"]')!.click())
-      act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-c"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
-      expect(host.querySelector('[aria-label="Delete 3 selected workspaces"]')).toBeTruthy()
-      act(() => (host.querySelector('button[aria-label="Actions for a"]') as HTMLButtonElement).click())
-      expect(document.body.querySelector('[role="menu"][aria-label="a actions"]')?.textContent).toContain('Rename folder')
-
-      window.history.replaceState(null, '', '/companion')
-      act(() => useAppStore.setState((state) => ({ folders: state.folders.map((folder) => ({ ...folder })) })))
-      expect(host.querySelector('[aria-label="Delete 3 selected workspaces"]')).toBeNull()
-      expect(Array.from(host.querySelectorAll('[data-workspace-id][aria-label$="selected for bulk actions"]'))).toHaveLength(0)
-      const menu = document.body.querySelector('[role="menu"][aria-label="a actions"]')
-      expect(menu?.textContent).toContain('New chat')
-      expect(menu?.textContent).not.toContain('Rename folder')
-      expect(menu?.textContent).not.toContain('Delete folder')
-      expect(menu?.textContent).not.toContain('Review chats')
-
-      act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-b"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
-      expect(host.querySelector('[aria-label="Delete 2 selected workspaces"]')).toBeNull()
-      expect(host.querySelector('[data-testid="folder-header-b"]')?.getAttribute('aria-label')).toBe('b')
-    } finally {
-      act(() => root.unmount())
-      host.remove()
-      window.history.replaceState(null, '', '/')
     }
   })
 
@@ -689,7 +620,7 @@ describe('FolderTree', () => {
       ] }))
       const solo = openPrompt(host, 'Solo')
       expect(buttons(solo)).toEqual(['Cancel', 'Delete collection'])
-      expect(solo.textContent).toContain('cannot be restored. Its other links are removed.')
+      expect(solo.textContent).toContain('Its workspaces are kept. Its other links are removed.')
       expect(solo.getAttribute('aria-label')).toBe('Delete collection Solo')
       expect(solo.textContent).toContain('The collection “Solo” will be permanently deleted. This cannot be undone.')
       act(() => (Array.from(solo.querySelectorAll('button')).find((button) => button.textContent === 'Cancel') as HTMLButtonElement).click())
@@ -1119,6 +1050,7 @@ describe('FolderTree', () => {
     expect(pinned().map((row) => row.dataset.sortId)).toEqual(['chat-1', 'chat-2', 'chat-3'])
     pinned().forEach((row, index) => stubRect(row, index * 30, 30))
     const [first, second, third] = pinned()
+    pointAt(() => second)
     // Pinned rows drag by pointer, not by the native split-pane drag.
     expect(first.draggable).toBe(false)
 
@@ -1237,6 +1169,7 @@ describe('FolderTree', () => {
     const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
     pinned().forEach((row, index) => stubRect(row, index * 30, 30))
     const [first, second, third] = pinned()
+    pointAt(() => second)
     act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
     act(() => pointer(document, 'pointermove', 10, 85))
     await act(async () => { pointer(document, 'pointerup', 10, 85); await Promise.resolve() })
@@ -1263,16 +1196,19 @@ describe('FolderTree', () => {
     const pane = document.createElement('div')
     pane.dataset.leafId = leafId
     document.body.appendChild(pane)
-    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => pane })
+    const list = host.querySelector<HTMLElement>('#pinned-chat-list')!
+    pointAt((x) => x > 200 ? pane : list)
     try {
       const row = host.querySelector<HTMLElement>('#pinned-chat-list [data-sort-id="chat-2"]')!
       act(() => pointer(row.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
       act(() => pointer(document, 'pointermove', 400, 10))
       expect(pane.hasAttribute('data-pointer-drop')).toBe(true)
+      // The sidebar clips the lifted row, so the chat's title follows the pointer over the pane.
+      expect(document.querySelector('.uam-sb-drag-chip')?.textContent).toBe('Chat 2')
       await act(async () => { pointer(document, 'pointerup', 400, 10); await Promise.resolve() })
       expect(pane.hasAttribute('data-pointer-drop')).toBe(false)
+      expect(document.querySelector('.uam-sb-drag-chip')).toBeNull()
     } finally {
-      delete (document as { elementFromPoint?: unknown }).elementFromPoint
       pane.remove()
     }
     unsubscribe()
@@ -1282,6 +1218,91 @@ describe('FolderTree', () => {
     await releaseClickGuard()
     useAppStore.setState({ setActiveSession: originalSetActiveSession })
 
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('holds the Pinned order off the list and saves nothing when a chat is dropped off its list and off a pane', async () => {
+    const settled = new Date(now).toISOString()
+    const setSidebarChatOrder = vi.fn(async () => true)
+    useAppStore.setState({ sessions: [1, 2, 3].map((index) => ({ ...makeSession(index), isPinned: true, settledAt: settled })), setSidebarChatOrder })
+    onTestFinished(() => useAppStore.setState({ setSidebarChatOrder: originalSetSidebarChatOrder }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
+    pinned().forEach((row, index) => stubRect(row, index * 30, 30))
+    const [first, second, third] = pinned()
+    // A pane's title strip or resize handle, or the gap beside the sidebar: neither the list nor a pane.
+    const elsewhere = document.createElement('div')
+    document.body.appendChild(elsewhere)
+    pointAt((x) => x > 200 ? elsewhere : second)
+
+    act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
+    act(() => pointer(document, 'pointermove', 10, 85))
+    expect(second.style.transform).toBe('translate3d(0, -30px, 0)')
+    // Leaving the list puts the siblings back rather than sorting by the pointer's height.
+    act(() => pointer(document, 'pointermove', 400, 85))
+    expect([second, third].map((row) => row.style.transform)).toEqual(['', ''])
+    expect(document.querySelector('.uam-sb-drag-chip')?.textContent).toBe('Chat 1')
+    await act(async () => { pointer(document, 'pointerup', 400, 85); await Promise.resolve() })
+
+    expect(setSidebarChatOrder).not.toHaveBeenCalled()
+    expect(pinned().map((row) => row.dataset.sortId)).toEqual(['chat-1', 'chat-2', 'chat-3'])
+    expect(first.hasAttribute('data-sort-dragging')).toBe(false)
+    expect(document.querySelector('.uam-sb-drag-chip')).toBeNull()
+    expect(host.querySelector('[data-testid="sidebar-move-status"]')?.textContent).toBe('Move of Chat 1 cancelled')
+    await releaseClickGuard()
+    elsewhere.remove()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('still sorts a Pinned chat to first place when the pointer overshoots onto the section header', async () => {
+    const settled = new Date(now).toISOString()
+    useAppStore.setState({ sessions: [1, 2, 3].map((index) => ({ ...makeSession(index), isPinned: true, settledAt: settled })) })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const pinned = () => [...host.querySelectorAll<HTMLElement>('#pinned-chat-list [data-sort-id]')]
+    pinned().forEach((row, index) => stubRect(row, index * 30, 30))
+    const header = host.querySelector('[data-testid="pinned-chats"]')!.firstElementChild!
+    expect(header.closest('#pinned-chat-list')).toBeNull()
+    pointAt(() => header)
+
+    act(() => pointer(pinned()[2].querySelector('[data-session-id]')!, 'pointerdown', 10, 70))
+    act(() => pointer(document, 'pointermove', 10, -10))
+    await act(async () => { pointer(document, 'pointerup', 10, -10); await Promise.resolve() })
+
+    expect(useAppStore.getState().sidebarPinnedChatOrder).toEqual(['chat-3', 'chat-1', 'chat-2'])
+    expect(host.querySelector('[data-testid="sidebar-move-status"]')?.textContent).toBe('Chat 3 moved to position 1 of 3')
+    await releaseClickGuard()
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('reorders Active chats by drag', async () => {
+    const recent = (index: number) => { const at = new Date(Date.now() - index * 60_000); return { ...makeSession(index), createdAt: at, updatedAt: at, lastOpenedAt: at } }
+    useAppStore.setState({ sessions: [recent(1), recent(2)], sidebarActiveChatOrder: [] })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FolderTree searchQuery="" />))
+    const active = () => [...host.querySelectorAll<HTMLElement>('#active-chat-list [data-sort-id]')]
+    active().forEach((row, index) => stubRect(row, index * 30, 30))
+    const [first, second] = active()
+    pointAt(() => second)
+
+    act(() => pointer(first.querySelector('[data-session-id]')!, 'pointerdown', 10, 10))
+    act(() => pointer(document, 'pointermove', 10, 55))
+    expect(second.style.transform).toBe('translate3d(0, -30px, 0)')
+    await act(async () => { pointer(document, 'pointerup', 10, 55); await Promise.resolve() })
+
+    expect(useAppStore.getState().sidebarActiveChatOrder).toEqual(['chat-2', 'chat-1'])
+    expect(active().map((row) => row.dataset.sortId)).toEqual(['chat-2', 'chat-1'])
+    await releaseClickGuard()
     act(() => root.unmount())
     host.remove()
   })
@@ -1834,6 +1855,60 @@ describe('FolderTree', () => {
     host.remove()
   })
 
+  it('counts a branch waiting for approval as its row does, and Clear all leaves that row', () => {
+    const setChatSettled = vi.fn(() => Promise.resolve(true))
+    const original = useAppStore.getState().setChatSettled
+    act(() => useAppStore.setState((state) => ({
+      setChatSettled,
+      sessions: [...state.sessions, { ...makeSession(8), id: 'branch', parentChatId: 'chat-1', branchRootChatId: 'chat-1' }],
+      acpBindingBySessionId: {
+        'chat-1': { running: true, processing: true, lifecycleState: 'processing' } as never,
+        branch: { running: true, processing: false, lifecycleState: 'waitingPermission', attentionKind: 'permission' } as never,
+        'chat-2': { running: true, processing: true, lifecycleState: 'processing' } as never,
+      },
+    })))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<FolderTree searchQuery="" />))
+      expect(host.querySelector('[aria-label="Active chat status counts"]')?.textContent).toBe('1 running · 1 attention')
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Clear all active chats"]')!.click())
+      expect(setChatSettled.mock.calls).toEqual([['chat-2', true]])
+      // Closed, the list says nothing about a branch.
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse Active chats"]')!.click())
+      expect(host.querySelector('[data-testid="active-attention-strip"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setChatSettled: original }) }
+  })
+
+  it('opens the collection rename field on the saved name after a refused rename', async () => {
+    const renameResourceCollection = vi.fn(() => Promise.resolve(false))
+    const original = useAppStore.getState().renameResourceCollection
+    useAppStore.setState({ renameResourceCollection, resourceCollections: [{ id: 'work', name: 'Work', collapsed: false, references: [] }] })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const field = () => host.querySelector<HTMLInputElement>('input[aria-label="Rename Work"]')
+    const open = () => {
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Actions for Work"]')!.click())
+      act(() => Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((element) => element.textContent?.trim() === 'Rename')!.click())
+    }
+    try {
+      act(() => root.render(<FolderTree searchQuery="" />))
+      open()
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, 'Refused')
+        field()!.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await act(async () => field()!.blur())
+      expect(renameResourceCollection).toHaveBeenCalledExactlyOnceWith('work', 'Refused')
+      open()
+      expect(field()!.value).toBe('Work')
+      await act(async () => field()!.blur())
+      expect(renameResourceCollection).toHaveBeenCalledTimes(1)
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ renameResourceCollection: original }) }
+  })
+
   it('shows a started automation chat as Working through the worktree wait even if it was settled', () => {
     const chat = useAppStore.getState().sessions.find((session) => session.id === 'chat-2')!
     const started = { ...chat, automationTokenName: 'n8n', updatedAt: new Date(0), settledAt: new Date().toISOString() }
@@ -2090,9 +2165,9 @@ describe('FolderTree', () => {
     act(() => trigger.click())
     const menu = document.body.querySelector('[role="menu"][aria-label="Project actions"]')
     expect(trigger.getAttribute('aria-expanded')).toBe('true')
-    expect(document.activeElement?.textContent).toContain('New chat')
+    expect(document.activeElement?.textContent).toBe('New chat in Project')
     act(() => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
-    expect(document.activeElement?.textContent).toContain('Review chats')
+    expect(document.activeElement?.textContent).toBe('New chat with options…')
     act(() => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     expect(document.body.contains(menu)).toBe(false)
     expect(document.activeElement).toBe(trigger)
@@ -2111,7 +2186,7 @@ describe('FolderTree', () => {
     act(() => root.render(<FolderTree searchQuery="" />))
     const openDelete = () => {
       act(() => (host.querySelector('button[aria-label="Actions for Project"]') as HTMLButtonElement).click())
-      act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Delete folder'))!.click())
+      act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!.click())
       return document.body.querySelector<HTMLElement>('[role="alertdialog"][aria-label^="Delete workspace Project"]')!
     }
     const dialog = openDelete()
@@ -2119,7 +2194,6 @@ describe('FolderTree', () => {
     expect(dialog.textContent).toContain('Delete workspace and chats?')
     expect(dialog.textContent).toMatch(/The workspace “Project” and \d+ chats? will be permanently deleted\. This cannot be undone\./)
     expect(dialog.textContent).toContain('The folder on disk is kept.')
-    expect(dialog.textContent).toContain('Deleted chats cannot be restored from this app.')
     expect(dialog.textContent).toContain('/tmp/project')
     expect(Array.from(dialog.querySelectorAll('button')).map((button) => button.textContent)).toEqual(['Cancel', 'Delete workspace'])
     expect(document.activeElement?.textContent).toBe('Cancel')
@@ -2149,7 +2223,7 @@ describe('FolderTree', () => {
     expect(document.activeElement).toBe(row)
 
     act(() => host.querySelector<HTMLElement>('[data-workspace-id="empty"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
-    act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Delete folder'))!.click())
+    act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!.click())
     const empty = document.body.querySelector<HTMLElement>('[role="alertdialog"][aria-label="Delete workspace Empty"]')!
     expect(empty.textContent).toContain('The workspace “Empty” will be permanently deleted.')
     expect(empty.textContent).not.toContain('0 chats')
@@ -2173,7 +2247,7 @@ describe('FolderTree', () => {
     act(() => root.render(<FolderTree searchQuery="" />))
 
     act(() => (host.querySelector('button[aria-label="Actions for Project"]') as HTMLButtonElement).click())
-    const rename = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Rename folder'))!
+    const rename = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Rename')!
     act(() => rename.click())
     const directory = host.querySelector('input[placeholder="Workspace directory"]') as HTMLInputElement
     act(() => {
@@ -2185,7 +2259,7 @@ describe('FolderTree', () => {
     expect(host.querySelector('input[placeholder="Workspace directory"]')).toBeTruthy()
 
     act(() => (host.querySelector('button[aria-label="Actions for Project"]') as HTMLButtonElement).click())
-    const remove = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Delete folder'))!
+    const remove = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!
     act(() => remove.click())
     await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Delete workspace')!.click())
     expect(document.body.querySelector('[role="alertdialog"][aria-label^="Delete workspace "]')?.textContent).toContain('workspace could not be deleted')
@@ -2245,7 +2319,7 @@ describe('FolderTree', () => {
 	  act(() => root.render(<FolderTree searchQuery="" />))
 
 	  act(() => (host.querySelector('button[aria-label="Actions for Containers"]') as HTMLButtonElement).click())
-	  act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent?.includes('Rename folder'))!.click())
+	  act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Rename')!.click())
 	  const computer = host.querySelector<HTMLInputElement>('input[aria-label="Workspace computer"]')!
 	  const name = host.querySelector<HTMLInputElement>('input[aria-label="Workspace name"]')!
 	  const directory = host.querySelector<HTMLInputElement>('input[aria-label="Workspace directory"]')!
@@ -2324,21 +2398,134 @@ describe('FolderTree', () => {
 	  host.remove()
 	})
 
-  it('opens the shared new-chat flow from the folder context menu', () => {
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    act(() => root.render(<FolderTree searchQuery="" />))
+  describe('New chat from the folder menu', () => {
+    const provider = (id: string, name: string, supportsStructured = true) => ({ id, name, shortName: name, color: '', description: '', supportsCli: true, supportsStructured, structuredProtocol: 'acp' as const })
+    const readiness = (status: string) => ({ providerId: 'codex-cli', installedVersion: '1.0.0', selectedVersion: '1.0.0', availableVersions: [], preferredVersion: '1.0.0', status, message: '', running: false, lastCommand: '', lastOutput: '' })
+    const openMenu = () => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      act(() => root.render(<FolderTree searchQuery="" />))
+      act(() => host.querySelector('[data-testid="folder-row-project"]')?.firstElementChild?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
+      onTestFinished(() => { act(() => root.unmount()); host.remove() })
+      return Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menu"][aria-label="Project actions"] button'))
+    }
+    const clickFolderMenuItem = async (label: string) => {
+      const item = openMenu().find((button) => button.textContent === label)
+      expect(item).toBeTruthy()
+      await act(async () => { item!.click(); await Promise.resolve(); await Promise.resolve() })
+    }
+    const expectDialog = () => expect(useAppStore.getState()).toMatchObject({ isNewChatModalOpen: true, newChatFolderId: 'project' })
+    beforeEach(() => {
+      useAppStore.setState({
+        providers: [provider('claude-cli', 'Claude'), provider('codex-cli', 'Codex')],
+        providerAvailability: [],
+        defaultNewChatProviderId: 'codex-cli',
+        providerChatDefaults: { 'codex-cli': { ...sanitizeProviderChatDefaults(null), modelId: 'gpt-default' } },
+        cliVersionManager: { providers: [] },
+      })
+      onTestFinished(cancelNewChatComposerFocus)
+    })
 
-    const folderHeader = host.querySelector('[data-testid="folder-row-project"]')?.firstElementChild
-    act(() => folderHeader?.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
-    const newChat = Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('New chat'))
-    act(() => newChat?.click())
+    it('starts a blank chat in a local folder with the default provider and model, skipping the dialog', async () => {
+      await clickFolderMenuItem('New chat in Project')
+      const state = useAppStore.getState()
+      const created = state.sessions.find((session) => session.id === state.activeSessionId)!
+      expect(created).toMatchObject({ name: 'New chat', folderId: 'project', providerId: 'codex-cli', modelId: 'gpt-default', executionHostId: 'local' })
+      expect(state.isNewChatModalOpen).toBe(false)
+    })
 
-    expect(useAppStore.getState()).toMatchObject({ isNewChatModalOpen: true, newChatFolderId: 'project' })
+    it('opens the dialog for a remote folder and offers no separate options item', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState((state) => ({
+        addSession,
+        executionHosts: [...state.executionHosts, { ...state.executionHosts[0], id: 'ssh-a', label: 'Remote A', transport: 'ssh' as const }],
+        folders: [{ ...makeFolder(), executionHostId: 'ssh-a' }],
+      }))
+      expect(openMenu().some((button) => button.textContent === 'New chat with options…')).toBe(false)
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
 
-    act(() => root.unmount())
-    host.remove()
+    it('opens the dialog for a workspace without a directory', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession, folders: [{ ...makeFolder(), directory: ' ' }] })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
+
+    it.each([
+      { caseName: 'known-incompatible', state: { cliVersionManager: { providers: [readiness('known-incompatible')] } } },
+      { caseName: 'installing', state: { cliVersionManager: { providers: [readiness('installing')] } } },
+      { caseName: 'confirmed missing', state: { cliVersionManager: { providers: [readiness('unavailable')] } } },
+      { caseName: 'terminal-only', state: { providers: [provider('claude-cli', 'Claude'), provider('codex-cli', 'Codex', false)] } },
+    ])('opens the dialog when the default provider is $caseName', async ({ state }) => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession, ...state })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
+
+    it('uses the first offered provider when the default is switched off on this computer', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession, providerAvailability: [{ providerId: 'codex-cli', executionHostId: 'local', enabled: false }] })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).toHaveBeenCalledWith('New chat', 'project', 'claude-cli', '', '')
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
+    })
+
+    it('reports a failed creation and falls back to the dialog', async () => {
+      const addSession = vi.fn(() => Promise.resolve(false))
+      const failures: string[] = []
+      const listener = (event: Event) => failures.push((event as CustomEvent<{ message: string }>).detail.message)
+      window.addEventListener(APP_FAILURE_EVENT, listener)
+      onTestFinished(() => window.removeEventListener(APP_FAILURE_EVENT, listener))
+      useAppStore.setState({ addSession })
+      await clickFolderMenuItem('New chat in Project')
+      expect(addSession).toHaveBeenCalledWith('New chat', 'project', 'codex-cli', 'gpt-default', '')
+      expect(failures).toEqual(['Could not create a chat in Project.'])
+      expectDialog()
+    })
+
+    it('ignores a second request for the same folder while the first is creating', async () => {
+      let finish!: (created: boolean) => void
+      const addSession = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
+      useAppStore.setState({ addSession })
+      const first = startNewChatInFolder('project')
+      await expect(startNewChatInFolder('project')).resolves.toBe(false)
+      finish(true)
+      await expect(first).resolves.toBe(true)
+      expect(addSession).toHaveBeenCalledTimes(1)
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
+    })
+
+    it.each([false, true])('focuses the created chat composer unless a key is pressed first (key pressed: %s)', async (keyPressed) => {
+      const pane = document.createElement('div')
+      pane.className = 'uam-chat-pane'
+      pane.dataset.focused = 'true'
+      const composer = document.createElement('div')
+      composer.className = 'uam-composer-input'
+      composer.setAttribute('contenteditable', 'true')
+      composer.tabIndex = 0
+      pane.appendChild(composer)
+      document.body.appendChild(pane)
+      onTestFinished(() => pane.remove())
+      await expect(startNewChatInFolder('project')).resolves.toBe(true)
+      if (keyPressed) window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))
+      for (let i = 0; i < 3; i++) await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+      expect(document.activeElement === composer).toBe(!keyPressed)
+    })
+
+    it('keeps the dialog reachable as New chat with options', async () => {
+      const addSession = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ addSession })
+      await clickFolderMenuItem('New chat with options…')
+      expect(addSession).not.toHaveBeenCalled()
+      expectDialog()
+    })
   })
 
   it('opens native history review from the folder context menu', () => {
@@ -2559,7 +2746,7 @@ describe('FolderTree', () => {
       act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-c"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
       act(() => host.querySelector<HTMLElement>(`[data-testid="folder-header-${target}"]`)!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
       const selectedTarget = target === 'c'
-      const menuLabel = selectedTarget ? 'Delete 3 workspaces…' : 'Delete folder'
+      const menuLabel = selectedTarget ? 'Delete 3 workspaces…' : 'Delete'
       const menuItem = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menu"] button')).find((button) => button.textContent === menuLabel)!
       expect(menuItem).toBeTruthy()
       act(() => menuItem.click())
@@ -2678,7 +2865,10 @@ describe('FolderTree', () => {
     host.remove()
   })
 
-  it('prevents duplicate workspace delete requests and dismissal while a batch is pending', async () => {
+  it('prevents duplicate workspace delete requests, and reports a refusal after the pending dialog was closed', async () => {
+    const failures: AppFailure[] = []
+    const collect = (event: Event) => failures.push((event as CustomEvent<AppFailure>).detail)
+    window.addEventListener(APP_FAILURE_EVENT, collect)
     let finish!: (deleted: boolean) => void
     const deleteFolders = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
     useAppStore.setState({ deleteFolders })
@@ -2689,20 +2879,20 @@ describe('FolderTree', () => {
     act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-project"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true })))
     act(() => host.querySelector<HTMLButtonElement>('[aria-label="Delete 1 selected workspace"]')!.click())
     const confirm = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')).find((button) => button.textContent === 'Delete workspace')!
-    const dialog = document.body.querySelector<HTMLElement>('[role="alertdialog"]')!
     confirm.focus()
     await act(async () => { confirm.click(); await Promise.resolve() })
     expect(confirm.disabled).toBe(true)
-    expect(document.activeElement).toBe(dialog)
-    expect(document.body.querySelector('[role="alertdialog"] [role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats…')
-    const tab = new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })
-    act(() => { confirm.click(); document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })); document.dispatchEvent(tab) })
-    expect(tab.defaultPrevented).toBe(true)
-    expect(document.activeElement).toBe(dialog)
+    expect(document.activeElement?.textContent).toBe('Close')
+    expect(document.body.querySelector('[role="alertdialog"] [role="status"]')?.textContent).toBe('Deleting 1 workspace and 7 chats… You can close this; it continues in the background.')
+    act(() => confirm.click())
     expect(deleteFolders).toHaveBeenCalledTimes(1)
-    expect(document.body.querySelector('[role="alertdialog"]')).toBeTruthy()
-    await act(async () => finish(true))
+    act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     expect(document.body.querySelector('[role="alertdialog"]')).toBeNull()
+    useAppStore.setState({ workspaceDeletionError: 'Remote stop could not be confirmed.' })
+    await act(async () => finish(false))
+    window.removeEventListener(APP_FAILURE_EVENT, collect)
+    expect(document.body.querySelector('[role="alertdialog"]')).toBeNull()
+    expect(failures.map(({ message, detail }) => [message, detail])).toEqual([['The workspace could not be deleted.', 'Remote stop could not be confirmed.']])
     act(() => root.unmount())
     host.remove()
   })
@@ -2779,6 +2969,9 @@ describe('FolderTree', () => {
     const scrollIntoView = vi.fn()
     const previousScrollIntoView = HTMLElement.prototype.scrollIntoView
     HTMLElement.prototype.scrollIntoView = scrollIntoView
+    let listGrew = () => {}
+    const disconnect = vi.fn()
+    vi.stubGlobal('ResizeObserver', class { constructor(callback: () => void) { listGrew = callback } observe() {} unobserve() {} disconnect() { disconnect() } })
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
@@ -2791,13 +2984,26 @@ describe('FolderTree', () => {
     act(() => newFolder?.click())
 
     expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+    // Rows above load after the scroll: the form is brought back into view until the person scrolls.
+    scrollIntoView.mockClear()
+    listGrew()
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'nearest' })
+    disconnect.mockClear()
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }))
+    expect(disconnect).not.toHaveBeenCalled()
+    for (const event of [new Event('wheel'), new Event('pointerdown'), new KeyboardEvent('keydown', { key: 'PageUp' })]) {
+      disconnect.mockClear()
+      window.dispatchEvent(event)
+      expect(disconnect).toHaveBeenCalled()
+    }
 
     act(() => root.unmount())
     host.remove()
     HTMLElement.prototype.scrollIntoView = previousScrollIntoView
+    vi.unstubAllGlobals()
   })
 
-  it('uses right-aligned icon actions and clears cancelled workspace fields', async () => {
+  it('uses the shared Cancel and Create buttons and clears cancelled workspace fields', async () => {
     const addFolder = vi.fn(async () => true)
     useAppStore.setState({ addFolder })
     const host = document.createElement('div')
@@ -2808,11 +3014,11 @@ describe('FolderTree', () => {
     act(openForm)
     const confirm = host.querySelector<HTMLButtonElement>('button[aria-label="Create workspace"]')!
     const cancel = host.querySelector<HTMLButtonElement>('button[aria-label="Cancel new workspace"]')!
-    expect(confirm.textContent).toBe('')
+    expect(confirm.textContent).toBe('Create')
     expect(confirm.disabled).toBe(true)
-    expect(confirm.style.background).toBe('var(--accent)')
-    expect(cancel.textContent).toBe('')
-    expect(cancel.style.color).toBe('var(--error)')
+    expect(confirm.className).toContain('uam-btn--primary')
+    expect(cancel.textContent).toBe('Cancel')
+    expect(confirm.getAttribute('style') ?? cancel.getAttribute('style')).toBeNull()
     expect(cancel.parentElement?.className).toContain('uam-inline-form__actions')
     const setInputValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set
     const setField = (placeholder: string, value: string) => {

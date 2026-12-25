@@ -1,4 +1,6 @@
-cmake_minimum_required(VERSION 3.20)
+# Dependency downloads use options that CMake 3.24 added; older versions stop with an unclear error about them.
+cmake_minimum_required(VERSION 3.24)
+cmake_policy(VERSION 3.20)
 if(POLICY CMP0091)
   cmake_policy(SET CMP0091 NEW)
 endif()
@@ -9,7 +11,7 @@ set(UAM_MACOS_MINIMUM_VERSION "13.0")
 if(CMAKE_HOST_APPLE AND NOT CMAKE_OSX_DEPLOYMENT_TARGET)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "${UAM_MACOS_MINIMUM_VERSION}" CACHE STRING "Minimum macOS version for UAM binaries." FORCE)
 endif()
-project(universal_agent_manager VERSION 5.2.1 LANGUAGES C CXX)
+project(universal_agent_manager VERSION 5.3.0 LANGUAGES C CXX)
 # Make and Ninja ignore `cmake --build --config Release`: with no build type they compile without optimisation
 # and without NDEBUG, which shipped a local app whose state pushes ran several times slower than a release build.
 get_property(_uam_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
@@ -24,7 +26,7 @@ if(MSVC)
   # Sources and narrow literals are UTF-8; without this MSVC encodes "\u00e9" in the ANSI code page.
   add_compile_options(/utf-8)
 endif()
-set(UAM_PRODUCT_VERSION "5.2.1")
+set(UAM_PRODUCT_VERSION "5.3.0")
 include("${CMAKE_SOURCE_DIR}/cmake/runner_source_contract.cmake")
 include("${CMAKE_SOURCE_DIR}/cmake/local_build_version.cmake")
 set(UAM_LOCAL_BUILD_VERSION "" CACHE STRING "Optional local X.Y.Z-alpha-Q presentation version; release and runner versions remain unchanged.")
@@ -125,8 +127,8 @@ if(NOT UAM_BUILD_DIR_IN_REQUIRED_ROOT)
     message(FATAL_ERROR
       "Build directory must be inside '${UAM_REQUIRED_BUILD_ROOT}'.\n"
       "Use one of:\n"
-      "  cmake -S . -B Builds\n"
-      "  cmake -S . -B Builds/<name>\n"
+      "  cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF\n"
+      "  cmake -S . -B Builds/<name> -DUAM_PACKAGE_REMOTE_RUNNERS=OFF\n"
       "\n"
       "CLion default profiles are also accepted (for example: cmake-build-debug)."
     )
@@ -701,6 +703,7 @@ add_library(uam_core_objects OBJECT
   src/app/secret_request_service.cpp
   src/app/automation_api_service.cpp
   src/common/utils/diagnostic_log.cpp
+  src/common/utils/log_redaction.cpp
   src/common/secrets/secret_redactor.cpp
   src/app/chat_domain_service.cpp
   src/app/chat_lifecycle_service.cpp
@@ -986,6 +989,7 @@ elseif(WIN32)
     user32
     uiautomationcore
     windowscodecs
+    version
     ws2_32
     # Last, so the libraries above (kernel32 named here, because MSVC appends its standard libraries after every
     # target library) resolve first: the umbrella would otherwise bind user32 and similar functions to load-time
@@ -1001,7 +1005,7 @@ if((APPLE AND UAM_MACOS_BUNDLE) OR WIN32)
 endif()
 if(WIN32)
   # Product system libraries that are not in CEF's list are delay-loaded too; the linker ignores unused entries.
-  target_link_options(universal_agent_manager PRIVATE ${UAM_CEF_DELAYLOAD_FLAGS} /DELAYLOAD:dnsapi.dll /DELAYLOAD:windowscodecs.dll)
+  target_link_options(universal_agent_manager PRIVATE ${UAM_CEF_DELAYLOAD_FLAGS} /DELAYLOAD:dnsapi.dll /DELAYLOAD:version.dll /DELAYLOAD:windowscodecs.dll)
   # bootstrap.exe loads the DLL named after itself, so the name must stay universal_agent_manager.dll. Keep the
   # DLL's import library out of the packaged folder; nothing links against it.
   set_target_properties(universal_agent_manager PROPERTIES PREFIX "" ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/uam-import-library")
@@ -1474,9 +1478,15 @@ if(UAM_ENABLE_COMPUTER_USE)
   else()
     set(_uam_gemini_policy_command COMMAND ${CMAKE_COMMAND} -E rm -f "${UAM_RESOURCE_DEST}/gemini-policy.toml")
   endif()
+  # Only the macOS overlay draws this cursor image; Windows clears a copy left by an earlier build.
+  if(APPLE)
+    set(_uam_cursor_command COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/computer-use/SoftwareCursor.png" "${UAM_RESOURCE_DEST}/SoftwareCursor.png")
+  else()
+    set(_uam_cursor_command COMMAND ${CMAKE_COMMAND} -E rm -f "${UAM_RESOURCE_DEST}/SoftwareCursor.png")
+  endif()
   add_custom_command(TARGET universal_agent_manager POST_BUILD
     ${_uam_gemini_policy_command}
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_CURRENT_SOURCE_DIR}/assets/computer-use/SoftwareCursor.png" "${UAM_RESOURCE_DEST}/SoftwareCursor.png"
+    ${_uam_cursor_command}
     VERBATIM
   )
 endif()
@@ -1498,7 +1508,6 @@ endif()
 # Window icon
 # ---------------------------------------------------------------------------
 
-set(UAM_WINDOW_ICON_BMP "${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon.bmp")
 # The approved icon tile; assets/app_icon.ico is generated from it, so the window and taskbar match the executable.
 set(UAM_WINDOW_ICON_PNG "${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon_macos.png")
 set(UAM_BUNDLE_ICON_ICNS "${CMAKE_CURRENT_SOURCE_DIR}/assets/app_icon.icns")
@@ -1510,21 +1519,11 @@ if(APPLE AND UAM_MACOS_BUNDLE)
     COMMENT "Removing stale executable-directory icon asset"
   )
 endif()
-if(EXISTS "${UAM_WINDOW_ICON_BMP}")
-  if(APPLE AND UAM_MACOS_BUNDLE)
-    add_custom_command(TARGET universal_agent_manager POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${UAM_WINDOW_ICON_BMP}"
-        "$<TARGET_BUNDLE_CONTENT_DIR:universal_agent_manager>/Resources/app_icon.bmp"
-    )
-  else()
-    add_custom_command(TARGET universal_agent_manager POST_BUILD
-      COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${UAM_WINDOW_ICON_BMP}"
-        "$<TARGET_FILE_DIR:universal_agent_manager>/app_icon.bmp"
-    )
-  endif()
-endif()
+# Nothing reads the old bitmap icon any more; clear it from a reused build folder so it cannot be packaged.
+add_custom_command(TARGET universal_agent_manager POST_BUILD
+  COMMAND ${CMAKE_COMMAND} -E rm -f "${UAM_RESOURCE_DEST}/app_icon.bmp"
+  VERBATIM
+)
 if(EXISTS "${UAM_WINDOW_ICON_PNG}")
   if(APPLE AND UAM_MACOS_BUNDLE)
     add_custom_command(TARGET universal_agent_manager POST_BUILD
@@ -1704,7 +1703,8 @@ if(UAM_BUILD_TESTS)
       PolicyQueueRequiresBoundedIdentity PolicyQueueExistingEditAndReorderOwnership
       SettingsProviderDefaultsPartialAndScoped SettingsMemoryAndWorkerPartialUpdates SettingsMemoryFenceAndOutcomeProjection SettingsPreferencesStorageAndAvailability
       SettingsRejectPrivilegedAndMalformedUpdates SettingsMcpAndNestedProjectionRedaction SettingsTransferredEnvelopeUsesFinalPolicy
-      DesktopConfirmationGatesOnlyLoosening DesktopConfirmationHoldsUamApprovalAllow DesktopConfirmationQueueBoundsAndExpiry)
+      DesktopConfirmationGatesOnlyLoosening PhoneApprovalsApplyExceptComputerUse ComputerUseIsAnsweredOnlyOnTheDesktop
+      PolicySecretEntryTakesOnlyATypedValue DesktopConfirmationQueueBoundsAndExpiry)
     add_test(NAME uam_companion_${companion_case} COMMAND uam_companion_protocol_tests ${companion_case})
   endforeach()
   add_executable(uam_ui_asset_snapshot_tests tests/ui_asset_snapshot_tests.cpp)
@@ -1775,13 +1775,15 @@ if(UAM_BUILD_TESTS)
   endif()
   add_test(NAME uam_native_test_runner
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/native_test_runner_test.py")
+  add_test(NAME uam_cmake_check_scripts
+    COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/cmake_check_scripts_test.py" "${CMAKE_COMMAND}")
   foreach(parent_stop terminate kill)
     add_test(NAME uam_crash_supervisor_parent_${parent_stop}
       COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/app_crash_supervisor_parent_test.py" "$<TARGET_FILE:uam_crash_supervisor_tests>" "${parent_stop}")
   endforeach()
   if(NOT WIN32)
     # Each compiles extracted Computer Use source with clang++/c++ in a few seconds.
-    foreach(computer_use_check capture_recovery global_permission scope)
+    foreach(computer_use_check capture_recovery companion global_permission platform scope)
       add_test(NAME uam_computer_use_${computer_use_check}_check
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/computer_use_${computer_use_check}_check.py")
       set_tests_properties(uam_computer_use_${computer_use_check}_check PROPERTIES
@@ -2100,6 +2102,7 @@ if(UAM_BUILD_TESTS)
       user32
       uiautomationcore
       windowscodecs
+      version
       ws2_32
     )
     add_custom_command(TARGET uam_core_tests POST_BUILD

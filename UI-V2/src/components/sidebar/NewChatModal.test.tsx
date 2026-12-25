@@ -105,6 +105,34 @@ describe('NewChatModal', () => {
     },
   )
 
+  it.each(['chosen', 'unreadable'] as const)('keeps Create chat off with its reason until Git or SVN is chosen, and never stuck when the next read is %s', async (next) => {
+    const conflict = { directory: '/tmp/project', gitPath: '/tmp/project/.git', svnPath: '/tmp/project/.svn' }
+    let reads = 0
+    const addSession = vi.fn(async () => true)
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      if (JSON.parse(request).action !== 'getWorkspaceVcsContext') { onSuccess('{}'); return 1 }
+      reads += 1
+      if (reads === 1) onSuccess(JSON.stringify({ vcs: '', conflict: { ...conflict, follow: '' } }))
+      else if (next === 'unreadable') onFailure(409, 'Branches are unavailable.')
+      else onSuccess(JSON.stringify({ vcs: 'svn', conflict: { ...conflict, follow: 'svn' } }))
+      return 1
+    }
+    useAppStore.setState({ gitEnabled: true, svnEnabled: true, gitAutoWorktree: true, vcsWorkspaceChoices: [], svnGitMirrorWorkspaces: [], isNewChatModalOpen: true, addSession: addSession as never })
+    const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
+    const button = (label: string) => Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((entry) => entry.textContent === label || (label !== 'Choose' && entry.textContent?.startsWith(label)))!
+    try {
+      await act(async () => root.render(<NewChatModal />))
+      expect(document.getElementById('new-chat-create-blocked')?.textContent).toBe('Choose Git or SVN first.')
+      await act(async () => button('Create chat').click())
+      expect(addSession).not.toHaveBeenCalled()
+      await act(async () => button('Choose').click())
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[data-follow="svn"]')!.click())
+      expect(document.getElementById('new-chat-create-blocked')).toBeNull()
+      await act(async () => button('Create chat').click())
+      expect(addSession).toHaveBeenCalledOnce()
+    } finally { act(() => root.unmount()); host.remove(); delete window.cefQuery; useAppStore.setState({ vcsWorkspaceChoices: [] }) }
+  })
+
   it.each(['feature/base', 'Current branch (dev)', 'Use default (main)'])(
     'passes %s through the real creation store while deferring provider and worktree work', async (choice) => {
       const requests: Array<{ action: string; payload: Record<string, unknown> }> = []
@@ -479,17 +507,18 @@ describe('NewChatModal', () => {
 
   it('names the capability, not an informational failed check, when the provider cannot create here', () => {
     useAppStore.setState({
-      providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', supportsStructured: false }],
+      providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', supportsStructured: false, supportsCli: false }],
       cliVersionManager: { providers: [{ providerId: 'gemini-cli', installedVersion: '', selectedVersion: '', availableVersions: [], preferredVersion: '', status: 'unavailable', message: 'Could not check Gemini CLI version.', checkError: 'Could not check Gemini CLI version.', running: false, lastCommand: '', lastOutput: '' }] },
     })
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
     try {
-      act(() => root.render(<NewChatModal companion />))
+      act(() => root.render(<NewChatModal />))
       const create = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.startsWith('Create chat'))!
       expect(create.getAttribute('aria-disabled')).toBe('true')
-      expect(document.getElementById('new-chat-create-blocked')?.textContent).toBe('This provider supports terminal chat only.')
+      expect(document.getElementById('new-chat-create-blocked')?.textContent).toBe('This provider does not support terminal chat. Choose another provider or check Settings.')
+      expect(document.body.textContent).not.toContain('Could not check')
     } finally {
       act(() => root.unmount())
       host.remove()
@@ -502,10 +531,8 @@ describe('NewChatModal', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     try {
-      act(() => root.render(<NewChatModal companion />))
-      const create = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.startsWith('Create chat'))!
-      expect(create.getAttribute('aria-disabled')).toBe('true')
-      expect(document.getElementById('new-chat-create-blocked')?.textContent).toContain('Installing the provider CLI.')
+      act(() => root.render(<NewChatModal />))
+      expect(document.body.textContent).toContain('Installing the provider CLI.')
       expect(document.body.textContent).not.toContain('Could not check')
     } finally {
       act(() => root.unmount())
@@ -523,7 +550,7 @@ describe('NewChatModal', () => {
       const create = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.startsWith('Create chat'))!
       expect(create.getAttribute('aria-disabled')).toBe('true')
       const reason = document.getElementById('new-chat-create-blocked')
-      expect(reason?.textContent).toContain('Gemini CLI is not installed or not on PATH.')
+      expect(reason?.textContent).toContain('Gemini CLI is not installed or not on PATH. A desktop app alone is not enough. Check Settings > CLI Version.')
       expect(reason?.textContent).not.toContain('Could not check')
       expect(reason?.getAttribute('role')).toBe('alert')
       expect(Array.from(document.body.querySelectorAll('p')).filter((line) => line.textContent?.includes('not on PATH'))).toHaveLength(1)
@@ -1643,16 +1670,6 @@ describe('NewChatModal', () => {
     try {
       await act(async () => root.render(<NewChatModal />))
       expect(document.getElementById('new-chat-create-blocked')?.textContent).toBe('The computer is offline. Open Settings to configure this computer.')
-    } finally { act(() => root.unmount()); host.remove() }
-  })
-
-  it.each([true, false])('marks its portalled dialog for the phone browser field styling only in the companion (%s)', async (companion) => {
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    try {
-      await act(async () => root.render(<NewChatModal companion={companion} />))
-      expect(document.body.querySelector('.uam-overlay')!.classList.contains('uam-companion-overlay')).toBe(companion)
     } finally { act(() => root.unmount()); host.remove() }
   })
 })

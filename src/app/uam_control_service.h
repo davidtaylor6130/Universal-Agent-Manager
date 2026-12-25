@@ -39,7 +39,11 @@ namespace uam
 		static bool PrepareTerminalMcpServer(AppState& app, CliTerminalState& terminal, const ChatSession& chat, nlohmann::json& server, std::string& error);
 		static void RevokeForChat(AppState& app, std::string_view chat_id);
 		static void RevokeForSession(AppState& app, AcpSessionState& session);
-		/// A cancelled turn abandons its in-flight UAM tool call: decline that session's pending request with the caller's reason.
+		/// Gives the running tool connections of a chat, and of the subagents it started, a fresh lifetime. Call it only for
+		/// something the user did in that chat: agent calls, wake-ups and automations must let an unattended session expire.
+		static void RenewForUserActivity(AppState& app, std::string_view chat_id);
+		/// A cancelled turn abandons its in-flight UAM tool call: decline that session's pending request with the caller's reason
+		/// and ask a running svn_pull or svn_publish to stop at its next safe point.
 		static bool DeclinePendingApprovalForSession(AppState& app, const AcpSessionState& session, std::string_view reason);
 		static bool ProcessPendingRequests(AppState& app);
 		/// Per-call actual response-writer stage seam for deterministic focused IO failures; no global hooks.
@@ -75,8 +79,9 @@ namespace uam
 		using ChatCreateSender = std::function<bool(AppState&, const std::string&, const std::string&, std::string*)>;
 		static void FlushChatCreateLaunchesForTests(AppState& app, const ChatCreateSender& send);
 		/// <summary>Starts UAM's AI reviewer for a goal_create or chat_create request under AI Review; production uses
-		/// the isolated provider reviewer. False, with the reason, when no review can run.</summary>
-		using ToolReviewStarter = std::function<bool(AppState&, const AcpPendingPermissionState&, std::shared_ptr<AsyncProcessTaskState>&,
+		/// the isolated provider reviewer. The calling chat's provider reviews when Settings choose none.
+		/// False, with the reason, when no review can run.</summary>
+		using ToolReviewStarter = std::function<bool(AppState&, std::string_view, const AcpPendingPermissionState&, std::shared_ptr<AsyncProcessTaskState>&,
 		                                             std::unique_ptr<std::jthread>&, std::string*)>;
 		static void SetToolReviewStarterForTests(ToolReviewStarter starter);
 		/// <summary>Applies finished AI reviews of UAM tool requests (also run by ProcessPendingRequests).</summary>

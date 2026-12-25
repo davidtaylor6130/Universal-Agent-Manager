@@ -7,6 +7,7 @@ import type { Session } from '../../types/session'
 import { fallbackProviderForId } from '../../utils/providerMetadata'
 import { automationStartPending, resetOutgoingPresentation } from '../../utils/outgoingMessagePresentation'
 import { APP_FAILURE_EVENT } from '../../utils/appFailure'
+import { composerInput } from '../../test/composerInput'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -51,7 +52,7 @@ describe('held automation chat', () => {
     const question = host.querySelector('[data-testid="automation-start-question"]')!
     expect(prompt()!.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
     expect(host.textContent).not.toContain('What would you like to work on?')
-    expect(host.querySelector('textarea')).toBeNull()
+    expect(composerInput(host)).toBeNull()
   })
 
   it('keeps the prompt in place as a normal sending row through the launch wait', async () => {
@@ -63,7 +64,7 @@ describe('held automation chat', () => {
     expect(prompt()?.getAttribute('data-delivery')).toBe('sending')
     expect(automationStartPending(held)).toBe(true)
     expect(host.textContent).not.toContain('What would you like to work on?')
-    expect(host.querySelector('textarea')).not.toBeNull()
+    expect(composerInput(host)).not.toBeNull()
     await act(async () => { finish({ ok: true }); await Promise.resolve() })
   })
 
@@ -125,7 +126,7 @@ describe('held automation chat', () => {
     expect(prompt()?.hasAttribute('data-delivery')).toBe(false)
     expect(host.textContent).not.toContain('automation token')
     expect(host.querySelector('[data-testid="automation-start-question"]')).toBeNull()
-    expect(host.querySelector('textarea')).not.toBeNull()
+    expect(composerInput(host)).not.toBeNull()
   })
 
   it('returns to the question when the start is refused', async () => {

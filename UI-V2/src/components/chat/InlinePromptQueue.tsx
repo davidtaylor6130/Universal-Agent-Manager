@@ -26,6 +26,8 @@ interface InlinePromptQueueProps {
   onRemoveUnsent?: (messageIndex: number, receipt?: { id: string; revision: number }) => Promise<boolean>
   onEditUnsent?: (messageIndex: number, text: string) => void
   held?: boolean
+  /** A notice in the transcript already offers to resume the queue, so it is not offered twice. */
+  resumeElsewhere?: boolean
   onResume?: (expected: { id: string; revision: number }[]) => Promise<boolean>
   disabled?: boolean
   onEdit: (id: string, revision: number, text: string, retainedAttachmentIds?: string[]) => Promise<boolean>
@@ -52,7 +54,7 @@ export const REORDER_MS = 180
 const REORDER_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
 
 /** Edits queue snapshots separately from the composer; native ID/revision guards own admission. */
-export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPrompts = [], unsentActionsDisabled = false, unsentReceiptDeleteDisabled = unsentActionsDisabled, onRetryUnsent, onRemoveUnsent, onEditUnsent, held = false, onResume, disabled = false, onEdit, onReorder, onSteer, onRemove }: InlinePromptQueueProps) {
+export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPrompts = [], unsentActionsDisabled = false, unsentReceiptDeleteDisabled = unsentActionsDisabled, onRetryUnsent, onRemoveUnsent, onEditUnsent, held = false, resumeElsewhere = false, onResume, disabled = false, onEdit, onReorder, onSteer, onRemove }: InlinePromptQueueProps) {
   const [editing, setEditing] = useState<{ id: string; revision: number; text: string; retainedAttachmentIds?: string[] } | null>(null)
   const [pending, setPending] = useState(false)
   const pendingRef = useRef(false)
@@ -145,7 +147,7 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
     {unsentPrompts.length > 0 && <div className="uam-queue-list" role="group" aria-label="Unsent prompts">
       {unsentPrompts.map((prompt) => <div key={prompt.receipt?.id ?? prompt.messageIndex} className="uam-queue-row uam-queued-prompt" data-unsent-message-index={prompt.receipt ? undefined : prompt.messageIndex} data-unsent-receipt-id={prompt.receipt?.id}>
         <div className="uam-queue-row__main">
-          <span className="uam-queue-row__label">{prompt.sending ? 'Sending' : 'Unsent'}</span>
+          <span className="uam-label uam-queue-row__label">{prompt.sending ? 'Sending' : 'Unsent'}</span>
           <span className="uam-queue-row__text">{prompt.text}</span>
           <div className="uam-queue-row__actions">
             {onEditUnsent && !prompt.receipt && <IconButton size="sm" icon={<Pencil size={13} />} label="Edit unsent message" disabled={blocked || unsentActionsDisabled || Boolean(prompt.recoveryPending) || Boolean(editing)} onClick={() => onEditUnsent(prompt.messageIndex, prompt.text)} />}
@@ -158,7 +160,7 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
         </div>}
       </div>)}
     </div>}
-    {held && <div className="uam-queue-held">
+    {held && !resumeElsewhere && <div className="uam-queue-held">
       <StatusDot tone="warning" size={7} />
       <span className="uam-queue-held__copy">
         <strong>Queue held</strong>
@@ -195,7 +197,7 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
       >
       <div className="uam-queue-row__main">
         <span className="uam-queue-row__grip" aria-hidden title={canDrag ? 'Drag to reorder' : undefined} data-disabled={canDrag ? undefined : ''}><GripVertical size={13} /></span>
-        <span className="uam-queue-row__label">Queued{prompts.length > 1 ? ` ${index + 1}` : ''}</span>
+        <span className="uam-label uam-queue-row__label">Queued{prompts.length > 1 ? ` ${index + 1}` : ''}</span>
         <span className="uam-queue-row__text">{prompt.text}</span>
         <div className="uam-queue-row__actions">
           <IconButton size="sm" icon={<Pencil size={13} />} label="Edit queued prompt" disabled={blocked || !prompt.id || !prompt.revision || prompt.prepared || Boolean(editing)} onClick={() => { setEditing({ id: prompt.id!, revision: prompt.revision!, text: prompt.text }) }} />

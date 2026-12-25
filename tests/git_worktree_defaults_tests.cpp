@@ -140,6 +140,92 @@ UAM_TEST(GitWorktreeDefaultBasePreservesManagedAndSvnSnapshots)
 	}
 }
 
+UAM_TEST(BranchedSnapshotChatKeepsItsParentsIgnoreRulesAndSettings)
+{
+	const ScopedCleanSvnStatus clean_svn;
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-worktree-branched-snapshot");
+	const fs::path source = temp.root / "source";
+	fs::create_directories(source / ".svn");
+	UAM_ASSERT(uam::io::WriteTextFile(source / "content.txt", "baseline\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession parent = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	parent.id = "snapshot-parent";
+	parent.workspace_directory = source.string();
+	uam::GitWorktreeService service;
+	UAM_ASSERT(service.CreateForChat(app, parent).ok);
+	const auto output = [](const fs::path& worktree, const std::string& arguments)
+	{
+		return uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " " + arguments, 10000).output);
+	};
+	const fs::path parent_worktree = uam::paths::PathFromUtf8(parent.workspace_worktree_directory);
+	// What the snapshot of an SVN working copy records for an item SVN ignores.
+	UAM_ASSERT(uam::io::WriteTextFile(fs::path(output(parent_worktree, "rev-parse --path-format=absolute --git-common-dir")) / "info" / "exclude", "/build\n"));
+	ChatSession branch = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	branch.id = "snapshot-branch";
+	branch.workspace_directory = source.string();
+	const uam::GitWorktreeOperationResult branched = service.CreateBranchForChat(app, parent, branch, parent.workspace_base_ref);
+	if (!branched.ok) uam_test::Fail(branched.message.c_str(), __FILE__, __LINE__);
+	const fs::path worktree = uam::paths::PathFromUtf8(branch.workspace_worktree_directory);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "build", "ignored\n"));
+	UAM_ASSERT_EQ(output(worktree, "status --porcelain"), std::string());
+	UAM_ASSERT_EQ(output(worktree, "config --local --get user.name"), std::string("UAM"));
+	UAM_ASSERT_EQ(output(worktree, "config --local --get core.symlinks"), std::string("true"));
+	UAM_ASSERT_EQ(output(worktree, "remote"), std::string());
+}
+
+UAM_TEST(SvnSnapshotIgnoresWhatSvnWouldIgnoreLater)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	TempDir temp("uam-worktree-svn-ignore-rules");
+	const fs::path repository = temp.root / "repository", source = temp.root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string separator = repository.generic_string().starts_with('/') ? "file://" : "file:///";
+	UAM_ASSERT(RunTestCommand("svn checkout --non-interactive -q " + ShellQuoteForTest(separator + repository.generic_string()) + " " + ShellQuoteForTest(source.string())));
+	const auto svn = [&](const std::string& arguments) { UAM_ASSERT(RunTestCommand("svn " + arguments)); };
+	const auto at = [&](const char* path) { return ShellQuoteForTest((source / path).string()); };
+	UAM_ASSERT(uam::io::WriteTextFile(source / "code.txt", "code\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(source / "folder [1]" / "a.txt", "a\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(source / "vendor" / "inner" / "v.txt", "versioned although its name is ignored\n"));
+	svn("add --non-interactive -q " + at("code.txt") + " " + at("folder [1]") + " " + at("vendor"));
+	svn("propset --non-interactive -q svn:ignore build " + ShellQuoteForTest(source.string()));
+	svn("propset --non-interactive -q svn:ignore out " + at("folder [1]"));
+	svn("propset --non-interactive -q svn:global-ignores " + ShellQuoteForTest("*.gen\nvendor") + " " + ShellQuoteForTest(source.string()));
+	svn("commit --non-interactive -q -m setup " + ShellQuoteForTest(source.string()));
+	UAM_ASSERT(uam::io::WriteTextFile(source / "old.gen", "ignored when the snapshot was made\n"));
+
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession parent = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	parent.id = "svn-snapshot-parent";
+	parent.workspace_directory = source.string();
+	parent.messages.push_back(Message{MessageRole::User, "Build"});
+	parent.messages.push_back(Message{MessageRole::Assistant, "Done"});
+	const uam::GitWorktreeService service;
+	const uam::GitWorktreeOperationResult created = service.CreateForChat(app, parent);
+	if (!created.ok) throw TestFailure(created.message);
+	ChatSession branch = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	branch.id = "svn-snapshot-branch";
+	branch.workspace_directory = source.string();
+	branch.messages = parent.messages;
+	const uam::GitWorktreeOperationResult branched = service.CreateBranchForChat(app, parent, branch, parent.workspace_base_ref);
+	if (!branched.ok) throw TestFailure(branched.message);
+	for (ChatSession* chat : {&parent, &branch})
+	{
+		const fs::path worktree = uam::paths::PathFromUtf8(chat->workspace_worktree_directory);
+		UAM_ASSERT(!fs::exists(worktree / "old.gen"));
+		UAM_ASSERT(fs::exists(worktree / "vendor" / "inner" / "v.txt"));
+		// Build output an agent makes later, and work SVN would not ignore.
+		for (const char* ignored : {"build/output.bin", "folder [1]/out", "folder [1]/deep.gen", "crash.o"}) UAM_ASSERT(uam::io::WriteTextFile(worktree / ignored, "built\n"));
+		for (const char* kept : {"folder [1]/build", "out", "vendor/inner/new.txt"}) UAM_ASSERT(uam::io::WriteTextFile(worktree / kept, "work\n"));
+		const uam::GitTurnCheckpointResult checkpoint = service.CreateTurnCheckpoint(app, *chat, 1);
+		if (!checkpoint.changed) throw TestFailure(checkpoint.message);
+		const std::string committed = uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " show --name-only --format= HEAD", 10000).output);
+		if (committed != "folder [1]/build\nout\nvendor/inner/new.txt") throw TestFailure(committed);
+	}
+}
+
 UAM_TEST(ManagedSnapshotPolicySeparatesSvnAndPlainFoldersBeforeOwnedIntent)
 {
 	UAM_ASSERT(GitAvailableForTests());

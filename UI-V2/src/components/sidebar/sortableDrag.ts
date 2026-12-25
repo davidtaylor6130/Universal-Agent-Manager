@@ -66,6 +66,8 @@ export interface SortableDragOptions {
   /** A drop target under the pointer (for example a collection), which replaces sorting while hovered. */
   targetAt?: (x: number, y: number) => string | null
   onTargetChange?: (target: string | null) => void
+  /** Shown in a chip by the pointer while a target beside the list is hovered, where the clipped lifted row cannot follow. */
+  label?: string
   onStart?: (id: string) => void
   /** Resolves true once the change is saved; false animates the row back. */
   onDrop: (drop: SortableDrop) => Promise<boolean> | boolean
@@ -166,6 +168,7 @@ export function startSortableDrag(down: ReactPointerEvent<HTMLElement>, options:
   const threshold = options.threshold ?? 4
   const startX = down.clientX
   const startY = down.clientY
+  const pointerId = down.pointerId
   let pointerX = startX
   let pointerY = startY
   let started = false
@@ -182,17 +185,33 @@ export function startSortableDrag(down: ReactPointerEvent<HTMLElement>, options:
   let list: HTMLElement | null = null
   const shifted = new Map<HTMLElement, number>()
   let cancelledByKey = false
+  let chip: HTMLElement | null = null
+  let detached = false
 
   const scrollTop = () => scroller?.scrollTop ?? 0
   const update = () => {
     // Hit-test before writing styles so the pointer move costs one style pass, not two.
-    const nextTarget = options.targetAt?.(pointerX, pointerY) ?? null
+    const box = scroller?.getBoundingClientRect()
+    const beside = !box || pointerX < box.left || pointerX > box.right
+    // Above or below the scroller (over the edge that auto-scrolls it) the row still sorts.
+    const nextTarget = !beside && (pointerY < box.top || pointerY > box.bottom) ? null : options.targetAt?.(pointerX, pointerY) ?? null
     if (nextTarget !== target) {
       target = nextTarget
       // Let the highlighted target show through the lifted row.
       row.style.opacity = target === null ? '' : '0.85'
       options.onTargetChange?.(target)
     }
+    // Beside the list only: over the sidebar the lifted row is already the drag image.
+    if (options.label && target !== null && beside && !detached) {
+      if (!chip) {
+        chip = doc.createElement('div')
+        chip.className = 'uam-sb-drag-chip'
+        chip.setAttribute('aria-hidden', 'true')
+        chip.textContent = options.label
+        doc.body.append(chip)
+      }
+      chip.style.transform = `translate3d(${pointerX + 12}px, ${pointerY + 12}px, 0)`
+    } else if (chip) { chip.remove(); chip = null }
     row.style.transform = `translate3d(0, ${pointerY - startY + scrollTop() - startScroll}px, 0) scale(1.02)`
     const preview = target === null
       ? sortPreview(measured, id, pointerY + scrollTop())
@@ -216,6 +235,8 @@ export function startSortableDrag(down: ReactPointerEvent<HTMLElement>, options:
     frame = 0
     if (!scroller || !started) return
     const box = scroller.getBoundingClientRect()
+    // Beside the list (over a chat pane) the pointer's height says nothing about scrolling it.
+    if (pointerX < box.left || pointerX > box.right) return
     const speed = pointerY < box.top + AUTO_SCROLL_EDGE
       ? -Math.ceil(((box.top + AUTO_SCROLL_EDGE - pointerY) / AUTO_SCROLL_EDGE) * AUTO_SCROLL_MAX)
       : pointerY > box.bottom - AUTO_SCROLL_EDGE
@@ -250,6 +271,8 @@ export function startSortableDrag(down: ReactPointerEvent<HTMLElement>, options:
     row.style.boxShadow = 'var(--elev-2), 0 0 0 1px var(--border)'
     row.style.transition = 'box-shadow var(--dur-fast) var(--ease)'
     doc.body.style.cursor = 'grabbing'
+    // Captured, the release still reaches this document when it lands on an iframe (an HTML view in a pane).
+    try { doc.body.setPointerCapture?.(pointerId) } catch { /* no active pointer (synthetic events) */ }
     // Wheel or trackpad scrolling mid-drag keeps the lifted row under the pointer.
     scroller?.addEventListener('scroll', update)
     options.onStart?.(id)
@@ -267,6 +290,10 @@ export function startSortableDrag(down: ReactPointerEvent<HTMLElement>, options:
     if (frame) cancelAnimationFrame(frame)
     frame = 0
     doc.body.style.cursor = ''
+    detached = true
+    chip?.remove()
+    chip = null
+    try { if (doc.body.hasPointerCapture?.(pointerId)) doc.body.releasePointerCapture(pointerId) } catch { /* already released */ }
   }
   const finish = () => {
     // Dropping the glide and the transforms in one pass changes nothing on screen when the DOM already matches.

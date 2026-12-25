@@ -82,6 +82,8 @@ function readablePlanItem(item: string): string {
   return trimmed.replace(/^T\d+\s*(?:[:.)\]_\-–—]\s*)?/i, '').trim() || trimmed
 }
 
+const compactTokens = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
+
 export function GoalBanner({ goal, onComplete, onPause, onResume, onRestart, turnRunning = false, resumePending = false, onRemove, onEdit, workerModelLabel, reviewerModelLabel, attentionSource, editing: editingProp, onEditingChange }: GoalBannerProps) {
   const [menuOpen, setMenuOpen] = useState(false)
   const [localEditing, setLocalEditing] = useState(false)
@@ -212,7 +214,7 @@ export function GoalBanner({ goal, onComplete, onPause, onResume, onRestart, tur
           <span aria-hidden className="uam-goal-meter" data-level={budgetLevel}>
             <span style={{ width: `${budgetPercent}%` }} />
           </span>
-          <span className="font-mono whitespace-nowrap" title="Tokens used / budget">{budgetDisplay}</span>
+          <span className="whitespace-nowrap tabular-nums" title={`${budgetDisplay} tokens used`}>{compactTokens.format(goal.tokensUsed ?? 0)} of {compactTokens.format(goal.tokenBudget)}</span>
         </>)}
       </div>
 
@@ -249,8 +251,6 @@ export function GoalBanner({ goal, onComplete, onPause, onResume, onRestart, tur
           aria-haspopup="menu"
           aria-expanded={menuOpen}
           aria-controls={menuOpen ? menuId : undefined}
-          className="uam-goal-action"
-          data-open={menuOpen || undefined}
           onClick={() => setMenuOpen((v) => !v)}
         />
         {menuPresence.mounted && (

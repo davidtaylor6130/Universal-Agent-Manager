@@ -5,7 +5,6 @@
 #include "common/utils/string_utils.h"
 
 #include <nlohmann/json.hpp>
-#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <deque>
@@ -23,6 +22,30 @@ namespace uam::companion
 		std::string uam_agent_id;
 		bool uam_control_enabled = false;
 	};
+
+	/// Whether a companion request answers a Computer Use card. Those are answered only on the computer they control, so
+	/// the phone's answer is refused, Deny included, instead of being held for confirmation.
+	/// Matches the handler, which routes any uam-control: request id to UamControlService::ResolveApproval.
+	inline bool AnswersComputerUse(std::string_view action, const nlohmann::json& payload)
+	{
+		if (action != "resolveAcpUserInput" || !payload.is_object()) return false;
+		const auto request = payload.find("requestId");
+		if (request == payload.end() || !request->is_string() || !request->get_ref<const std::string&>().starts_with("uam-control:")) return false;
+		const auto answers = payload.find("answers");
+		return request->get_ref<const std::string&>().starts_with("uam-control:app-access:") ||
+		       (answers != payload.end() && answers->is_object() && answers->contains("computerUse"));
+	}
+
+	/// Whether a companion request answers a provider's own Computer Use request. The IDs are the chat's open permission
+	/// request and question when they are desktop only, else empty.
+	inline bool AnswersDesktopOnlyRequest(std::string_view action, const nlohmann::json& payload, std::string_view permission_id, std::string_view question_id)
+	{
+		if ((action != "resolveAcpPermission" && action != "resolveAcpUserInput") || !payload.is_object()) return false;
+		const auto request = payload.find("requestId");
+		if (request == payload.end() || !request->is_string()) return false;
+		const std::string& id = request->get_ref<const std::string&>();
+		return !id.empty() && (id == permission_id || id == question_id);
+	}
 
 	/// What a companion request would loosen, or empty when it may apply without desktop confirmation.
 	/// Invalid values stay ungated: the handler rejects them without changing anything.
@@ -59,24 +82,6 @@ namespace uam::companion
 				for (std::size_t at = id.find(sensitive); at != std::string::npos; at = id.find(sensitive, at + 1))
 					if (sensitive != "mode" || at + 4 == id.size() || id[at + 4] != 'l') // "model" is not a mode.
 						return "Change the provider option " + id;
-			return {};
-		}
-		// Allowing a UAM request card grants the agent Computer Use, a new chat or a goal; Deny and question answers apply directly.
-		// Matches the handler, which routes any uam-control: request id to UamControlService::ResolveApproval.
-		if (action == "resolveAcpUserInput")
-		{
-			const auto request = payload.find("requestId");
-			if (request == payload.end() || !request->is_string() || !request->get_ref<const std::string&>().starts_with("uam-control:")) return {};
-			const auto answers = payload.find("answers");
-			if (answers == payload.end() || !answers->is_object()) return {};
-			const auto is_allow = [](const nlohmann::json& value) { return value.is_string() && value.get_ref<const std::string&>() == "Allow"; };
-			for (const auto& [question, description] : {std::pair<const char*, const char*>{"computerUse", "Allow Computer Use for this chat"},
-			         {"chatCreate", "Allow the agent to start a new chat"}, {"goalCreate", "Allow the agent to create a goal"}})
-			{
-				const auto answer = answers->find(question);
-				if (answer != answers->end() && (is_allow(*answer) || (answer->is_array() && std::any_of(answer->begin(), answer->end(), is_allow))))
-					return description;
-			}
 			return {};
 		}
 		if (chat == nullptr) return {};

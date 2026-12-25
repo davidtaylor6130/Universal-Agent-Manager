@@ -10,7 +10,9 @@ struct UAMApp: App
     {
         WindowGroup
         {
+            // Bordered buttons follow the desktop radius scale instead of capsules.
             HomeView().environment(model).tint(UAMTheme.accent)
+                .buttonBorderShape(.roundedRectangle(radius: UAMTheme.Radius.md))
                 .preferredColorScheme(appearance == "system" ? nil : appearance == "light" ? .light : .dark)
                 .onOpenURL { model.pendingPairingURL = $0 }
         }

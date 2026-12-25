@@ -1,9 +1,15 @@
+import { useListedSessions } from '../../hooks/useListedSessions'
+import { listedSessions } from '../../utils/listedSessions'
+import { shallow } from 'zustand/shallow'
 import { SettingsLoading } from '../settings/SettingsPrimitives'
 import { StartupNativeImportChooser } from '../modals/StartupNativeImportChooser'
+import { GettingStartedGuide, isFirstRunGuideOpen } from '../modals/GettingStartedGuide'
 import { LegacyChatImportPrompt } from '../modals/LegacyChatImportPrompt'
+import { LeftoverShellActionPrompt } from '../modals/LeftoverShellActionPrompt'
 import { CompanionConfirmationPrompt } from '../modals/CompanionConfirmationPrompt'
 import { ProviderMcpWarning } from '../shared/ProviderMcpWarning'
 import { nextAttentionSession } from '../../utils/nextAttention'
+import { worktreeCleanupName, worktreeCleanupReason } from '../../utils/worktreeCleanup'
 import { useShallow } from 'zustand/react/shallow'
 import { subscribeChatGridLayout } from '../../utils/chatGridStorage'
 import { subscribeSubagentNavigation } from '../../utils/subagentNavigation'
@@ -40,6 +46,7 @@ import { MainPanel } from './MainPanel'
 import { WindowChrome, useWindowChrome } from './WindowChrome'
 import { UpdatesPanel } from './UpdatesPanel'
 import type { SettingsHandle } from '../settings/SettingsModal'
+import { useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { useAppStore } from '../../store/useAppStore'
 import { Logo } from '../shared/Logo'
 import { ThemeToggle } from '../shared/ThemeToggle'
@@ -49,7 +56,7 @@ import type { ButtonVariant } from '../ui'
 import { useUpdateMonitor, type UpdateMonitor } from '../../hooks/useUpdateMonitor'
 import { FILE_MANAGER_NAME, matchShortcut, shortcutLabel } from '../../utils/shortcuts'
 import { focusActiveInput } from '../../utils/activeInputFocus'
-import { APP_FAILURE_EVENT, APP_NOTICE_RESOLVED_EVENT, reportAppFailure, type AppFailure } from '../../utils/appFailure'
+import { APP_FAILURE_EVENT, APP_NOTICE_RESOLVED_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice, type AppFailure } from '../../utils/appFailure'
 import { reportPullRequestWatchNotices } from '../../utils/prWatchNotices'
 import { reportTimerNotices } from '../../utils/timerNotices'
 import { useNotificationClock, useNotificationTimes } from '../../hooks/useNotificationTimes'
@@ -145,15 +152,18 @@ function TransientAlertItem({ alert, visible, collapsed, hovered, onHover, onAct
       onMouseEnter={() => onHover(alert.id, true)} onMouseLeave={() => onHover(alert.id, false)}
       onFocus={(event) => setFocused(event.target.matches(':focus-visible'))} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false) }}
       onKeyDown={(event) => { if (!event.metaKey && !event.ctrlKey) setFocused(true); if (event.key === 'Escape') { event.stopPropagation(); finish(() => onDismiss(alert.id)) } }}
-      className="uam-transient-alert relative flex items-center gap-2 rounded-md py-1 pl-3 pr-1 text-xs"
+      className="uam-transient-alert relative flex flex-wrap items-center justify-end gap-x-2 rounded-md py-1 pl-3 pr-1 text-xs"
       style={{ background: 'var(--surface-up)', color: 'var(--text)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}>
-      <span tabIndex={0} role="region" aria-label="Notification message" className="min-w-0 flex-1" style={{ outlineOffset: 'var(--focus-inset)', overflowWrap: 'anywhere', whiteSpace: 'pre-line', userSelect: 'text', WebkitUserSelect: 'text', overflowY: 'auto', maxHeight: messageMaxHeight, color: alert.tone === 'error' ? 'var(--error)' : 'var(--text)' }}>
+      {alert.tone === 'error' ? <CircleAlert size={14} aria-hidden className="shrink-0" style={{ color: 'var(--error)' }} /> : alert.tone === 'warning' ? <AlertTriangle size={14} aria-hidden className="shrink-0" style={{ color: 'var(--warning)' }} /> : null}
+      <span tabIndex={0} role="region" aria-label="Notification message" className="min-w-0 flex-1 py-1" style={{ flexBasis: '55%', outlineOffset: 'var(--focus-inset)', overflowWrap: 'anywhere', whiteSpace: 'pre-line', userSelect: 'text', WebkitUserSelect: 'text', overflowY: 'auto', maxHeight: messageMaxHeight }}>
         {alert.message}
         {alert.count > 1 && <span data-testid="transient-alert-count" className="ml-1.5 tabular-nums" style={{ color: 'var(--text-muted)' }} aria-label={`repeated ${alert.count} times`}>×{alert.count}</span>}
       </span>
-      {(alert.tone === 'error' || alert.tone === 'warning' || alert.detail) && <CopyTextButton text={copyText} label="Copy message" title="Copy message" />}
-      <Button className="shrink-0" variant="ghost" size="sm" onClick={() => finish(() => { onAction(alert.action); onDismiss(alert.id) })}>{alert.actionLabel}</Button>
-      <IconButton className="shrink-0" icon={<X size={13} />} size="sm" label="Dismiss alert" onClick={() => finish(() => onDismiss(alert.id))} />
+      <div className="flex shrink-0 items-center gap-1">
+        {(alert.tone === 'error' || alert.tone === 'warning' || alert.detail) && <CopyTextButton text={copyText} label="Copy message" title="Copy message" />}
+        <Button className="shrink-0" variant="ghost" size="sm" onClick={() => finish(() => { onAction(alert.action); onDismiss(alert.id) })}>{alert.actionLabel}</Button>
+        <IconButton className="shrink-0" icon={<X size={13} />} size="sm" label="Dismiss alert" onClick={() => finish(() => onDismiss(alert.id))} />
+      </div>
       {!alert.leaving && <span key={`${alert.id}:${alert.count}`} aria-hidden className="uam-transient-alert__countdown" style={{ animationDuration: `${ALERT_EXPIRY_MS}ms`, animationPlayState: held ? 'paused' : 'running' }} />}
     </div>
   </div>
@@ -190,7 +200,7 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
   const [placement, setPlacement] = useState<{ right: number; width: number; height: number; fits: boolean } | null>(null)
   const [announcement, setAnnouncement] = useState<{ id: string; message: string } | null>(null)
   // Anchored bottom-right of the chat area, left of the right rail, with the same gap on both edges.
-  // David explicitly permits covering Send; composer growth and first-send FLIP do not lift it.
+  // This is the preferred place: on top of the message box, which may cover Send and never lifts it. Menus open over it.
   useLayoutEffect(() => {
     if (!mounted || !surfaceRef.current) {
       setPlacement(null)
@@ -293,12 +303,12 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
     <div ref={surfaceRef} data-testid="transient-alert" data-state={alerts.every((alert) => alert.leaving) ? 'closed' : 'open'}
       aria-hidden={!placement?.fits || undefined}
       className="uam-transient-alert-stack fixed flex flex-col items-stretch"
-      style={{ zIndex: VIEWPORT_MENU_Z_INDEX + 1, right: placement?.right ?? ALERT_GAP_PX, bottom: ALERT_GAP_PX, width: placement?.width ?? 360, maxHeight: budget, visibility: placement?.fits ? 'visible' : 'hidden' }}>
+      style={{ zIndex: VIEWPORT_MENU_Z_INDEX - 1, right: placement?.right ?? ALERT_GAP_PX, bottom: ALERT_GAP_PX, width: placement?.width ?? 360, maxHeight: budget, visibility: placement?.fits ? 'visible' : 'hidden' }}>
       {overflowing && <Button className="self-end shrink-0" variant="secondary" size="sm" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
         {expanded ? 'Show fewer' : `Show ${hidden} more`}
       </Button>}
       <div className="uam-transient-alert-list flex min-h-0 flex-col" style={{ overflowY: expanded ? 'auto' : 'visible' }}>
-        {alerts.map((alert, index) => <TransientAlertItem key={`${alert.id}:${alert.count}`} alert={alert} visible={Boolean(placement?.fits)} collapsed={index < hidden} hovered={hoveredId === alert.id} onHover={onHover} onAction={onAction} onDismiss={onDismiss} messageMaxHeight={Math.max(0, budget - 10)} />)}
+        {alerts.map((alert, index) => <TransientAlertItem key={`${alert.id}:${alert.count}`} alert={alert} visible={Boolean(placement?.fits)} collapsed={index < hidden} hovered={hoveredId === alert.id} onHover={onHover} onAction={onAction} onDismiss={onDismiss} messageMaxHeight={Math.max(26, budget - 36)} />)}
       </div>
     </div>
   </>
@@ -365,7 +375,14 @@ function matchingRemoteConnectionError(...errors: Array<string | undefined>): st
   return errors.find((error) => error && REMOTE_CONNECTION_ERROR.test(error)) ?? ''
 }
 
+let remoteIssues: { inputs: unknown[]; signature: string } = { inputs: [], signature: '' }
 function remoteConnectionIssueSignature(state: ReturnType<typeof useAppStore.getState>): string {
+  const inputs = [state.executionHosts, listedSessions(state.sessions), state.acpBindingBySessionId, state.cliBindingBySessionId]
+  if (!shallow(remoteIssues.inputs, inputs)) remoteIssues = { inputs, signature: readRemoteConnectionIssues(state) }
+  return remoteIssues.signature
+}
+
+function readRemoteConnectionIssues(state: ReturnType<typeof useAppStore.getState>): string {
   const hosts = new Map(state.executionHosts.map((host) => [host.id, host]))
   const signature: string[] = []
   for (const host of state.executionHosts) {
@@ -512,12 +529,12 @@ function NotificationsPanel({
   const missingFolders = useAppStore(useShallow((s) => s.folders.filter((folder) => folder.missing)))
   const shellActionNotification = useAppStore((s) => s.shellActionNotification)
   const statusLine = useAppStore((s) => s.statusLine)
-  const sessions = useAppStore((s) => s.sessions)
   const browseFolderDirectory = useAppStore((s) => s.browseFolderDirectory)
   const renameFolder = useAppStore((s) => s.renameFolder)
   const deleteFolder = useAppStore((s) => s.deleteFolder)
   const [busyAction, setBusyAction] = useState('')
   const [confirmingFolderId, setConfirmingFolderId] = useState('')
+  const confirmingChatCount = useListedSessions((sessions) => confirmingFolderId ? sessions.filter((session) => session.folderId === confirmingFolderId).length : 0, [confirmingFolderId])
   const headingRef = useRef<HTMLDivElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
   const rows = useRowLeave()
@@ -608,7 +625,6 @@ function NotificationsPanel({
     time: notificationTimes.get(notification.id) ?? now,
   })).sort((a, b) => b.time - a.time)
   const confirmingFolder = missingFolders.find((folder) => folder.id === confirmingFolderId)
-  const confirmingChatCount = confirmingFolder ? sessions.filter((session) => session.folderId === confirmingFolder.id).length : 0
   const confirmingChats = confirmingChatCount === 1 ? '1 chat' : `${confirmingChatCount} chats`
 
   const runAction = async (notificationId: string, action: NotificationAction) => {
@@ -638,7 +654,7 @@ function NotificationsPanel({
         <div ref={headingRef} tabIndex={-1} data-notifications-heading className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold outline-none" style={{ color: 'var(--text)' }}>
           <Bell size={16} aria-hidden /> Notifications
           {notifications.length > 0 && (
-            <span className="rounded-full px-1.5 text-[11px] font-medium leading-[18px] tabular-nums" style={{ background: 'var(--surface-high)', color: 'var(--text-2)' }}>{notifications.length}</span>
+            <span className="rounded-full px-1.5 text-xs font-medium leading-[18px] tabular-nums" style={{ background: 'var(--surface-high)', color: 'var(--text-2)' }}>{notifications.length}</span>
           )}
         </div>
         {notifications.length > 0 && (
@@ -667,13 +683,14 @@ function NotificationsPanel({
               title="Remove workspace folder?"
               confirmLabel="Confirm removal"
               busy={busyAction === 'remove-folder'}
+              background
               onCancel={() => setConfirmingFolderId('')}
               onConfirm={() => {
                 if (!confirmingFolder) return
                 setBusyAction('remove-folder')
                 void deleteFolder(confirmingFolder.id).then((deleted) => {
                   if (deleted) setConfirmingFolderId('')
-                  else { setConfirmingFolderId(''); reportAppFailure('The workspace could not be removed.', 'Finish active work and try again.') }
+                  else { setConfirmingFolderId(''); reportAppFailure('The workspace could not be removed.', useAppStore.getState().workspaceDeletionError || 'Finish active work and try again.') }
                 }).catch(() => {
                   setConfirmingFolderId('')
                   reportAppFailure('The workspace could not be removed.', 'Finish active work and try again.')
@@ -683,7 +700,7 @@ function NotificationsPanel({
               {confirmingFolder ? <>Remove “{confirmingFolder.name}” from Universal Agent Manager and delete {confirmingChats}? The directory on disk will not be deleted.</> : null}
             </ConfirmDialog>
             {groups.flatMap((group) => [
-                <div key={`group-${group.label}`} className="uam-np-group">{group.label}</div>,
+                <div key={`group-${group.label}`} className="uam-label uam-np-group">{group.label}</div>,
                 ...group.items.map((notification) => {
                   const tone = notification.failure ? 'error' : notification.warning ? 'warning' : notification.notice === 'success' ? 'success' : 'info'
                   const ToneIcon = tone === 'error' ? CircleAlert : tone === 'warning' ? AlertTriangle : tone === 'success' ? CheckCircle2 : Info
@@ -783,6 +800,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
   const commitPanelOpen = useAppStore((s) => s.commitPanelOpen)
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const getChatWorktreeStatus = useAppStore((s) => s.getChatWorktreeStatus)
+  const vcsFollowKey = useVcsFollowKey()
   const [vcsKind, setVcsKind] = useState<'git' | 'svn' | null>(null)
 
   // Detect the active chat's VCS so the toggle shows the matching logo.
@@ -794,7 +812,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
       setVcsKind(status?.isSvnWorkspace ? 'svn' : status?.isGitRepository ? 'git' : null)
     })
     return () => { cancelled = true }
-  }, [activeSessionId, getChatWorktreeStatus])
+  }, [activeSessionId, getChatWorktreeStatus, vcsFollowKey])
 
   const vcsLabelKind = vcsKind === 'svn' ? 'SVN' : vcsKind === 'git' ? 'Git' : 'Git/SVN'
   const vcsIcon = vcsKind === 'svn' ? <SvnLogo size={17} /> : vcsKind === 'git' ? <GithubLogo size={16} /> : <GitBranch size={17} />
@@ -822,7 +840,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
           onClick={onToggleAlerts}
         />
         {alertCount > 0 && (
-          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-[10px] font-bold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
+          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-xs font-semibold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
             {alertCount}
           </span>
         )}
@@ -836,7 +854,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
           onClick={onToggleUpdates}
         />
         {runtimeUpdateCount > 0 && (
-          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-[10px] font-bold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
+          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-xs font-semibold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
             {runtimeUpdateCount}
           </span>
         )}
@@ -852,6 +870,12 @@ export function AppShell() {
   const refreshCustomThemes = useAppStore((state) => state.refreshCustomThemes)
   const isNewChatModalOpen = useAppStore((s) => s.isNewChatModalOpen)
   const isSettingsOpen = useAppStore((s) => s.isSettingsOpen)
+  const firstRunGuideOpen = useAppStore(isFirstRunGuideOpen)
+  // The first-run guide can end in Settings or New chat, so the startup questions also wait until that is closed.
+  const startupQuestionsHeld = useRef(false)
+  startupQuestionsHeld.current = firstRunGuideOpen || (startupQuestionsHeld.current && (isSettingsOpen || isNewChatModalOpen))
+  // Settings has its own button to review existing history; that request is answered at once.
+  const historyReviewRequested = useAppStore((state) => state.startupNativeImportReviewSequence > 0)
   const [usageOpen, setUsageOpen] = useState(false)
   const isMemoryScanModalOpen = useAppStore((s) => s.isMemoryScanModalOpen)
   const isMarkdownStoreOpen = useAppStore((s) => s.isMarkdownStoreOpen)
@@ -926,6 +950,36 @@ export function AppShell() {
   useEffect(() => {
     reportTimerNotices(timerNotices, (chatId) => useAppStore.getState().sessions.find((candidate) => candidate.id === chatId)?.name)
   }, [timerNotices])
+  // Files a deletion could not remove. Each failed try is a new notice, so an earlier dismissal does not hide it.
+  const toldWorktrees = useRef(new Set<string>())
+  const pendingDeletionNoticeId = useAppStore((s) => s.pendingDeletion ? `pending-deletion-${s.pendingDeletion.attempt}` : '')
+  const pendingDeletionDetail = useAppStore((s) => s.pendingDeletion?.detail ?? '')
+  const retryPendingDeletion = useAppStore((s) => s.retryPendingDeletion)
+  useEffect(() => {
+    if (!pendingDeletionNoticeId) return
+    reportAppNotice('Some deleted items could not be removed yet', 'warning', {
+      id: pendingDeletionNoticeId,
+      detail: pendingDeletionDetail,
+      actions: [{ label: 'Try again', run: retryPendingDeletion }],
+    })
+  }, [pendingDeletionNoticeId, pendingDeletionDetail, retryPendingDeletion])
+  useEffect(() => {
+    if (pendingDeletionNoticeId) return () => resolveAppNotice(pendingDeletionNoticeId)
+  }, [pendingDeletionNoticeId])
+
+  // Unused worktrees that hold work: said once, without a dialog. The questions stay in Settings until they are answered.
+  const worktreeQuestions = useAppStore((s) => s.worktreeCleanup.questions)
+  useEffect(() => {
+    const { sessions: chats, openSettingsSection, answerWorktreeCleanup } = useAppStore.getState()
+    const untold = worktreeQuestions.filter((question) => !question.told && !toldWorktrees.current.has(question.id + question.state))
+    if (untold.length === 0) return
+    for (const question of untold) toldWorktrees.current.add(question.id + question.state)
+    reportAppNotice(untold.length === 1 ? 'An unused worktree still holds work' : `${untold.length} unused worktrees still hold work`, 'info', {
+      detail: `${untold.map((question) => `${worktreeCleanupName(question, chats.find((chat) => chat.id === question.chatId)?.name)}: ${worktreeCleanupReason(question)}`).join('\n')}\nThey stay until you choose.`,
+      actions: [{ label: 'Review', run: () => openSettingsSection('chat-data') }],
+    })
+    for (const question of untold) void answerWorktreeCleanup(question, 'told').catch(() => {})
+  }, [worktreeQuestions])
 
   const [dismissedNotificationIds, setDismissedNotificationIds] = useState<Set<string>>(() => new Set())
   const [updatesOpen, setUpdatesOpen] = useState(false)
@@ -1100,6 +1154,14 @@ export function AppShell() {
     else setSettingsOpen(!isSettingsOpen)
   }
 
+  // Opened from Settings › About, the guide still has Settings under it, which would cover the new chat. Unsaved edits
+  // there keep their question; New chat then waits for another click.
+  const newChatFromGuide = () => {
+    if (isSettingsOpen && settingsRef.current) settingsRef.current.requestClose()
+    else setSettingsOpen(false)
+    if (!useAppStore.getState().isSettingsOpen) useAppStore.getState().setNewChatModalOpen(true)
+  }
+
   const openNotifications = () => {
     setAlertsOpen(true)
     setCommitPanelOpen(false)
@@ -1165,7 +1227,7 @@ export function AppShell() {
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden flex uam-app"
+      className="h-screen w-screen flex uam-app"
       data-right-panel-open={commitPanelOpen || alertsOpen || updatesOpen ? 'true' : 'false'}
       data-window-platform={windowChrome.state?.platform}
       data-window-fullscreen={windowChrome.state?.fullscreen ? 'true' : undefined}
@@ -1287,8 +1349,11 @@ export function AppShell() {
         }}
       />
 
-      <StartupNativeImportChooser />
-      <LegacyChatImportPrompt />
+      <GettingStartedGuide onNewChat={newChatFromGuide} />
+      {/* The startup questions about existing history wait for the first-run guide and the Settings page or New chat window it opened. */}
+      {(!startupQuestionsHeld.current || historyReviewRequested) && <StartupNativeImportChooser />}
+      {!startupQuestionsHeld.current && <LegacyChatImportPrompt />}
+      <LeftoverShellActionPrompt />
       {MOBILE_COMPANION_ENABLED && <CompanionConfirmationPrompt />}
       <TransientAlertSurface alerts={alertSuppressed ? [] : transientAlerts} notice={alertNotice} fallbackId={alertFallbackId} onFallbackChange={setAlertFallback} onAction={(action) => action === 'updates' ? openUpdates() : openNotifications()} onDismiss={dismissTransientAlert} />
 

@@ -1,7 +1,7 @@
-import { act } from 'react'
+import { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { SettingsModal } from './SettingsModal'
+import { SettingsModal, type SettingsHandle } from './SettingsModal'
 import * as cefBridge from '../../ipc/cefBridge'
 import * as copySelection from '../../utils/copySelection'
 import { useAppStore } from '../../store/useAppStore'
@@ -597,6 +597,19 @@ describe('SettingsModal memory settings', () => {
   })
 
 
+  it('says the chat’s own provider reviews when no reviewer provider is chosen', () => {
+    useAppStore.setState({ permissionReviewerProviderId: '', permissionReviewerModelId: '' })
+    const { host, root } = renderModal()
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Chat defaults"]')?.click())
+    const control = host.querySelector<HTMLButtonElement>('button[title="AI permission reviewer provider"]')
+    expect(control?.textContent).toContain('Same as chat')
+    act(() => control!.click())
+    const listbox = document.body.querySelector('[role="listbox"][aria-label="AI permission reviewer provider"]')
+    expect(listbox?.textContent).toContain('asks you when it cannot review')
+    expect(listbox?.textContent).not.toContain('always falls back to you')
+    act(() => root.unmount()); host.remove()
+  })
+
   it('chooses what Send does while a turn is running in Chat Defaults', () => {
     const setSteerActiveTurnOnSend = vi.fn(() => Promise.resolve(true))
     useAppStore.setState({ steerActiveTurnOnSend: false, setSteerActiveTurnOnSend })
@@ -1030,6 +1043,86 @@ describe('SettingsModal memory settings', () => {
     expect(failures.at(-1)?.message).toBe('Remote helper setup failed.')
     expect(failures.at(-1)?.detail).toBe(refusal)
     expect(host.querySelector('[aria-label="Remote host task running on Homelab"]')).toBeNull()
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('offers Stop and update when a helper reinstall is held back by work on the host', async () => {
+    useAppStore.setState({
+      executionHosts: [
+        { id: 'local', label: 'This computer', transport: 'local', sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' },
+        { id: 'ssh-homelab', label: 'Homelab', transport: 'ssh', sshAlias: 'homelab', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' },
+      ],
+    })
+    const reason = 'A terminal for \u201cNotes\u201d is open on this host; close it before updating the helper.'
+    const installs: Record<string, unknown>[] = []
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action === 'previewRemoteHost') {
+        onSuccess(JSON.stringify({ host: { ...parsed.payload, transport: 'ssh', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' }, preview: '1. Check remote platform' }))
+        return
+      }
+      if (parsed.action === 'installRemoteHost') {
+        installs.push(parsed.payload)
+        if (parsed.payload.force) onSuccess('{"ok":true}')
+        else onFailure(423, reason)
+        return
+      }
+      onSuccess('{}')
+    }
+    const { host, root } = renderModal()
+    openRemoteHostsSection(host)
+    await act(async () => { (host.querySelector('button[aria-label="Reinstall helper on Homelab"]') as HTMLButtonElement).click() })
+    await act(async () => {
+      Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('Connect and install'))?.click()
+    })
+    const dialog = Array.from(document.body.querySelectorAll('[role="alertdialog"]')).find((node) => node.textContent?.includes('Stop and update'))!
+    expect(dialog.textContent).toContain(reason)
+    expect(failures.some((failure) => failure.message === 'Remote helper setup failed.')).toBe(false)
+    expect(installs).toHaveLength(1)
+    expect(installs[0]).not.toHaveProperty('force')
+    await act(async () => { Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Stop and update')?.click() })
+    expect(installs).toHaveLength(2)
+    expect(installs[1]).toMatchObject({ id: 'ssh-homelab', force: true })
+    expect(failures.at(-1)?.message).toBe('Remote helper is ready.')
+
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('returns focus to the host row when a busy helper reinstall is left for later', async () => {
+    useAppStore.setState({
+      executionHosts: [
+        { id: 'local', label: 'This computer', transport: 'local', sshAlias: '', runnerStatus: 'ready', runnerVersion: '', platform: '', architecture: '', lastSeenAt: '' },
+        { id: 'ssh-homelab', label: 'Homelab', transport: 'ssh', sshAlias: 'homelab', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' },
+      ],
+    })
+    let refuse: (() => void) | undefined
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action === 'previewRemoteHost') {
+        onSuccess(JSON.stringify({ host: { ...parsed.payload, transport: 'ssh', runnerStatus: 'ready', runnerVersion: '5.0.0', platform: 'linux', architecture: 'x64', lastSeenAt: '' }, preview: '1. Check remote platform' }))
+        return
+      }
+      if (parsed.action === 'installRemoteHost') {
+        refuse = () => onFailure(423, 'A terminal for \u201cNotes\u201d is open on this host; close it before updating the helper.')
+        return
+      }
+      onSuccess('{}')
+    }
+    const { host, root } = renderModal()
+    openRemoteHostsSection(host)
+    await act(async () => { (host.querySelector('button[aria-label="Reinstall helper on Homelab"]') as HTMLButtonElement).click() })
+    await act(async () => {
+      Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent?.includes('Connect and install'))?.click()
+    })
+    // The control that started the install was disabled while it ran, so nothing held focus when the choice opened.
+    ;(document.activeElement as HTMLElement | null)?.blur()
+    await act(async () => refuse?.())
+    const dialog = Array.from(document.body.querySelectorAll('[role="alertdialog"]')).find((node) => node.textContent?.includes('Stop and update'))!
+    await act(async () => { Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Later')?.click() })
+    expect(document.activeElement).toBe(host.querySelector('[data-host-open="ssh-homelab"]'))
 
     act(() => root.unmount())
     host.remove()
@@ -1643,7 +1736,7 @@ describe('SettingsModal memory settings', () => {
     expect(importProviderAgent).not.toHaveBeenCalled()
 
     await act(async () => buttonNamed('Replace agent…')!.click())
-    await act(async () => buttonNamed('Replace')!.click())
+    await act(async () => buttonNamed('Replace agent')!.click())
     expect(importProviderAgent).toHaveBeenCalledOnce()
     expect(importProviderAgent).toHaveBeenCalledWith(expect.objectContaining({ canonicalId: 'reviewer-native', workspaceScope: false, replaceExisting: true }))
     act(() => root.unmount())
@@ -2063,6 +2156,30 @@ describe('SettingsModal memory settings', () => {
     useAppStore.setState({ appVersion: previous.appVersion, uiBuildId: previous.uiBuildId })
   })
 
+  it('opens the getting started guide from About and follows its page links', () => {
+    useAppStore.setState({ requestedSettingsSection: 'permission-rules', gettingStartedView: 'auto' })
+    const scrolled: Array<string | null> = []
+    HTMLElement.prototype.scrollIntoView = function (this: HTMLElement) { scrolled.push(this.getAttribute('aria-label')) }
+    const { host, root } = renderModal()
+    const active = () => host.querySelector('.uam-settings-nav-item[data-active="true"]')?.getAttribute('aria-label')
+    // A link opens Settings on its page, then is used up.
+    expect(active()).toBe('Permission rules')
+    expect(useAppStore.getState().requestedSettingsSection).toBeNull()
+    act(() => (host.querySelector('button[aria-label="About"]') as HTMLButtonElement).click())
+    act(() => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Open guide')!.click())
+    expect(useAppStore.getState().gettingStartedView).toBe('open')
+    // A link used while Settings is open moves it there.
+    act(() => useAppStore.getState().openSettingsSection('agents'))
+    expect(active()).toBe('Agents')
+    expect(useAppStore.getState().requestedSettingsSection).toBeNull()
+    // The page list keeps the selected page on screen.
+    expect(scrolled).toEqual(['Permission rules', 'About', 'Agents'])
+    delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView
+    act(() => root.unmount())
+    host.remove()
+    useAppStore.setState({ gettingStartedView: 'auto' })
+  })
+
   it('does not render native selects in settings', () => {
     const { host, root } = renderModal()
 
@@ -2103,6 +2220,26 @@ describe('SettingsModal memory settings', () => {
 
     act(() => root.unmount())
     host.remove()
+  })
+
+  it('asks before leaving Chat data with unsaved cleanup changes', () => {
+    const { host, root } = renderModal()
+    try {
+      openChatDataSection(host)
+      const cleanup = () => host.querySelector<HTMLInputElement>('input[aria-label="Remove unused worktrees and setup copies"]')
+      expect(cleanup()).toBeTruthy()
+      act(() => cleanup()!.click())
+      openAgentsSection(host)
+      expect(document.body.textContent).toContain('Unsaved cleanup settings')
+      expect(cleanup()).toBeTruthy()
+      const discard = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[aria-label="Unsaved cleanup settings"] button')).find((button) => button.textContent === 'Discard')!
+      act(() => discard.click())
+      expect(cleanup()).toBeNull()
+      expect(host.querySelector('[aria-label="Source provider"]')).toBeTruthy()
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
   })
 
   it('toggles sidebar provider icons and worktree paths independently', () => {
@@ -2210,6 +2347,8 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
+  const saveMemorySettings = (host: HTMLElement) => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Save memory settings')!
+
   it('updates the default memory selectivity level', async () => {
     const { host, root } = renderModal()
     openMemorySettingsSection(host)
@@ -2218,13 +2357,24 @@ describe('SettingsModal memory settings', () => {
     act(() => defaultLevel.click())
     expect(Array.from(document.body.querySelectorAll('[role="option"]')).map((option) => option.querySelector('span.block')?.textContent)).toEqual(['Off', 'Read only', 'Strict creation', 'Balanced creation', 'Remember everything'])
     await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.includes('Balanced creation'))!.click())
+    expect(useAppStore.getState().setMemorySettings).not.toHaveBeenCalled()
+    await act(async () => saveMemorySettings(host).click())
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({ memoryLevelDefault: 'balanced' })
     act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Default memory level"]')!.click())
     await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.includes('Read only'))!.click())
+    await act(async () => saveMemorySettings(host).click())
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({ memoryLevelDefault: 'readOnly' })
     const chatPolicy = host.querySelector<HTMLButtonElement>('button[aria-label="Current chat memory policy"]')!
     act(() => chatPolicy.click())
     expect(Array.from(document.body.querySelectorAll('[role="option"]')).map((option) => option.querySelector('span.block')?.textContent)).toEqual(['Default', 'Off', 'Read only', 'Strict creation', 'Balanced creation', 'Remember everything'])
+    expect(host.textContent).not.toContain('In force now')
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === state.activeSessionId
+      ? { ...session, memoryLevel: 'default' as const, memoryEnabled: false, memoryLevelInForce: 'off' as const } : session) })))
+    expect(host.textContent).toContain('In force now: Off')
+    // Read-only history keeps its saved level, but memory is off for it.
+    act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === state.activeSessionId
+      ? { ...session, memoryLevel: 'strict' as const, memoryEnabled: true, memoryLevelInForce: 'off' as const } : session) })))
+    expect(host.textContent).toContain('In force now: Off')
     act(() => root.unmount())
     host.remove()
   })
@@ -2767,7 +2917,19 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
-  it('updates the memory worker provider through the custom menu', () => {
+  it('lists memory workers in the usual provider order, whatever order the app reports', () => {
+    useAppStore.setState((state) => ({ providers: [...state.providers].reverse() }))
+    const { host, root } = renderModal()
+    openMemorySettingsSection(host)
+    const names = Array.from(host.querySelectorAll('button[title$=" memory worker provider"]'), (item) => item.getAttribute('title')!.replace(' memory worker provider', ''))
+    const navigation = Array.from(host.querySelectorAll('nav button'), (item) => item.getAttribute('aria-label')!)
+    expect(names.length).toBeGreaterThan(2)
+    expect(names).toEqual(navigation.filter((name) => names.includes(name)))
+    act(() => root.unmount())
+    host.remove()
+  })
+
+  it('updates the memory worker provider through the custom menu', async () => {
     const { host, root } = renderModal()
 
     openMemorySettingsSection(host)
@@ -2789,6 +2951,7 @@ describe('SettingsModal memory settings', () => {
     act(() => {
       codexOption?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
+    await act(async () => saveMemorySettings(host).click())
 
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({
       memoryWorkerBindings: {
@@ -2802,7 +2965,7 @@ describe('SettingsModal memory settings', () => {
     host.remove()
   })
 
-  it('updates the memory worker model through the custom menu', () => {
+  it('updates the memory worker model through the custom menu', async () => {
     useAppStore.setState({
       memoryWorkerBindings: {
         'gemini-cli': { workerProviderId: 'gemini-cli', workerModelId: '' },
@@ -2829,6 +2992,7 @@ describe('SettingsModal memory settings', () => {
     act(() => {
       flashOption?.dispatchEvent(new MouseEvent('click', { bubbles: true }))
     })
+    await act(async () => saveMemorySettings(host).click())
 
     expect(useAppStore.getState().setMemorySettings).toHaveBeenCalledWith({
       memoryWorkerBindings: {
@@ -3305,7 +3469,7 @@ describe('SettingsModal memory settings', () => {
     expect(dialog()).toBeNull()
 
     await importJson({ ...ocean, colors: { ...ocean.colors, accent: '#00ff00' } })
-    await choose('Replace')
+    await choose('Replace theme')
     expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ id: 'custom:ocean', name: 'Ocean' }))
     expect(save).toHaveBeenCalledTimes(2)
 
@@ -3388,6 +3552,33 @@ describe('SettingsModal memory settings', () => {
     act(() => root.unmount())
     host.remove()
   })
+  it('shows the warning of a finished chat export beside its folder', async () => {
+    const warning = '1 chat has queued messages that could not be matched to the saved chat, so the export may leave some out.'
+    window.cefQuery = ({ request, onSuccess }) => {
+      if (JSON.parse(request).action === 'exportLocalChats')
+        onSuccess(JSON.stringify({ cancelled: false, status: 'complete', folder: '/tmp/uam-export', totalCount: 2, exportedCount: 2, warnings: [warning], errors: [] }))
+    }
+    const { host, root } = renderModal()
+    openChatDataSection(host)
+    await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Export all chats')!.click())
+    expect(failures.at(-1)).toMatchObject({ message: 'Exported 2 chats with a warning.', detail: `${warning} Saved in /tmp/uam-export`, tone: 'warning' })
+    act(() => root.unmount())
+    host.remove()
+  })
+  it.each([[0, 'Imported 2 chats with a warning.'], [1, 'Imported 2 chats with a warning; 1 were given new IDs.']])('says in the title that a finished chat import had a warning (%i renamed)', async (renamedCount, message) => {
+    const warning = 'One attachment is missing from the bundle.'
+    window.cefQuery = ({ request, onSuccess }) => {
+      if (JSON.parse(request).action === 'importLocalChats')
+        onSuccess(JSON.stringify({ cancelled: false, status: 'complete', folder: '/tmp/uam-import', totalCount: 2, importedCount: 2, failedCount: 0, renamedCount, warnings: [warning], errors: [], items: [] }))
+    }
+    const { host, root } = renderModal()
+    openChatDataSection(host)
+    await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Import chat bundle')!.click())
+    expect(failures.at(-1)).toMatchObject({ message, detail: warning, tone: 'warning' })
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('retains a blank editor name, commits on blur, and keeps failed edits guarded', async () => {
     const save = vi.fn(async () => false)
     useAppStore.setState({setEditorSettings:save})
@@ -3430,6 +3621,45 @@ describe('SettingsModal memory settings', () => {
     expect(useAppStore.getState().applyCliProviderVersion).not.toHaveBeenCalled()
     act(() => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'Install version')!.click())
     expect(useAppStore.getState().applyCliProviderVersion).toHaveBeenCalledWith('codex-cli','latest')
+    act(() => root.unmount()); host.remove()
+  })
+
+  it('asks before updating a CLI that did not come from npm', async () => {
+    const template = useAppStore.getState().cliVersionManager.providers.find(provider => provider.providerId === 'codex-cli')!
+    useAppStore.setState({cliVersionManager:{providers:[{...template,installMethod:'unknown',ownUpdateCommand:'codex update'}]}})
+    const {host,root} = renderModal()
+    openCliVersionSection(host)
+    expect(host.textContent).toContain('Did not come from npm, so UAM asks before updating it.')
+    expect(host.querySelector('[aria-label="Download Codex CLI"]')).toBeNull()
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI"]')!.click())
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('own installer?')
+    expect(useAppStore.getState().applyCliProviderVersion).not.toHaveBeenCalled()
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === 'Yes, update it')!.click())
+    expect(useAppStore.getState().applyCliProviderVersion).toHaveBeenCalledExactlyOnceWith('codex-cli','latest',undefined,true)
+    act(() => root.unmount()); host.remove()
+  })
+
+  it('explains that a desktop app is not enough and offers the download when no CLI is found', () => {
+    const template = useAppStore.getState().cliVersionManager.providers.find(provider => provider.providerId === 'codex-cli')!
+    useAppStore.setState({cliVersionManager:{providers:[{...template,installedVersion:'',status:'unavailable',checkError:'',message:'Codex CLI is not installed or not on PATH.',installMethod:'npm'}]}})
+    const {host,root} = renderModal()
+    openCliVersionSection(host)
+    expect(host.textContent).toContain('Only have a desktop app?')
+    act(() => [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Download CLI')!.click())
+    expect(host.textContent).toContain('Install Codex 0.124.0 on this computer using npm?')
+    expect(useAppStore.getState().applyCliProviderVersion).not.toHaveBeenCalled()
+    act(() => root.unmount()); host.remove()
+  })
+
+  it('offers no download while a failed check leaves the installation unknown', () => {
+    const template = useAppStore.getState().cliVersionManager.providers.find(provider => provider.providerId === 'codex-cli')!
+    useAppStore.setState({cliVersionManager:{providers:[{...template,installedVersion:'',status:'unavailable',checkError:'Could not check Codex CLI version.',installMethod:'unknown'}]}})
+    const {host,root} = renderModal()
+    openCliVersionSection(host)
+    expect(host.querySelector('[aria-label="Refresh Codex CLI version"]')).toBeTruthy()
+    expect(host.querySelector('[aria-label="Download Codex CLI"]')).toBeNull()
+    expect(host.querySelector('[aria-label="Update Codex CLI"]')).toBeNull()
+    expect(host.textContent).not.toContain('Only have a desktop app?')
     act(() => root.unmount()); host.remove()
   })
 
@@ -3506,7 +3736,7 @@ describe('SettingsModal memory settings', () => {
     const { host, root } = renderModal()
     act(() => host.querySelector<HTMLButtonElement>('[aria-label="Computer use"]')!.click())
     expect(host.textContent).toContain('UAM Computer Use')
-    expect(host.textContent).toContain('Screen Recording')
+    expect(host.textContent).toContain('Screen recording')
     // A Gemini chat has no provider backend: the option is disabled and says why.
     act(() => host.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="Computer Use backend"]')!.click())
     const providerBackend = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.includes('Provider built-in'))!
@@ -3518,21 +3748,21 @@ describe('SettingsModal memory settings', () => {
     await act(async () => { uamControlToggle?.click() })
     expect(useAppStore.getState().sessions[0].uamControlEnabled).toBe(true)
     expect(host.textContent).toContain('Accessibility')
-    expect(Array.from(host.querySelectorAll<HTMLButtonElement>('button')).some((button) => button.textContent === 'Open settings')).toBe(true)
-    expect(host.textContent).toContain('Request Screen Recording')
-    expect(host.textContent).toContain('Request Accessibility')
+    expect(Array.from(host.querySelectorAll<HTMLButtonElement>('button')).some((button) => button.textContent === 'System settings')).toBe(true)
+    expect(host.querySelector('button[aria-label="Request Screen recording"]')).toBeTruthy()
+    expect(host.querySelector('button[aria-label="Request Accessibility"]')).toBeTruthy()
     await act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Check permissions')?.click())
-    expect(host.textContent).toContain('Screen Recording')
+    expect(host.textContent).toContain('Screen recording')
     expect(host.querySelector('[role="img"][aria-label="Available"]')).not.toBeNull()
     expect(host.textContent).toContain('Accessibility')
     expect(host.textContent).toContain('Denied')
     expect(host.textContent).not.toContain('Accessibility request granted')
-    await act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.includes('Request Accessibility'))?.click())
+    await act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.getAttribute('aria-label') === 'Request Accessibility')?.click())
     expect(failures.at(-1)?.message).toContain('Turn on the permission in')
     expect(requests.some((request) => request.action === 'openComputerUseSystemSettings' && request.payload?.permission === 'accessibility')).toBe(true)
     // Granted permissions offer no request button.
-    expect(Array.from(host.querySelectorAll<HTMLButtonElement>('button')).some((button) => button.textContent === 'Request Screen Recording')).toBe(false)
-    await act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Refresh applications')?.click())
+    expect(Array.from(host.querySelectorAll<HTMLButtonElement>('button')).some((button) => button.getAttribute('aria-label') === 'Request Screen recording')).toBe(false)
+    await act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.getAttribute('aria-label') === 'Refresh applications')?.click())
     expect(host.textContent).toContain('TextEdit')
     act(() => Array.from(host.querySelectorAll<HTMLLabelElement>('label')).find((label) => label.textContent?.includes('TextEdit'))?.querySelector<HTMLInputElement>('input')?.click())
     expect(requests.find((request) => request.action === 'setComputerUseSettings')?.payload).toEqual({ allowlistEnabled: false, allowedApplications: [{ identityKind: 'bundleId', identity: 'com.apple.TextEdit' }] })
@@ -3619,6 +3849,172 @@ describe('SettingsModal memory settings', () => {
       expect(host.querySelector('[aria-label="Unsaved voice settings"]')).toBeNull()
       expect(host.querySelector('[aria-label="Default memory level"]')).toBeTruthy()
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  describe('pages with Save and Discard', () => {
+    const button = (name: string) => Array.from(document.querySelectorAll<HTMLButtonElement>('button')).find((item) => (item.getAttribute('aria-label') || item.textContent?.trim()) === name)!
+    const input = (name: string) => document.querySelector<HTMLInputElement>(`input[aria-label="${name}"]`)!
+    const click = async (name: string) => { await act(async () => button(name).click()) }
+    const type = (name: string, value: string) => act(() => {
+      input(name).focus()
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input(name), value)
+      input(name).dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const escape = () => act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+    const choose = async (menu: string, option: string) => {
+      await click(menu)
+      await act(async () => Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((item) => item.textContent?.includes(option))!.click())
+    }
+    const prompt = (title: string) => document.querySelector(`[role="alertdialog"][aria-label="${title}"]`)
+    const close = async (page: { current: SettingsHandle | null }) => { await act(async () => page.current!.requestClose()) }
+
+    const original = useAppStore.getState()
+    const show = (section: string) => {
+      const page = createRef<SettingsHandle>()
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      act(() => root.render(<SettingsModal ref={page} />))
+      act(() => host.querySelector<HTMLButtonElement>(`nav [aria-label="${section}"]`)!.click())
+      return { page, done: () => {
+        act(() => root.unmount())
+        host.remove()
+        useAppStore.setState({ setSessionMemoryLevel: original.setSessionMemoryLevel, setHostAdmission: original.setHostAdmission, setSettingsOpen: original.setSettingsOpen })
+      } }
+    }
+
+    it('keeps memory edits in a draft until they are saved together', async () => {
+      const memory = vi.fn(async (patch: object) => { useAppStore.setState(patch); return true })
+      const chat = vi.fn(async (_id: string, _level: string) => true)
+      useAppStore.setState({ setMemorySettings: memory, setSessionMemoryLevel: chat })
+      const { page, done } = show('Memory settings')
+      try {
+        const saved = input('Idle delay (seconds)').value
+        type('Idle delay (seconds)', '900')
+        await choose('Current chat memory policy', 'Read only')
+        expect(memory).not.toHaveBeenCalled()
+        expect(chat).not.toHaveBeenCalled()
+        await click('Discard')
+        expect(input('Idle delay (seconds)').value).toBe(saved)
+        expect(button('Current chat memory policy').textContent).toContain('Default')
+        expect(button('Save memory settings').disabled).toBe(true)
+
+        type('Idle delay (seconds)', '900')
+        await choose('Current chat memory policy', 'Read only')
+        await close(page)
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Keep editing')
+        expect(input('Idle delay (seconds)').value).toBe('900')
+        await act(async () => button('Goal loops').click())
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Save and leave')
+        expect(memory).toHaveBeenCalledWith({ memoryIdleDelaySeconds: 900 })
+        expect(chat).toHaveBeenCalledWith(useAppStore.getState().activeSessionId, 'readOnly')
+        expect(input('Idle delay (seconds)')).toBeNull()
+      } finally { done() }
+    })
+
+    it('keeps a chat memory choice with its chat when another chat becomes current', async () => {
+      const chat = vi.fn(async (_id: string, _level: string) => true)
+      useAppStore.setState((state) => ({ setSessionMemoryLevel: chat, sessions: [...state.sessions, { ...state.sessions[0], id: 'chat-2' }] }))
+      const { page, done } = show('Memory settings')
+      try {
+        await choose('Current chat memory policy', 'Read only')
+        act(() => useAppStore.setState({ activeSessionId: 'chat-2' }))
+        expect(button('Current chat memory policy').textContent).toContain('Default')
+        await close(page)
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Save and leave')
+        expect(chat.mock.calls).toEqual([['chat-1', 'readOnly']])
+      } finally { done() }
+    })
+
+    it('keeps memory edits when the save fails', async () => {
+      useAppStore.setState({ setMemorySettings: vi.fn(async () => false) })
+      const { page, done } = show('Memory settings')
+      try {
+        type('Recall budget (bytes)', '8192')
+        // Leaving by shortcut never blurs the field, so its typed text still counts.
+        await close(page)
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Save and leave')
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        await click('Keep editing')
+        expect(input('Recall budget (bytes)').value).toBe('8192')
+        expect(button('Save memory settings').disabled).toBe(false)
+      } finally { done() }
+    })
+
+    it('restores a number field on Escape without closing Settings', () => {
+      const setSettingsOpen = vi.fn()
+      useAppStore.setState({ setSettingsOpen })
+      const { done } = show('Memory settings')
+      try {
+        const saved = input('Idle delay (seconds)').value
+        type('Idle delay (seconds)', '900')
+        escape()
+        expect(input('Idle delay (seconds)').value).toBe(saved)
+        expect(setSettingsOpen).not.toHaveBeenCalled()
+        expect(button('Save memory settings').disabled).toBe(true)
+        escape()
+        expect(setSettingsOpen).toHaveBeenCalledWith(false)
+      } finally { done() }
+    })
+
+    it('asks before unsaved host limits are lost', async () => {
+      const setHostAdmission = vi.fn(async (_limits: object) => 'The settings file is read-only.')
+      const setSettingsOpen = vi.fn()
+      useAppStore.setState({ setHostAdmission, setSettingsOpen })
+      const { page, done } = show('Compute pools')
+      try {
+        type('Remote computers', '12')
+        await act(async () => button('Memory settings').click())
+        expect(prompt('Unsaved host limits')).toBeTruthy()
+        await click('Keep editing')
+        expect(input('Remote computers').value).toBe('12')
+        await close(page)
+        await click('Save and leave')
+        expect(setHostAdmission).toHaveBeenCalledWith(expect.objectContaining({ remoteSlotLimit: 12 }))
+        expect(prompt('Unsaved host limits')!.textContent).toContain('The settings file is read-only.')
+        expect(setSettingsOpen).not.toHaveBeenCalled()
+        await act(async () => Array.from(prompt('Unsaved host limits')!.querySelectorAll('button')).find((item) => item.textContent === 'Discard')!.click())
+        expect(setSettingsOpen).toHaveBeenCalledWith(false)
+      } finally { done() }
+    })
+
+    it('asks before unsaved typography is lost, also when the theme editor would replace the page', async () => {
+      const { page, done } = show('Appearance')
+      try {
+        type('Message input font size', '18')
+        await close(page)
+        expect(prompt('Unsaved typography')).toBeTruthy()
+        await click('Keep editing')
+        await click('Add theme')
+        expect(prompt('Unsaved typography')).toBeTruthy()
+        expect(input('Theme name')).toBeNull()
+        await click('Keep editing')
+        expect(input('Message input font size').value).toBe('18')
+      } finally { done() }
+    })
+  })
+
+  it('asks on Escape as soon as import filters have unsaved edits', async () => {
+    const setSettingsOpen = vi.fn()
+    const original = useAppStore.getState().setSettingsOpen
+    useAppStore.setState({ setSettingsOpen })
+    const { host, root } = renderModal()
+    try {
+      act(() => host.querySelector<HTMLButtonElement>('nav [aria-label="Chat data"]')!.click())
+      const field = host.querySelector<HTMLTextAreaElement>('#native-import-title-prefixes')!
+      act(() => {
+        field.focus()
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(field, '[robot]')
+        field.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      act(() => { field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })) })
+      expect(setSettingsOpen).not.toHaveBeenCalled()
+      expect(document.body.querySelector('[role="alertdialog"]')).toBeTruthy()
+    } finally { useAppStore.setState({ setSettingsOpen: original }); act(() => root.unmount()); host.remove() }
   })
 
   it('binds provider saves to the selected host and retains a failed draft for retry', async () => {

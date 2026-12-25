@@ -1,5 +1,6 @@
 #include "common/provider/copilot/cli/copilot_managed_read_policy.h"
 #include "common/provider/copilot/cli/copilot_cli_provider_runtime.h"
+#include "common/provider/copilot/cli/copilot_event_receipts.h"
 
 #include "app/agent_definition_service.h"
 #include "app/agent_run_scheduler.h"
@@ -466,7 +467,7 @@ bool HandleResult(AppState& app, AcpSessionState& session, ChatSession& chat, co
 		}
 		if (phase == "version" && method == kStatus)
 		{
-			if (!IsVerifiedSdkProtocolResult(result) || Text(result, "version") != kCommandPolicyVersion)
+			if (ReportedSdkProtocol(result) != 3 || Text(result, "version") != kCommandPolicyVersion)
 			{
 				RejectCommandPolicy(app, session, chat, *policy, "This agent's command limits require Copilot CLI 1.0.112 (SDK protocol 3).");
 				return true;
@@ -613,8 +614,7 @@ void ObserveEvent(AppState& app, AcpSessionState& session, ChatSession& chat, co
 	{
 		const auto seen = session.copilot_native_state.find("events");
 		if (seen != session.copilot_native_state.end() && seen->is_object() && seen->contains(id)) return;
-		const auto receipt = session.session_id + ":" + id;
-		if (std::ranges::any_of(chat.messages, [&](const Message& row) { return std::ranges::find(row.provider_event_ids, receipt) != row.provider_event_ids.end(); })) return;
+		if (uam::copilot::receipts::Contains(session, chat, id)) return;
 	}
 	const auto type = Text(event, "type");
 	if (type == "session.mode_changed" && (CapturedScope(*state).resume_only || Flag(session.copilot_native_state, "sendAccepted") || Text(*state, "phase") == "verified") && Text(*data, "newMode") != "plan")
@@ -643,7 +643,7 @@ bool ObserveCommandPolicyEvent(AppState& app, AcpSessionState& session, ChatSess
 		return true;
 	}
 	const auto request = data->find("permissionRequest");
-	if (type == "permission.requested" && Flag(*data, "resolvedByHook") &&
+	if ((type == "permission.requested" || type == "program.permission_requested") && Flag(*data, "resolvedByHook") &&
 	    request != data->end() && Text(*request, "kind") == "shell")
 	{
 		RejectCommandPolicy(app, session, chat, *policy, "Copilot reported that a hook answered a command permission. The session was stopped.");

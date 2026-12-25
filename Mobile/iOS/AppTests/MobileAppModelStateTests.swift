@@ -114,6 +114,292 @@ import UAMKit
         XCTAssertTrue(gate.seenActions.isEmpty, "Rejected targets must never reach the companion")
     }
 
+    func testRetryingAnUneditedDraftReusesItsSendIdempotencyID() async throws
+    {
+        var ids: [String] = []
+        let model = try model(handler: { action, payload in
+            if action == "sendAcpPrompt"
+            {
+                ids.append(payload["sendIdempotencyId"] as? String ?? "")
+                // The first two attempts lose their reply; the edited draft's send is acknowledged.
+                if ids.count <= 2 { throw CompanionError.network(code: -1001) }
+            }
+            if action == "getInitialState" { return ["chats": [["id": "a", "providerId": "codex-cli"]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getChatMessages" { return ["chatId": "a", "startIndex": 0, "totalCount": 0, "messages": []] }
+            return [:]
+        })
+        model.connected = true
+        await model.refresh(force: true); model.activeChatID = "a"
+        _ = await model.openChat("a")
+        model.draft = ComposerDraft(text: "once")
+        await model.sendDraft()
+        XCTAssertEqual(model.draft.text, "once", "A lost reply keeps the draft")
+        await model.sendDraft()
+        XCTAssertEqual(ids.count, 2)
+        XCTAssertFalse(ids[0].isEmpty)
+        XCTAssertEqual(ids[0], ids[1], "Retrying the same unedited draft must let the computer recognise the duplicate")
+        model.draft.text = "edited"
+        await model.sendDraft()
+        XCTAssertNotEqual(ids[2], ids[0], "An edited draft is a new message")
+    }
+
+    func testHeldUamControlAnswerShowsNoticeAndBlocksResendUntilItsInputEnds() async throws
+    {
+        var pending: WireObject = ["requestId": "uam-control:1", "questions": [["id": "computerUse"]]]
+        var answers = 0
+        let model = try model(handler: { action, _ in
+            if action == "resolveAcpUserInput" { answers += 1; throw CompanionError.http(status: 428) }
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": pending]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            return [:]
+        })
+        model.connected = true
+        await model.refresh(force: true)
+        let payload: WireObject = ["chatId": "a", "requestId": "uam-control:1", "answers": ["computerUse": ["Allow"]]]
+        let key = MobileAppModel.confirmationKey("resolveAcpUserInput", payload)
+        let ok = await model.perform("resolveAcpUserInput", payload)
+        XCTAssertFalse(ok)
+        XCTAssertEqual(model.error, CompanionError.http(status: 428).localizedDescription, "A held answer shows the computer's confirmation notice")
+        XCTAssertTrue(model.isAwaitingDesktopConfirmation(key))
+        XCTAssertFalse(model.isAwaitingDesktopConfirmation(key, now: .now.addingTimeInterval(MobileAppModel.desktopConfirmationSeconds + 1)), "The hold ends at the desktop's deadline")
+        let resent = await model.perform("resolveAcpUserInput", payload)
+        XCTAssertFalse(resent)
+        XCTAssertEqual(answers, 1, "A held answer cannot queue a second confirmation")
+        await model.refresh(force: true)
+        XCTAssertTrue(model.isAwaitingDesktopConfirmation(key), "The hold survives while its input is still pending")
+        pending = [:]
+        await model.refresh(force: true)
+        XCTAssertFalse(model.isAwaitingDesktopConfirmation(key), "The hold ends with its pending input")
+    }
+
+    /// One chat whose reply finishes while the phone has it open.
+    @MainActor private final class ReplyFixture
+    {
+        var revision = ""
+        var processing = false
+        var readOnly = false
+        var historyFailure: CompanionError?
+        var acknowledgeFailure: CompanionError?
+        var acknowledged: [String] = []
+        func request(_ action: String, _ payload: WireObject) async throws -> WireObject
+        {
+            switch action
+            {
+            case "getInitialState":
+                return ["chats": [["id": "a", "attentionRevision": revision, "importedReadOnly": readOnly, "acpSession": ["processing": processing]]], "folders": [], "bootId": "test", "settings": [:], "providers": []]
+            case "getChatMessages":
+                if let historyFailure { throw historyFailure }
+                if payload.text("messagesDigest") == "digest" { return ["unchanged": true] }
+                return ["chatId": "a", "startIndex": 0, "totalCount": 1, "messagesDigest": "digest", "messages": [["role": "assistant", "content": "Done"]]]
+            case "acknowledgeChatAttention":
+                acknowledged.append(payload.text("chatId") + ":" + payload.text("attentionRevision"))
+                if let acknowledgeFailure { throw acknowledgeFailure }
+                if payload.text("attentionRevision") == revision { revision = "" }
+                return [:]
+            default: return ["actions": [["action": "acknowledgeChatAttention"]]]
+            }
+        }
+    }
+
+    private func openReply(_ fixture: ReplyFixture) async throws -> MobileAppModel
+    {
+        let model = try model(handler: fixture.request)
+        await model.refresh(force: true)
+        model.setForeground(true)
+        addTeardownBlock { @MainActor in model.setForeground(false) }
+        // Settle the poll that starts in the foreground, so each step below is one read.
+        await model.refresh(force: true)
+        _ = await model.openChat("a")
+        return model
+    }
+
+    func testReplyFinishingInTheOpenChatIsMarkedRead() async throws
+    {
+        let fixture = ReplyFixture()
+        fixture.processing = true
+        let model = try await openReply(fixture)
+        fixture.revision = "running"
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A running turn has no finished reply to mark")
+        fixture.processing = false; fixture.revision = "reply-1"
+        await model.refresh(force: true)
+        XCTAssertEqual(fixture.acknowledged, ["a:reply-1"], "Exactly the reply that was shown is marked read")
+        fixture.acknowledgeFailure = .network(code: -1001); fixture.revision = "reply-2"
+        await model.refresh()
+        fixture.acknowledgeFailure = nil
+        await model.refresh()
+        XCTAssertEqual(fixture.acknowledged, ["a:reply-1", "a:reply-2", "a:reply-2"], "A lost acknowledgement is repeated, also when the transcript did not change")
+    }
+
+    func testUnseenReplyStaysUnread() async throws
+    {
+        let fixture = ReplyFixture(), model = try await openReply(fixture)
+        fixture.revision = "reply"
+        fixture.historyFailure = .network(code: -1001)
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A reply that could not be loaded was not seen")
+        fixture.historyFailure = nil
+        fixture.readOnly = true
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "The computer refuses changes to a read-only chat, so none is sent on every poll")
+        fixture.readOnly = false
+        model.setForeground(false)
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A reply loaded in the background was not seen")
+        model.closeChat()
+        model.setForeground(true)
+        await model.refresh(force: true)
+        XCTAssertTrue(fixture.acknowledged.isEmpty, "A closed chat keeps its unread reply")
+    }
+
+    func testSecretIsSentOnceExactlyAsTypedOnlyOverAVerifiedConnection() async throws
+    {
+        var pending: WireObject = ["requestId": "uam-control:secret", "secretRequest": ["label": "GitHub token"]]
+        var sent: [WireObject] = [], failure: CompanionError?
+        let model = try model(handler: { action, payload in
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": pending]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getCompanionCapabilities" { return ["actions": [["action": "submitSecretRequest"]]] }
+            if action == "submitSecretRequest" { sent.append(payload); if let failure { throw failure }; pending = [:] }
+            return [:]
+        })
+        let id = try XCTUnwrap(model.activeConnectionID)
+        model.connections = [.init(id: id, name: "Fixture", address: "https://uam.invalid")]
+        await model.refresh(force: true)
+        model.activeChatID = "a"
+        let context = model.draftContextID
+        func submit(_ value: String, request: String = "uam-control:secret") async -> Bool
+        { await model.submitSecret(value, chatID: "a", contextID: context, requestID: request) }
+
+        XCTAssertTrue(model.canEnterSecrets)
+        for invalid in ["", "two\nlines", "nul\0", "two\r\nlines", String(repeating: "x", count: 8193)]
+        { let ok = await submit(invalid); XCTAssertFalse(ok) }
+        let stale = await submit("value", request: "uam-control:other"); XCTAssertFalse(stale)
+        model.connections = [.init(id: id, name: "Fixture", address: "http://127.0.0.1:1")]
+        XCTAssertFalse(model.canEnterSecrets, "Cleartext never carries a secret")
+        let cleartext = await submit("value"); XCTAssertFalse(cleartext)
+        model.connections = [.init(id: id, name: "Fixture", address: "https://uam.invalid")]
+        model.capabilities = ["actions": [WireObject]()]
+        XCTAssertFalse(model.canEnterSecrets, "An older computer takes no secret from the phone")
+        model.capabilities = ["actions": [["action": "submitSecretRequest"]]]
+        XCTAssertTrue(sent.isEmpty)
+
+        failure = .conflict("The secret request is no longer waiting.")
+        let failed = await submit(" typed value "); XCTAssertFalse(failed)
+        XCTAssertEqual(model.error, "The secret request is no longer waiting.", "Only the computer's reason is shown")
+        failure = nil
+        let delivered = await submit(" typed value "); XCTAssertTrue(delivered)
+        XCTAssertEqual(sent.last?.text("value"), " typed value ")
+        XCTAssertEqual(sent.last.map { Set($0.keys) }, ["chatId", "requestId", "value"])
+        let repeated = await submit(" typed value "); XCTAssertFalse(repeated)
+        XCTAssertEqual(sent.count, 2, "A settled request takes no second value")
+    }
+
+    func testSecretRequestIsDeclinedOrAllowedWithoutAValue() async throws
+    {
+        var answers: [String] = []
+        let model = try model(handler: { action, payload in
+            if action == "resolveAcpUserInput" { answers.append(((payload["answers"] as? WireObject)?["secretRequest"] as? [String])?.joined() ?? "") }
+            if action == "getInitialState" { return ["chats": [["id": "a", "acpSession": ["pendingUserInput": ["requestId": "uam-control:secret"]]]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            return [:]
+        })
+        await model.refresh(force: true)
+        model.activeChatID = "a"
+        for allow in [false, true]
+        {
+            let ok = await model.answerSecretRequest(allow: allow, chatID: "a", contextID: model.draftContextID, requestID: "uam-control:secret")
+            XCTAssertTrue(ok)
+        }
+        let stale = await model.answerSecretRequest(allow: false, chatID: "a", contextID: model.draftContextID, requestID: "uam-control:other")
+        XCTAssertFalse(stale)
+        XCTAssertEqual(answers, ["Deny", "Allow"])
+    }
+
+    func testOtherHeldChangesShowNoticeWithoutHolding() async throws
+    {
+        let model = try model(handler: { action, _ in
+            if action == "setChatUamAgent" || action == "resolveAcpUserInput" { throw CompanionError.http(status: 428) }
+            return [:]
+        })
+        model.connected = true
+        _ = await model.perform("setChatUamAgent", ["chatId": "a", "agentId": "x"])
+        XCTAssertEqual(model.error, CompanionError.http(status: 428).localizedDescription)
+        model.error = nil
+        _ = await model.perform("resolveAcpUserInput", ["chatId": "a", "requestId": "provider-1"])
+        XCTAssertNotNil(model.error)
+        XCTAssertTrue(model.awaitingDesktopConfirmation.isEmpty, "Only UAM Control answers are held per request")
+    }
+
+    private func sendModel(_ reply: @escaping () throws -> WireObject) throws -> MobileAppModel
+    {
+        try model(handler: { action, _ in
+            if action == "sendAcpPrompt" { return try reply() }
+            if action == "getInitialState" { return ["chats": [["id": "a", "providerId": "codex-cli"]], "folders": [], "bootId": "test", "settings": [:], "providers": []] }
+            if action == "getChatMessages" { return ["chatId": "a", "startIndex": 0, "totalCount": 0, "messages": []] }
+            return [:]
+        })
+    }
+
+    func testDuplicateSendReplySettlesTheDraftLikeAnAcknowledgement() async throws
+    {
+        let model = try sendModel { ["duplicateSend": true, "originRequestId": "earlier"] }
+        model.connected = true
+        await model.refresh(force: true); model.activeChatID = "a"
+        _ = await model.openChat("a")
+        model.draft = ComposerDraft(text: "once")
+        await model.sendDraft()
+        XCTAssertEqual(model.draft.text, "", "The computer already admitted this message")
+        XCTAssertNil(model.error)
+    }
+
+    func testSendStillInProgressKeepsTheDraftAndShowsTheComputersMessage() async throws
+    {
+        let message = "This message is still being sent; check the chat before sending it again."
+        let model = try sendModel { throw CompanionError.conflict(message) }
+        model.connected = true
+        await model.refresh(force: true); model.activeChatID = "a"
+        _ = await model.openChat("a")
+        model.draft = ComposerDraft(text: "once")
+        await model.sendDraft()
+        XCTAssertEqual(model.draft.text, "once")
+        XCTAssertEqual(model.error, message)
+    }
+
+    func testHeldSettingsFormWaitsThenSavesOrRestoresItsDifference() async throws
+    {
+        var saves = 0
+        let model = try model(handler: { action, _ in
+            if action == "setProviderChatDefaults" { saves += 1; throw CompanionError.http(status: 428) }
+            return [:]
+        })
+        model.connected = true
+        model.capabilities = ["actions": ["setProviderChatDefaults"]]
+        let before = ["commandSafetyTier": "off"], submitted = ["commandSafetyTier": "yolo"]
+        func heldDraft() async -> ComputerSettingsDraft
+        {
+            let draft = ComputerSettingsDraft()
+            draft.load(before, connectionID: model.activeConnectionID)
+            draft.values = submitted
+            await draft.save(model: model, action: "setProviderChatDefaults", payload: [:])
+            return draft
+        }
+        let confirmed = await heldDraft()
+        XCTAssertTrue(confirmed.awaitingConfirmation)
+        XCTAssertNil(confirmed.error)
+        XCTAssertFalse(confirmed.changed, "Save stays off while the computer holds the change")
+        await confirmed.save(model: model, action: "setProviderChatDefaults", payload: [:])
+        XCTAssertEqual(saves, 1)
+        confirmed.reconcile(before)
+        XCTAssertTrue(confirmed.awaitingConfirmation, "Unchanged settings keep waiting before the deadline")
+        confirmed.reconcile(submitted)
+        XCTAssertFalse(confirmed.awaitingConfirmation)
+        XCTAssertTrue(confirmed.saved, "Settings matching the submission show as saved")
+
+        let expired = await heldDraft()
+        expired.reconcile(before, now: .now.addingTimeInterval(MobileAppModel.desktopConfirmationSeconds + 1))
+        XCTAssertFalse(expired.awaitingConfirmation)
+        XCTAssertEqual(expired.original, before)
+        XCTAssertTrue(expired.changed, "After the deadline the unsaved difference and Save come back")
+    }
+
     func testRunningTurnSendFollowsTheDesktopPreferenceAndOffersTheOtherAction() async throws
     {
         var chat: WireObject = ["id": "a", "providerId": "codex-cli", "acpSession": ["processing": true]]

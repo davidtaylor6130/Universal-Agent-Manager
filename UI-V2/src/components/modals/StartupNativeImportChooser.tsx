@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { Check, Download, EyeOff, FolderPlus, Loader2, RefreshCw, XCircle } from 'lucide-react'
 import { useAppStore } from '../../store/useAppStore'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import { parseStartupNativeImportPage, type StartupNativeImportPage, type StartupNativeImportStatus } from '../../types/startupNativeImports'
 import { providerMetadataForId } from '../../utils/providerMetadata'
 import { Button, Dialog, IconButton, Notice, ProgressFill, Tooltip, cx } from '../ui'
@@ -21,7 +21,7 @@ export function StartupNativeImportChooser() {
   const reviewedSequence = useRef(sequence)
   const [review, setReview] = useState<{ generation: string; sequence: number; folderId: string | null } | null>(null)
   useEffect(() => {
-    if (isCompanionContext() || !status.generation) return
+    if (!status.generation) return
     const explicit = reviewedSequence.current !== sequence
     reviewedSequence.current = sequence
     if (explicit || (status.phase === 'ready' && status.totalCount > 0 && !seen.current.has(status.generation))) {
@@ -323,6 +323,7 @@ function ImportReview({ generation, folderId, onClose }: { generation: string; f
             <Button type="button" size="sm" variant="ghost" disabled={busy || importing || page.nextOffset >= page.totalCount} onClick={() => void load(page.nextOffset)}>Next</Button>
           </>}
           <span className="uam-rv-actions__spacer" />
+          <Button type="button" size="sm" disabled={busy || importing} onClick={onClose}>Cancel</Button>
           <Button type="button" size="sm" variant="primary" leadingIcon={<Download size={14} />} disabled={busy || importing || selected.length === 0 || needsAssignment > 0} onClick={() => void decide(true)}>{selected.length > 0 ? `Import ${selected.length}` : 'Import'}</Button>
         </div>
   </Dialog>

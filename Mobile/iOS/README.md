@@ -1,6 +1,6 @@
 # UAM for iPhone
 
-Native SwiftUI/UIKit client for the main UAM computer, targeting iOS 26 or later. It uses the existing authenticated companion `/api` connection; providers and downstream SSH continue running on the computer. The browser companion remains available.
+Native SwiftUI/UIKit client for the main UAM computer, targeting iOS 26 or later. It uses the existing authenticated companion `/api` connection; providers and downstream SSH continue running on the computer.
 
 ## Build
 

@@ -129,9 +129,10 @@ namespace uam::acp_detail
 				SaveChatQuietly(app, chat);
 				return;
 			}
-			const bool undelivered_prompt = session.prompt_request_id == 0 && !session.queued_prompt.empty();
+			// An undelivered turn waits for the fresh transport as the same turn: its own messages, attachments and,
+			// for a goal review, the same private review.
+			const AcpTurnSnapshot turn = CaptureAcpTurn(session);
 			const bool model_discovery_only = session.model_discovery_only;
-			std::string queued_prompt = undelivered_prompt ? session.queued_prompt : std::string{};
 			std::deque<AcpQueuedUserPromptState> queued_prompts = std::move(session.queued_user_prompts);
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
 			FailAcpTurnOrSession(session, &chat, message);
@@ -143,11 +144,7 @@ namespace uam::acp_detail
 			if (session.restart_marker_save_pending)
 			{
 				session.queued_user_prompts = std::move(queued_prompts);
-				if (undelivered_prompt)
-				{
-					session.queued_prompt = std::move(queued_prompt);
-					session.processing = true;
-				}
+				if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
 				session.last_error = message;
 				session.lifecycle_state = kAcpLifecycleError;
 				MarkAcpChatUnseenIfBackground(app, chat);
@@ -167,18 +164,23 @@ namespace uam::acp_detail
 				}
 			}
 			session.queued_user_prompts = std::move(queued_prompts);
-			if (undelivered_prompt)
-			{
-				session.queued_prompt = std::move(queued_prompt);
-				session.processing = true;
-			}
+			if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
 			session.last_error = message;
 			session.lifecycle_state = kAcpLifecycleError;
-			if (!hold_for_explicit_recovery && (undelivered_prompt || !session.queued_user_prompts.empty()) && session.managed_agent_run_id.empty() &&
+			if (!hold_for_explicit_recovery && (turn.undelivered || !session.queued_user_prompts.empty()) && session.managed_agent_run_id.empty() &&
 			    restart_safe)
 			{
-				session.reconnect_pending = true;
-				session.reconnect_not_before_time_s = GetAppTimeSeconds() + kFatalTransportReconnectDelaySeconds;
+				if (model_discovery_only)
+				{
+					// The waiting message has not had its own start yet.
+					session.reconnect_pending = true;
+					session.reconnect_not_before_time_s = GetAppTimeSeconds() + kFatalTransportReconnectDelaySeconds;
+				}
+				else
+				{
+					RecordAcpStartupFailure(app, session, chat, message);
+					if (!session.reconnect_pending) return;
+				}
 				AppendAcpDiagnostic(session, "reconnect", "scheduled_after_transport_failure", "", "", false, 0,
 				                    "Queued prompts will resume on a fresh structured transport.");
 			}
@@ -341,9 +343,10 @@ namespace uam::acp_detail
 						break;
 					continue;
 				}
-				const std::size_t newline_pos = session.stdout_buffer.find('\n', consumed);
+				const std::size_t newline_pos = FindBufferedAcpNewline(session, consumed);
 				if (newline_pos == std::string::npos)
 				{
+					session.stdout_searched_bytes = session.stdout_buffer.size();
 					break;
 				}
 
@@ -408,6 +411,7 @@ namespace uam::acp_detail
 			if (consumed != 0)
 			{
 				session.stdout_buffer.erase(0, consumed);
+				session.stdout_searched_bytes = session.stdout_searched_bytes > consumed ? session.stdout_searched_bytes - consumed : 0;
 			}
 			return result;
 		}
@@ -462,6 +466,8 @@ bool AppendAcpStdoutChunk(AcpSessionState& session, std::string_view chunk)
 		session.stdout_buffer.clear();
 		return false;
 	}
+	// The buffer was emptied since the last search, so nothing of the new content has been searched yet.
+	if (session.stdout_searched_bytes > session.stdout_buffer.size()) session.stdout_searched_bytes = 0;
 	session.stdout_buffer.append(chunk);
 	return true;
 }
@@ -485,36 +491,46 @@ namespace
 		{
 			if (!uam::secrets::Active()) return;
 			const std::size_t window = line_bytes + uam::secrets::MaxPatternBytes();
-			const auto tail = [window](std::string& text) { (void)uam::secrets::ScrubTail(text, window); };
+			// Opening the lists would make the next push and the next token look at the whole turn again, so look first.
+			bool found = false;
+			VisitNewestText(std::as_const(session), std::as_const(chat), [&found, window](const std::string& text) { found = found || uam::secrets::TailHoldsSecret(text, window); });
+			if (found) VisitNewestText(session, chat, [window](std::string& text) { (void)uam::secrets::ScrubTail(text, window); });
+		}
+
+		template <class Session, class Chat, class Visit>
+		static void VisitNewestText(Session& session, Chat& chat, const Visit& visit)
+		{
 			// ponytail: the newest few entries are the only ones a delta can extend; older ones were scrubbed when newest.
-			const auto newest = [](auto& items, std::size_t count) { return items.size() > count ? items.size() - count : 0; };
+			const auto newest = [](const auto& items, std::size_t count) { return items.size() > count ? items.size() - count : 0; };
 			for (std::size_t index = newest(session.turn_events, 4); index < session.turn_events.size(); ++index)
 			{
-				tail(session.turn_events[index].text);
-				tail(session.turn_events[index].title);
+				auto& event = session.turn_events[index];
+				visit(event.text);
+				visit(event.title);
 			}
 			for (std::size_t index = newest(session.tool_calls, 8); index < session.tool_calls.size(); ++index)
 			{
-				tail(session.tool_calls[index].title);
-				tail(session.tool_calls[index].content);
-				tail(session.tool_calls[index].args_json);
+				auto& tool = session.tool_calls[index];
+				visit(tool.title);
+				visit(tool.content);
+				visit(tool.args_json);
 			}
-			tail(session.pending_assistant_thoughts);
+			visit(session.pending_assistant_thoughts);
 			for (std::size_t index = newest(chat.messages, 3); index < chat.messages.size(); ++index)
 			{
-				Message& message = chat.messages[index];
-				tail(message.content);
-				tail(message.thoughts);
-				tail(message.plan_summary);
+				auto& message = chat.messages[index];
+				visit(message.content);
+				visit(message.thoughts);
+				visit(message.plan_summary);
 				for (std::size_t block = newest(message.blocks, 4); block < message.blocks.size(); ++block)
 				{
-					tail(message.blocks[block].text);
-					tail(message.blocks[block].title);
+					visit(message.blocks[block].text);
+					visit(message.blocks[block].title);
 				}
 				for (std::size_t tool = newest(message.tool_calls, 8); tool < message.tool_calls.size(); ++tool)
 				{
-					tail(message.tool_calls[tool].args_json);
-					tail(message.tool_calls[tool].result_text);
+					visit(message.tool_calls[tool].args_json);
+					visit(message.tool_calls[tool].result_text);
 				}
 			}
 		}
@@ -613,6 +629,7 @@ bool ProcessAcpLine(AppState& app, AcpSessionState& session, ChatSession& chat, 
 		    method == uam::acp_methods::kItemFileChangeRequestApproval ||
 		    method == uam::acp_methods::kItemPermissionsRequestApproval ||
 		    method == uam::acp_methods::kItemToolRequestUserInput ||
+		    method == uam::acp_methods::kMcpServerElicitationRequest ||
 		    (JsonDiagnosticStringValue(message, "type") == "control_request" &&
 		     JsonDiagnosticStringValue(JsonObjectValue(message, "request"), "subtype") == "can_use_tool");
 		if (interaction)
@@ -1053,11 +1070,7 @@ void MarkAcpProcessExited(AcpSessionState& session, ChatSession* chat,
 	    ? session.process_execution_host_id != uam::execution_hosts::kLocalHostId
 	    : chat != nullptr && !uam::paths::IsControllerLocalWorkspace(*chat);
 	// A proxy exit alone does not establish that its runner-owned native process exited.
-	if (!remote_process || session.remote_source_exit_reported)
-	{
-		session.codex_known_child_thread_ids.clear();
-		session.codex_live_background_thread_ids.clear();
-	}
+	if (!remote_process || session.remote_source_exit_reported) uam::ClearExitedProcessChildren(session);
 	if ((!remote_process || session.remote_source_exit_reported) && !session.claude_live_background_task_ids.empty())
 	{
 		(void)SettleClaudeBackgroundTasks(session, chat, uam::acp_statuses::kFailed);

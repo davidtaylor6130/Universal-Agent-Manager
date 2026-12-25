@@ -1,5 +1,5 @@
 import { useState, type ReactNode } from 'react'
-import { Check, ChevronRight, CircleAlert, TriangleAlert, X } from 'lucide-react'
+import { Check, ChevronRight, CircleAlert, Info, TriangleAlert, X } from 'lucide-react'
 import { Button } from './Button'
 import { IconButton } from './IconButton'
 import { usePresence } from './Overlay'
@@ -38,7 +38,7 @@ export function Notice({
   const color = tone === 'success' ? 'success' : tone === 'warning' ? 'warning' : tone === 'error' ? 'error' : 'accent'
   const heading = title ?? (tone === 'error' ? 'Error' : tone === 'warning' ? 'Warning' : tone === 'success' ? 'Completed' : 'Notice')
   // X is reserved for the dismiss control, so the error tone never uses it as its status icon.
-  const StatusIcon = tone === 'success' ? Check : tone === 'warning' ? TriangleAlert : tone === 'error' ? CircleAlert : null
+  const StatusIcon = tone === 'success' ? Check : tone === 'warning' ? TriangleAlert : tone === 'error' ? CircleAlert : Info
   return (
     <div
       role={role ?? (tone === 'error' ? 'alert' : 'status')}
@@ -51,7 +51,7 @@ export function Notice({
       }}
     >
       <div className="flex items-center gap-2">
-        {StatusIcon && <StatusIcon size={14} className="shrink-0" style={{ color: `var(--${color})` }} aria-hidden />}
+        <StatusIcon size={14} className="shrink-0" style={{ color: `var(--${color})` }} aria-hidden />
         <div className="min-w-0 flex-1" style={{ overflowWrap: 'anywhere' }}>
           <span className="font-semibold">{heading}</span>
           {children != null && <> {children}</>}

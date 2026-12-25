@@ -8,4 +8,6 @@ The Skills page manages the shared library and its configured directory; browsin
 
 The app ships only the product skills under `markdown-store/bundled/` and seeds them into the configured library without replacing entries with the same title or command. Top-level `markdown-store/*.uam` files are maintainer-local and are not packaged; CTest `uam_packaged_markdown_store` fails if the built app's store differs from the bundled set.
 
+A shared skill folder can hold one skill or a folder for each skill; folders without a SKILL.md are ignored. A skill folder or file that cannot be used stops the launch with [its own reason](instructions.md#when-a-file-cannot-be-used).
+
 [Skill-library actions and import collisions](skill-library.md).

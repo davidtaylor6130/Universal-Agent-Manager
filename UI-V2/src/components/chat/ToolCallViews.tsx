@@ -1,7 +1,7 @@
 // Tool call inline rows, permission cards, user-input cards, tool modal, and
 // the MessageFrame wrapper. Extracted from ChatView.tsx (MO-3).
 
-import { ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, ReactNode, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { ConversationTurn, type ConversationDelivery } from './ConversationTurn'
 import { useSubAgentDisclosure } from './ConversationWork'
 import './ToolDetails.css'
@@ -13,7 +13,7 @@ import type {
   AcpToolCall,
 } from '../../store/useAppStore'
 import type { Message } from '../../types/message'
-import { Button, Chip, Dialog, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence, FieldError, Notice } from '../ui'
+import { Button, Chip, Dialog, Disclosure, EXIT_MS, IconButton, RowButton, Tab, Tabs, Tooltip, motionAllowed, usePresence, FieldError, Notice } from '../ui'
 import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { formatReadableToolOutput, redactSecretRequestTool } from './toolOutputFormat'
 import {
@@ -53,7 +53,7 @@ export function SubAgentRunningPanel({
       className="w-full uam-subagent-panel"
       open={mounted}
       style={{
-        borderRadius: 8,
+        borderRadius: 'var(--r-md)',
         border: '1px solid color-mix(in srgb, var(--blue) 35%, var(--border-bright))',
         borderLeft: '3px solid var(--blue)',
         background: 'color-mix(in srgb, var(--blue) 8%, var(--surface))',
@@ -82,7 +82,7 @@ export function SubAgentRunningPanel({
               justifyContent: 'center',
               width: 22,
               height: 22,
-              borderRadius: 6,
+              borderRadius: 'var(--r-sm)',
               background: 'var(--blue-dim)',
               color: 'var(--blue)',
               flexShrink: 0,
@@ -91,13 +91,13 @@ export function SubAgentRunningPanel({
             <User size={14} aria-hidden />
           </span>
           <span className="min-w-0" style={{ display: 'flex', flexDirection: 'column', minWidth: 0, gap: 2 }}>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 10, fontWeight: 700, letterSpacing: '0.04em', textTransform: 'uppercase', color: 'var(--blue)' }}>
+            <span className="uam-label flex items-center gap-1.5" style={{ color: 'var(--blue)' }}>
               {transcriptAvailable ? 'Subtask:' : 'Sub-agent event:'}
-              <span style={{ fontSize: 10, fontWeight: 500, color: 'var(--text-3)', textTransform: 'none', letterSpacing: 0 }}>
+              <span style={{ fontWeight: 'var(--fw-medium)', color: 'var(--text-3)', textTransform: 'none', letterSpacing: 0 }}>
                 {tool.kind && tool.kind !== 'sub-agent' ? tool.kind : ''}
               </span>
             </span>
-            <span className="truncate" style={{ fontSize: 12, color: 'var(--text)' }}>{displayTitle}</span>
+            <span className="truncate" style={{ fontSize: 'var(--fs-sm)', color: 'var(--text)' }}>{displayTitle}</span>
             {tool.currentActivity && <Tooltip label={tool.currentActivity}><span className="truncate text-xs">{tool.currentActivity}</span></Tooltip>}
           </span>
         </span>
@@ -217,12 +217,14 @@ export function PermissionInlineCard({
     }
   }
 
+  // Only a one-time approval is highlighted, never a lasting one, whatever order the provider lists them in.
+  const primaryOption = normalizedOptions.find((option) => option.kind === 'allow_once')
   return (
     <div
       className="my-2 uam-attention-card"
       style={{
         border: '1px solid var(--border-bright)',
-        borderRadius: 7,
+        borderRadius: 'var(--r-md)',
         padding: 10,
         background: 'color-mix(in srgb, var(--surface) 82%, var(--bg))',
       }}
@@ -232,14 +234,26 @@ export function PermissionInlineCard({
       </div>
       {permission.content && (
         <pre
-          className="text-[11px] whitespace-pre-wrap mb-2"
+          className="text-xs whitespace-pre-wrap mb-2"
           style={{ color: 'var(--text-2)', fontFamily: 'inherit', overflowWrap: 'anywhere' }}
         >
-          {permission.content}
+          {permission.arguments ? permission.summary : permission.content}
         </pre>
       )}
+      {permission.arguments && (
+        <dl className="mb-2 grid grid-cols-[fit-content(40%)_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1 text-xs" aria-label="Arguments">
+          {permission.arguments.map(({ name, value, nested }) => (
+            <Fragment key={name}>
+              <dt style={{ color: 'var(--text-3)', overflowWrap: 'anywhere' }}>{name}</dt>
+              <dd className="whitespace-pre-wrap" style={{ color: 'var(--text)', overflowWrap: 'anywhere' }}>
+                {nested ? <Disclosure summary="Raw value"><pre className="whitespace-pre-wrap" style={{ overflowWrap: 'anywhere' }}>{value}</pre></Disclosure> : value || '(empty)'}
+              </dd>
+            </Fragment>
+          ))}
+        </dl>
+      )}
       {permission.ruleNotice && (
-        <p className="mb-2 text-[11px]" data-testid="permission-rule-notice" style={{ color: 'var(--text-2)' }}>{permission.ruleNotice}</p>
+        <p className="mb-2 text-xs" data-testid="permission-rule-notice" style={{ color: 'var(--text-2)' }}>{permission.ruleNotice}</p>
       )}
       {permission.safetyRequiresApproval && (
         <Notice tone="warning" role="alert" title={permission.safetyRisk === 'warn_high' ? 'High-risk command' : 'Command safety warning'} dismissible={false}>
@@ -247,68 +261,26 @@ export function PermissionInlineCard({
         </Notice>
       )}
       {waitIsStale && (
-        <div
-          className="mb-2 text-[11px]"
-          data-testid="stale-wait-warning"
-          style={{
-            border: '1px solid color-mix(in srgb, var(--yellow) 52%, var(--border))',
-            borderRadius: 6,
-            background: 'color-mix(in srgb, var(--yellow) 10%, var(--surface))',
-            color: 'var(--text-2)',
-            padding: '7px 8px',
-          }}
-        >
-          <div className="font-medium" style={{ color: 'var(--text)' }}>
-            This approval has had no activity for {Math.max(120, waitSeconds ?? 0)}s.
-          </div>
-          <div>{waitStaleReason || 'The provider may be waiting on a stale command or tool request.'}</div>
-          <div className="flex flex-wrap gap-2 mt-2">
-            <Chip
-              className="px-2.5 h-7 text-[11px] font-medium"
-              style={{
-                borderRadius: 6,
-                border: '1px solid var(--border-bright)',
-                background: 'var(--surface-up)',
-                color: 'var(--text)',
-              }}
-              onClick={onCancelTurn}
-              disabled={Boolean(submittingOptionId)}
-            >
-              Cancel turn
-            </Chip>
-            <Chip
-              className="px-2.5 h-7 text-[11px]"
-              style={{
-                borderRadius: 6,
-                border: '1px solid var(--border)',
-                background: 'transparent',
-                color: 'var(--text-2)',
-              }}
-              onClick={onStopRuntime}
-              disabled={Boolean(submittingOptionId)}
-            >
-              Stop
-            </Chip>
-          </div>
+        <div className="mb-2" data-testid="stale-wait-warning">
+          <Notice tone="warning" dismissible={false} title={`This approval has had no activity for ${Math.max(120, waitSeconds ?? 0)}s.`}
+            actions={<>
+              <Button size="sm" onClick={onCancelTurn} disabled={Boolean(submittingOptionId)}>Cancel turn</Button>
+              <Button size="sm" onClick={onStopRuntime} disabled={Boolean(submittingOptionId)}>Stop</Button>
+            </>}>{waitStaleReason || 'The provider may be waiting on a stale command or tool request.'}</Notice>
         </div>
       )}
-      <div className="flex flex-wrap gap-2">
+      <div className="flex flex-wrap justify-end gap-2">
         {normalizedOptions.map((option) => (
-          <Chip
+          <Button
             key={option.id}
-            className="px-3 h-7 text-[11px] font-medium"
-            style={{
-              borderRadius: 6,
-              border: '1px solid var(--border-bright)',
-              background: option.kind.startsWith('allow') ? 'var(--accent-dim)' : 'var(--surface-up)',
-              color: 'var(--text)',
-            }}
+            size="sm"
+            variant={option === primaryOption ? 'primary' : 'secondary'}
             disabled={Boolean(submittingOptionId)}
             aria-busy={submittingOptionId === option.id}
             onClick={() => void resolve(option.id)}
           >
             {submittingOptionId === option.id ? 'Submitting…' : option.displayName}
-          </Chip>
+          </Button>
         ))}
       </div>
       <FieldError className="mt-2">{submitError}</FieldError>
@@ -341,7 +313,8 @@ export function normalizePermissionOptions(options: AcpPermissionOption[]) {
   }
 
   const normalized = Array.from(byId.values())
-  if (!hasCancelOption) {
+  // Codex offers its own exact decisions: without Cancel among them, Deny already does the same.
+  if (!hasCancelOption && !normalized.some((option) => option.kind === 'decision' && option.id === 'decline')) {
     normalized.push({ id: 'cancelled', name: 'Cancel', kind: 'cancel' })
   }
 
@@ -597,7 +570,7 @@ function ToolCallDetails({
           {isLive && !shouldLoadContent && <button type="button" className="tool-details-follow" aria-pressed={followLive} onClick={() => setFollowLive(value => !value)}>Follow live</button>}
           {readableOutput !== null && <Chip className="h-7 self-end px-2" aria-pressed={showRawOutput} onClick={() => setShowRawOutput(value => !value)}>Raw</Chip>}
           {shouldLoadContent && contentPage && (
-            <div className="mb-2 flex flex-wrap items-center gap-2 text-[10px]" style={{ color: 'var(--text-3)' }}>
+            <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" style={{ color: 'var(--text-3)' }}>
                 <Chip className="h-7 px-2" disabled={contentLoading || !contentPage.hasPrevious} onClick={() => { setFollowLive(false); void loadContent(contentPage.previousOffset) }}>Load earlier</Chip>
                 <Chip className="h-7 px-2" disabled={contentLoading || !contentPage.hasMore} onClick={() => { setFollowLive(false); void loadContent(contentPage.nextOffset) }}>Load later</Chip>
                 <Chip className="h-7 px-2" aria-pressed={isLive ? followLive : undefined} disabled={contentLoading} onClick={() => { if (isLive && followLive) setFollowLive(false); else { setFollowLive(isLive); void loadContent(Number.MAX_SAFE_INTEGER, isLive) } }}>{isLive ? 'Follow live' : 'Load latest'}</Chip>
@@ -639,7 +612,7 @@ function ToolCallDetails({
               type="button"
               onClick={() => void openManagedTranscript()}
               disabled={managedTranscriptLoading}
-              className="mt-3 h-8 rounded px-3 text-xs"
+              className="mt-3 h-8 rounded-sm px-3 text-xs"
               style={{ border: '1px solid var(--border-bright)', background: 'var(--accent-dim)', color: 'var(--text)' }}
             >
               {managedTranscriptLoading ? 'Loading transcript…' : 'View managed agent transcript'}
@@ -659,7 +632,7 @@ function ToolCallDetails({
                       type="button"
                       onClick={() => void resumeManagedRun()}
                       disabled={resumeBusyRef.current}
-                      className="h-7 rounded px-2"
+                      className="h-7 rounded-sm px-2"
                       style={{ border: '1px solid var(--border-bright)', background: 'var(--accent-dim)', color: 'var(--text)' }}
                     >Resume as fresh run</button>
                   )}
@@ -669,7 +642,7 @@ function ToolCallDetails({
               {managedTranscript.messages.length === 0 ? (
                 <div className="text-xs" style={{ color: 'var(--text-3)' }}>No persisted messages yet.</div>
               ) : managedTranscript.messages.map((message, index) => (
-                <div key={`${message.role}-${index}`} className="rounded border p-2 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
+                <div key={`${message.role}-${index}`} className="rounded-sm border p-2 text-xs" style={{ borderColor: 'var(--border)', background: 'var(--bg)' }}>
                   <div className="mb-1 font-semibold capitalize" style={{ color: 'var(--text-2)' }}>{message.role}</div>
                   {message.thoughts && <div className="mb-2 whitespace-pre-wrap" style={{ color: 'var(--text-3)' }}>{message.thoughts}</div>}
                   <div className="whitespace-pre-wrap">{message.content}</div>
@@ -736,7 +709,7 @@ export function MessageFrame({
         aria-label={goalReview ? 'Goal Reviewer' : roleLabel(role, assistantLabel)}
         style={{
           borderLeft: `2px solid ${accent}`,
-          borderRadius: goalReview ? 8 : 0,
+          borderRadius: goalReview ? 'var(--r-md)' : 0,
           padding: goalReview ? '8px 10px 10px 12px' : '2px 12px 2px 12px',
           background: goalReview
               ? 'color-mix(in srgb, var(--purple) 5%, var(--message-assistant-bg))'
@@ -744,10 +717,10 @@ export function MessageFrame({
           color: 'var(--text)',
         }}
       >
-        <div className="uam-message-frame__header flex items-center gap-1.5 text-[11px] mb-1" style={{ color: accent }}>
+        <div className="uam-message-frame__header flex items-center gap-1.5 text-xs mb-1" style={{ color: accent }}>
           <span>{goalReview ? 'Goal Reviewer' : roleLabel(role, assistantLabel)}</span>
           {branchLabel && (
-            <span className="rounded px-1.5 py-0.5 text-[10px]" style={{ background: 'var(--accent-dim)', color: 'var(--accent)' }}>
+            <span className="rounded-sm px-1.5 py-0.5 text-xs" style={{ background: 'var(--accent-dim)', color: 'var(--accent)' }}>
               {branchLabel}
             </span>
           )}
@@ -788,7 +761,7 @@ export function MessageFrame({
               disabled={branchNavigation.current <= 1}
               onClick={branchNavigation.onPrevious}
             />
-            <span className="min-w-[36px] text-center text-[10px] tabular-nums" style={{ color: 'var(--text-3)' }}>
+            <span className="min-w-[36px] text-center text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>
               {branchNavigation.current} / {branchNavigation.total}
             </span>
             <IconButton

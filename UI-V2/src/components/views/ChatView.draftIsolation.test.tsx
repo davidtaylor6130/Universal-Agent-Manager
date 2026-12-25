@@ -6,6 +6,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { readChatComposerDraft, removeComposerDrafts } from '../../utils/composerDraftStorage'
 import type { Message } from '../../types/message'
 import type { Session } from '../../types/session'
+import { composerInput, inputValue, setInputSelection, setInputValue, typeText } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 // #1025: ChatView calls useComposerReferences once per render, and only the composer input reads the draft text.
@@ -34,12 +35,12 @@ let root: ReturnType<typeof createRoot>
 const transcript: Message[] = Array.from({ length: 20 }, (_, index) => ({ id: `message-${index}`, sessionId: session.id,
   role: index % 2 ? 'assistant' : 'user', content: `Transcript message ${index}`, createdAt: new Date(index) }))
 
-function input() { return host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')! }
+function input() { return composerInput(host)! }
 function type(text: string) {
   act(() => {
     const element = input()
-    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(element, text)
-    element.setSelectionRange(text.length, text.length)
+    setInputValue(element, text)
+    setInputSelection(element, text.length, text.length)
     element.dispatchEvent(new Event('input', { bubbles: true }))
   })
 }
@@ -76,12 +77,41 @@ describe('ChatView composer draft isolation (#1025)', () => {
     const inputRenders = renders.input
     const words = 'Hello there, this draft keeps typing'
     for (let index = 2; index <= words.length; index += 1) type(words.slice(0, index))
-    expect(input().value).toBe(words)
+    expect(inputValue(input())).toBe(words)
     expect(renders.chatView).toBe(chatViewRenders)
     expect(renders.input).toBe(inputRenders + words.length - 1)
     expect(host.textContent).toContain('Transcript message 19')
+    // Saving the draft, which also follows every pause in typing, changes nothing that ChatView shows.
     act(() => window.dispatchEvent(new Event('pagehide')))
     expect(readChatComposerDraft(session.id).text).toBe(words)
+    expect(renders.chatView).toBe(chatViewRenders)
+  })
+
+  it('re-renders only the composer input while a message is typed after a leading skill token', () => {
+    const deploy = { id: 'deploy', title: 'Deploy', commandName: 'deploy', favorite: true, maker: '', review: '', dateCreated: '', dateUpdated: '', preview: '', filePath: '/skills/deploy.md' }
+    act(() => useAppStore.setState({ markdownStoreEntries: [deploy] }))
+    const key = (character: string) => act(() => typeText(input(), character))
+    // Typing the command itself shows the / list, which ChatView draws.
+    for (const character of '/dep') key(character)
+    expect(document.body.querySelector('[role="listbox"]')?.textContent).toContain('/deploy')
+    for (const character of 'loy ') key(character)
+    expect(inputValue(input())).toBe('/deploy ')
+    expect(input().querySelector('[data-skill="/skills/deploy.md"]')).not.toBeNull()
+    expect(document.body.querySelector('[role="listbox"]')).toBeNull()
+
+    // The message after the token is plain typing: the draft still starts with a /, and ChatView stays out of it.
+    const chatViewRenders = renders.chatView
+    const inputRenders = renders.input
+    const message = 'the staging branch, then tell me what changed'
+    for (const character of message) key(character)
+    expect(inputValue(input())).toBe(`/deploy ${message}`)
+    expect(renders.chatView).toBe(chatViewRenders)
+    expect(renders.input).toBe(inputRenders + message.length)
+    // Moving the caret inside the message does not involve ChatView either.
+    act(() => setInputSelection(input(), '/deploy the sta'.length))
+    key('X')
+    expect(inputValue(input())).toBe('/deploy the staXging branch, then tell me what changed')
+    expect(renders.chatView).toBe(chatViewRenders)
   })
 
   it('keeps the composer input out of streamed transcript renders', () => {
@@ -97,7 +127,7 @@ describe('ChatView composer draft isolation (#1025)', () => {
     expect(host.textContent).toContain('Streamed reply 4')
     expect(renders.chatView).toBeGreaterThan(chatViewRenders)
     expect(renders.input).toBe(inputRenders)
-    expect(input().value).toBe('Draft while streaming')
+    expect(inputValue(input())).toBe('Draft while streaming')
   })
 
   it('still renders ChatView for slash and mention palettes', () => {

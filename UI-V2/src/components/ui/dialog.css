@@ -76,10 +76,17 @@
   flex: 0 0 32px;
   width: 32px;
   height: 32px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--error-dim);
   color: var(--error);
 }
+
+/* A confirmation's message is its header description. In a short window the message scrolls; its title, error and buttons stay. */
+.uam-dialog--confirm .uam-dialog__header { flex-shrink: 1; min-height: 0; }
+.uam-dialog--confirm .uam-dialog__heading { display: flex; flex-direction: column; align-self: stretch; min-height: 0; }
+.uam-dialog--confirm .uam-dialog__title { flex-shrink: 0; }
+.uam-dialog--confirm .uam-dialog__description { min-height: 0; overflow-y: auto; }
+.uam-dialog--confirm .uam-dialog__body { flex: none; max-height: 30dvh; }
 
 /* Small screens: an 8px backdrop margin, and file and diff viewers fill the height inside it. */
 @media (max-width: 600px) {

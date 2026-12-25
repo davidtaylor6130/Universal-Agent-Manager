@@ -1,0 +1,20 @@
+/* Open choices: a tick mark, a name and a short explanation per row, in two columns where they fit. */
+.uam-choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 240px), 1fr)); gap: 0 var(--sp-4); }
+.uam-choices--fields { row-gap: var(--sp-3); }
+/* The tick lines up with the field's label; the hover tint reaches past it. */
+.uam-choice { display: flex; align-items: flex-start; gap: var(--sp-2); min-width: 0; margin-inline: calc(var(--sp-2) * -1); padding: 6px var(--sp-2); border-radius: var(--r-md); cursor: pointer; transition: background-color var(--dur-fast) var(--ease); }
+.uam-choice:hover:not(:has(> input:disabled)) { background: var(--surface-up); }
+.uam-choice:has(> input:focus-visible) { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
+.uam-choice > input { position: relative; top: 2px; }
+.uam-choice > input[type]:focus-visible { outline: none; }
+.uam-choice__label { display: block; font-size: var(--fs-sm); color: var(--text); }
+.uam-choice__detail { display: block; font-size: var(--fs-xs); color: var(--text-3); overflow-wrap: anywhere; }
+.uam-choice:has(> input:disabled) { cursor: not-allowed; }
+.uam-choice:has(> input:disabled:not(:checked)) .uam-choice__label { color: var(--text-3); }
+/* One bordered column, for a page that is about this one choice. */
+.uam-choices--card { grid-template-columns: minmax(0, 1fr); gap: 0; border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; }
+.uam-choices--card > .uam-choice { gap: var(--sp-3); margin-inline: 0; padding: var(--sp-3) var(--sp-4); border-radius: 0; }
+.uam-choices--card > .uam-choice + .uam-choice { border-top: 1px solid var(--border); }
+.uam-choices--card > .uam-choice:has(> input:checked) { background: var(--accent-dim); }
+.uam-choices--card .uam-choice__label { font-size: var(--fs-base); font-weight: var(--fw-medium); }
+.uam-choices--card .uam-choice__detail { margin-top: 2px; font-size: var(--fs-sm); color: var(--text-2); }

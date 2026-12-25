@@ -516,6 +516,35 @@ UAM_TEST(ManagedSubagentRestartRequiredEffortInheritanceIsScopedToEffectiveModel
 	}
 }
 
+UAM_TEST(ManagedSubagentInheritsTheSavedEffortOfItsParentsModel)
+{
+	const std::map<std::string, std::string> choices = {{"effort", "high"}, {"thinking", "on"}};
+	const std::map<std::string, std::string> without_effort = {{"thinking", "on"}};
+	const auto child_choices = [&](const std::string& model, const std::optional<std::string>& effort)
+	{
+		ManagedControlFixture fixture;
+		const auto workspace = fixture.temp.root / "workspace";
+		fs::create_directories(workspace);
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		auto& root = fixture.app.chats.front();
+		root.provider_id = "opencode-cli";
+		root.model_id = "vendor/parent-model";
+		root.provider_option_choices = choices;
+		root.workspace_directory = workspace.string();
+		std::string run_id, error;
+		if (!uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "plan", "Inspect.", &run_id, &error, "opencode-cli", model, false, effort))
+			throw TestFailure(error);
+		const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.app.chats.back().id);
+		UAM_ASSERT(saved.has_value());
+		UAM_ASSERT(fixture.app.chats.front().provider_option_choices == choices);
+		return saved->provider_option_choices;
+	};
+	UAM_ASSERT(child_choices("", std::nullopt) == choices);
+	UAM_ASSERT(child_choices("vendor/parent-model", std::nullopt) == choices);
+	UAM_ASSERT(child_choices("vendor/other-model", std::nullopt).empty());
+	UAM_ASSERT(child_choices("", std::string{}) == without_effort);
+}
+
 UAM_TEST(ManagedSubagentFinishedEpochPersistsAndLegacyRecordsRemainUnknown)
 {
 	ManagedControlFixture fixture;
@@ -815,7 +844,7 @@ UAM_TEST(ManagedSubagentRevisionSignalsOnlyCommittedOwnedRunChanges)
 	UAM_ASSERT(uam::io::WriteTextFile(agents / "worker.md",
 	    "---\nversion: 1\nname: worker\ndescription: Worker\nmode: subagent\nworkspaceAccess: read\nskills: []\ndelegates: []\n---\nInspect.\n"));
 	fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-	for (auto& chat : fixture.app.chats)
+	for (auto& chat : fixture.app.chats.EditAll())
 	{
 		chat.created_at = "1970-01-01 00:00:00";
 		chat.provider_id = "codex-cli";
@@ -1754,6 +1783,7 @@ namespace
 			UAM_ASSERT(loaded.runs.empty()); // Version-2 records never enter runtime admission.
 			inert_records = loaded.inert_managed.size();
 			(void)uam::AgentRunLedger::PruneExpired(app.data_root, loaded, &errors);
+			(void)uam::AgentRunLedger::MarkNonterminalInterrupted(app.data_root, &loaded.orphans, "manager_restarted", &errors);
 			auto owed = uam::AgentRunLedger::InterruptManagedRecords(app.data_root, std::move(loaded.inert_managed), "manager_restarted", &errors);
 			app.managed_result_recoveries.assign(owed.begin(), owed.end());
 		}
@@ -1769,6 +1799,24 @@ namespace
 	{
 		std::filesystem::last_write_time(path, std::filesystem::file_time_type::clock::now() - std::chrono::hours(24 * days));
 	}
+}
+
+UAM_TEST(InitialMentionChatStartsWithTheMemoryLevelOfItsRootChat)
+{
+	InitialMentionFixture fixture;
+	fixture.app.settings.memory_level_default = "strict";
+	fixture.Root().memory_level = "off";
+	fixture.Root().memory_enabled = false;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Root()));
+	const std::string run_id = fixture.Begin("inspect the fixture");
+	const AgentRun* run = fixture.LiveRun(run_id);
+	const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, run->transcript_chat_id);
+	UAM_ASSERT(saved.has_value());
+	UAM_ASSERT_EQ(saved->memory_level, std::string("off"));
+	UAM_ASSERT(!saved->memory_enabled);
+	const ChatSession* child = ChatDomainService().FindChatById(fixture.app, run->transcript_chat_id);
+	if (child != nullptr) UAM_ASSERT_EQ(child->memory_level, std::string("off"));
+	fixture.Cancel(run_id);
 }
 
 UAM_TEST(ManagedInitialOwnerThatLosesOwnershipEndsItsRunAndFreesItsSlot)
@@ -1793,6 +1841,40 @@ UAM_TEST(ManagedInitialOwnerThatLosesOwnershipEndsItsRunAndFreesItsSlot)
 	UAM_ASSERT(std::ranges::find(fixture.app.queued_agent_run_ids, run_id) == fixture.app.queued_agent_run_ids.end());
 	UAM_ASSERT(!fixture.app.pending_agent_run_cancellation_ids.contains(run_id));
 	UAM_ASSERT(!uam::AgentRunScheduler::HasPendingInitialMention(fixture.app, fixture.root_id));
+}
+
+UAM_TEST(ManagedInitialRunWithALongDamagedErrorIsStillSavedAsFailed)
+{
+	// The report below only counts while a provider process exists, so a waiting stand-in replaces any installed Codex.
+	TempDir provider("uam-initial-mention-codex");
+#if defined(_WIN32)
+	const std::filesystem::path shim = provider.root / "codex.cmd";
+	UAM_ASSERT(uam::io::WriteTextFile(shim, "@echo off\r\nmore > NUL\r\n"));
+	const char path_separator = ';';
+#else
+	const std::filesystem::path shim = provider.root / "codex";
+	UAM_ASSERT(uam::io::WriteTextFile(shim, "#!/bin/sh\ncat >/dev/null\n"));
+	std::error_code permissions_error;
+	std::filesystem::permissions(shim, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, permissions_error);
+	UAM_ASSERT(!permissions_error);
+	const char path_separator = ':';
+#endif
+	const char* existing_path = std::getenv("PATH");
+	ScopedEnvVar scoped_path("PATH", provider.root.string() + (existing_path == nullptr ? "" : (std::string(1, path_separator) + existing_path)));
+	InitialMentionFixture fixture(3);
+	const std::string run_id = fixture.Begin("Fail with a very long provider error.", {}, false);
+	const std::string transcript_id = fixture.LiveRun(run_id)->transcript_chat_id;
+	const std::string error = "Provider failed: " + std::string(1, '\0') + "\xff" + std::string(5U * 1024U, 'x');
+	UAM_ASSERT(PumpScheduler(fixture.app, [&]
+	{
+		// The turn fails as soon as its provider process exists; before that the report is ignored.
+		if (uam::AcpSessionState* session = uam::FindAcpSessionForChat(fixture.app, transcript_id))
+			uam::AgentRunScheduler::InitialTurnSettled(*session, "failed", error);
+		return SavedRun(fixture.app.data_root, run_id).status == "failed";
+	}));
+	const AgentRun saved = SavedRun(fixture.app.data_root, run_id);
+	UAM_ASSERT(saved.diagnostic.starts_with("Provider failed: \xEF\xBF\xBDxxx"));
+	UAM_ASSERT(saved.diagnostic.size() <= 4096U && saved.diagnostic.find('\0') == std::string::npos);
 }
 
 UAM_TEST(ManagedInitialTerminalResultIsDeliveredExactlyOnceAfterRestart)
@@ -2126,6 +2208,98 @@ UAM_TEST(AgentRunLedgerStartupPrunesExpiredTerminalRecordsAndKeepsLiveLineage)
 	const auto reloaded = uam::AgentRunLedger::LoadAll(fixture.app.data_root);
 	UAM_ASSERT(reloaded.errors.empty());
 	UAM_ASSERT_EQ(reloaded.runs.size(), std::size_t{4});
+}
+
+UAM_TEST(DelegatedChildOfAnAtAgentRunIsClosedAfterRestartAndExpiresWithItsParent)
+{
+	InitialMentionFixture fixture;
+	const std::string parent = fixture.Begin("Delegate one child, then stop.");
+	fixture.Cancel(parent);
+	AgentRun child = SavedRun(fixture.app.data_root, parent);
+	child.id = uam::AgentRunLedger::NewRunId();
+	child.parent_run_id = parent;
+	child.transcript_chat_id = "transcript-" + child.id;
+	child.depth = 2;
+	child.status = "running";
+	child.finished_at.clear();
+	child.finished_at_epoch_ms = 0;
+	child.result_delivery_id = child.id;
+	child.managed_continuation.reset();
+	child.started_at_epoch_ms = 1792141320000LL;
+	child.deadline_at_epoch_ms = child.started_at_epoch_ms + 1800000;
+	UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, child));
+	const auto path = [&](const std::string& id) { return fixture.app.data_root / "agent-runs" / (id + ".json"); };
+	// The parent is past its expiry while the child was written recently.
+	AgeFile(path(parent), 91);
+	{
+		RestartedApp restarted(fixture.app.data_root, fixture.app, fixture.root_id);
+		UAM_ASSERT(restarted.app.agent_runs.empty()); // The child of an inert record is never admitted or relaunched.
+	}
+	UAM_ASSERT(std::filesystem::exists(path(parent)));
+	const AgentRun closed = SavedRun(fixture.app.data_root, child.id);
+	UAM_ASSERT_EQ(closed.status, std::string("interrupted"));
+	UAM_ASSERT_EQ(closed.diagnostic_code, std::string("manager_restarted"));
+	UAM_ASSERT(uam::AgentRunLedger::LoadAllReadOnly(fixture.app.data_root).errors.empty());
+	// Once both are old, both records go at the same start.
+	for (const std::string& id : {parent, child.id}) AgeFile(path(id), 91);
+	{
+		RestartedApp restarted(fixture.app.data_root, fixture.app, fixture.root_id);
+	}
+	UAM_ASSERT(!std::filesystem::exists(path(parent)) && !std::filesystem::exists(path(child.id)));
+}
+
+UAM_TEST(AgentRunFilterTreatsAnOrphanAndItsInertParentAsOneFamily)
+{
+	uam::AgentRunLoadResult loaded;
+	const auto run = [](const std::string& id, const std::string& parent) { AgentRun made; made.id = id; made.parent_run_id = parent; return made; };
+	loaded.inert_managed = {run("hidden", ""), run("shown", "")};
+	loaded.orphans = {run("hidden-child", "hidden"), run("shown-child", "shown")};
+	uam::FilterInertAndOrphans(loaded, [](std::vector<AgentRun>& runs)
+	{
+		std::erase_if(runs, [](const AgentRun& item) { return item.id == "hidden" || item.parent_run_id == "hidden"; });
+	});
+	UAM_ASSERT_EQ(loaded.inert_managed.size(), std::size_t{1});
+	UAM_ASSERT_EQ(loaded.inert_managed.front().id, std::string("shown"));
+	UAM_ASSERT_EQ(loaded.orphans.size(), std::size_t{1});
+	UAM_ASSERT_EQ(loaded.orphans.front().id, std::string("shown-child"));
+}
+
+UAM_TEST(AgentRunRecordWithoutItsParentLeavesOtherChatsUsableAndExpires)
+{
+	ManagedControlFixture fixture;
+	const std::string gone = fixture.Add("other-root", {}, "completed");
+	const std::string orphan = fixture.Add("other-root", gone, "running");
+	const std::string kept = fixture.Add("root", {}, "completed");
+	const auto path = [&](const std::string& id) { return fixture.app.data_root / "agent-runs" / (id + ".json"); };
+	UAM_ASSERT(std::filesystem::remove(path(gone)));
+	const auto inspected = uam::AgentRunLedger::LoadAllReadOnly(fixture.app.data_root);
+	UAM_ASSERT(inspected.errors.empty());
+	UAM_ASSERT_EQ(inspected.runs.size(), std::size_t{1});
+	UAM_ASSERT_EQ(inspected.runs.front().id, kept);
+	UAM_ASSERT_EQ(inspected.orphans.size(), std::size_t{1}); // Still reported to whoever checks what a chat owns.
+	UAM_ASSERT_EQ(inspected.orphans.front().id, orphan);
+	uam::ManagedSubagentSnapshot snapshot;
+	UAM_ASSERT(uam::ManagedSubagentControlService::Capture(fixture.app, "root", &snapshot, nullptr));
+	UAM_ASSERT(uam::ManagedSubagentControlService::ReadDetached(snapshot, false).ready);
+	// Startup keeps it out of execution, closes it, and removes it once it is old.
+	auto loaded = uam::AgentRunLedger::LoadAll(fixture.app.data_root);
+	UAM_ASSERT_EQ(loaded.runs.size(), std::size_t{1});
+	UAM_ASSERT_EQ(loaded.errors.size(), std::size_t{1});
+	UAM_ASSERT_EQ(uam::AgentRunLedger::PruneExpired(fixture.app.data_root, loaded), std::size_t{0});
+	UAM_ASSERT(uam::AgentRunLedger::MarkNonterminalInterrupted(fixture.app.data_root, &loaded.orphans, "manager_restarted"));
+	AgeFile(path(orphan), 91);
+	loaded = uam::AgentRunLedger::LoadAll(fixture.app.data_root);
+	UAM_ASSERT_EQ(uam::AgentRunLedger::PruneExpired(fixture.app.data_root, loaded), std::size_t{1});
+	UAM_ASSERT(!std::filesystem::exists(path(orphan)) && loaded.orphans.empty());
+	UAM_ASSERT(std::filesystem::exists(path(kept)));
+	// A real cycle is damage, not a leftover, and still makes the read incomplete.
+	const std::string first = fixture.Add("other-root", {}, "completed");
+	const std::string second = fixture.Add("other-root", first, "completed");
+	AgentRun looped = SavedRun(fixture.app.data_root, first);
+	looped.parent_run_id = second;
+	looped.depth = 2;
+	UAM_ASSERT(uam::AgentRunLedger::Save(fixture.app.data_root, looped));
+	UAM_ASSERT(!uam::AgentRunLedger::LoadAllReadOnly(fixture.app.data_root).errors.empty());
 }
 
 UAM_TEST(AgentRunSchedulerCapsOneParentAtHalfTheRunningSlotsAndKeepsItsQueueOrder)

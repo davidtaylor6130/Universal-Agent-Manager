@@ -27,8 +27,10 @@ vi.mock('./MainPanel', () => ({
 import { AppShell, pushStackedAlert, updateNoticeText } from './AppShell'
 import { moveResourceToCollection } from '../sidebar/CollectionMenuItems'
 import { FILE_MANAGER_NAME } from '../../utils/shortcuts'
+import { VIEWPORT_MENU_Z_INDEX } from '../ui/ViewportMenu'
 import { APP_FAILURE_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice } from '../../utils/appFailure'
 import { retainUnconfirmedFolderChoice, retainUnconfirmedFolderRestart } from '../settings/dataFolderSettings'
+import { setInputValue } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -66,6 +68,7 @@ describe('AppShell', () => {
       commitPanelWidthPx: 420,
       shellActionNotification: '',
       statusLine: '',
+      pendingDeletion: null,
       appVersion: 'V4.1.0',
       updateChecksEnabled: true,
       updateLastCheckedAt: new Date().toISOString(),
@@ -75,6 +78,183 @@ describe('AppShell', () => {
       acpBindingBySessionId: {},
       cliBindingBySessionId: {},
     })
+  })
+
+  it('says once which unused worktrees hold work and why, and opens the page that asks', async () => {
+    const question = { id: 'one', state: 's1', folder: '/data/worktrees/one', source: '/repo', branch: 'uam/one', chatId: '', changed: ['a.txt'], changedCount: 1, ignored: [], ignoredCount: 0, commits: 2, snapshot: false, shared: false, submodules: false, savedCopy: false, told: false }
+    const answers: unknown[] = []
+    useAppStore.setState({ updateChecksEnabled: false, worktreeCleanup: { questions: [question, { ...question, id: 'told', told: true }], saved: [] } })
+    window.cefQuery = ({ request, onSuccess }) => { const { action, payload } = JSON.parse(request); if (action === 'answerWorktreeCleanup') answers.push(payload); onSuccess('{}') }
+    const host = document.createElement('div'); document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      const alerts = () => Array.from(host.querySelectorAll('[data-testid="transient-alert"]')).filter((alert) => alert.textContent?.includes('An unused worktree still holds work'))
+      expect(alerts()).toHaveLength(1)
+      expect(host.querySelector('[role="alertdialog"]')).toBeNull()
+      expect(answers).toEqual([{ id: 'one', state: 's1', answer: 'told' }])
+      act(() => useAppStore.setState({ worktreeCleanup: { questions: [{ ...question }], saved: [] } }))
+      expect(alerts()).toHaveLength(1)
+      expect(answers).toHaveLength(1)
+      await act(async () => (host.querySelector('[data-notification-bell]') as HTMLButtonElement).click())
+      const row = Array.from(host.querySelectorAll<HTMLElement>('.uam-np-row')).find((entry) => entry.textContent?.includes('An unused worktree still holds work'))!
+      expect(row.textContent).toContain('one: 1 changed file, 2 commits on no other branch')
+      await act(async () => row.querySelector<HTMLButtonElement>('button[aria-label="Review"]')!.click())
+      expect(useAppStore.getState().isSettingsOpen).toBe(true)
+    } finally {
+      act(() => root.unmount()); host.remove(); delete window.cefQuery
+      useAppStore.setState({ isSettingsOpen: false, requestedSettingsSection: null, worktreeCleanup: { questions: [], saved: [] } })
+    }
+  })
+
+  it('names what a deletion could not remove, retries it once and withdraws the notice when it finishes', async () => {
+    const message = 'Some deleted items could not be removed yet'
+    const pending = { detail: 'Chat “Alpha”: /home/me/.gemini/tmp/a belongs to another user.', attempt: 1, retrying: false }
+    const actions: string[] = []
+    let finishRetry = () => {}
+    useAppStore.setState({ updateChecksEnabled: false, pendingDeletion: pending })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { action } = JSON.parse(request)
+        actions.push(action)
+        if (action === 'retryPendingDeletion') finishRetry = () => onSuccess('{}')
+        else onSuccess('{}')
+      }
+      const retries = () => actions.filter((action) => action === 'retryPendingDeletion')
+      const toasts = () => Array.from(host.querySelectorAll('[data-testid="transient-alert"]')).filter((alert) => alert.textContent?.includes(message))
+      expect(toasts()).toHaveLength(1)
+      await act(async () => (host.querySelector('[data-notification-bell]') as HTMLButtonElement).click())
+      const panel = host.querySelector('[data-testid="notifications-panel"]')!
+      const rows = () => Array.from(panel.querySelectorAll<HTMLElement>('.uam-np-row')).filter((row) => row.textContent?.includes(message))
+      const tryAgain = () => rows()[0].querySelector<HTMLButtonElement>('button[aria-label="Try again"]')!
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].textContent).toContain(pending.detail)
+
+      // The whole try is one request, and a retrying flip changes neither the row nor the alert.
+      await act(async () => tryAgain().click())
+      expect(tryAgain().getAttribute('aria-busy')).toBe('true')
+      const reported = vi.fn()
+      window.addEventListener(APP_FAILURE_EVENT, reported)
+      act(() => useAppStore.setState({ pendingDeletion: { ...pending, retrying: true } }))
+      await act(async () => tryAgain().click())
+      expect(retries()).toHaveLength(1)
+      await act(async () => finishRetry())
+      act(() => useAppStore.setState({ pendingDeletion: { ...pending } }))
+      window.removeEventListener(APP_FAILURE_EVENT, reported)
+      expect(reported).not.toHaveBeenCalled()
+      expect(rows()).toHaveLength(1)
+
+      // A dismissal covers that try only.
+      await act(async () => rows()[0].querySelector<HTMLButtonElement>(`button[aria-label="Dismiss ${message}"]`)!.click())
+      await vi.waitFor(() => expect(rows()).toHaveLength(0))
+      act(() => useAppStore.setState({ pendingDeletion: { detail: 'Second try: still not removed.', attempt: 2, retrying: false } }))
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].textContent).toContain('Second try: still not removed.')
+
+      act(() => useAppStore.setState({ pendingDeletion: { detail: 'Third try: still not removed.', attempt: 3, retrying: false } }))
+      expect(rows()).toHaveLength(1)
+      expect(rows()[0].textContent).toContain('Third try')
+
+      act(() => useAppStore.setState({ pendingDeletion: null }))
+      expect(rows()).toHaveLength(0)
+      expect(toasts()).toHaveLength(0)
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+    }
+  })
+
+  it('asks about existing history only after the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const { action } = JSON.parse(request)
+      actions.push(action)
+      onSuccess(action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    }
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto', startupNativeImports: { ...importsBefore, generation: 'scan-1', phase: 'ready', totalCount: 1 } })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
+      expect(actions).not.toContain('getLegacyChatImports')
+      expect(actions).not.toContain('getStartupNativeImports')
+      await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Skip setup')!.click())
+      expect(actions).toContain('dismissGettingStarted')
+      expect(actions).toContain('getStartupNativeImports')
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the Settings page opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => {
+      const { action } = JSON.parse(request)
+      actions.push(action)
+      onSuccess(action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    }
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto', startupNativeImports: { ...importsBefore, generation: 'scan-1', phase: 'ready', totalCount: 1 } })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      expect(document.body.querySelectorAll('[aria-modal="true"]')).toHaveLength(1)
+      expect(actions).not.toContain('getLegacyChatImports')
+      expect(actions).not.toContain('getStartupNativeImports')
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => document.body.querySelector<HTMLButtonElement>('[aria-label="Open Agents"]')!.click())
+      expect(actions).toContain('dismissGettingStarted')
+      expect(useAppStore.getState().isSettingsOpen).toBe(true)
+      expect(actions).not.toContain('getStartupNativeImports')
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().openStartupNativeImportReview())
+      expect(actions).toContain('getStartupNativeImports')
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setSettingsOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isSettingsOpen: false, requestedSettingsSection: null, startupNativeImportReviewSequence: 0, startupNativeImports: importsBefore })
+    }
+  })
+
+  it('asks about existing history only after the New chat window opened from the first-run guide is closed', async () => {
+    const importsBefore = useAppStore.getState().startupNativeImports
+    window.cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'getLegacyChatImports' ? '{"sources":[{"path":"/old","chatCount":2}]}' : '{}')
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: true, gettingStartedView: 'auto' })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => root.render(<AppShell />))
+      for (let step = 0; step < 4; step++) await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
+      await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('.uam-dialog__footer button')).find((button) => button.textContent === 'New chat')!.click())
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(true)
+      expect(document.body.textContent).not.toContain('Chat history from a previous version')
+      await act(async () => useAppStore.getState().setNewChatModalOpen(false))
+      expect(document.body.textContent).toContain('Chat history from a previous version')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      delete window.cefQuery
+      useAppStore.setState({ gettingStartedPending: false, gettingStartedView: 'auto', isNewChatModalOpen: false, startupNativeImports: importsBefore })
+    }
   })
 
   it('shows the update count and opens a full sidebar panel', async () => {
@@ -286,7 +466,7 @@ describe('AppShell', () => {
       act(() => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'JSON')!.click())
       const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="MCP JSON"]')!
       act(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '[{"name":"draft"}]')
+        setInputValue(editor, '[{"name":"draft"}]')
         editor.dispatchEvent(new Event('input', { bubbles: true }))
       })
       await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Usage"]')!.click(); await import('../usage/UsagePage') })
@@ -388,6 +568,48 @@ describe('AppShell', () => {
     expect(host.querySelector('[aria-label="Settings workspace"]')).toBeNull()
     act(() => root.unmount())
     host.remove()
+  })
+
+  it('opens New chat from the guide in Settings with the cursor in it, and only after unsaved edits are settled', async () => {
+    useAppStore.setState({ updateChecksEnabled: false, gettingStartedPending: false, gettingStartedView: 'closed', isNewChatModalOpen: false, refreshCustomThemes: vi.fn(async () => true), mcpServers: [] })
+    const host = document.body.appendChild(document.createElement('div'))
+    const outside = document.body.appendChild(document.createElement('input'))
+    const root = createRoot(host)
+    const button = (label: string, scope: ParentNode = document.body) => Array.from(scope.querySelectorAll<HTMLButtonElement>('button')).find((item) => item.textContent === label)!
+    const newChatFromGuide = async () => {
+      await act(async () => useAppStore.getState().openGettingStarted())
+      for (let step = 0; step < 4; step++) await act(async () => button('Next').click())
+      await act(async () => button('New chat', document.body.querySelector('.uam-dialog__footer')!).click())
+    }
+    try {
+      await act(async () => root.render(<AppShell />))
+      outside.focus()
+      await act(async () => { useAppStore.getState().setSettingsOpen(true); await import('../settings/SettingsModal') })
+      act(() => host.querySelector<HTMLButtonElement>('[aria-label="MCP servers"]')!.click())
+      act(() => button('JSON', host).click())
+      const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="MCP JSON"]')!
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, '[{"name":"draft"}]')
+        editor.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await newChatFromGuide()
+      expect(document.body.querySelector('[aria-label="Discard unsaved MCP changes"]')).toBeTruthy()
+      expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: true, isNewChatModalOpen: false })
+      await act(async () => button('Discard changes').click())
+
+      outside.focus()
+      await act(async () => useAppStore.getState().setSettingsOpen(true))
+      await newChatFromGuide()
+      await vi.waitFor(() => expect(host.querySelector('[aria-label="Settings workspace"]')).toBeNull())
+      expect(useAppStore.getState()).toMatchObject({ isSettingsOpen: false, isNewChatModalOpen: true })
+      expect(document.activeElement).not.toBe(outside)
+      expect(document.activeElement?.closest('[aria-modal="true"]')?.getAttribute('aria-label') ?? document.activeElement?.closest('[aria-modal="true"]')?.textContent).toContain('New chat')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+      outside.remove()
+      useAppStore.setState({ gettingStartedView: 'auto', isSettingsOpen: false, isNewChatModalOpen: false })
+    }
   })
 
   it('offers notification-specific actions for missing workspace folders', async () => {
@@ -1983,8 +2205,7 @@ describe('AppShell', () => {
       .toBe('Update available: Homelab SSH helper 5.0.0-alpha-13')
   })
 
-  // David explicitly superseded composer-clearance on 2026-10-21: bottom edge, allow covering Send.
-  // Prior R3 collision/R4 clearance receipts and the original test preimage remain immutable evidence.
+  // The bottom right corner is the preferred place, on top of the message box: see docs/ui/notifications.md.
   it('stays at the GUI bottom edge as composers grow and permits covering Send while keeping the rail alignment', async () => {
     vi.useFakeTimers()
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
@@ -2002,13 +2223,15 @@ describe('AppShell', () => {
     try {
       act(() => reportAppFailure('A private layout failure', 'Retained detail'))
       const surface = alertSurface()!
-      const send = new DOMRect(1068, 750, 32, 32) // Prior collision is now intentionally permitted.
+      const send = new DOMRect(1068, 750, 32, 32)
       const rect = surface.getBoundingClientRect()
       expect(surface.getAttribute('aria-hidden')).toBeNull()
       expect(surface.style.bottom).toBe('16px')
       expect(rect.bottom).toBe(784)
       expect(rect.right).toBe(1220)
       expect(rect.width).toBe(360)
+      // The model picker and other menus open over a notice, never under it.
+      expect(Number(surface.style.zIndex)).toBeLessThan(VIEWPORT_MENU_Z_INDEX)
       expect(Math.min(rect.right, send.right) - Math.max(rect.left, send.left)).toBeGreaterThan(0)
       expect(Math.min(rect.bottom, send.bottom) - Math.max(rect.top, send.top)).toBeGreaterThan(0)
       expect(fixture.observed.has(dock)).toBe(false)
@@ -2085,7 +2308,7 @@ describe('AppShell', () => {
       expect(surface.getBoundingClientRect().bottom).toBe(284)
       expect(surface.getBoundingClientRect().top).toBeGreaterThanOrEqual(96)
       // The stack (and so one long notice) is capped at 30% of the 300px window, less padding.
-      expect(Number.parseFloat(text.style.maxHeight)).toBe(80)
+      expect(Number.parseFloat(text.style.maxHeight)).toBe(54)
       expect(text.style.overflowY).toBe('auto')
       expect(text.tabIndex).toBe(0)
       expect(text.textContent).toBe(message.trim())
@@ -2301,9 +2524,9 @@ describe('AppShell', () => {
     try {
       await act(async () => root.render(<AppShell />))
       const panes = document.createElement('div')
-      panes.innerHTML = '<div class="uam-chat-pane" data-focused="false"><textarea class="uam-composer-textarea">Other</textarea></div><div class="uam-chat-pane" data-focused="true"><textarea class="uam-composer-textarea">Draft</textarea></div>'
+      panes.innerHTML = '<div class="uam-chat-pane" data-focused="false"><div class="uam-composer-input" contenteditable="true" tabindex="0">Other</div></div><div class="uam-chat-pane" data-focused="true"><div class="uam-composer-input" contenteditable="true" tabindex="0">Draft</div></div>'
       host.appendChild(panes)
-      const input = panes.querySelectorAll('textarea')[1]
+      const input = panes.querySelectorAll('.uam-composer-input')[1]
       const key = () => new KeyboardEvent('keydown', { key: 'L', ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true })
       const event = key()
       act(() => host.dispatchEvent(event))
@@ -2315,7 +2538,7 @@ describe('AppShell', () => {
       act(() => modal.dispatchEvent(blocked))
       expect(document.activeElement).toBe(modal)
       expect(blocked.defaultPrevented).toBe(false)
-      expect(input.value).toBe('Draft')
+      expect(input.textContent).toBe('Draft')
     } finally { act(() => root.unmount()); host.remove() }
   })
 

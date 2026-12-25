@@ -289,7 +289,7 @@ UAM_TEST(GeminiJournalOpenedStreamBoundaryIncludesHeldReplacement)
 	auto waiting = at_open.get_future();
 	auto reader = std::async(std::launch::async, [&]
 	{
-		return uam::gemini::FoldHistoryJournalFile(file, 0, true, [&](const fs::path& requested, std::ifstream& input)
+		return uam::gemini::FoldHistoryJournalFile(file, 0, true, [&](const fs::path& requested, uam::io::ReadFileStream& input)
 		{
 			at_open.set_value();
 			release.wait();
@@ -629,7 +629,7 @@ UAM_TEST(GeminiCanceledParentReadsAndDiscoveryPreserveAuthoritativeHistory)
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(file), original);
 	// Hold a real opened stream, then cancel before the initial bounded read.
 	std::stop_source after_open;
-	const auto interrupted = uam::gemini::detail::ReadHistoryFile(file, 0, true, true, [&](const fs::path& requested, std::ifstream& input)
+	const auto interrupted = uam::gemini::detail::ReadHistoryFile(file, 0, true, true, [&](const fs::path& requested, uam::io::ReadFileStream& input)
 	{
 		const bool opened = uam::io::OpenReadFile(requested, input);
 		after_open.request_stop();
@@ -1377,6 +1377,82 @@ UAM_TEST(GeminiTerminalFinalSyncPersistsCompletedJournalWhileStillRunning)
 		UAM_ASSERT_EQ(selected->messages.back().content, saved->messages.back().content);
 	}
 #endif
+}
+
+UAM_TEST(GeminiTerminalFinalSyncKeepsChatSettings)
+{
+#if UAM_ENABLE_RUNTIME_GEMINI_CLI
+	for (const bool with_queue_journal : {false, true})
+	{
+		GeminiTerminalSyncConsumerFixture fixture(1);
+		auto& app = fixture.app;
+		ChatSession chat = fixture.local;
+		chat.uam_agent_id = "plan"; chat.uam_control_explicitly_disabled = true; chat.git_base_branch_override = "release/2"; chat.computer_use_backend = "uam";
+		chat.created_by_chat_id = "creator-1"; chat.routing_mode = "automatic"; chat.routing_source_folder_id = "route-folder";
+		chat.settled_at = "2026-10-16T12:00:00Z"; chat.snoozed_until_ms = 1800000000000; chat.custom_icon = {"text", "AB"};
+		if (!with_queue_journal)
+		{
+			uam::AcpQueuedUserPromptState prompt; prompt.text = "Held follow-up"; prompt.id = "queued-1";
+			chat.acp_queued_prompts = {prompt}; chat.acp_queue_held = true;
+		}
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+		if (with_queue_journal)
+		{
+			uam::AcpQueuedUserPromptState prompt; prompt.text = "Held follow-up"; prompt.id = "queued-1";
+			chat.acp_queued_prompts = {prompt}; chat.acp_queue_held = true;
+			UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(app.data_root, chat));
+		}
+		const auto before = ChatRepository::LoadLocalChat(app.data_root, chat.id, true);
+		UAM_ASSERT(before && before->acp_queued_prompts.size() == 1);
+		ChatSession& live_row = app.chats.Edit(*std::ranges::find_if(app.chats, [&](const ChatSession& row) { return row.id == chat.id; }));
+		live_row = *before;
+		// The Computer Use switch and its chosen window live only in memory.
+		live_row.computer_use_enabled = true; live_row.computer_use_target_id = "window-7";
+
+		auto terminal = std::make_unique<uam::CliTerminalState>();
+		terminal->terminal_id = "fixture-terminal"; terminal->frontend_chat_id = chat.id; terminal->attached_chat_id = chat.id; terminal->attached_session_id = kParent;
+		terminal->turn_state = uam::CliTerminalTurnState::Idle; terminal->lifecycle_state = uam::CliTerminalLifecycleState::Stopped;
+		app.cli_terminals.push_back(std::move(terminal)); // Default platform handles remain invalid; no process is launched.
+		uam::SyncCliTerminalToNativeHistory(app, *app.cli_terminals.front());
+		AwaitGeminiTerminalSavedAndLiveCompletion(fixture);
+
+		const auto saved = ChatRepository::LoadLocalChat(app.data_root, chat.id, true);
+		const ChatSession* live = ChatDomainService().FindChatById(app, chat.id);
+		UAM_ASSERT(saved && live != nullptr);
+		for (const ChatSession* row : {&*saved, live})
+		{
+			UAM_ASSERT_EQ(row->uam_agent_id, std::string("plan"));
+			UAM_ASSERT(row->uam_control_explicitly_disabled);
+			UAM_ASSERT(row->git_base_branch_override == before->git_base_branch_override);
+			UAM_ASSERT_EQ(row->computer_use_backend, std::string("uam"));
+			UAM_ASSERT_EQ(row->created_by_chat_id, std::string("creator-1"));
+			UAM_ASSERT_EQ(row->routing_mode, std::string("automatic"));
+			UAM_ASSERT_EQ(row->routing_source_folder_id, std::string("route-folder"));
+			UAM_ASSERT_EQ(row->settled_at, before->settled_at);
+			UAM_ASSERT_EQ(row->snoozed_until_ms, before->snoozed_until_ms);
+			UAM_ASSERT_EQ(row->custom_icon.value, std::string("AB"));
+			UAM_ASSERT(row->acp_queued_prompts.size() == 1 && row->acp_queued_prompts.front().text == "Held follow-up" && row->acp_queue_held);
+		}
+		UAM_ASSERT(live->computer_use_enabled);
+		UAM_ASSERT_EQ(live->computer_use_target_id, std::string("window-7"));
+	}
+#endif
+}
+
+UAM_TEST(SidebarRefreshKeepsComputerUseOfARefreshedChat)
+{
+	TempDir temp("uam-sidebar-refresh-computer-use");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession chat;
+	chat.id = "chat-1"; chat.provider_id = "gemini-cli"; chat.title = "Chat"; chat.messages.push_back({MessageRole::User, "Question"});
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	chat.computer_use_enabled = true; chat.computer_use_target_id = "window-7";
+	app.chats = {chat};
+	ChatHistorySyncService().MergeSidebarChatsPreservingCurrent(app, {chat.id});
+	UAM_ASSERT_EQ(app.chats.size(), std::size_t(1));
+	UAM_ASSERT(app.chats.front().computer_use_enabled);
+	UAM_ASSERT_EQ(app.chats.front().computer_use_target_id, std::string("window-7"));
 }
 
 UAM_TEST(GeminiTerminalSyncReloadPreservesSelectedUnsavedLiveTail)

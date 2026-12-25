@@ -2,29 +2,39 @@
 .uam-composer-surface {
   /* Theme-linked edge so the composer never blends into the chat background. */
   border: 1px solid var(--composer-border, color-mix(in srgb, var(--text) 16%, transparent));
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--surface);
   box-shadow: var(--elev-1);
   overflow: visible;
 }
 
-.uam-composer-textarea {
+.uam-composer-input {
   border: none;
   background: transparent;
   color: var(--text);
   padding: 10px 12px;
   outline: none;
+  /* Plain-text draft: newlines and runs of spaces show as typed, and long words wrap like a textarea's. */
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  cursor: text;
 }
-/* The borderless textarea fills the composer, so the composer surface draws its keyboard focus ring. */
-.uam-composer-surface:has(.uam-composer-textarea:focus-visible) { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
+.uam-composer-input[aria-disabled="true"] { cursor: default; }
+.uam-composer-input:empty::before {
+  content: attr(data-placeholder);
+  color: var(--text-3);
+  pointer-events: none;
+}
+/* The borderless input fills the composer, so the composer surface draws its keyboard focus ring. */
+.uam-composer-surface:has(.uam-composer-input:focus-visible) { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
-/* Keep the existing toolbar and native textarea; only compact their own controls. */
+/* Keep the existing toolbar; only compact its own controls. */
 .uam-composer-input-row {
   position: relative;
   overflow: hidden;
 }
 
-.uam-composer-input-row > textarea {
+.uam-composer-input-row > .uam-composer-input {
   display: block;
   min-width: 0;
   text-indent: var(--agent-prefix-width, 0px);
@@ -33,8 +43,52 @@
   line-height: 1.55;
 }
 
+/* A library skill written inline as /command: an atomic chip that matches a sent message's command chip. */
+.uam-composer-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  height: 20px;
+  max-width: 100%;
+  margin: 0 1px;
+  padding: 0 var(--sp-1) 0 var(--sp-2);
+  border: 1px solid var(--border);
+  border-radius: var(--r-sm);
+  background: var(--surface-up);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: var(--fs-xs);
+  line-height: 1;
+  /* The input's agent-prefix indent is inherited; a chip has no first line of its own to indent. */
+  text-indent: 0;
+  white-space: nowrap;
+  vertical-align: middle;
+  /* Sits on the text line without making it taller. */
+  margin-block: -2px;
+  cursor: default;
+}
+/* A selection that covers the chip selects it whole. */
+.uam-composer-chip[data-selected] { background: color-mix(in srgb, var(--accent) 65%, var(--bg)); border-color: transparent; }
+.uam-composer-chip[data-selected] .uam-composer-chip__icon { color: var(--text); }
+.uam-composer-chip__icon { flex-shrink: 0; color: var(--accent); }
+.uam-composer-chip__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.uam-composer-chip-tip {
+  position: fixed;
+  z-index: 2000;
+  transform: translateY(calc(-100% - 6px));
+  pointer-events: none;
+}
+@media (forced-colors: active) {
+  .uam-composer-input:empty::before { color: GrayText; }
+  .uam-composer-chip { outline: 1px solid Highlight; outline-offset: 1px; }
+  .uam-composer-chip[data-selected] { forced-color-adjust: none; background: Highlight; color: HighlightText; }
+  .uam-composer-chip[data-selected] .uam-composer-chip__icon { color: HighlightText; }
+  .uam-composer-chip__icon { color: CanvasText; }
+}
+
 .uam-composer-agent {
-  color: hsl(var(--agent-hue) 70% 72%);
+  /* Mixed toward the text colour so the name reads on light and dark surfaces alike. */
+  color: color-mix(in srgb, hsl(var(--agent-hue) 70% 60%) 60%, var(--text));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -68,7 +122,7 @@
   width: 3px;
   height: 3px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--text-3);
 }
 
 .uam-composer-choice {
@@ -79,7 +133,7 @@
   height: 26px;
   padding: 0 8px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--surface-up) 72%, transparent);
   color: var(--text-2);
   font-size: var(--fs-sm);
@@ -121,7 +175,7 @@
 .uam-model-picker-rail-button:disabled { cursor: default; }
 .uam-model-picker-favorite { opacity: 0.85; }
 .uam-model-picker-favorite:hover { opacity: 1; }
-.uam-model-picker .uam-menu-select__option { border-radius: 6px; }
+.uam-model-picker .uam-menu-select__option { border-radius: var(--r-sm); }
 
 /* Options menu: on/off rows use the shared Switch; label and icon are the click target. */
 .uam-cmenu__toggle { cursor: default; }
@@ -145,3 +199,10 @@
   pointer-events: none;
   transition: opacity var(--dur-fast) var(--ease), visibility 0s linear var(--dur-fast);
 }
+
+/* Computer use history: time, action and result on one line; the action takes the space and wraps. */
+.uam-computer-history { margin: 0; padding: 0; list-style: none; font-size: var(--fs-sm); color: var(--text); }
+.uam-computer-history__row { display: flex; align-items: flex-start; gap: 12px; padding: 6px 4px; line-height: 20px; }
+.uam-computer-history__row + .uam-computer-history__row { border-top: 1px solid var(--border); }
+.uam-computer-history__text { display: flex; flex: 1; min-width: 0; flex-direction: column; overflow-wrap: anywhere; }
+.uam-computer-history__status { display: inline-flex; height: 20px; flex-shrink: 0; align-items: center; gap: 6px; }

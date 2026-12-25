@@ -84,6 +84,17 @@ namespace
 		return metadata.dump();
 	}
 
+	/// OpenCode lists each effort of a model as a model too ("provider/model/high"), so picking one also picks the effort.
+	bool ModelNamesItsEffort(const uam::AppState& app, const uam::AcpSessionState* session, const ChatSession& chat, const std::string& model_id)
+	{
+		const std::string base = model_id.substr(0, model_id.rfind('/'));
+		if (base == model_id) return false;
+		if (session != nullptr && std::ranges::find(session->available_models, base, &uam::AcpModelState::id) != session->available_models.end()) return true;
+		return app.provider_model_catalog != nullptr && std::ranges::any_of(
+		    app.provider_model_catalog->GetCachedProviderModels(chat.provider_id, uam::paths::PortablePathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), chat.execution_host_id),
+		    [&base](const nlohmann::json& model) { return uam::nlohmann_json::TrimmedStringValue(model, {"id"}) == base; });
+	}
+
 	bool NativeChildOpenWorkspacesMatch(const ChatSession& parent, const ChatSession& child)
 	{
 		return uam::strings::NonEmptyOrFallback(parent.execution_host_id, "local") ==
@@ -564,7 +575,7 @@ void UamQueryHandler::HandleOpenNativeSessionChat(CefRefPtr<CefBrowser> browser,
 						        {
 							        if (work->staged_new)
 							        {
-								        std::erase_if(m_app.chats, [&](const ChatSession& row) { return row.id == native_id && row.metadata_incarnation == work->metadata.incarnation; });
+								        m_app.chats.erase_if([&](const ChatSession& row) { return row.id == native_id && row.metadata_incarnation == work->metadata.incarnation; });
 								        work->staged_new = false;
 							        }
 							        restore_selection();
@@ -613,7 +624,7 @@ void UamQueryHandler::HandleOpenNativeSessionChat(CefRefPtr<CefBrowser> browser,
 						        std::swap(*current, *work->retired); // Old heavy graph retires on the same worker owner.
 						        work->staged_new = false;
 						        request->cache_filled = true;
-						        ChatDomainService().SortChatsByRecent(m_app.chats);
+						        ChatDomainService().SortChatsByRecent(m_app);
 						        if (select) ChatDomainService().SelectChatById(m_app, native_id); else restore_selection();
 						        work->outcome = AsyncSuccess({{"chatId", native_id}});
 						        const auto complete_ack = [this, browser, work, request, finish](AsyncCefResult& ack)
@@ -809,6 +820,7 @@ void UamQueryHandler::HandleOpenNativeSessionChat(CefRefPtr<CefBrowser> browser,
 		    snapshot->updated_at = uam::strings::NonEmptyOrFallback(snapshot->messages.empty() ? std::string{} : snapshot->messages.back().created_at, snapshot->updated_at);
 		    if (request->stop_requested()) return AsyncFailure(409, "Child history preparation was stopped.");
 		    std::vector<ChatSession> local_summaries = ChatRepository::LoadLocalChatSummariesReadOnly(data_root, request->get_token());
+		    uam::HidePendingDeletionChats(data_root, local_summaries);
 		    std::unordered_map<std::string, std::string> revisions;
 		    for (ChatSession& local : local_summaries)
 		    {
@@ -1119,14 +1131,14 @@ uam::query_handler_async::AsyncCefResult UamQueryHandler::FinishOpenNativeSessio
 		return AsyncFailure(500, FailureDetailOrFallback(m_app.status_line, "Failed to persist selected chat."));
 	}
 
-	ChatDomainService().SortChatsByRecent(m_app.chats);
+	ChatDomainService().SortChatsByRecent(m_app);
 	if (select_chat) ChatDomainService().SelectChatById(m_app, target_chat_id);
 	else desktop_selection.Restore();
 	if (publish) uam::PushStateUpdateIfChanged(browser, m_app);
 	return AsyncSuccess(nlohmann::json{{"chatId", target_chat_id}});
 }
 
-/// Maps the runtime's busy/pending/not-ready refusals to one plain sentence; nullopt for anything else.
+/// Maps the runtime's busy/pending/not-ready/unavailable-mode refusals to one plain sentence; nullopt for anything else.
 static std::optional<std::string> LiveSettingBusyRefusal(const std::string& error, std::string_view setting)
 {
 	const std::string busy_prefix = "Cannot change structured runtime " + std::string(setting) + " while ";
@@ -1137,6 +1149,7 @@ static std::optional<std::string> LiveSettingBusyRefusal(const std::string& erro
 		return runtime + " is busy; try again after the current turn.";
 	}
 	if (error == busy_prefix + "another session setting change is pending.") return std::string("Another setting change is still pending; try again when it finishes.");
+	if (error == uam::kAgentHasNoPlanMode || error == uam::kAgentStaysInAutopilot || error == uam::kAgentStaysInAcceptEdits) return error;
 	if (error == "ACP session is not ready.") return std::string("The provider is still starting; try again when it is ready.");
 	return std::nullopt;
 }
@@ -1314,6 +1327,8 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 	const std::string previous_service_tier = chat->service_tier;
 	const bool previous_service_tier_explicit = chat->service_tier_explicit;
 	const std::string previous_updated_at = chat->updated_at;
+	const auto previous_option_choices = chat->provider_option_choices;
+	if (chat->model_id != model_id && ModelNamesItsEffort(m_app, session, *chat, model_id)) chat->provider_option_choices.erase("effort");
 	chat->model_id = model_id;
 	chat->reasoning_effort = reasoning_effort;
 	chat->service_tier = service_tier;
@@ -1328,6 +1343,7 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 		chat->service_tier = previous_service_tier;
 		chat->service_tier_explicit = previous_service_tier_explicit;
 		chat->updated_at = previous_updated_at;
+		chat->provider_option_choices = previous_option_choices;
 		cb->Failure(500, save_refusal);
 		return;
 	}
@@ -1343,6 +1359,7 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 			chat->service_tier = previous_service_tier;
 			chat->service_tier_explicit = previous_service_tier_explicit;
 			chat->updated_at = previous_updated_at;
+			chat->provider_option_choices = previous_option_choices;
 			(void)ChatHistorySyncService().SaveChatWithStatus(m_app, *chat, "Chat model reverted.", "Chat model changed in UI, but failed to revert.");
 			cb->Failure(409, LiveModelRefusal(acp_error));
 			return;
@@ -1751,6 +1768,9 @@ void UamQueryHandler::HandleListUamAgents(CefRefPtr<CefBrowser>, const nlohmann:
 		    {"description", agent.description},
 		    {"mode", agent.mode},
 		    {"builtIn", agent.built_in},
+		    {"workspaceAccess", agent.workspace_access},
+		    {"allowCommands", agent.command_limits.allow},
+		    {"denyCommands", agent.command_limits.deny},
 		});
 	}
 	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", catalog.errors}}.dump());
@@ -1854,7 +1874,8 @@ void UamQueryHandler::HandleListAgentDefinitions(CefRefPtr<CefBrowser>, const nl
 	{
 		agents.push_back({{"id", agent.id}, {"description", agent.description}, {"mode", agent.mode}, {"workspaceAccess", agent.workspace_access},
 		                  {"skills", agent.skills}, {"delegates", agent.delegates}, {"instructions", agent.instructions}, {"builtIn", agent.built_in},
-		                  {"maxWorkspaceAccess", agent.max_workspace_access}, {"scope", scope}});
+		                  {"maxWorkspaceAccess", agent.max_workspace_access}, {"scope", scope},
+		                  {"allowCommands", agent.command_limits.allow}, {"denyCommands", agent.command_limits.deny}, {"outsideReads", agent.outside_reads}});
 	};
 	for (const uam::AgentDefinition& agent : global.definitions) append(agent, "global");
 	if (!workspace_root.empty())
@@ -1869,14 +1890,28 @@ void UamQueryHandler::HandleListAgentDefinitions(CefRefPtr<CefBrowser>, const nl
 			if (std::ranges::find(errors, error) == errors.end()) errors.push_back(error);
 		}
 	}
-	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", std::move(errors)}}.dump());
+	// Copilot CLI is the one provider route that can keep command limits; the editor says when this computer cannot use it.
+	const std::string copilot = uam::provider_ids::kCopilotCli;
+	const std::string limits_refusal = uam::AgentDefinitionService::CommandLimitsRouteRefusal(copilot,
+	    uam::AgentDefinitionService::LaunchExecutionCapability(m_app.settings, copilot, std::string(uam::execution_hosts::kLocalHostId),
+	        uam::AgentDefinitionService::ExecutionCapabilityForProvider(copilot)), true);
+	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", std::move(errors)}, {"commandLimitsRunHere", limits_refusal.empty()}}.dump());
 }
 
 void UamQueryHandler::HandleSaveAgentDefinition(CefRefPtr<CefBrowser>, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	uam::AgentDefinition agent;
+	bool is_new = false;
+	// Only an editor that shows the agent's permissions sends them, and then all of them; otherwise the saved file keeps its own.
+	const bool permissions = payload.contains("allowCommands") || payload.contains("denyCommands") || payload.contains("outsideReads");
 	try
 	{
+		if (permissions)
+		{
+			agent.command_limits.allow = payload.at("allowCommands").get<std::vector<std::string>>();
+			agent.command_limits.deny = payload.at("denyCommands").get<std::vector<std::string>>();
+			agent.outside_reads = payload.at("outsideReads").get<std::string>();
+		}
 		agent.id = payload.at("id").get<std::string>();
 		agent.description = payload.at("description").get<std::string>();
 		agent.mode = payload.at("mode").get<std::string>();
@@ -1884,10 +1919,11 @@ void UamQueryHandler::HandleSaveAgentDefinition(CefRefPtr<CefBrowser>, const nlo
 		agent.skills = payload.value("skills", std::vector<std::string>{});
 		agent.delegates = payload.value("delegates", std::vector<std::string>{});
 		agent.instructions = payload.at("instructions").get<std::string>();
+		is_new = payload.value("isNew", false);
 	}
 	catch (const nlohmann::json::exception&) { cb->Failure(400, "Agent fields are missing or invalid."); return; }
 	std::string error;
-	if (!uam::AgentDefinitionService::SaveGlobalAgent(m_app.data_root, agent, &error)) { cb->Failure(400, error); return; }
+	if (!uam::AgentDefinitionService::SaveGlobalAgent(m_app.data_root, agent, &error, permissions, is_new)) { cb->Failure(400, error); return; }
 	cb->Success("{}");
 }
 
@@ -2161,6 +2197,9 @@ void UamQueryHandler::HandleResumeAgentRun(CefRefPtr<CefBrowser> browser, const 
 		cb->Failure(409, FailureDetailOrFallback(error, "Managed run could not be resumed."));
 		return;
 	}
+	// The request names only the run, so its chat's UAM tools are renewed here rather than with the other user actions.
+	if (const auto run = std::ranges::find(m_app.agent_runs, new_run_id, &AgentRun::id); run != m_app.agent_runs.end())
+		uam::UamControlService::RenewForUserActivity(m_app, run->root_chat_id);
 	uam::PushStateUpdateIfChanged(browser, m_app);
 	cb->Success(nlohmann::json{{"runId", new_run_id}, {"status", "queued"}}.dump());
 }
@@ -2398,9 +2437,9 @@ void UamQueryHandler::HandleSetComputerUseControl(CefRefPtr<CefBrowser> browser,
 		cb->Failure(409, "Use the provider's controls for provider computer use.");
 		return;
 	}
-	if (requested == "running" && !chat->computer_use_enabled)
+	if (requested != "stopped" && !chat->computer_use_enabled)
 	{
-		cb->Failure(409, "Enable computer use before resuming it.");
+		cb->Failure(409, "Computer Use is off for this chat. Turn it on before pausing or resuming it.");
 		return;
 	}
 
@@ -2463,7 +2502,7 @@ void UamQueryHandler::HandleSetComputerUseSettings(CefRefPtr<CefBrowser> browser
 			if ((chat == nullptr || uam::computer_use::AvailableForChat(*chat)) && HasComputerUseOwnership(m_app, chat_id, chat != nullptr && chat->computer_use_enabled))
 				owned_ids.insert(chat_id);
 		}
-		for (ChatSession& chat : m_app.chats)
+		for (ChatSession& chat : m_app.chats.EditAll())
 		{
 			if (uam::computer_use::AvailableForChat(chat) && HasComputerUseOwnership(m_app, chat.id, chat.computer_use_enabled))
 				owned_ids.insert(chat.id);

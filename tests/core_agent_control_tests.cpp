@@ -231,7 +231,7 @@ UAM_TEST(OpenCodePermissionFeedbackDoesNotWaitForInteractionTimestampStorage)
 	});
 	UAM_ASSERT(locked.wait_for(std::chrono::seconds(2)) == std::future_status::ready);
 	const std::chrono::steady_clock::time_point started = std::chrono::steady_clock::now();
-	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"command":"cat private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
+	const bool handled = uam::ProcessAcpLineForTests(app, session, app.chats.front(), R"({"jsonrpc":"2.0","id":51,"method":"session/request_permission","params":{"toolCall":{"toolCallId":"private-read","title":"Read controlled fixture","kind":"read","status":"pending","rawInput":{"filePath":"private-fixture.txt"}},"options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},{"optionId":"reject","name":"Reject","kind":"reject_once"}]}})");
 	const std::chrono::steady_clock::duration elapsed = std::chrono::steady_clock::now() - started;
 	publication.join();
 	UAM_ASSERT(handled);
@@ -300,7 +300,7 @@ UAM_TEST(OpenCodePermissionReviewUsesIsolatedVerdictsAndPersistsOwnedResults)
 		nlohmann::json frame = {{"jsonrpc", "2.0"}, {"id", 88}, {"method", "session/request_permission"},
 		    {"params", {{"toolCall", {{"toolCallId", "reviewed-tool"}, {"title", scenario == "doom" ? "doom_loop" : "Read controlled fixture"},
 		    {"kind", "read"}, {"status", "pending"}, {"rawInput", scenario == "sensitive" ?
-		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"command", "cat private-fixture.txt"}}}}},
+		    nlohmann::json{{"password", "fixture-private"}} : nlohmann::json{{"filePath", "private-fixture.txt"}}}}},
 		    {"options", nlohmann::json::array({{{"optionId", "once"}, {"name", "Allow once"}, {"kind", "allow_once"}},
 		    {{"optionId", "always"}, {"name", "Allow always"}, {"kind", "allow_always"}},
 		    {{"optionId", "reject"}, {"name", "Reject"}, {"kind", "reject_once"}}})}}}};
@@ -634,7 +634,7 @@ UAM_TEST(ManualCompactionRejectionDrainsQueuedUserFollowup)
 	chat.id = "compact";
 	chat.provider_id = "codex-cli";
 	chat.workspace_directory = temp.root.string();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	app.chats.push_back(chat);
 	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
 	uam::AcpSessionState& session = *app.acp_sessions.back();
@@ -1297,7 +1297,9 @@ UAM_TEST(UamControlCapabilityBoundsGoalAuthorityReplayRateCancellationAndRestart
 
 	capability = issue();
 	app.uam_control_capabilities.front().expires_at_epoch_ms = 2999999;
-	UAM_ASSERT(!call(capability, "expired", "goal_get", nlohmann::json::object(), 3000000).value("ok", true));
+	const nlohmann::json expired = call(capability, "expired", "goal_get", nlohmann::json::object(), 3000000);
+	UAM_ASSERT(!expired.value("ok", true));
+	UAM_ASSERT(expired.value("error", "").find("Ask the user to send a message in this chat") != std::string::npos);
 	capability = issue();
 	uam::UamControlService::RevokeForSession(app, *raw_session);
 	UAM_ASSERT(!call(capability, "revoked", "goal_get").value("ok", true));
@@ -3772,6 +3774,8 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	root.workspace_directory = "/opt/containers/project";
 	root.created_at = uam::time::TimestampNow();
 	root.updated_at = root.created_at;
+	root.memory_level = "off";
+	root.memory_enabled = false;
 	app.folders.push_back({root.folder_id, "Homelab workspace", root.workspace_directory,
 	                       false, root.execution_host_id});
 	app.chats.push_back(root);
@@ -3829,6 +3833,7 @@ UAM_TEST(AgentRunSchedulerResumesInterruptedRunsAsNewDurableContinuations)
 	UAM_ASSERT_EQ(app.chats.back().folder_id, root.folder_id);
 	UAM_ASSERT_EQ(app.chats.back().execution_host_id, root.execution_host_id);
 	UAM_ASSERT_EQ(app.chats.back().workspace_directory, root.workspace_directory);
+	UAM_ASSERT_EQ(app.chats.back().memory_level, std::string("off"));
 	UAM_ASSERT(app.chats.back().native_session_id.empty());
 	UAM_ASSERT_EQ(app.queued_agent_run_ids.back(), resumed_id);
 	UAM_ASSERT(!uam::AgentRunScheduler::ResumeInterrupted(
@@ -4464,6 +4469,14 @@ UAM_TEST(HtmlViewOpenedCopyFolderRefusesLinksAndExpiresOldCopies)
 	UAM_ASSERT(!uam::html_view::PrepareOpenedCopyFolder(temp.root / "plain-file"));
 }
 
+UAM_TEST(ConsoleMessagesAreQuotedOnlyForUamsOwnInterface)
+{
+	for (const std::string own : {"uam://app/assets/index-1a2b.js", "uam://app/index.html", "file:///Applications/UAM/UI-V2/dist/assets/index.js"})
+		UAM_ASSERT(uam::cef::IsUamInterfaceScript(own));
+	for (const std::string page : {"uam://app/html-view-frame.html", "uam://app/html-view-frame.html?1#x", "about:srcdoc", "data:text/html,x", "https://example.com/a.js", ""})
+		UAM_ASSERT(!uam::cef::IsUamInterfaceScript(page));
+}
+
 UAM_TEST(UiNavigationAllowsTheFrameHostOnlyInSubframesAndNeverOpensSubframeUrls)
 {
 	using uam::cef::NavigationDecision;
@@ -4567,6 +4580,100 @@ namespace
 			return nlohmann::json::parse(text);
 		}
 	};
+}
+
+UAM_TEST(UamToolsPauseWithoutUserActivityAndResumeWithIt)
+{
+	HtmlViewControlFixture fixture;
+	auto& capability = fixture.app.uam_control_capabilities.front();
+	const auto file = [&](const std::string& id, const std::string& method, nlohmann::json arguments)
+	{
+		const nlohmann::json request{{"requestId", id}, {"method", method}, {"arguments", std::move(arguments)}};
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.directory / "requests" / (id + ".json"),
+		    uam::UamControlService::SignRequestForTests(request, capability.request_key).dump()));
+		(void)uam::UamControlService::ProcessPendingRequests(fixture.app);
+	};
+	const auto near_full_lifetime = [&] { return capability.expires_at_epoch_ms > uam::time::SystemEpochMillisecondsNow() + 23LL * 60 * 60 * 1000; };
+	file("connect", "_mcp_initialized", {{"connectionId", "connection-a"}});
+	UAM_ASSERT(fixture.Reply("connect").value("ok", false));
+
+	// An agent's own calls never extend its access.
+	const std::int64_t soon = uam::time::SystemEpochMillisecondsNow() + 60000;
+	capability.expires_at_epoch_ms = soon;
+	file("agent-call", "goal_get", nlohmann::json::object());
+	UAM_ASSERT_EQ(capability.expires_at_epoch_ms, soon);
+
+	// The connection outlives its access, so a late call learns how to resume instead of finding nothing to talk to.
+	capability.expires_at_epoch_ms = 1;
+	file("late", "goal_get", nlohmann::json::object());
+	UAM_ASSERT_EQ(fixture.app.uam_control_capabilities.size(), std::size_t{1});
+	UAM_ASSERT_EQ(fixture.session->uam_control_capability_id, fixture.capability);
+	const nlohmann::json late = fixture.Reply("late");
+	UAM_ASSERT(!late.value("ok", true));
+	UAM_ASSERT(late.value("error", "").find("Ask the user to send a message in this chat") != std::string::npos);
+	file("beat", "_mcp_heartbeat", {{"connectionId", "connection-a"}});
+	UAM_ASSERT(fixture.Reply("beat").value("ok", false));
+	UAM_ASSERT_EQ(capability.expires_at_epoch_ms, std::int64_t{1});
+
+	// Another chat's activity changes nothing; this chat's does, for it and for a subagent it started.
+	uam::UamControlService::RenewForUserActivity(fixture.app, "another-chat");
+	uam::UamControlService::RenewForUserActivity(fixture.app, "");
+	UAM_ASSERT_EQ(capability.expires_at_epoch_ms, std::int64_t{1});
+	uam::UamControlService::RenewForUserActivity(fixture.app, "chat-html-runtime");
+	UAM_ASSERT(near_full_lifetime());
+	file("resumed", "goal_get", nlohmann::json::object());
+	// A read-only tool replies once a background save has made its audit record durable.
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+	while (!std::filesystem::exists(fixture.directory / "responses" / "resumed.json") && std::chrono::steady_clock::now() < deadline)
+	{
+		(void)uam::UamControlService::ProcessPendingRequests(fixture.app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	}
+	UAM_ASSERT(fixture.Reply("resumed").value("ok", false));
+	capability.chat_id = "parent-chat";
+	capability.expires_at_epoch_ms = 1;
+	uam::UamControlService::RenewForUserActivity(fixture.app, "parent-chat");
+	UAM_ASSERT(near_full_lifetime());
+
+	// With no live owner the connection still ends, and activity cannot bring it back.
+	capability.chat_id = "chat-html-runtime";
+	fixture.session->running = false;
+	capability.expires_at_epoch_ms = 1;
+	uam::UamControlService::RenewForUserActivity(fixture.app, "chat-html-runtime");
+	UAM_ASSERT_EQ(capability.expires_at_epoch_ms, std::int64_t{1});
+	(void)uam::UamControlService::ProcessPendingRequests(fixture.app);
+	UAM_ASSERT(fixture.app.uam_control_capabilities.empty());
+	UAM_ASSERT(!std::filesystem::exists(fixture.directory));
+}
+
+UAM_TEST(UamQuestionStaysAnswerableAfterItsToolsPause)
+{
+	HtmlViewControlFixture fixture;
+	const nlohmann::json asked = uam::UamControlService::HandleRequestForTests(fixture.app, fixture.capability,
+	    {{"requestId", "question"}, {"method", "user_question"}, {"arguments", {{"question", "Which one?"}, {"options", nlohmann::json::array({"First", "Second"})}}}},
+	    uam::time::SystemEpochMillisecondsNow());
+	UAM_ASSERT(asked.value("pendingApproval", false));
+	fixture.app.uam_control_capabilities.front().expires_at_epoch_ms = 1;
+	(void)uam::UamControlService::ProcessPendingRequests(fixture.app);
+	const auto card = uam::UamControlService::PendingApprovalForChat(fixture.app, "chat-html-runtime");
+	UAM_ASSERT(card.has_value());
+	// The bridge renews first, because answering is the user's own activity.
+	uam::UamControlService::RenewForUserActivity(fixture.app, "chat-html-runtime");
+	std::string error;
+	UAM_ASSERT(uam::UamControlService::ResolveApproval(fixture.app, "chat-html-runtime", card->request_id_json, {{"userQuestion", {"Second"}}}, &error));
+	UAM_ASSERT(fixture.Reply("question").value("ok", false));
+}
+
+UAM_TEST(HtmlViewToolsTellAgentsThatPagesAreCheckedAndShownStraightAway)
+{
+	for (const nlohmann::json& tool : uam::UamControlService::ToolDefinitionsForTests())
+	{
+		const std::string name = tool.value("name", ""), description = tool.value("description", "");
+		if (name != "html_view_preview" && name != "html_view_publish") continue;
+		UAM_ASSERT(description.find("runs once in a hidden sandbox") != std::string::npos);
+		UAM_ASSERT(description.find("not_run") == std::string::npos);
+		UAM_ASSERT(description.find("chooses Run") == std::string::npos);
+	}
 }
 
 UAM_TEST(HtmlViewPublishReturnsThrownPageErrorsThroughTheToolResult)

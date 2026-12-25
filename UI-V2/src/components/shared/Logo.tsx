@@ -10,7 +10,7 @@ export function Logo({ size = 22, showText = true }: LogoProps) {
         src="./app_icon.png"
         width={size}
         height={size}
-        style={{ flexShrink: 0, borderRadius: 4, display: 'block' }}
+        style={{ flexShrink: 0, borderRadius: 'var(--r-sm)', display: 'block' }}
         alt="UAM"
         draggable={false}
       />

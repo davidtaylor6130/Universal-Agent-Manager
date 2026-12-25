@@ -141,10 +141,9 @@ it('routes a managed result by exact run, retains delivery status and survives g
   } finally { act(() => root.unmount()); host.remove(); window.cefQuery = previous; useAppStore.setState(snapshot, true) }
 })
 
-it('guards disconnected managed Open without disabling the actual companion transport', async () => {
+it('guards disconnected managed Open', async () => {
   const host = document.createElement('div'); const root = createRoot(host)
   const previous = window.cefQuery
-  const location = window.location.href
   window.cefQuery = undefined
   try {
     const render = () => root.render(<SubagentGroup sourceChatId="connection-parent" tools={[{ ...tools[0], title: 'uam_agent_result', subAgentChildren: undefined, subAgentId: 'managed-run', subAgentTitle: 'Managed review' }]} />)
@@ -152,10 +151,7 @@ it('guards disconnected managed Open without disabling the actual companion tran
     await act(async () => { const panel = host.querySelector('details')!; panel.open = true; panel.dispatchEvent(new Event('toggle', { bubbles: true })) })
     expect(host.querySelector<HTMLButtonElement>('[aria-label="Open Managed review"]')!.disabled).toBe(true)
     expect(host.textContent).toContain('Connect to UAM')
-    window.history.replaceState({}, '', '/companion')
-    await act(async () => render())
-    expect(host.querySelector<HTMLButtonElement>('[aria-label="Open Managed review"]')!.disabled).toBe(false)
-  } finally { act(() => root.unmount()); host.remove(); window.cefQuery = previous; window.history.replaceState({}, '', location) }
+  } finally { act(() => root.unmount()); host.remove(); window.cefQuery = previous }
 })
 
 

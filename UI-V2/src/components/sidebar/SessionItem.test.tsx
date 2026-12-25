@@ -1,5 +1,6 @@
 import { act, Profiler } from 'react'
 import { createRoot } from 'react-dom/client'
+import { cancelNewChatComposerFocus } from './startNewChatInFolder'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore, type AcpAttentionKind, type AcpBinding } from '../../store/useAppStore'
 import type { Session } from '../../types/session'
@@ -18,7 +19,7 @@ import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLea
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-const originalActions = { setActiveSession: useAppStore.getState().setActiveSession, setSessionPinned: useAppStore.getState().setSessionPinned, moveResourceToCollection: useAppStore.getState().moveResourceToCollection }
+const originalActions = { setActiveSession: useAppStore.getState().setActiveSession, setSessionPinned: useAppStore.getState().setSessionPinned, moveResourceToCollection: useAppStore.getState().moveResourceToCollection, addSession: useAppStore.getState().addSession }
 
 const now = new Date('2026-01-01T12:00:00.000Z')
 
@@ -484,7 +485,7 @@ describe('SessionItem status icons', () => {
     // The row's one interactive element holds no other control; its action buttons are siblings.
     expect(open?.querySelector('button, [role="button"], input')).toBeNull()
     expect(actions?.parentElement).toBe(row)
-    expect(Array.from(row?.querySelectorAll('span') ?? []).find((span) => span.textContent === 'Chat 1')?.className).toContain('text-[13px]')
+    expect(Array.from(row?.querySelectorAll('span') ?? []).find((span) => span.textContent === 'Chat 1')?.className).toContain('text-base')
     expect(actions?.className).toContain('absolute')
     expect(actions?.className).toContain('opacity-0')
     expect(actions?.className).toContain('group-hover:opacity-100')
@@ -690,33 +691,6 @@ describe('SessionItem status icons', () => {
 
     act(() => root.unmount())
     host.remove()
-  })
-
-  it('marks only the exact active chat in the companion branch list', () => {
-    const previousPath = window.location.pathname
-    window.history.pushState({}, '', '/companion')
-    const rootSession = { ...makeSession(), id: 'chat-root', branchRootChatId: 'chat-root' }
-    const branchSession = { ...makeSession(), id: 'chat-branch', parentChatId: 'chat-root', branchRootChatId: 'chat-root' }
-    useAppStore.setState({ sessions: [rootSession, branchSession], activeSessionId: 'chat-root' })
-    const host = document.createElement('div')
-    document.body.appendChild(host)
-    const root = createRoot(host)
-    act(() => root.render(<>
-      <SessionItem sessionId="chat-root" session={rootSession} familySessionIds={['chat-root', 'chat-branch']} />
-      <SessionItem sessionId="chat-branch" session={branchSession} familySessionIds={['chat-root', 'chat-branch']} />
-    </>))
-
-    const frame = (id: string) => host.querySelector('[data-testid="session-row-' + id + '"]')!.closest('.uam-sb-row')!
-    expect(frame('chat-root').querySelector('[aria-label="Selected chat"]')).toBeTruthy()
-    expect(frame('chat-branch').querySelector('[aria-label="Selected chat"]')).toBeNull()
-
-    act(() => useAppStore.setState({ activeSessionId: 'chat-branch' }))
-    expect(frame('chat-root').querySelector('[aria-label="Selected chat"]')).toBeNull()
-    expect(frame('chat-branch').querySelector('[aria-label="Selected chat"]')).toBeTruthy()
-
-    act(() => root.unmount())
-    host.remove()
-    window.history.pushState({}, '', previousPath)
   })
 
   it('keeps a failed delete confirmation visible with its error', async () => {
@@ -1176,15 +1150,42 @@ describe('SessionItem status icons', () => {
         'RenameF2',
         'Regenerate title',
         'Pin chat',
-        'Icon…',
+        'Change icon',
         '---',
         'Copy',
         'Snooze',
         'Move to collection',
         '---',
-        'Delete…Del',
+        'DeleteDel',
       ])
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  it('never writes an older title back when an open rename field is left untouched', () => {
+    const renameSession = vi.fn()
+    const original = useAppStore.getState().renameSession
+    useAppStore.setState({ renameSession })
+    const { host, root } = renderSessionItem()
+    const field = () => host.querySelector<HTMLInputElement>('input[aria-label^="Rename"]')
+    const open = () => act(() => { host.querySelector('[data-testid="session-row-chat-1"]')!.dispatchEvent(new KeyboardEvent('keydown', { key: 'F2', bubbles: true })) })
+    const retitle = (name: string) => act(() => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => ({ ...session, name })) })))
+    try {
+      open()
+      retitle('Generated title')
+      act(() => field()!.blur())
+      expect(field()).toBeNull()
+      expect(renameSession).not.toHaveBeenCalled()
+
+      // A real edit is still saved, and the field opens on the current title.
+      open()
+      expect(field()!.value).toBe('Generated title')
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, 'My title')
+        field()!.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      act(() => field()!.blur())
+      expect(renameSession).toHaveBeenCalledExactlyOnceWith('chat-1', 'My title')
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ renameSession: original }) }
   })
 
   it('moves a chat to a collection from its right-click menu', async () => {
@@ -1219,6 +1220,23 @@ describe('SessionItem status icons', () => {
       expect(useAppStore.getState()).toMatchObject({ isNewChatModalOpen: true, newChatFolderId: 'project', newChatWorktreeContext: null })
       expect(document.body.querySelector('[role="menu"][aria-label="Actions for Chat 1"]')).toBeNull()
     } finally { act(() => useAppStore.getState().setNewChatModalOpen(false)); act(() => root.unmount()); host.remove() }
+  })
+
+  it('starts a blank chat straight in a local chat workspace without the dialog', async () => {
+    const addSession = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({
+      addSession, folders: [{ id: 'project', name: 'Project', directory: '/tmp/project', parentId: null, isExpanded: true, createdAt: now }],
+      providers: [{ id: 'codex-cli', name: 'Codex', shortName: 'Codex', color: '', description: '', supportsCli: true, supportsStructured: true, structuredProtocol: 'acp' }],
+      providerAvailability: [], defaultNewChatProviderId: 'codex-cli', cliVersionManager: { providers: [] },
+    })
+    const { host, root } = renderSessionItem()
+    try {
+      act(() => host.querySelector('[data-testid="session-row-chat-1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true })))
+      const create = Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'New chat in this workspace')!
+      await act(async () => { create.click(); await Promise.resolve() })
+      expect(addSession).toHaveBeenCalledWith('New chat', 'project', 'codex-cli', '', '')
+      expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
+    } finally { cancelNewChatComposerFocus(); act(() => root.unmount()); host.remove() }
   })
 
   it('omits New chat in this workspace for a chat without a workspace', () => {

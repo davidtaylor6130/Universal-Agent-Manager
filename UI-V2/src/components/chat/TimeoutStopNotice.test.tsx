@@ -21,16 +21,15 @@ it('explains a timeout stop with its name and value and restarts with one action
     act(() => restart.click())
     expect(onRestart).toHaveBeenCalledTimes(1)
     expect(restart.disabled).toBe(true)
-    await act(async () => { finish({ tone: 'info', message: 'Timeout raised to 45 min. This turn already produced output, so send a follow-up to continue it.' }) })
-    expect(restart.disabled).toBe(false)
-    const notice = host.querySelector('[role="status"].uam-notice')!
-    expect(notice.textContent).toContain('Timeout raised to 45 min')
-    expect(notice.querySelectorAll('[role="status"], [role="alert"]')).toHaveLength(0)
-    act(() => restart.click())
     await act(async () => { finish({ tone: 'error', message: 'The turn did not restart: refused.' }) })
+    const notice = host.querySelector('[role="status"].uam-notice')!
     const alert = host.querySelector('[role="alert"]')!
     expect(alert.textContent).toContain('did not restart')
     expect(notice.contains(alert)).toBe(false)
+    // A refused restart can be tried again.
+    expect(restart.isConnected).toBe(true)
+    expect(restart.disabled).toBe(false)
+    expect(notice.querySelector('[aria-label="Dismiss timeout notice"]')).not.toBeNull()
   } finally {
     act(() => root.unmount())
     host.remove()
@@ -79,7 +78,7 @@ it('formats timeout values and reads the native timeout stop', () => {
 it('puts the previous timeout back when the restart is refused', async () => {
   const saved: number[] = []
   const saveTimeout = async (seconds: number) => { saved.push(seconds); return true }
-  const base = { previous: 900, raised: 1800, queued: false, retryable: true, saveTimeout }
+  const base = { previous: 900, raised: 1800, retryable: true, saveTimeout }
   expect(await restartWithRaisedTimeout({ ...base, retry: async () => ({ ok: false, error: 'refused.' }) })).toEqual({ tone: 'error', message: 'The turn did not restart: refused.' })
   expect(saved).toEqual([1800, 900])
   saved.length = 0

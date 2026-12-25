@@ -37,4 +37,10 @@ describe('Permission rule notice', () => {
     show(permission)
     expect(document.querySelector('[data-testid="permission-rule-notice"]')).toBeNull()
   })
+
+  it('never highlights a lasting approval, whatever order the options come in', () => {
+    show({ ...permission, options: [{ id: 'always', name: 'Allow always', kind: 'allow_always' }, ...permission.options] })
+    const highlighted = [...document.querySelectorAll('button.uam-btn--primary')].map((button) => button.textContent)
+    expect(highlighted).toEqual(['Allow once'])
+  })
 })

@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
-import { createRequestId, isCompanionContext, sendToCEF, type CEFRequest, type CEFResponse } from '../../ipc/cefBridge'
-import { Button, ConfirmDialog, Tooltip, usePresence, Reveal } from '../ui'
+import { createRequestId, sendToCEF, type CEFRequest, type CEFResponse } from '../../ipc/cefBridge'
+import { RefreshCw } from 'lucide-react'
+import { Button, ConfirmDialog, IconButton, Tooltip, usePresence, Reveal } from '../ui'
 import { failureDetail, reportAppFailure } from '../../utils/appFailure'
 import { SettingRow, SettingsLoading, SettingsSection } from './SettingsPrimitives'
 import { observesFolderChoice, parseDataFolderSettings, readUnconfirmedFolderChoice, retainUnconfirmedFolderChoice,
@@ -27,7 +28,6 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   const [restartAttempt, setRestartAttempt] = useState(readUnconfirmedFolderRestart)
   const busyRef = useRef(false)
   const alive = useRef(true)
-  const companion = isCompanionContext()
   const remember = (value: UnconfirmedFolderChoice | null) => {
     retainUnconfirmedFolderChoice(value)
     if (alive.current) setUnconfirmed(value)
@@ -58,9 +58,9 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   }
   useEffect(() => {
     alive.current = true
-    if (!companion) void refresh()
+    void refresh()
     return () => { alive.current = false }
-  }, [companion])
+  }, [])
   useImperativeHandle(ref, () => ({ requestLeave: (next) => { if (!busyRef.current && !candidate && !restartConfirmation) next() } }))
   const choose = async () => {
     if (!settings || !settings.canChange || unconfirmed || restartAttempt || !start()) return
@@ -115,10 +115,9 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
   const restartNote = usePresence(Boolean(restartAttempt))
   const shownRestart = useRef(restartAttempt)
   if (restartAttempt) shownRestart.current = restartAttempt
-  if (companion) return <SettingsSection title="Application data folder"><SettingRow title="Desktop folder choice" description="Change the data folder on the main computer." /></SettingsSection>
   if (!settings && busy) return <SettingsLoading label="Loading application data folder" rows={1} />
   const blocked = busy || !settings?.canChange || Boolean(unconfirmed) || Boolean(restartAttempt)
-  return <SettingsSection title="Application data folder" actions={<Button size="sm" disabled={busy} onClick={() => void refresh()}>Refresh folder state</Button>}>
+  return <SettingsSection title="Application data folder" actions={<IconButton size="sm" icon={<RefreshCw size={14} aria-hidden />} label="Refresh folder state" disabled={busy} onClick={() => void refresh()} />}>
     <Reveal open={!!settings}>{settings && <SettingRow title="Current folder" description={settings.externalOverride ? 'Set by the startup environment.' : 'Chats and application history are stored here.'}
       control={<Button size="sm" disabled={blocked || Boolean(settings.pendingFolder)} onClick={() => void choose()}>Choose folder…</Button>}>
       <p className="text-sm break-all" style={{ color: 'var(--text-2)', fontFamily: 'var(--font-mono)' }}>{settings.currentFolder}</p>
@@ -129,9 +128,9 @@ export const DataFolderSettingsSection = forwardRef<DataFolderSettingsHandle>(fu
         <Tooltip label="Restart is available after the folder change is validated"><span className="inline-flex"><Button size="sm" disabled={blocked || !settings?.restartReady} onClick={() => setRestartConfirmation(true)}>Restart to use folder</Button></span></Tooltip></div>}>
       <p className="text-sm break-all" style={{ color: 'var(--text-2)', fontFamily: 'var(--font-mono)' }}>{shownPending.current}</p>
     </SettingRow></div>}
-    <Reveal open={!!(settings)}><p role="status" aria-live="polite" className="p-3 text-xs" style={{ color: 'var(--text-2)' }}>{settings?.message}</p></Reveal>
-    {unconfirmedNote.mounted && <p role="status" aria-live="polite" className="p-3 text-xs uam-presence" data-state={unconfirmedNote.closing ? 'closed' : 'open'} style={{ color: 'var(--text-2)' }}>Unconfirmed {shownUnconfirmed.current?.action === 'chooseDataFolder' ? 'folder choice' : 'cancellation'}{shownUnconfirmed.current?.folder ? `: ${shownUnconfirmed.current.folder}` : ''}. The request may have reached UAM. Refresh its state before making another change.</p>}
-    {restartNote.mounted && <p role="status" aria-live="polite" className="p-3 text-xs uam-presence" data-state={restartNote.closing ? 'closed' : 'open'} style={{ color: 'var(--text-2)' }}>Restart requested for {shownRestart.current?.folder}. This does not confirm migration. Folder changes remain held until the application reopens.</p>}
+    <Reveal open={Boolean(settings?.message)}><p role="status" aria-live="polite" className="py-3 text-xs" style={{ color: 'var(--text-2)' }}>{settings?.message}</p></Reveal>
+    {unconfirmedNote.mounted && <p role="status" aria-live="polite" className="py-3 text-xs uam-presence" data-state={unconfirmedNote.closing ? 'closed' : 'open'} style={{ color: 'var(--text-2)' }}>Unconfirmed {shownUnconfirmed.current?.action === 'chooseDataFolder' ? 'folder choice' : 'cancellation'}{shownUnconfirmed.current?.folder ? `: ${shownUnconfirmed.current.folder}` : ''}. The request may have reached UAM. Refresh its state before making another change.</p>}
+    {restartNote.mounted && <p role="status" aria-live="polite" className="py-3 text-xs uam-presence" data-state={restartNote.closing ? 'closed' : 'open'} style={{ color: 'var(--text-2)' }}>Restart requested for {shownRestart.current?.folder}. This does not confirm migration. Folder changes remain held until the application reopens.</p>}
     <ConfirmDialog open={Boolean(candidate)} title="Save this data-folder choice?" tone="primary" confirmLabel="Save folder choice" busy={busy}
       onCancel={() => { if (!busyRef.current) setCandidate('') }} onConfirm={() => { if (!unconfirmed) void change('chooseDataFolder') }}>
       <p className="break-all" style={{ fontFamily: 'var(--font-mono)' }}>{candidate}</p>

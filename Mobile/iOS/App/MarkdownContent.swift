@@ -9,7 +9,7 @@ struct MarkdownContent: View
 
     var body: some View
     {
-        VStack(alignment: .leading, spacing: 10)
+        VStack(alignment: .leading, spacing: 8)
         {
             ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in content(for: block) }
         }
@@ -29,7 +29,7 @@ struct MarkdownContent: View
         case .table(let headers, let alignments, let rows):
             MarkdownTable(headers: headers, alignments: alignments, rows: rows)
         case .separator:
-            Divider().padding(.vertical, 4)
+            Divider().padding(.vertical, 2)
         }
     }
 }
@@ -237,10 +237,10 @@ private struct MarkdownParagraph: View
     var body: some View
     {
         Text(attributed)
-            .font(font)
+            .font(font ?? .system(size: readingSize))
             .foregroundStyle(isQuote ? Color.secondary : Color.primary)
             .italic(isQuote)
-            .lineSpacing(4)
+            .lineSpacing(2)
             .textSelection(.enabled)
             .padding(.leading, listPadding)
             .environment(\.openURL, OpenURLAction { url in
@@ -262,18 +262,21 @@ private struct MarkdownParagraph: View
         return false
     }
 
-    private var font: Font
+    @ScaledMetric(relativeTo: .subheadline) private var readingSize = UAMTheme.readingSize
+
+    /// Headings use text styles; body text uses the dense reading size.
+    private var font: Font?
     {
         if case .heading(let level) = kind
         {
             switch level
             {
-            case 1: return .system(.title2, weight: .semibold)
-            case 2: return .system(.title3, weight: .semibold)
-            default: return .headline
+            case 1: return .system(.title3, weight: .semibold)
+            case 2: return .headline
+            default: return .subheadline.weight(.semibold)
             }
         }
-        return .body
+        return nil
     }
 }
 
@@ -285,6 +288,8 @@ private struct MarkdownHorizontalScroll<Content: View>: View
 {
     let identifier: String
     let label: String
+    /// Narrow content (a fitting table) sizes the frame to itself instead of leaving an empty band.
+    var hugsContent = false
     @ViewBuilder let content: Content
     @State private var position = HorizontalPosition()
 
@@ -292,6 +297,7 @@ private struct MarkdownHorizontalScroll<Content: View>: View
     {
         var overflows = false
         var percent = 0
+        var contentWidth: CGFloat = 0
     }
 
     var body: some View
@@ -302,12 +308,14 @@ private struct MarkdownHorizontalScroll<Content: View>: View
                 .scrollIndicators(.visible, axes: .horizontal)
                 .scrollIndicatorsFlash(trigger: position.overflows)
                 .onScrollGeometryChange(for: HorizontalPosition.self) { geometry in
-                    let extent = geometry.contentSize.width - geometry.containerSize.width
-                    guard extent > 1 else { return HorizontalPosition() }
+                    let width = geometry.contentSize.width
+                    let extent = width - geometry.containerSize.width
+                    guard extent > 1 else { return HorizontalPosition(contentWidth: width) }
                     let offset = geometry.contentOffset.x + geometry.contentInsets.leading
                     let percent = Int((min(1, max(0, offset / extent)) * 100).rounded())
-                    return HorizontalPosition(overflows: true, percent: percent)
+                    return HorizontalPosition(overflows: true, percent: percent, contentWidth: width)
                 } action: { _, current in position = current }
+                .frame(maxWidth: hugsContent && position.contentWidth > 0 ? position.contentWidth : nil, alignment: .leading)
                 .accessibilityIdentifier(identifier)
                 .accessibilityLabel(label)
                 .accessibilityHint(position.overflows ? "Scroll horizontally to read all content." : "")
@@ -333,15 +341,16 @@ private struct MarkdownTable: View
 
     var body: some View
     {
-        MarkdownHorizontalScroll(identifier: "markdownTableScroll", label: "Table")
+        MarkdownHorizontalScroll(identifier: "markdownTableScroll", label: "Table", hugsContent: true)
         {
             Grid(horizontalSpacing: 0, verticalSpacing: 0)
             {
                 tableRow(headers, header: true)
                 ForEach(Array(rows.enumerated()), id: \.offset) { _, cells in tableRow(cells, header: false) }
             }.fixedSize(horizontal: true, vertical: false)
-        }.background(UAMTheme.surface).clipShape(.rect(cornerRadius: 10))
-            .overlay { RoundedRectangle(cornerRadius: 10).stroke(.quaternary) }
+        }.background(UAMTheme.surface).clipShape(.rect(cornerRadius: UAMTheme.Radius.md))
+            .overlay { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).strokeBorder(UAMTheme.line) }
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private func tableRow(_ cells: [String], header: Bool) -> some View
@@ -353,8 +362,8 @@ private struct MarkdownTable: View
                 MarkdownParagraph(bodyText: cells[column], kind: .normal)
                     .fontWeight(header ? .semibold : nil)
                     .multilineTextAlignment(alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
-                    .frame(minWidth: 100, maxWidth: 240, alignment: alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
-                    .padding(10)
+                    .frame(minWidth: 72, maxWidth: 220, alignment: alignment == .center ? .center : alignment == .trailing ? .trailing : .leading)
+                    .padding(.horizontal, 9).padding(.vertical, 6)
                     .background(header ? UAMTheme.raised : UAMTheme.surface)
                     .overlay(alignment: .bottom) { Divider() }
                     .accessibilityAddTraits(header ? .isHeader : [])
@@ -379,8 +388,8 @@ private struct MarkdownCodeBlock: View
         {
             HStack
             {
-                Text(language.isEmpty ? "code" : language)
-                    .font(.caption.monospaced())
+                Text((language.isEmpty ? "code" : language).uppercased())
+                    .font(.uamMono(10.5, weight: .semibold, relativeTo: .caption2)).tracking(1.2)
                     .foregroundStyle(Color.secondary)
                     .textSelection(.enabled)
                 Spacer()
@@ -395,32 +404,33 @@ private struct MarkdownCodeBlock: View
                     }
                 } label:
                 {
-                    Label(copied ? "Copied" : "Copy",
-                          systemImage: copied ? "checkmark" : "doc.on.doc")
-                        .font(.caption.weight(copied ? .semibold : .medium))
-                        .foregroundStyle(copied ? Color.green : UAMTheme.accent)
+                    // Icon only; the tick confirms the copy.
+                    Image(systemName: copied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 13, weight: copied ? .semibold : .regular))
+                        .foregroundStyle(copied ? UAMTheme.green : Color.secondary)
+                        .frame(width: 44, height: 36).contentShape(.rect(cornerRadius: UAMTheme.Radius.xs))
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel(copied ? "Code copied" : "Copy code")
             }
-            .padding(.horizontal, 12)
-            .padding(.top, 7)
-            .padding(.bottom, 5)
+            .padding(.leading, 12)
+            .padding(.trailing, 2)
 
-            Divider()
+            Rectangle().fill(UAMTheme.line).frame(height: 0.5)
             MarkdownHorizontalScroll(identifier: "markdownCodeScroll", label: "Code block")
             {
                 Text(source)
                     .accessibilityIdentifier("markdownCodeContent")
-                    .font(.system(size: 14, design: .monospaced))
-                    .lineSpacing(3)
+                    .font(.uamMono(12.5, relativeTo: .footnote))
+                    .lineSpacing(2)
                     .textSelection(.enabled)
                     .foregroundStyle(Color.primary)
-                    .padding(12)
+                    .padding(.horizontal, 10).padding(.vertical, 8)
                     .fixedSize(horizontal: true, vertical: false)
             }
         }
         .background(UAMTheme.surface)
-        .clipShape(RoundedRectangle(cornerRadius: 10))
+        .clipShape(RoundedRectangle(cornerRadius: UAMTheme.Radius.md))
+        .overlay { RoundedRectangle(cornerRadius: UAMTheme.Radius.md).strokeBorder(UAMTheme.line) }
     }
 }

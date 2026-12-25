@@ -28,8 +28,12 @@ export function NumberField({ label, value, min, max, step = 1, unit, onCommit }
       <input type="number" aria-label={label} aria-invalid={invalid || undefined} aria-describedby={rangeId} min={min} max={max} step={step} value={draft}
         onChange={event => setDraft(event.currentTarget.value)}
         onBlur={commit}
-        onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur(); if (event.key === 'Escape') { setDraft(String(value)); event.currentTarget.blur() } }}
-        className="uam-field w-full tabular-nums" style={{ height: 34, paddingRight: unit ? 64 : undefined, ...(invalid ? { borderColor: 'var(--error)' } : {}) }} />
+        onKeyDown={event => {
+          if (event.key === 'Enter') event.currentTarget.blur()
+          // Focus stays here: a blur would still see the typed text and commit it. An unchanged field leaves Escape to the page.
+          if (event.key === 'Escape' && draft !== String(value)) { event.preventDefault(); setDraft(String(value)) }
+        }}
+        className="uam-field w-full tabular-nums" style={{ paddingRight: unit ? 64 : undefined, ...(invalid ? { borderColor: 'var(--error)' } : {}) }} />
     </Tooltip>
     {unit && <span aria-hidden className="pointer-events-none absolute right-3 text-xs" style={{ color: 'var(--text-3)' }}>{unit}</span>}
     <span id={rangeId} className="sr-only">{range}</span>

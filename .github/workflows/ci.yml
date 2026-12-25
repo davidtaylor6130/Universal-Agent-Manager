@@ -1,9 +1,12 @@
 name: CI
 
 on:
+  # A draft pull request runs nothing; marking it ready for review starts the checks.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   push:
-    branches: [main, uam/v5-improvements, uam/v5.1-improvements]
+    # Every release branch, so a new version needs no edit here.
+    branches: [main, 'uam/v*']
   workflow_dispatch:
 
 permissions:
@@ -19,6 +22,7 @@ jobs:
   # with the core cases mapped from the change; macOS Intel and the full Windows suite run after merge.
   changes:
     name: Select platform jobs
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     outputs:
       native: ${{ steps.scope.outputs.native }}
@@ -51,6 +55,7 @@ jobs:
 
   security-evidence:
     name: Dependency evidence
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -69,6 +74,7 @@ jobs:
 
   docs:
     name: Documentation and script checks
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,6 +83,9 @@ jobs:
       - run: python3 Mobile/Checks/start_desktop_cleanup.py
       - run: python3 tests/select_native_tests_test.py
       - run: python3 tests/native_test_runner_test.py
+      - run: python3 tests/cmake_check_scripts_test.py
+      - run: python3 -c 'import yaml' || sudo apt-get install -y python3-yaml
+      - run: python3 tests/workflow_checks_test.py
       - run: python3 scripts/wait_for_remote_runners.py --self-test
       - run: python3 tests/perf_suite_test.py
       - run: python3 tests/html_view_isolation_browser_test.py --require
@@ -88,6 +97,7 @@ jobs:
 
   custom-acp:
     name: Custom ACP agent (Linux)
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -98,12 +108,16 @@ jobs:
 
   frontend:
     name: Frontend
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Test isolated helper acquisition
         shell: pwsh
         run: ./scripts/test_remote_runner_acquisition.ps1
+      - name: Test the Windows package contents
+        shell: pwsh
+        run: ./scripts/test_windows_package.ps1
 
       - uses: actions/setup-node@v4
         with:
@@ -129,6 +143,7 @@ jobs:
   # Native jobs wait for all three rows (scripts/wait_for_remote_runners.py 3); keep that count in step with this matrix.
   remote-runner:
     name: Remote runner ${{ matrix.platform }} ${{ matrix.arch }}
+    if: ${{ !github.event.pull_request.draft }}
     strategy:
       fail-fast: false
       matrix:
@@ -188,6 +203,9 @@ jobs:
       - name: Verify runner survives closed bridges (Linux)
         if: runner.os == 'Linux'
         run: python3 scripts/test_remote_runner_closed_bridge.py --runner Builds/runner/uam-runner
+      - name: Verify runner start at login (Linux)
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_remote_runner_startup.py --runner Builds/runner/uam-runner
       - name: Smoke runner version (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
@@ -275,7 +293,12 @@ jobs:
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install subversion && svn --version --quiet && svnadmin --version --quiet
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        # A link clash with a preinstalled runner formula must not fail the step; the version checks still do.
+        run: |
+          brew install subversion || brew link --overwrite subversion || true
+          svn --version --quiet && svnadmin --version --quiet
       - uses: actions/download-artifact@v4
         with:
           name: uam-core-tests-macos-arm64
@@ -302,18 +325,29 @@ jobs:
       matrix:
         include: ${{ fromJSON(needs.changes.outputs.rows) }}
     runs-on: ${{ matrix.os }}
+    # Intel compiles everything and runs every core case in about 90 minutes; stop a stuck job well before GitHub's six hours.
+    timeout-minutes: 180
     permissions:
       contents: read
       actions: read
+    # Homebrew has no prebuilt packages for the Intel runner: SVN takes about an hour to compile there and ccache's
+    # dependencies (LLVM, Rust) never finish. Intel therefore builds without a compiler cache and skips the real-svn
+    # cases, which macOS ARM, Windows and Linux run.
     env:
-      UAM_REQUIRE_SVN: '1'
+      UAM_REQUIRE_SVN: ${{ matrix.arch == 'x86_64' && '0' || '1' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the SVN client
+        if: matrix.arch != 'x86_64'
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_CLEANUP: '1'
-        run: brew install subversion && svn --version --quiet && svnadmin --version --quiet
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: '1'
+          HOMEBREW_NO_INSTALL_UPGRADE: '1'
+        # A link clash with a preinstalled runner formula must not fail the step; the version checks still do.
+        run: |
+          brew install subversion || brew link --overwrite subversion || true
+          svn --version --quiet && svnadmin --version --quiet
       - uses: actions/setup-node@v4
         with:
           node-version: 20
@@ -331,6 +365,7 @@ jobs:
       # cache and evicted entries mid-build (about 70% hits on base pushes). Entries unused for two days are dropped
       # before a push saves, so a failed build cannot empty the cache and one copy per platform stays well under 10 GB.
       - uses: hendrikmuhs/ccache-action@5ebbd400eff9e74630f759d94ddd7b6c26299639 # v1.2.20
+        if: matrix.arch != 'x86_64'
         with:
           key: ${{ runner.os }}-${{ matrix.arch }}-uam-native
           max-size: 3G
@@ -562,9 +597,7 @@ jobs:
           if-no-files-found: error
       - name: Package Windows review build
         shell: pwsh
-        run: |
-          Remove-Item Builds/tests/Release/uam_core_tests* -Force -ErrorAction SilentlyContinue
-          Compress-Archive -Path Builds/tests/Release/* -DestinationPath UAM-Windows-PR.zip
+        run: ./scripts/package_windows.ps1 Builds/tests/Release UAM-Windows-PR.zip
       - name: Smoke test packaged Windows app
         shell: pwsh
         run: ./scripts/smoke_packaged_windows.ps1 UAM-Windows-PR.zip Builds/tests/UI-V2/dist

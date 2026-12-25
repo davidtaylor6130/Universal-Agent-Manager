@@ -2,9 +2,13 @@
 
 #include "app/provider_agent_import.h"
 
+#include "common/config/central_provider_configuration.h"
+#include "common/config/execution_host_config.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_ids.h"
+#include "common/provider/provider_setup_copies.h"
 #include "common/utils/hash_utils.h"
 #include "common/utils/io_utils.h"
 #include "common/utils/string_utils.h"
@@ -147,6 +151,12 @@ namespace uam
 			return nlohmann::json(patterns).dump();
 		}
 
+		/// The frontmatter line for an agent's own outside-read choice (empty when it follows Settings).
+		std::string OutsideReadsMarkdown(const std::string& outside_reads)
+		{
+			return outside_reads.empty() ? std::string{} : "outsideReads: " + outside_reads + "\n";
+		}
+
 		/// The frontmatter lines for an agent's command limits (empty when it has none).
 		std::string CommandLimitsMarkdown(const agent_command_limits::Limits& limits)
 		{
@@ -255,7 +265,7 @@ namespace uam
 					return std::nullopt;
 				}
 				const std::string key = uam::strings::Trim(line.substr(0, colon));
-				if (!std::set<std::string>{"version", "name", "description", "mode", "workspaceAccess", "maxWorkspaceAccess", "skills", "delegates", "openCodePermission", "allowCommands", "denyCommands"}.contains(key) ||
+				if (!std::set<std::string>{"version", "name", "description", "mode", "workspaceAccess", "maxWorkspaceAccess", "skills", "delegates", "openCodePermission", "allowCommands", "denyCommands", "outsideReads"}.contains(key) ||
 				    !fields.emplace(key, uam::strings::Trim(line.substr(colon + 1))).second)
 				{
 					*error_out = "Agent frontmatter contains an unknown or duplicate field: " + key;
@@ -311,6 +321,15 @@ namespace uam
 				if (!patterns) return std::nullopt;
 				(allow ? result.command_limits.allow : result.command_limits.deny) = *patterns;
 			}
+			if (fields.contains("outsideReads"))
+			{
+				result.outside_reads = uam::strings::TrimAndLowerAscii(Unquote(fields["outsideReads"]));
+				if (result.outside_reads != "review" && result.outside_reads != "ask")
+				{
+					*error_out = "outsideReads: use review or ask, or leave the field out to follow Settings.";
+					return std::nullopt;
+				}
+			}
 			result.skills = *skills;
 			result.delegates = *delegates;
 			result.definition_hash = "fnv1a64:" + uam::hashing::Hex64Padded(uam::hashing::Fnv1a64(text));
@@ -329,7 +348,10 @@ namespace uam
 			const std::optional<std::uintmax_t> size = ValidDefinitionFileSize(root, path);
 			if (!size.has_value())
 			{
-				*error_out = "Agent definition must be a direct regular file, not a link or traversal.";
+				// Only the file itself is judged here; the agent folder was checked before its files were listed.
+				std::error_code link_error;
+				*error_out = std::filesystem::is_symlink(std::filesystem::symlink_status(path, link_error)) || uam::paths::IsLinkOrReparsePointNoThrow(path)
+				    ? "Agent definition must be an ordinary file, not a link." : "Agent definition is missing or is not an ordinary file.";
 				return std::nullopt;
 			}
 			if (*size == 0 || *size > kMaxDefinitionBytes)
@@ -584,6 +606,23 @@ namespace uam
 		}
 	}
 
+	std::string AgentDefinitionService::UnavailableMessage(const AgentDefinitionCatalog& catalog,
+	    const std::filesystem::path& data_root, const std::string& agent_id)
+	{
+		if (std::ranges::find(catalog.definitions, agent_id, &AgentDefinition::id) != catalog.definitions.end())
+			return "The agent \"" + agent_id + "\" can only work for another agent. Choose another agent for this chat.";
+		// Load reports each file it could not use as "<path>: <reason>".
+		const std::string file_name = agent_id + ".md";
+		for (const std::string& problem : catalog.errors)
+		{
+			const std::size_t at = problem.find(file_name + ": ");
+			if (at != std::string::npos && at > 0 && (problem[at - 1] == '/' || problem[at - 1] == '\\'))
+				return "The agent file cannot be used: " + problem + " Correct the file, or choose another agent for this chat.";
+		}
+		return "The agent file " + file_name + " is missing. UAM looked in " + uam::paths::Utf8PathString(data_root / "agents") +
+		    " and, for a local chat, in the workspace's .uam/agents folder. Restore it, or choose another agent for this chat.";
+	}
+
 	bool AgentDefinitionService::CaptureSelectedPrimary(const std::filesystem::path& data_root,
 	    const std::filesystem::path& workspace_root, const std::string& agent_id,
 	    SelectedPrimaryAgentSnapshot& snapshot, std::string& error)
@@ -595,7 +634,7 @@ namespace uam
 		if (before != after) { error = "Agent sources changed during preparation."; return false; }
 		const std::vector<AgentDefinition>::const_iterator selected = std::ranges::find(catalog.definitions, agent_id, &AgentDefinition::id);
 		if (selected == catalog.definitions.end() || (selected->mode != "primary" && selected->mode != "both"))
-		{ error = "Selected UAM agent is unavailable for primary chat use: " + agent_id + "."; return false; }
+		{ error = UnavailableMessage(catalog, data_root, agent_id); return false; }
 		snapshot = {*selected, data_root, workspace_root, after};
 		return true;
 	}
@@ -744,6 +783,7 @@ namespace uam
 			return fail("source: this file is already a managed UAM agent.");
 		if (uam::paths::PathExistsNoThrow(target) && !request.replace_existing)
 			return fail("id: an agent named " + id + " already exists.");
+		std::string outside_reads;
 		if (uam::paths::PathExistsNoThrow(target))
 		{
 			std::string previous, previous_policy, policy_error;
@@ -758,6 +798,7 @@ namespace uam
 			                                  : previous.find("\nallowCommands:") != std::string::npos || previous.find("\ndenyCommands:") != std::string::npos;
 			if (stored_limits && (!stored || stored->command_limits != preview.command_limits))
 				return fail("allowCommands/denyCommands: replacement cannot remove or change the existing agent's command limits.");
+			if (stored) outside_reads = stored->outside_reads;
 		}
 
 		const std::string markdown = "---\nversion: 1\nname: " + id + "\ndescription: \"" +
@@ -766,7 +807,7 @@ namespace uam
 		                             (preview.max_workspace_access == "read" ? "\nmaxWorkspaceAccess: read" : "") + "\nskills: " +
 		                             IdListMarkdown(request.skills) + "\ndelegates: []\n" +
 		                             (policy.empty() ? "" : "openCodePermission: " + policy + "\n") +
-		                             CommandLimitsMarkdown(preview.command_limits) + "---\n" +
+		                             CommandLimitsMarkdown(preview.command_limits) + OutsideReadsMarkdown(outside_reads) + "---\n" +
 		                             preview.instructions + "\n";
 		std::string parse_error;
 		const auto imported = ParseMarkdown(target, request.workspace_scope, markdown, &parse_error);
@@ -777,7 +818,8 @@ namespace uam
 		return true;
 	}
 
-	bool AgentDefinitionService::SaveGlobalAgent(const std::filesystem::path& data_root, const AgentDefinition& agent, std::string* error_out)
+	bool AgentDefinitionService::SaveGlobalAgent(const std::filesystem::path& data_root, const AgentDefinition& agent, std::string* error_out,
+	                                             bool replace_permissions, bool must_be_new)
 	{
 		const auto fail = [&](const std::string& message) { if (error_out != nullptr) *error_out = message; return false; };
 		const std::string id = uam::strings::TrimAndLowerAscii(agent.id);
@@ -789,18 +831,24 @@ namespace uam
 		if (create_error || !PathComponentsAreSafe(data_root, root) || uam::paths::IsLinkOrReparsePointNoThrow(root)) return fail("The agent directory could not be created safely.");
 		const std::filesystem::path target = root / (id + ".md");
 		std::string previous;
+		if (must_be_new && uam::paths::PathExistsNoThrow(target)) return fail("An agent named " + id + " already exists. Choose another name.");
 		if (uam::paths::PathExistsNoThrow(target) && !uam::io::TryReadTextFile(target, previous)) return fail("The existing agent could not be read.");
 		std::string permission = agent.open_code_permission_json;
 		std::string ceiling;
-		// Settings edits never change command limits: a saved file keeps its own, and only a new file takes the given ones.
+		// An edit that does not show command limits never changes them: the saved file keeps its own.
 		agent_command_limits::Limits command_limits = agent.command_limits;
+		std::string outside_reads = agent.outside_reads;
 		if (!previous.empty())
 		{
 			std::string ceiling_error;
 			if (const auto stored = ParseMarkdown(target, false, previous, &ceiling_error))
 			{
 				ceiling = stored->max_workspace_access;
-				command_limits = stored->command_limits;
+				if (!replace_permissions)
+				{
+					command_limits = stored->command_limits;
+					outside_reads = stored->outside_reads;
+				}
 			}
 			// An unreadable stored file keeps its recorded command limits rather than dropping them: refuse the edit.
 			else if (previous.find("\nallowCommands:") != std::string::npos || previous.find("\ndenyCommands:") != std::string::npos)
@@ -820,6 +868,7 @@ namespace uam
 		if (!permission.empty())
 		{
 			if (!agent.delegates.empty()) return fail("delegates: an agent with imported tool rules cannot delegate.");
+			if (replace_permissions && !command_limits.Empty()) return fail("This agent keeps the tool rules it was imported with, which run only in OpenCode. Command limits run only in Copilot CLI, so it cannot have both.");
 			// Read access may only tighten the imported rules; write access cannot reopen denied edits.
 			if (agent.workspace_access == "read") permission = provider_agent_import::TightenPolicyForRead(permission);
 			else if (!provider_agent_import::ValidStoredPolicy(permission, agent.workspace_access))
@@ -831,7 +880,7 @@ namespace uam
 		                             (ceiling == "read" ? "\nmaxWorkspaceAccess: read" : "") +
 		                             "\nskills: " + IdListMarkdown(agent.skills) + "\ndelegates: " + IdListMarkdown(agent.delegates) +
 		                             "\n" + (permission.empty() ? "" : "openCodePermission: " + permission + "\n") +
-		                             CommandLimitsMarkdown(command_limits) + "---\n" + uam::strings::Trim(agent.instructions) + "\n";
+		                             CommandLimitsMarkdown(command_limits) + OutsideReadsMarkdown(outside_reads) + "---\n" + uam::strings::Trim(agent.instructions) + "\n";
 		std::string validation_error;
 		if (!ParseMarkdown(target, false, markdown, &validation_error)) return fail(uam::strings::NonEmptyOrFallback(validation_error, "The agent is invalid."));
 		if (!uam::io::WriteTextFile(target, markdown)) return fail("The agent could not be written.");
@@ -867,6 +916,15 @@ namespace uam
 		if (provider == provider_ids::kOpenCodeCli) return "opencode-native-agent-config";
 		if (provider == provider_ids::kCopilotCli) return "copilot-native-agent-plugin";
 		return "uam-prompt-injected";
+	}
+
+	std::string AgentDefinitionService::LaunchExecutionCapability(const AppSettings& settings, const std::string& provider_id,
+	                                                              const std::string& execution_host_id, const std::string& captured_capability)
+	{
+		const CentralProviderConfiguration& central = settings.central_provider_configuration;
+		if (provider_chat_defaults::ForProvider(settings, provider_id, execution_host_id).feature_preference == "provider") return "provider-native";
+		if (central.enabled || central_configuration::McpEnabled(central, provider_id, execution_host_id, "shared-setup", central.enabled)) return "uam-central-native-setup";
+		return execution_host_id == execution_hosts::kLocalHostId ? captured_capability : "uam-prompt-injected";
 	}
 
 	bool AgentDefinitionService::DecodeCapturedPrimary(const std::string& agent_id, const std::string& snapshot,
@@ -949,6 +1007,15 @@ namespace uam
 		limits = definition->command_limits;
 		if (writable_snapshot) *writable_snapshot = definition->workspace_access == "write";
 		return true;
+	}
+
+	std::string AgentDefinitionService::CapturedOutsideReads(const std::string& agent_id, const std::string& snapshot)
+	{
+		if (snapshot.empty() || !IsCustomAgentId(agent_id)) return {};
+		std::string error;
+		const std::optional<AgentDefinition> definition = ValidId(agent_id) && snapshot.size() <= kMaxDefinitionBytes && !HasDisallowedControl(snapshot)
+		    ? ParseMarkdown(std::filesystem::path(agent_id + ".md"), false, snapshot, &error) : std::nullopt;
+		return definition ? definition->outside_reads : "ask";
 	}
 
 	std::string AgentDefinitionService::CommandLimitsRouteRefusal(const std::string& provider_id, const std::string& execution_capability,
@@ -1081,6 +1148,7 @@ namespace uam
 		    uam::hashing::Fnv1a64(chat_id + "\n" + provider));
 		const std::string native_id = "uam-" + key;
 		adapter.directory = data_root / "runtime" / "agent-adapters" / key;
+		provider_setup_copies::MarkUsed(adapter.directory);
 		// Rewritten from the captured snapshot on every launch, so these are reconstructible launch files:
 		// a durable sync here would block prompt admission on the UI thread (#526).
 		if (uam::paths::IsLinkOrReparsePointNoThrow(adapter.directory) ||

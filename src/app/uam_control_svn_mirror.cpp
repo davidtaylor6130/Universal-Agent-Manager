@@ -34,6 +34,14 @@ namespace uam::uam_control_svn_mirror
 			return commits;
 		}
 
+		/// A path on one bounded line, with the spaces that are part of its name.
+		std::string PathLine(std::string path)
+		{
+			std::ranges::replace_if(path, [](char ch) { return ch == '\r' || ch == '\n'; }, ' ');
+			path.resize(uam::strings::Utf8Prefix(path, kMaxFileBytes).size());
+			return path;
+		}
+
 		struct MirrorChat
 		{
 			std::filesystem::path repository, checkout;
@@ -58,6 +66,21 @@ namespace uam::uam_control_svn_mirror
 		{
 			if (!result.diagnostic.empty()) uam::diagnostics::Write("SVN mirror (agent request): " + result.diagnostic);
 			return {.error = result.error.empty() ? std::string(fallback) : result.error};
+		}
+
+		/// What a publish really wrote, as counts and revisions only, so the log can hold it too: "2 of 5 commits (r3 to r4)".
+		std::string PublishedSummary(const SvnGitPublishResult& published, std::size_t requested)
+		{
+			std::string text = std::to_string(published.published.size()) + " of " + std::to_string(requested) + (requested == 1 ? " commit" : " commits");
+			if (published.published.empty()) return text;
+			const long long first = published.published.front().second, last = published.published.back().second;
+			return text + " (r" + std::to_string(first) + (first == last ? std::string{} : " to r" + std::to_string(last)) + ")";
+		}
+
+		/// Written by the worker itself, so a stopped chat, a closed connection or a quitting app cannot lose the outcome.
+		void LogOutcome(std::string_view action, const std::string& chat_id, const SvnGitMirrorResult& result, const std::string& summary)
+		{
+			uam::diagnostics::Write("SVN mirror (agent request): " + std::string(action) + " for chat " + chat_id + (result.ok ? " finished: " : result.stopped ? " was stopped: " : " failed: ") + summary + ".");
 		}
 	}
 
@@ -94,13 +117,13 @@ namespace uam::uam_control_svn_mirror
 		}
 		const std::string path = preview.value("svnPath", std::string{});
 		std::string question = "Publish " + std::to_string(requested.size()) + (requested.size() == 1 ? " commit" : " commits") + " to SVN path " +
-		    (path.empty() ? std::string("the repository root") : uam::strings::SafeLine(path, kMaxFileBytes, true)) + (requested.size() == 1 ? ", as one revision?" : ", one revision each, in this order?");
+		    (path.empty() ? std::string("the repository root") : PathLine(path)) + (requested.size() == 1 ? ", as one revision?" : ", one revision each, in this order?");
 		for (std::size_t index = 0; index < requested.size(); ++index)
 		{
 			const nlohmann::json& commit = preview["commits"][index];
 			question += "\n" + std::to_string(index + 1) + ". " + uam::strings::SafeLine(commit.value("subject", std::string{}), kMaxSubjectBytes, true);
 			for (const auto& file : commit.value("files", nlohmann::json::array()))
-				if (file.is_string()) question += "\n    " + uam::strings::SafeLine(file.get<std::string>(), kMaxFileBytes, true);
+				if (file.is_string()) question += "\n    " + PathLine(file.get<std::string>());
 		}
 		if (question.size() > kMaxCardBytes)
 		{
@@ -121,10 +144,10 @@ namespace uam::uam_control_svn_mirror
 			const nlohmann::json& commit = preview["commits"][index];
 			nlohmann::json files = nlohmann::json::array();
 			for (const auto& file : commit.value("files", nlohmann::json::array()))
-				if (file.is_string()) files.push_back(uam::strings::SafeLine(file.get<std::string>(), kMaxFileBytes, true));
+				if (file.is_string()) files.push_back(PathLine(file.get<std::string>()));
 			commits.push_back({{"commit", commit.value("commit", std::string{})}, {"subject", uam::strings::SafeLine(commit.value("subject", std::string{}), kMaxSubjectBytes, true)}, {"files", std::move(files)}});
 		}
-		return {{"svnPath", uam::strings::SafeLine(preview.value("svnPath", std::string{}), kMaxFileBytes, true)}, {"commits", std::move(commits)}};
+		return {{"svnPath", PathLine(preview.value("svnPath", std::string{}))}, {"commits", std::move(commits)}};
 	}
 
 	Work MakeWork(std::string_view method, const std::filesystem::path& data_root, const ChatSession& chat, const nlohmann::json& arguments,
@@ -146,24 +169,26 @@ namespace uam::uam_control_svn_mirror
 				if (!state.ok) return Failed(state, "Could not read the SVN mirror.");
 				if (state.rebase_required)
 					return {.ok = true,
-					        .result = {{"svnPath", state.svn_path}, {"revision", state.revision}, {"branch", state.branch}, {"commits", nlohmann::json::array()},
-					                   {"rebaseRequired", true}, {"note", "This branch does not contain the pulled SVN revisions; rebase it onto svn/" + state.svn_path + " first, then preview again."}},
-					        .reason = "The branch must be rebased before anything can be published."};
+					        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.svn_path)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", nlohmann::json::array()},
+					                   {"rebaseRequired", true}, {"note", "This branch does not contain the newest SVN revisions UAM has. Call svn_pull, which also shows this chat what other chats pulled or published, rebase onto " + SvnGitMirrorUpstreamName(state.svn_path) + ", then preview again."}},
+					        .reason = "The chat must pull from SVN and rebase its branch before anything can be published."};
 				nlohmann::json commits = nlohmann::json::array();
 				for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
 				return {.ok = true,
-				        .result = {{"svnPath", state.svn_path}, {"revision", state.revision}, {"branch", state.branch}, {"commits", std::move(commits)},
+				        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.svn_path)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", std::move(commits)},
 				                   {"note", "Pass exactly these commit ids, in this order, to svn_publish. Below YOLO the user approves the list on one card."}},
 				        .reason = "Listed the commits svn_publish would write."};
 			}
 			if (method == "svn_pull")
 			{
-				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, run);
+				const SvnGitMirrorResult pulled = PullSvnGitMirrorChat(scope, target.repository, target.branch, run);
+				LogOutcome("pull", chat.id, pulled, pulled.ok ? std::to_string(pulled.imported.size()) + " revisions imported" : "revisions already read are kept for the next pull");
+				if (pulled.stopped) return {.error = "Pulling from SVN was stopped. SVN and this chat's branch are unchanged; the next pull continues."};
 				if (!pulled.ok) return Failed(pulled, "Pulling from SVN failed.");
-				return {.ok = true,
-				        .result = {{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", "svn/" + pulled.svn_path},
-				                   {"note", "Your branch and files are unchanged; rebase onto the upstream to bring the revisions in."}},
-				        .reason = "Pulled SVN revisions into the mirror."};
+				nlohmann::json reply{{"imported", pulled.imported}, {"revision", pulled.revision}, {"upstream", SvnGitMirrorUpstreamName(pulled.svn_path)},
+				                     {"note", "Your branch and files are unchanged; rebase onto the upstream to bring the revisions in."}};
+				if (!pulled.warning.empty()) reply["warning"] = pulled.warning;
+				return {.ok = true, .result = std::move(reply), .reason = "Pulled SVN revisions into the mirror."};
 			}
 			const std::vector<std::string> commits = CommitList(arguments.value("commits", nlohmann::json::array()));
 			SvnGitPublishRequest request;
@@ -181,16 +206,19 @@ namespace uam::uam_control_svn_mirror
 			if (previewed.size() < commits.size() || !std::equal(commits.begin(), commits.end(), previewed.begin()))
 				return {.error = "Call svn_publish_preview first and pass its commits in that order (all of them, or the first few)."};
 			const SvnGitPublishResult published = PublishSvnGitMirrorChat(scope, target.repository, chat.id, target.branch, previewed, approved_svn_path, request, run);
+			const std::string summary = PublishedSummary(published, commits.size());
+			LogOutcome("publish", chat.id, published, summary + " in SVN");
 			nlohmann::json revisions = nlohmann::json::array();
 			for (const auto& [commit, revision] : published.published) revisions.push_back({{"commit", commit}, {"revision", revision}});
 			if (!published.ok)
 			{
 				WorkResult failed = Failed(published, "Publishing to SVN failed.");
+				if (published.stopped) failed.error = revisions.empty() ? "Publishing to SVN was stopped before anything was written; the commits stay on the branch." : "Publishing to SVN was stopped.";
 				if (published.changed) failed.error = "The branch's commits or its SVN path changed since the preview, so nothing was published. Call svn_publish_preview again; the user approves the new list.";
-				else if (!revisions.empty()) failed.error += " Already in SVN: " + std::to_string(revisions.size()) + " of the commits.";
+				else if (!revisions.empty()) failed.error += " Already in SVN: " + summary + ".";
 				return failed;
 			}
-			return {.ok = true, .result = {{"published", std::move(revisions)}}, .reason = "Published commits to SVN."};
+			return {.ok = true, .result = {{"published", std::move(revisions)}}, .reason = "Published " + summary + " to SVN."};
 		};
 	}
 }

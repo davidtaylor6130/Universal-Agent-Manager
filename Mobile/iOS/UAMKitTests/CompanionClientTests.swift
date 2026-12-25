@@ -271,6 +271,18 @@ final class CompanionClientTests: XCTestCase, @unchecked Sendable
         }
     }
 
+    func testConflictShowsTheComputersOwnMessage() async throws
+    {
+        StubURLProtocol.state.set { request, client, stub in
+            Self.reply(["error": "This message is still being sent; check the chat before sending it again."], request: request, client: client, stub: stub, status: 409)
+        }
+        do { _ = try await client().request(action: "sendAcpPrompt", payload: ["chatId": "chat", "text": "hi"]); XCTFail("Expected a conflict") }
+        catch let error as CompanionError
+        {
+            XCTAssertEqual(error.localizedDescription, "This message is still being sent; check the chat before sending it again.")
+        }
+    }
+
     func testOversizedRequestNeverReachesTransport() async throws
     {
         let log = RequestLog()

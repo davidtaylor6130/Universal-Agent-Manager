@@ -76,11 +76,10 @@ cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds --config Release
 ```
 
-Windows must initialize MSVC first:
+Windows uses the same commands in the **x64 Native Tools Command Prompt** from the Start menu, which every Visual Studio and Build Tools edition adds:
 
 ```bat
-call "C:\Program Files (x86)\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat"
-# Local build without packaged SSH helpers; see docs/building.md to package them.
+rem Local build without packaged SSH helpers; see docs/building.md to package them.
 cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds --config Release
 ```
@@ -89,8 +88,8 @@ cmake --build Builds --config Release
 
 CMake enforces the build directory must be inside `Builds/`. Use one of:
 
-- `cmake -S . -B Builds`
-- `cmake -S . -B Builds/<name>`
+- `cmake -S . -B Builds -DUAM_PACKAGE_REMOTE_RUNNERS=OFF`
+- `cmake -S . -B Builds/<name> -DUAM_PACKAGE_REMOTE_RUNNERS=OFF`
 
 CLion default `cmake-build-*` directories are also accepted.
 
@@ -149,7 +148,7 @@ React/UI changes follow `docs/ui/design-language.md`; settings pages also follow
 - ACP runtime: `src/common/runtime/acp/`
 - Terminal runtime: `src/common/runtime/terminal/` plus platform services
 - Computer use: `src/computer_use/` (MCP server and macOS/Windows platform layers)
-- Phone companion: `src/cef/companion_server.cpp`, protocol in `src/common/companion/`, browser UI in `UI-V2/src/components/companion/`, iOS client in `Mobile/iOS/`
+- Phone companion: `src/cef/companion_server.cpp`, protocol in `src/common/companion/`, iOS client in `Mobile/iOS/` (the browser UI was removed on 2026-12-17)
 - Remote runner (`uam_runner`): `src/remote/`
 - Markdown store: `src/app/markdown_store_service.cpp`; shipped entries in `markdown-store/bundled/` (top-level `markdown-store/*.uam` are maintainer-local)
 - Memory service: `src/app/memory_service.cpp`

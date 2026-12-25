@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { Search, TriangleAlert } from 'lucide-react'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { parseStartupNativeImportPage, sanitizeStartupNativeImportStatus, type StartupNativeImportPage } from '../../types/startupNativeImports'
@@ -20,7 +20,7 @@ const ruleLines = (text: string, foldCase = false) => {
 }
 
 /** Rules that keep matching native sessions out of discovery and import; existing chats are not touched. */
-export function NativeImportFilters({ disabled = false, onDirtyChange }: { disabled?: boolean; onDirtyChange?: (dirty: boolean) => void }) {
+export function NativeImportFilters({ onDirtyChange }: { onDirtyChange?: (dirty: boolean) => void }) {
   const savedPrefixes = useAppStore((state) => state.nativeImportExcludedTitlePrefixes)
   const savedDirectories = useAppStore((state) => state.nativeImportExcludedDirectories)
   const savedDays = String(useAppStore((state) => state.nativeImportStartupMaxAgeDays))
@@ -61,23 +61,23 @@ export function NativeImportFilters({ disabled = false, onDirtyChange }: { disab
   return <SettingsSection title="Import filters" description="Skipped sessions are never offered or imported."
     actions={<>
       <Button size="sm" type="button" disabled={!dirty || saving} onClick={discard}>Discard</Button>
-      <SaveButton saving={saving} type="button" disabled={disabled || !dirty || !daysValid || saving} onClick={() => void save()}>Save filters</SaveButton>
+      <SaveButton saving={saving} type="button" disabled={!dirty || !daysValid || saving} onClick={() => void save()}>Save filters</SaveButton>
     </>}>
     <p className="uam-set-field__hint">Chats already in UAM are not changed.</p>
     <SettingsField label="Skip sessions whose title starts with" htmlFor="native-import-title-prefixes" hint="One per line. Case is ignored.">
       <textarea id="native-import-title-prefixes" name="titlePrefixes" value={prefixes} onChange={(event) => setPrefixes(event.currentTarget.value)}
-        disabled={disabled || saving} rows={3} spellCheck={false} placeholder={'[automation]\nRun the nightly report'} className="uam-field uam-field--area w-full font-mono" />
+        disabled={saving} rows={3} spellCheck={false} placeholder={'[automation]\nRun the nightly report'} className="uam-field uam-field--area w-full font-mono" />
     </SettingsField>
     <SettingsField label="Skip sessions from these folders" htmlFor="native-import-directories" hint="One folder per line. Its subfolders and worktrees are skipped too, on every host.">
       <textarea id="native-import-directories" name="directories" value={directories} onChange={(event) => setDirectories(event.currentTarget.value)}
-        disabled={disabled || saving} rows={3} spellCheck={false} placeholder={'C:\\Users\\you\\scratch\n/home/you/experiments'} className="uam-field uam-field--area w-full font-mono" />
+        disabled={saving} rows={3} spellCheck={false} placeholder={'C:\\Users\\you\\scratch\n/home/you/experiments'} className="uam-field uam-field--area w-full font-mono" />
     </SettingsField>
     <SettingsField label="Leave out of startup import after" htmlFor="native-import-startup-age" hint={<span id="native-import-startup-age-hint">Older sessions stay in Discover histories. 0 = no limit.</span>}>
-      <div className="flex items-center gap-2">
+      <div className="relative flex w-40 items-center">
         <input id="native-import-startup-age" name="startupMaxAgeDays" type="number" min={0} max={3650} step={1} value={days} aria-invalid={!daysValid || undefined}
           aria-describedby={daysValid ? 'native-import-startup-age-hint' : 'native-import-startup-age-hint native-import-startup-age-error'}
-          onChange={(event) => setDays(event.currentTarget.value)} disabled={disabled || saving} className="uam-field w-24 tabular-nums" />
-        <span className="text-xs" style={{ color: 'var(--text-3)' }}>days</span>
+          onChange={(event) => setDays(event.currentTarget.value)} disabled={saving} className="uam-field w-full tabular-nums" style={{ paddingRight: 64 }} />
+        <span aria-hidden className="pointer-events-none absolute right-3 text-xs" style={{ color: 'var(--text-3)' }}>days</span>
       </div>
     </SettingsField>
     <Reveal open={!daysValid}><FieldError id="native-import-startup-age-error">Enter a whole number of days from 0 to 3650.</FieldError></Reveal>
@@ -115,13 +115,12 @@ export function NativeHistorySettings({ onFiltersDirtyChange }: { onFiltersDirty
   const pending = useRef(false)
   const mounted = useRef(false)
   const cacheRequest = useRef(0)
-  const companion = isCompanionContext()
   useEffect(() => {
     mounted.current = true
     return () => { mounted.current = false; ++cacheRequest.current }
   }, [])
   useEffect(() => {
-    if (companion || !status.generation) return
+    if (!status.generation) return
     let current = true
     const request = ++cacheRequest.current
     void (async () => {
@@ -135,10 +134,10 @@ export function NativeHistorySettings({ onFiltersDirtyChange }: { onFiltersDirty
       setPage(data)
     })()
     return () => { current = false }
-  }, [companion, status.generation, status.phase, status.totalCount, status.importedCount])
+  }, [status.generation, status.phase, status.totalCount, status.importedCount])
 
   async function discover() {
-    if (pending.current || companion) return
+    if (pending.current) return
     pending.current = true; setRequesting(true)
     const before = useAppStore.getState().startupNativeImports
     try {
@@ -159,8 +158,7 @@ export function NativeHistorySettings({ onFiltersDirtyChange }: { onFiltersDirty
   const current = page?.generation === status.generation ? page : null
   const issues = current ? groupDiscoveryIssues(current.errors, providerNames) : []
   const issueCount = current?.errors.length ?? 0
-  const summary = companion ? 'Discover native histories in the desktop app.'
-    : status.phase === 'scanning' ? 'Scanning native histories…'
+  const summary = status.phase === 'scanning' ? 'Scanning native histories…'
     : status.phase === 'importing' ? `Importing selected histories… ${status.importedCount} imported.`
     : status.generation ? `${status.totalCount} histories awaiting review; ${status.importedCount} imported in this scan.`
     : 'Discovery does not import or resume chats.'
@@ -171,10 +169,10 @@ export function NativeHistorySettings({ onFiltersDirtyChange }: { onFiltersDirty
     {/* Only the scan row is the progress track; the disclosures below are their own card items. */}
     <ProgressFill label="Native history scan" indeterminate active={active}>
     <SettingRow title="Scan this computer"
-      status={<span role="status">{summary}</span>}
+      description={<span role="status">{summary}</span>}
       control={<div className="flex flex-wrap gap-2">
-        {reviewPresence.mounted && <Button className="uam-presence" data-state={reviewPresence.closing ? 'closed' : 'open'} size="sm" variant="secondary" disabled={requesting || companion} onClick={() => useAppStore.getState().openStartupNativeImportReview()}>Review histories</Button>}
-        <Button size="sm" variant="secondary" data-native-history-discovery disabled={requesting || active || companion} leadingIcon={<Search size={14} />} aria-busy={requesting || status.phase === 'scanning' || undefined} onClick={() => void discover()}>Discover histories</Button>
+        {reviewPresence.mounted && <Button className="uam-presence" data-state={reviewPresence.closing ? 'closed' : 'open'} size="sm" variant="secondary" disabled={requesting} onClick={() => useAppStore.getState().openStartupNativeImportReview()}>Review histories</Button>}
+        <Button size="sm" variant="secondary" data-native-history-discovery disabled={requesting || active} leadingIcon={<Search size={14} />} aria-busy={requesting || status.phase === 'scanning' || undefined} onClick={() => void discover()}>Discover histories</Button>
       </div>}>
       <ul className="uam-native-scope" aria-label={providerScope ? `Reads ${providerScope} native history stores for this user.` : 'Reads native history stores supported by this desktop build.'}>
         {providerIds.map((id) => {
@@ -209,6 +207,6 @@ export function NativeHistorySettings({ onFiltersDirtyChange }: { onFiltersDirty
       </ul>
     </Disclosure>
   </SettingsSection>
-  <NativeImportFilters disabled={companion} onDirtyChange={onFiltersDirtyChange} />
+  <NativeImportFilters onDirtyChange={onFiltersDirtyChange} />
   </>
 }

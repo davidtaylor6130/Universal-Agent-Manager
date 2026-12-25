@@ -1,5 +1,5 @@
 import type { Folder, RemoteDirectoryBrowseResult, RemoteDirectoryListing, WorkspaceFolderRecoveryPreview } from '../../types/session'
-import type { MemoryEntry, MemoryEntryDraft, MemoryScope, MemoryScanCandidate } from '../../types/memory'
+import type { MemoryEntry, MemoryEntryDraft, MemoryLocationFailure, MemoryScope, MemoryScanCandidate } from '../../types/memory'
 import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate, MarkdownStoreImportResult } from '../../types/markdownStore'
 import { boundedRead, sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { pendingRequestIdsByKey } from '../push/pushBuffers'
@@ -8,7 +8,7 @@ import {
   isLatestPendingRequest,
   rememberPendingRequest,
 } from '../cpp/reconcile'
-import type { ComputePool, ComputePoolUsage, CppFolder, HostAdmissionSettings, HostAdmissionUsage, PullRequestWatch, ShellAction, TimerNotice } from '../cpp/types'
+import type { ComputePool, ComputePoolUsage, CppFolder, CppPendingDeletion, HostAdmissionSettings, HostAdmissionUsage, PullRequestWatch, ShellAction, TimerNotice } from '../cpp/types'
 import { DEFAULT_HOST_ADMISSION } from '../cpp/sanitizers'
 import { EMPTY_HOST_LOAD, type ExecutionHostLoad } from '../../types/hostLoad'
 import { DEFAULT_PROVIDER_ID } from '../../utils/providerMetadata'
@@ -17,9 +17,11 @@ import { deleteSessionsFromState } from './sessionsSlice'
 import { discardPendingPushesForChats } from '../push/pushBuffers'
 import { removeChatsFromGrid } from '../../utils/chatGridStorage'
 import { removeComposerDrafts } from '../../utils/composerDraftStorage'
-import { reportAppFailure, reportDeletionRejections, type DeletionRejection } from '../../utils/appFailure'
+import { failureDetail, reportAppFailure, reportDeletionRejections, type DeletionRejection } from '../../utils/appFailure'
 
 let folderCounter = 10
+/** The newest Skills library listing; one it superseded resolves with it. */
+let latestMarkdownStoreRefresh: Promise<boolean> = Promise.resolve(true)
 
 function makeId(prefix: string, counter: number) {
   return `${prefix}-${counter}`
@@ -76,26 +78,40 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
   // Opening and refreshing share ownership: only the latest visible-library request may apply.
   async function loadMemoryLibrary(scope: Pick<MemoryScope, 'scopeType' | 'folderId'>, fallbackError: string): Promise<boolean> {
     const requestKey = 'listMemoryEntries:visible'
-    const requestId = createRequestId('listMemoryEntries')
-    rememberPendingRequest(requestKey, requestId)
-    const response = await sendToCEF<{ scope?: MemoryScope; entries?: MemoryEntry[] }>({
-      action: 'listMemoryEntries',
-      payload: { scopeType: scope.scopeType, folderId: scope.folderId, requestId },
-      requestId,
-    })
-    if (!isLatestPendingRequest(requestKey, response.requestId)) return false
-    clearPendingRequest(requestKey, response.requestId)
-    if (!response.ok || !response.data?.scope) {
-      set({ memoryLibraryLoading: false, memoryLibraryError: response.error ?? fallbackError })
-      return false
+    const list = async (localOnly: boolean): Promise<{ applied: boolean; remoteWorkspaceCount: number }> => {
+      const requestId = createRequestId('listMemoryEntries')
+      rememberPendingRequest(requestKey, requestId)
+      const response = await sendToCEF<{ scope?: MemoryScope; entries?: MemoryEntry[]; failures?: MemoryLocationFailure[]; remoteWorkspaceCount?: number }>({
+        action: 'listMemoryEntries',
+        payload: { scopeType: scope.scopeType, folderId: scope.folderId, ...(localOnly ? { localOnly } : {}), requestId },
+        requestId,
+      })
+      const stale = { applied: false, remoteWorkspaceCount: 0 }
+      if (!isLatestPendingRequest(requestKey, response.requestId)) return stale
+      clearPendingRequest(requestKey, response.requestId)
+      const data = response.data
+      if (!response.ok || !data?.scope) {
+        set({ memoryLibraryLoading: false, memoryLibraryRemoteLoading: false, memoryLibraryError: response.error ?? fallbackError })
+        return stale
+      }
+      const remoteWorkspaceCount = localOnly ? data.remoteWorkspaceCount ?? 0 : 0
+      const entries = data.entries ?? []
+      const loadedScope = data.scope
+      set((state) => ({
+        memoryLibraryScope: loadedScope,
+        // SSH memories already shown stay in place until their hosts have answered again.
+        memoryLibraryEntries: remoteWorkspaceCount > 0 ? [...entries, ...state.memoryLibraryEntries.filter((entry) => entry.id.startsWith('remote:'))] : entries,
+        memoryLibraryFailures: remoteWorkspaceCount > 0 ? [...(data.failures ?? []), ...state.memoryLibraryFailures.filter((failure) => !(data.failures ?? []).some((next) => next.folderId === failure.folderId))] : data.failures ?? [],
+        memoryLibraryRemoteLoading: remoteWorkspaceCount > 0,
+        memoryLibraryLoading: false,
+        memoryLibraryError: '',
+      }))
+      return { applied: true, remoteWorkspaceCount }
     }
-    set({
-      memoryLibraryScope: response.data.scope,
-      memoryLibraryEntries: response.data.entries ?? [],
-      memoryLibraryLoading: false,
-      memoryLibraryError: '',
-    })
-    return true
+    const { applied, remoteWorkspaceCount } = await list(scope.scopeType === 'all')
+    // SSH hosts can take a while to answer, so this computer's memories are usable meanwhile.
+    if (remoteWorkspaceCount > 0) void list(false)
+    return applied
   }
 
   return {
@@ -104,6 +120,8 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
     memoryLibraryEntries: [] as MemoryEntry[],
     memoryLibraryLoading: false,
     memoryLibraryError: '',
+    memoryLibraryFailures: [] as MemoryLocationFailure[],
+    memoryLibraryRemoteLoading: false,
     isMemoryScanModalOpen: false,
     memoryScanCandidates: [] as MemoryScanCandidate[],
     selectedMemoryScanChatIds: [] as string[],
@@ -125,6 +143,7 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
     prWatches: [] as PullRequestWatch[],
     timerNotices: [] as TimerNotice[],
     shellActionNotification: '',
+    pendingDeletion: null as CppPendingDeletion | null,
     workspaceFolderRecoveryError: '',
     workspaceDeletionError: '',
 
@@ -309,6 +328,14 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
     deleteFolder: (id: string) => deleteWorkspaceFolders([id], 'deleteFolder'),
     deleteFolders: (ids: string[]) => deleteWorkspaceFolders(ids, 'deleteFolders'),
 
+    retryPendingDeletion: async () => {
+      const pending = get().pendingDeletion
+      if (!pending || pending.retrying || !isCefContext()) return
+      const response = await sendToCEF({ action: 'retryPendingDeletion', payload: {} })
+      // A try that ran reports its outcome through pushed state.
+      if (!response.ok) reportAppFailure('Could not try again to remove the deleted items.', failureDetail(response.error))
+    },
+
     browseFolderDirectory: async (currentValue: string) => {
       if (!isCefContext()) {
         return null
@@ -465,37 +492,43 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
 
     clearMarkdownStoreError: () => set({ markdownStoreError: '' }),
 
-    refreshMarkdownStore: async () => {
-      if (isCefContext()) {
-        const requestKey = 'listMarkdownStoreEntries'
-        const requestId = createRequestId(requestKey)
-        rememberPendingRequest(requestKey, requestId)
-        const response = await sendToCEF<{ directory?: string; entries?: MarkdownStoreEntry[] }>({
-          action: 'listMarkdownStoreEntries',
-          payload: { requestId },
-          requestId,
-        })
-        // Superseded is not a failure; the newer refresh owns loading and error state.
-        if (!isLatestPendingRequest(requestKey, response.requestId)) return true
-        clearPendingRequest(requestKey, response.requestId)
-        if (!response.ok) {
-          set({
-            markdownStoreLoading: false,
-            markdownStoreError: response.error ?? 'Failed to load Skills.',
+    refreshMarkdownStore: () => {
+      const list = async (): Promise<boolean> => {
+        if (isCefContext()) {
+          const requestKey = 'listMarkdownStoreEntries'
+          const requestId = createRequestId(requestKey)
+          rememberPendingRequest(requestKey, requestId)
+          const response = await sendToCEF<{ directory?: string; entries?: MarkdownStoreEntry[] }>({
+            action: 'listMarkdownStoreEntries',
+            payload: { requestId },
+            requestId,
           })
-          return false
+          // Superseded is not a failure; the newer refresh owns loading and error state, and this one ends with it, so
+          // a caller that waited (a send resolving an inline skill) goes on with the library that refresh loaded.
+          if (!isLatestPendingRequest(requestKey, response.requestId)) return latestMarkdownStoreRefresh === refresh ? true : latestMarkdownStoreRefresh
+          clearPendingRequest(requestKey, response.requestId)
+          if (!response.ok) {
+            set({
+              markdownStoreLoading: false,
+              markdownStoreError: response.error ?? 'Failed to load Skills.',
+            })
+            return false
+          }
+          set({
+            markdownStoreDirectory: response.data?.directory ?? get().markdownStoreDirectory,
+            markdownStoreEntries: response.data?.entries ?? [],
+            markdownStoreLoading: false,
+            markdownStoreError: '',
+          })
+          return true
         }
-        set({
-          markdownStoreDirectory: response.data?.directory ?? get().markdownStoreDirectory,
-          markdownStoreEntries: response.data?.entries ?? [],
-          markdownStoreLoading: false,
-          markdownStoreError: '',
-        })
+
+        set({ markdownStoreLoading: false, markdownStoreError: '' })
         return true
       }
-
-      set({ markdownStoreLoading: false, markdownStoreError: '' })
-      return true
+      const refresh = list()
+      latestMarkdownStoreRefresh = refresh
+      return refresh
     },
 
     createMarkdownStoreEntry: async (draft: MarkdownStoreDraft) => {
@@ -660,6 +693,8 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
         memoryLibraryEntries: [],
         memoryLibraryLoading: true,
         memoryLibraryError: '',
+        memoryLibraryFailures: [],
+        memoryLibraryRemoteLoading: false,
       })
 
       if (isCefContext()) {
@@ -687,6 +722,8 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
         memoryLibraryEntries: [],
         memoryLibraryLoading: true,
         memoryLibraryError: '',
+        memoryLibraryFailures: [],
+        memoryLibraryRemoteLoading: false,
       })
 
       if (isCefContext()) {
@@ -717,6 +754,8 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
         memoryLibraryEntries: [],
         memoryLibraryLoading: true,
         memoryLibraryError: '',
+        memoryLibraryFailures: [],
+        memoryLibraryRemoteLoading: false,
       })
 
       if (isCefContext()) {
@@ -749,7 +788,7 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
       for (const key of pendingRequestIdsByKey.keys()) {
         if (key.startsWith('listMemoryEntries:')) pendingRequestIdsByKey.delete(key)
       }
-      set({memoryLibraryScope: null, memoryLibraryEntries: [], memoryLibraryLoading: false, memoryLibraryError: ''})
+      set({memoryLibraryScope: null, memoryLibraryEntries: [], memoryLibraryLoading: false, memoryLibraryError: '', memoryLibraryFailures: [], memoryLibraryRemoteLoading: false})
     },
 
     refreshMemoryLibrary: async () => {
@@ -851,6 +890,8 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
           set({ memoryLibraryError: response.error ?? 'Failed to delete memory entry.' })
           return false
         }
+        // The list must match what was deleted even while an SSH host has not answered the refresh.
+        set((state) => ({ memoryLibraryEntries: state.memoryLibraryEntries.filter((entry) => entry.id !== entryId) }))
 
         return get().refreshMemoryLibrary()
       }
@@ -884,6 +925,7 @@ export function createFoldersSlice(set: ZustandSet, get: ZustandGet) {
             await get().refreshMemoryLibrary()
             return false
           }
+          set((state) => ({ memoryLibraryEntries: state.memoryLibraryEntries.filter((entry) => entry.id !== entryId) }))
         }
 
         return get().refreshMemoryLibrary()

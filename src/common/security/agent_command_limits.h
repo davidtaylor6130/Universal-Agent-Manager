@@ -19,7 +19,7 @@ inline constexpr std::size_t kMaxPatterns = 32;
 /// Caller layers a delegated run can carry (its callers' own limits and theirs); bounded so ledgers stay small.
 inline constexpr std::size_t kMaxLayers = 8;
 
-/// <summary>One agent's limits. Empty lists mean "no limit" for that side.</summary>
+/// <summary>One agent's limits. Empty lists mean "no limit" for that side. A pattern can be a ready-made group (@git-read).</summary>
 struct Limits
 {
 	std::vector<std::string> allow;
@@ -91,8 +91,12 @@ inline Verdict Check(const std::vector<Limits>& layers, std::string_view command
 		if (DeniesEveryCommand(layer)) return refuse("This agent's command limits refuse every command.");
 		if (view.unresolved) return refuse("UAM cannot tell exactly what this command runs, so this agent's command limits refuse it.");
 		for (const std::string& pattern : layer.deny)
-			if (command_rules::detail::DenyPatternMatches(command_rules::detail::PatternWords(pattern), view) != command_rules::detail::kNoMatch)
-				return refuse("This agent's command limits deny `" + pattern + "` commands.");
+		{
+			const std::vector<command_rules::detail::Word> words = command_rules::detail::PatternWords(pattern);
+			if (command_rules::detail::DenyPatternMatches(words, view) == command_rules::detail::kNoMatch) continue;
+			const command_rules::detail::CommandGroupName* group = command_rules::detail::PatternGroup(words);
+			return refuse("This agent's command limits deny " + (group != nullptr ? std::string(group->label) : "`" + pattern + "` commands") + ".");
+		}
 		if (!layer.allow.empty() && std::none_of(layer.allow.begin(), layer.allow.end(), [&](const std::string& pattern)
 		    { return command_rules::detail::AllowPatternMatches(command_rules::detail::PatternWords(pattern), command); }))
 			return refuse("This agent's command limits allow only the commands its file lists, one plain command at a time.");

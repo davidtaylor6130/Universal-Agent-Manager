@@ -146,7 +146,9 @@ namespace uam
 					std::string destination;
 					if (kind->is_object())
 					{
-						const auto move = kind->find("movePath");
+						// Codex sends `move_path`; `movePath` stays readable as an alias.
+						auto move = kind->find("move_path");
+						if (move == kind->end()) move = kind->find("movePath");
 						if (move != kind->end() && !move->is_null())
 						{
 							const std::optional<std::string> move_path = move->is_string()

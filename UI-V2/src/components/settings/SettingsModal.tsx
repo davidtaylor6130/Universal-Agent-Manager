@@ -1,5 +1,7 @@
 import { VcsSettingsSection } from './VcsSettingsSection'
 import { VcsAdapterSettings } from './VcsAdapterSettings'
+import { AutomaticCleanupSettingsSection } from './AutomaticCleanupSettingsSection'
+import { UnusedWorktreesSettingsSection } from './UnusedWorktreesSettingsSection'
 import { StorageCleanupSettingsSection } from './StorageCleanupSettingsSection'
 import { NativeHistorySettings } from './NativeHistorySettings'
 import { DataFolderSettingsSection, type DataFolderSettingsHandle } from './DataFolderSettingsSection'
@@ -14,6 +16,7 @@ import { PhonePairingPanel } from './PhonePairingPanel'
 import { PhoneTokenRegenerateRow } from './PhoneTokenRegenerateRow'
 import { PhoneRestartButton } from './PhoneRestartButton'
 import { AutomationSettings } from './AutomationSettings'
+import { PERMISSION_DEFAULT_OPTIONS, completeProviderDefaults } from '../../utils/permissionDefaults'
 import { SETTINGS_ALL_ENVIRONMENTS } from '../../utils/settingsScope'
 import { ProviderConnections } from './ProviderConnections'
 import { CustomAcpAgentSettings, type CustomAcpAgentSettingsHandle } from './CustomAcpAgentSettings'
@@ -21,9 +24,10 @@ import { CentralProviderSettings, type CentralAgentHighlight, type CentralProvid
 import { AGENT_SCOPE_LABEL, agentKey, listAgentDefinitions, type AgentDefinition } from './agentDefinitions'
 import { McpServerSetup } from './McpServerSetup'
 import { ComputerUseSettingRow } from './ComputerUseSettingRow'
-import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
+import { ExecutionRoutingSettings, RUNNER_STATUS, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
+import { useLeaveGuard, type SettingsDraftHandle } from './useLeaveGuard'
 import { ANTIGRAVITY_ENABLED, CLAUDE_ENABLED, CODEX_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED, GEMINI_ENABLED, MOBILE_COMPANION_ENABLED, OPENCODE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { forwardRef, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
@@ -45,7 +49,7 @@ import {
   type WindowsPowerShellPreference,
 } from '../../store/useAppStore'
 import { useTheme } from '../../hooks/useTheme'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import {
   applyDocumentTheme,
   BUILT_IN_THEMES,
@@ -59,18 +63,20 @@ import {
 } from '../../utils/themeStorage'
 import type { Provider } from '../../types/provider'
 import type { ComputerUseBackend, ExecutionHost, Session } from '../../types/session'
-import type { MemoryLevel } from '../../types/memory'
+import { memoryLevelInForce, type MemoryLevel } from '../../types/memory'
 import { MAX_ACTIVE_TURN_INACTIVITY_TIMEOUT_SECONDS, STREAM_LOOP_REPEAT_LIMIT_OPTIONS, sanitizeVoiceInputSettings } from '../../store/cpp/sanitizers'
 import { formatTimeoutDuration, TIMEOUT_RESTART_STEP_SECONDS } from '../chat/TimeoutStopNotice'
 import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
-import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
+import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, SettingsScopeContext, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
+import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
 import { MemoryLibraryModal, type MemoryLibraryHandle } from './MemoryLibraryModal'
 import { MarkdownStoreModal, type MarkdownStoreHandle } from './MarkdownStoreModal'
+import { OwnInstallerDialog, type OwnInstallerChoice } from '../shared/OwnInstallerDialog'
 import { StatusIndicator } from '../shared/StatusIndicator'
 import {
   CLAUDE_CLI_PROVIDER_ID,
@@ -86,11 +92,13 @@ import {
   providerMetadataForId,
   providerSupportsTextWorkers,
   providerShortName,
+  cliFromOwnInstaller,
 } from '../../utils/providerMetadata'
 import { buildProviderReasoningOptions, buildCodexSpeedOptions, buildModelOptions, modelCatalogForDefaults, reasoningEffortForModel, titleFromModelId } from '../chat/modelOptions'
 import './settings-motion.css'
 import './settings-shell.css'
 import { isSshHost } from '../../utils/remoteWorkspace'
+import { getTopmostModal } from '../../utils/modalFocus'
 import { failureDetail, reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 
 /** The 15-minute stepper shared by the provider turn timeout and the tool call limit. */
@@ -142,8 +150,6 @@ function StatusMessage({ message, className = 'text-xs' }: { message: StatusMess
     {message.text}
   </div>
 }
-
-interface SettingsDraftHandle { requestLeave: (next: () => void) => void }
 
 const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputControls(_props, ref) {
   const saved = useAppStore(useShallow((state) => ({
@@ -202,7 +208,7 @@ const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputCo
         <Button size="sm" disabled={saving || !dirty} onClick={() => edit(saved)}>Discard</Button>
         <SaveButton saving={saving} disabled={saving || !dirty || !supported || Boolean(validationError)} onClick={() => void save()}>Save voice settings</SaveButton>
       </>}>
-      <SettingRow title="Transcription service" status={draft.mode === 'server' ? (supported ? 'Recording is sent to your server.' : capabilities?.server?.reason || 'Server support has not been reported.') : 'Start dictation with the microphone button in the message box.'} control={
+      <SettingRow title="Transcription service" description={draft.mode === 'server' ? undefined : 'Start dictation with the microphone button in the message box.'} status={draft.mode === 'server' ? (supported ? 'Recording is sent to your server.' : capabilities?.server?.reason || 'Server support has not been reported.') : undefined} control={
         <div className="grid justify-items-end gap-1">
           <SegmentedControl aria-label="Transcription service" value={draft.mode} disabled={saving}
             options={voiceModes.map((option) => ({ value: option.id, label: option.label, disabled: capabilities?.[option.id]?.supported !== true }))}
@@ -211,13 +217,13 @@ const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputCo
           <Reveal open={unavailableVoiceReasons.length > 0}>{unavailableVoiceReasons.map((reason, index) => <p key={index} className="text-xs" style={{ color: 'var(--text-3)' }}>{reason}</p>)}</Reveal>
         </div>
       } />
-      <Reveal open={draft.mode === 'server'} className="grid gap-3 p-3">
+      <Reveal open={draft.mode === 'server'} className="grid gap-3 py-3">
         {([{ key: 'serverBaseUrl', label: 'Server URL' }, { key: 'serverEndpoint', label: 'Endpoint' }, { key: 'serverModel', label: 'Model' }, { key: 'apiKeyEnv', label: 'API key environment variable' }] as const).map((field) =>
           <SettingsField key={field.key} label={field.label} htmlFor={`voice-${field.key}`}>
             <input id={`voice-${field.key}`} aria-label={field.label} className="uam-field w-full" value={draft[field.key] ?? ''} disabled={saving} autoComplete="off" spellCheck={false} onChange={(event) => edit({ ...draft, [field.key]: event.currentTarget.value })} />
           </SettingsField>)}
       </Reveal>
-      <Reveal open={Boolean(validationError)} className="px-3"><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{validationError}</Notice></Reveal>
+      <Reveal open={Boolean(validationError)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{validationError}</Notice></Reveal>
     </SettingsSection>
     <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved voice settings" busy={saving} error={validationError} onStay={() => setExit(null)}
       onDiscard={() => { const next = exit; edit(saved); setExit(null); next() }} onSave={supported && !validationError ? () => void save(exit) : undefined} />}</Presence>
@@ -276,13 +282,6 @@ interface MemoryModelOption {
   detail: string
 }
 
-const PERMISSION_DEFAULT_OPTIONS: MemoryModelOption[] = [
-  { id: 'off', label: 'Ask every time', detail: 'Leave every permission request for you.' },
-  { id: 'acceptEdits', label: 'Accept edits', detail: 'Approve workspace file edits; ask for everything else.' },
-  { id: 'aiReview', label: 'AI review', detail: 'An AI reviewer decides. Failures and doubts return to you.' },
-  { id: 'yolo', label: 'YOLO', detail: 'Automatically approve commands and file changes.' },
-]
-
 function providerDisplayName(provider?: Provider, fallbackId = '') {
   return providerShortName(provider, fallbackId)
 }
@@ -328,7 +327,6 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
     onDirtyChange(dirty)
     return () => onDirtyChange(false)
   }, [dirty, onDirtyChange])
-  const saveReason = textError || instructionError ? 'Fix the errors above first.' : dirty ? undefined : 'No changes to save.'
   // Switch = saved preference; status = applied state on the host. Without runnerStartupApplied, keep the legacy line.
   const applied = host.runnerStartupApplied
   const appliedOn = applied === 'enabled'
@@ -353,6 +351,10 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
       event.preventDefault()
       if (!busy && dirty && !instructionError && !textError) onSave({ instructionFile, instructionText: textDirty ? inlineText : undefined, startupEnabled, cliUpdatesAsAdmin })
     }}>
+      <SettingsSection title="Host options" actions={<>
+        <Button size="sm" variant="secondary" type="button" disabled={busy || !instructionFile.trim() || Boolean(instructionError)} onClick={() => onCheck(instructionFile)}>Check file</Button>
+        <Button size="sm" variant="primary" type="submit" disabled={busy || !dirty || Boolean(instructionError) || Boolean(textError)} aria-describedby={textError || instructionError ? `remote-host-save-reason-${host.id}` : undefined}>Save host options</Button>
+      </>}>
       <SettingRow
         title="Start helper at login"
         status={startupStatus}
@@ -366,7 +368,7 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
         />
       </Reveal>
       <SettingsField label="Host instructions" htmlFor={`remote-host-instructions-${host.id}`} hint={textHint}>
-        <textarea id={`remote-host-instructions-${host.id}`} name="instructionText" aria-label={`Host instructions on ${host.label}`} aria-invalid={Boolean(textError) || undefined} value={inlineText ?? ''} onChange={(event) => changeText(event.currentTarget.value)} disabled={busy} rows={5} spellCheck={false} placeholder="Describe how agents should work on this host." className="uam-field w-full" style={{ minHeight: 96, height: 'auto', resize: 'vertical' }} />
+        <textarea id={`remote-host-instructions-${host.id}`} name="instructionText" aria-label={`Host instructions on ${host.label}`} aria-invalid={Boolean(textError) || undefined} value={inlineText ?? ''} onChange={(event) => changeText(event.currentTarget.value)} disabled={busy} rows={5} spellCheck={false} placeholder="Describe how agents should work on this host." className="uam-field uam-field--area w-full" style={{ minHeight: 96 }} />
         <Reveal open={Boolean(textError)}><FieldError className="uam-set-field__hint">{textError}</FieldError></Reveal>
         <Reveal open={inlineText !== null}><div><Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => setInlineText(null)}>Use instruction file instead</Button></div></Reveal>
       </SettingsField>
@@ -374,11 +376,8 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
         <input id={`remote-host-instruction-${host.id}`} name="instructionFile" aria-label={`Instruction file on ${host.label}`} aria-invalid={Boolean(instructionError) || undefined} value={instructionFile} onChange={(event) => setInstructionFile(event.currentTarget.value)} disabled={busy} placeholder={host.platform === 'windows' ? 'C:\\Users\\you\\AGENTS.md' : '/home/you/AGENTS.md'} maxLength={4096} spellCheck={false} className="uam-field w-full font-mono" />
         <Reveal open={Boolean(instructionError)}><FieldError className="uam-set-field__hint">{instructionError}</FieldError></Reveal>
       </SettingsField>
-      <div className="uam-set-actions pt-3">
-        <Reveal as="span" open={Boolean(textError || instructionError)} className="mr-auto"><span id={`remote-host-save-reason-${host.id}`} className="text-xs" style={{ color: 'var(--text-3)' }}>{saveReason}</span></Reveal>
-        <Button size="sm" variant="secondary" type="button" disabled={busy || !instructionFile.trim() || Boolean(instructionError)} onClick={() => onCheck(instructionFile)}>Check file</Button>
-        <Button size="sm" variant="primary" type="submit" disabled={busy || !dirty || Boolean(instructionError) || Boolean(textError)} aria-describedby={textError || instructionError ? `remote-host-save-reason-${host.id}` : undefined}>Save host options</Button>
-      </div>
+      <Reveal open={Boolean(textError || instructionError)}><p id={`remote-host-save-reason-${host.id}`} className="uam-set-field__hint">Fix the errors above first.</p></Reveal>
+      </SettingsSection>
     </form>
   )
 }
@@ -428,6 +427,150 @@ function memoryModelOptions(provider?: Provider, providerId = '', selectedModelI
   ]
 }
 
+/** Memory defaults and workers share one draft, so one Save or Discard covers the page. */
+const MemorySettingsControls = forwardRef<SettingsDraftHandle, { providers: Provider[] }>(function MemorySettingsControls({ providers }, ref) {
+  const saved = useAppStore(useShallow((state) => ({
+    memoryLevelDefault: state.memoryLevelDefault,
+    memoryIdleDelaySeconds: state.memoryIdleDelaySeconds,
+    memoryRecallBudgetBytes: state.memoryRecallBudgetBytes,
+  })))
+  const savedBindings = useAppStore(useShallow((state) => state.memoryWorkerBindings))
+  const sessions = useAppStore(useShallow((state) => state.sessions))
+  const folders = useAppStore(useShallow((state) => state.folders))
+  const acpBindings = useAppStore(useShallow((state) => state.acpBindingBySessionId))
+  const providerModelCatalogs = useAppStore(useShallow((state) => state.providerModelCatalogs))
+  const activeSessionId = useAppStore((state) => state.activeSessionId)
+  const setMemorySettings = useAppStore((state) => state.setMemorySettings)
+  const setSessionMemoryLevel = useAppStore((state) => state.setSessionMemoryLevel)
+  const openMemoryScanModal = useAppStore((state) => state.openMemoryScanModal)
+  const [edits, setEdits] = useState<Partial<typeof saved>>({})
+  const [bindingEdits, setBindingEdits] = useState<Record<string, MemoryWorkerBinding>>({})
+  // A chat choice belongs to the chat it was made for, even if another chat becomes the current one meanwhile.
+  const [chatEdits, setChatEdits] = useState<Record<string, MemoryLevel>>({})
+  const [saving, setSaving] = useState(false)
+  const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
+  const draft = { ...saved, ...edits }
+  const savedBinding = (providerId: string): MemoryWorkerBinding => savedBindings[providerId] ?? { workerProviderId: providerId, workerModelId: '' }
+  const changedSettings = Object.fromEntries(Object.entries(edits).filter(([key, value]) => value !== saved[key as keyof typeof saved])) as Partial<typeof saved>
+  const changedBindings = Object.fromEntries(Object.entries(bindingEdits).filter(([providerId, binding]) => {
+    const current = savedBinding(providerId)
+    return binding.workerProviderId !== current.workerProviderId || binding.workerModelId !== current.workerModelId
+  }))
+  const activeSession = sessions.find((session) => session.id === activeSessionId)
+  const activeLevelInForce = activeSession && memoryLevelInForce(activeSession, saved.memoryLevelDefault)
+  const changedChats = Object.entries(chatEdits).filter(([id, level]) => {
+    const session = sessions.find((candidate) => candidate.id === id)
+    return session && level !== (session.memoryLevel ?? 'default')
+  })
+  const chatChanged = changedChats.some(([id]) => id === activeSessionId)
+  const settingsChanged = Object.keys(changedSettings).length > 0 || Object.keys(changedBindings).length > 0
+  const dirty = settingsChanged || changedChats.length > 0
+  const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
+  const edit = (patch: Partial<typeof saved>) => setEdits((current) => ({ ...current, ...patch }))
+  const discard = () => { setEdits({}); setBindingEdits({}); setChatEdits({}) }
+  const save = async (next?: () => void) => {
+    if (saving || !dirty) return
+    setSaving(true)
+    try {
+      // The memory settings save reports its own failure; a part that did not save stays in the draft.
+      if (settingsChanged && !await setMemorySettings({
+        ...changedSettings,
+        ...(Object.keys(changedBindings).length > 0 ? { memoryWorkerBindings: { ...savedBindings, ...changedBindings } } : {}),
+      })) return
+      for (const [id, level] of changedChats) if (!await setSessionMemoryLevel(id, level)) {
+        reportAppFailure('Could not save the chat memory setting.', 'Try again.')
+        return
+      }
+      // Anything edited again while the save ran is still unsaved.
+      setEdits((current) => current === edits ? {} : current)
+      setBindingEdits((current) => current === bindingEdits ? {} : current)
+      setChatEdits((current) => current === chatEdits ? {} : current)
+      if (next) { setExit(null); next() }
+    } catch { reportAppFailure('Could not save the memory settings.', 'Try again.') }
+    finally { setSaving(false) }
+  }
+  return <>
+    <SettingsSection title="Memory defaults" actions={<>
+        <Button size="sm" disabled={saving || !dirty} onClick={discard}>Discard</Button>
+        <SaveButton saving={saving} disabled={saving || !dirty} onClick={() => void save()}>Save memory settings</SaveButton>
+      </>}>
+      <SettingRow
+        title="Default memory level"
+        description={MEMORY_POLICY_CHOICES.find((option) => option.id === draft.memoryLevelDefault)?.detail}
+        control={
+          <MenuSelect
+            label="Default memory level"
+            value={draft.memoryLevelDefault}
+            disabled={saving}
+            options={MEMORY_POLICY_CHOICES.filter((option) => option.id !== 'default').map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+            onChange={(level) => edit({ memoryLevelDefault: level as MemoryLevel })}
+          />
+        }
+      />
+      <Reveal open={activeSession !== undefined}><SettingRow title="Current chat memory" description="Default follows the parent chat or the provider policy."
+        status={!chatChanged && activeSession?.memoryLevel && activeSession.memoryLevel !== activeLevelInForce
+          ? `In force now: ${MEMORY_POLICY_CHOICES.find((option) => option.id === activeLevelInForce)?.label}` : undefined}
+        control={<MenuSelect label="Current chat memory policy" value={(activeSessionId && chatEdits[activeSessionId]) || (activeSession?.memoryLevel ?? 'default')} disabled={saving}
+          options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+          onChange={(level) => { if (activeSessionId) setChatEdits((current) => ({ ...current, [activeSessionId]: level as MemoryLevel })) }} />} /></Reveal>
+      <SettingRow
+        title="Idle delay"
+        description="Idle time before a chat's memory is processed."
+        control={
+          <NumberField label="Idle delay (seconds)" value={draft.memoryIdleDelaySeconds} min={MIN_MEMORY_IDLE_DELAY_SECONDS} max={MAX_MEMORY_IDLE_DELAY_SECONDS} unit="seconds"
+            onCommit={(value) => edit({ memoryIdleDelaySeconds: value })} />
+        }
+      />
+      <SettingRow
+        title="Recall budget"
+        description="Most saved memory added to each prompt."
+        control={
+          <NumberField label="Recall budget (bytes)" value={draft.memoryRecallBudgetBytes} min={MIN_MEMORY_RECALL_BUDGET_BYTES} max={MAX_MEMORY_RECALL_BUDGET_BYTES} step={256} unit="bytes"
+            onCommit={(value) => edit({ memoryRecallBudgetBytes: value })} />
+        }
+      />
+      <SettingRow
+        title="Scan current chats"
+        description="Choose chats to extract memories from older history."
+        control={<Button size="sm" variant="secondary" leadingIcon={<Search size={14} />} onClick={() => void openMemoryScanModal()}>Scan chats</Button>}
+      />
+    </SettingsSection>
+
+    <SettingsSection title="Memory workers">
+      <div>
+        {providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => {
+          const binding = bindingEdits[provider.id] ?? savedBinding(provider.id)
+          const workerProvider = providers.find((candidate) => candidate.id === binding.workerProviderId) ?? provider
+          const workerSession = latestLocalProviderSession(sessions, binding.workerProviderId)
+          const workerWorkspace = workerSession?.workspaceDirectory || localWorkspace
+          const workerAcp = (workerSession ? acpBindings[workerSession.id] : undefined)
+            ?? providerModelCatalogs.find((catalog) => (catalog.executionHostId || 'local') === 'local' && catalog.providerId === binding.workerProviderId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(workerWorkspace))
+          const modelOptions = memoryModelOptions(workerProvider, binding.workerProviderId, binding.workerModelId, workerAcp?.availableModels)
+          return (
+            <SettingRow
+              key={provider.id}
+              icon={<ProviderLogo providerId={provider.id} />}
+              title={`${providerDisplayName(provider, provider.id)} chats`}
+              control={
+              <div className="grid grid-cols-2 gap-2" style={{ width: 380 }}>
+                <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker provider`} value={binding.workerProviderId} disabled={saving}
+                  options={providers.filter((candidate) => providerSupportsTextWorkers(candidate.id)).map((candidate) => ({ value: candidate.id, label: providerDisplayName(candidate, candidate.id), icon: <ProviderLogo providerId={candidate.id} /> }))}
+                  onChange={(workerProviderId) => setBindingEdits((current) => ({ ...current, [provider.id]: { workerProviderId, workerModelId: '' } }))} />
+                <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker model`} value={binding.workerModelId} disabled={saving}
+                  options={modelOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+                  onChange={(workerModelId) => setBindingEdits((current) => ({ ...current, [provider.id]: { ...binding, workerModelId } }))} />
+              </div>
+              }
+            />
+          )
+        })}
+      </div>
+    </SettingsSection>
+    <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved memory settings" busy={saving} onStay={() => setExit(null)}
+      onDiscard={() => { discard(); setExit(null); exit() }} onSave={() => void save(exit)} />}</Presence>
+  </>
+})
+
 type SettingsSectionId = `provider:${string}` | 'provider-summary' | 'permissions' | 'permission-rules' | 'central-configuration' | 'appearance' | 'typography' | 'defaults' | 'agents' | 'cli-version' | 'remote-hosts' | 'routing' | 'phone' | 'automation' | 'voice-input' | 'memory-settings' | 'memory-store' | 'markdown-store' | 'goal-loops' | 'mcp-servers' | 'vcs' | 'editors' | 'shell-actions' | 'compute-pools' | 'chat-data' | 'storage-cleanup' | 'computer-use' | 'about'
 
 interface LocalChatBundleResult {
@@ -449,9 +592,6 @@ interface SettingsSection {
   icon: LucideIcon
 }
 
-/** Token management is desktop-only; the phone shares this page but has no route to it. */
-const AUTOMATION_SETTINGS_ENABLED = MOBILE_COMPANION_ENABLED && !isCompanionContext()
-
 const SETTINGS_SECTIONS: SettingsSection[] = [
   { id: 'permissions', label: 'Permissions', icon: Check },
   { id: 'permission-rules', label: 'Permission rules', icon: ShieldCheck },
@@ -462,7 +602,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
   ...SUPPORTED_CLI_PROVIDER_IDS.map(id => ({ id: `provider:${id}` as SettingsSectionId, label: providerMetadataForId(id).shortName, icon: TerminalSquare })),
   ...(SSH_ENABLED ? [{ id: 'remote-hosts', label: 'Remote hosts', icon: Server }, { id: 'routing', label: 'SSH routing', icon: Route }] as SettingsSection[] : []),
   ...(MOBILE_COMPANION_ENABLED ? [{ id: 'phone', label: 'Phone', icon: Smartphone }] as SettingsSection[] : []),
-  ...(AUTOMATION_SETTINGS_ENABLED ? [{ id: 'automation', label: 'Automation', icon: Workflow }] as SettingsSection[] : []),
+  ...(MOBILE_COMPANION_ENABLED ? [{ id: 'automation', label: 'Automation', icon: Workflow }] as SettingsSection[] : []),
   { id: 'voice-input', label: 'Voice input', icon: Mic },
   { id: 'memory-settings', label: 'Memory settings', icon: Brain },
   { id: 'memory-store', label: 'Memory store', icon: MemoryStick },
@@ -484,7 +624,7 @@ const SETTINGS_SECTIONS: SettingsSection[] = [
 const SETTINGS_SECTION_ALIASES: Partial<Record<string, SettingsSectionId>> = { typography: 'appearance' }
 
 const SETTINGS_GROUPS: { label: string; sections: SettingsSectionId[] }[] = [
-  { label: 'General', sections: ['appearance', 'defaults', ...(MOBILE_COMPANION_ENABLED ? ['phone' as const] : []), ...(AUTOMATION_SETTINGS_ENABLED ? ['automation' as const] : []), 'voice-input'] },
+  { label: 'General', sections: ['appearance', 'defaults', ...(MOBILE_COMPANION_ENABLED ? ['phone' as const] : []), ...(MOBILE_COMPANION_ENABLED ? ['automation' as const] : []), 'voice-input'] },
   { label: 'Providers', sections: ['provider-summary', ...SUPPORTED_CLI_PROVIDER_IDS.map(id => `provider:${id}` as SettingsSectionId)] },
   { label: 'Connections', sections: [...(SSH_ENABLED ? ['remote-hosts' as const, 'routing' as const] : []), 'mcp-servers'] },
   { label: 'Agent preferences', sections: ['central-configuration', 'agents', 'markdown-store', 'memory-settings', 'memory-store', 'shell-actions', 'goal-loops', 'compute-pools'] },
@@ -515,9 +655,9 @@ const UAM_CONTROL_PROTOCOLS = [
 // Terms name controls inside each page so searches work beyond sidebar titles.
 const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   permissions: 'privacy local network microphone speech recording accessibility authorization',
-  'permission-rules': 'command rules allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test',
+  'permission-rules': `command rules${CODEX_ENABLED ? ' saved codex' : ''} allow deny ask list allowlist denylist ai review reviewer approve automatic patterns force push rm credentials test`,
   vcs: 'git svn source control version control worktrees checkpoints commits revisions base branch merge squash patch pull',
-  'storage-cleanup': 'data folder directory storage migration restart cleanup retention worktrees backup logs cache days',
+  'storage-cleanup': 'data folder directory storage migration restart cleanup retention backup logs cache days',
   appearance: 'themes colours colors palettes dark light import export sidebar icons worktree paths compact working activity typography font fonts size text code monospace terminal message input',
   defaults: `models reasoning providers permissions safety approval yolo memory defaults ${PROVIDER_SEARCH_TERMS} reviewer`,
   agents: `agents agent store create edit delete helpers subagents instructions import providers ${PROVIDER_SEARCH_TERMS}`,
@@ -535,8 +675,8 @@ const SETTINGS_SEARCH_TERMS: Partial<Record<SettingsSectionId, string>> = {
   editors: 'editors extensions associations groups default vscode clion file types file explorer finder open powershell pwsh terminal shell',
   'shell-actions': 'finder explorer context menus shell actions groups save',
   'compute-pools': 'compute pools limit concurrency slots queue gpu models local inference',
-  'chat-data': 'chat data native provider history discovery storage import export backup',
-  about: 'version build release updates app information',
+  'chat-data': 'chat data native provider history discovery storage import export backup automatic cleanup retention unused worktrees setup copies patches weeks',
+  about: 'version build release updates app information getting started guide first run onboarding help',
 }
 
 const WINDOWS_POWERSHELL_OPTIONS: { value: WindowsPowerShellPreference; label: string }[] = [
@@ -621,7 +761,7 @@ const BUILT_IN_THEME_SWATCHES: Record<BuiltInTheme, ThemeSwatch> = {
   dark: { background: '#0f1117', surface: '#12141b', accent: '#ff6a00', text: '#eef1f7' },
   light: { background: '#f7f8fa', surface: '#ffffff', accent: '#ff6a00', text: '#141820' },
   // Follows the OS: split preview of the light and dark palettes.
-  system: { background: 'linear-gradient(135deg, #f7f8fa 50%, #0f1117 50%)', surface: 'linear-gradient(135deg, #ffffff 50%, #12141b 50%)', accent: '#ff6a00', text: 'linear-gradient(135deg, #141820 50%, #eef1f7 50%)' },
+  system: { background: 'linear-gradient(135deg, #f7f8fa 50%, #0f1117 50%) border-box', surface: 'linear-gradient(135deg, #ffffff 50%, #12141b 50%)', accent: '#ff6a00', text: 'linear-gradient(135deg, #141820 50%, #eef1f7 50%)' },
   midnight: { background: '#0b1020', surface: '#11182b', accent: '#60a5fa', text: '#e6eefc' },
   paper: { background: '#f8f7f1', surface: '#fffef9', accent: '#0f766e', text: '#26302a' },
   dusk: { background: '#211c2d', surface: '#292239', accent: '#c4a7ff', text: '#f1eafd' },
@@ -777,11 +917,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const localWorkspace = folders.find((folder) => (folder.executionHostId || 'local') === 'local')?.directory || ''
   const discoverProviderModels = useAppStore((s) => s.discoverProviderModels)
   const memoryEnabledDefault = useAppStore((s) => s.memoryEnabledDefault)
-  const memoryLevelDefault = useAppStore((s) => s.memoryLevelDefault)
   const memorySettingsUnconfirmedFields = useAppStore(useShallow((state) => state.memorySettingsUnconfirmedFields ?? []))
   const unconfirmedSettingsLabels = Array.from(new Set(memorySettingsUnconfirmedFields)).flatMap((field) =>
     Object.prototype.hasOwnProperty.call(MEMORY_SETTINGS_FIELD_LABELS, field) ? [MEMORY_SETTINGS_FIELD_LABELS[field]] : [])
-  const setSessionMemoryLevel = useAppStore((s) => s.setSessionMemoryLevel)
   const [memoryPolicySaving, setMemoryPolicySaving] = useState<Record<string, boolean>>({})
   const saveMemoryPolicy = async (key: string, save: () => Promise<boolean>) => {
     if (memoryPolicySaving[key]) return
@@ -793,8 +931,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     } catch { if (ownsFeedback()) reportAppFailure('Could not save the memory policy.', 'Try again.') }
     finally { if (ownsFeedback()) setMemoryPolicySaving((current) => ({ ...current, [key]: false })) }
   }
-  const memoryIdleDelaySeconds = useAppStore((s) => s.memoryIdleDelaySeconds)
-  const memoryRecallBudgetBytes = useAppStore((s) => s.memoryRecallBudgetBytes)
   const goalMaxLoopIterations = useAppStore((s) => s.goalMaxLoopIterations)
   const goalTokenBudget = useAppStore((s) => s.goalTokenBudget)
   const acpSetupInactivityTimeoutSeconds = useAppStore((s) => s.acpSetupInactivityTimeoutSeconds)
@@ -819,10 +955,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const updateChecksEnabled = useAppStore((s) => s.updateChecksEnabled)
   const automaticProviderUpdates = useAppStore((s) => s.automaticProviderUpdates)
   const setUpdateSettings = useAppStore((s) => s.setUpdateSettings)
+  const openGettingStarted = useAppStore((s) => s.openGettingStarted)
   const customThemes = useAppStore(useShallow((s) => s.customThemes))
   const saveCustomTheme = useAppStore((s) => s.saveCustomTheme)
   const deleteCustomTheme = useAppStore((s) => s.deleteCustomTheme)
-  const memoryWorkerBindings = useAppStore(useShallow((s) => s.memoryWorkerBindings))
   const permissionReviewerProviderId = useAppStore((s) => s.permissionReviewerProviderId)
   const permissionReviewerModelId = useAppStore((s) => s.permissionReviewerModelId)
   const memoryLastStatus = useAppStore((s) => s.memoryLastStatus)
@@ -847,7 +983,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const computerUseAllowedApplications = useAppStore(useShallow((s) => s.computerUseAllowedApplications))
   const activeUamAgents = useAppStore(useShallow((s) => activeSessionId ? s.uamAgentsBySessionId[activeSessionId] ?? [] : []))
   const setMemorySettings = useAppStore((s) => s.setMemorySettings)
-  const openMemoryScanModal = useAppStore((s) => s.openMemoryScanModal)
   const setProviderChatDefaults = useAppStore((s) => s.setProviderChatDefaults)
   const setEditorSettings = useAppStore((s) => s.setEditorSettings)
   const setSessionComputerUseBackend = useAppStore((s) => s.setSessionComputerUseBackend)
@@ -875,6 +1010,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   })})).filter(group => group.sections.length > 0)
   const [openMemoryMenu, setOpenMemoryMenu] = useState<string | null>(null)
   const [openCliVersionMenu, setOpenCliVersionMenu] = useState<string | null>(null)
+  const [ownInstallerCli, setOwnInstallerCli] = useState<(OwnInstallerChoice & { providerId: string }) | null>(null)
   const [pendingCliInstall, setPendingCliInstall] = useState<{ providerId: string; providerName: string; version: string } | null>(null)
   const [pendingDefaultYolo, setPendingDefaultYolo] = useState<{ providerId: string; providerName: string; defaults: ProviderChatDefaults } | null>(null)
   const [expandedEditorGroups, setExpandedEditorGroups] = useState<Record<string, boolean>>({})
@@ -906,6 +1042,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const setRemoteHostBusy = (hostId: string, busy: boolean) => setRemoteBusyHostIds(current => busy ? [...current.filter(id => id !== hostId), hostId] : current.filter(id => id !== hostId))
   const [remoteMessage, setRemoteMessage] = useState<StatusMessage | null>(null)
   const [remotePreview, setRemotePreview] = useState<{ host: ExecutionHost; preview: string } | null>(null)
+  // A helper install held back by work on its host waits here for Stop and update or Later.
+  const [busyRemoteInstall, setBusyRemoteInstall] = useState<(RemoteHelperBusyChoice & { host: ExecutionHost; runnerDirectory: string }) | null>(null)
   const [remoteCustomDirectory, setRemoteCustomDirectory] = useState(false)
   const [remoteDirectory, setRemoteDirectory] = useState('uam-helper')
   const remoteDirectoryValidation = remoteCustomDirectory ? runnerDirectoryError(remoteDirectory) : ''
@@ -950,7 +1088,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [chatDataFolder, setChatDataFolder] = useState('')
   const steerActiveTurnOnSend = useAppStore((state) => state.steerActiveTurnOnSend)
   const setSteerActiveTurnOnSend = useAppStore((state) => state.setSteerActiveTurnOnSend)
-  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>('appearance')
+  const [selectedSection, setSelectedSection] = useState<SettingsSectionId>(() => useAppStore.getState().requestedSettingsSection ?? 'appearance')
   // Measure the active nav item so one indicator (tint + line) can glide between items.
   useLayoutEffect(() => {
     const nav = navRef.current
@@ -965,14 +1103,22 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     observer.observe(nav)
     return () => observer.disconnect()
   }, [selectedSection, visibleSettingsGroups.length])
+  // A link can select a page further down the list than the part on screen.
+  useLayoutEffect(() => {
+    navRef.current?.querySelector<HTMLElement>('[data-active="true"]')?.scrollIntoView?.({ block: 'nearest' })
+  }, [selectedSection])
   const memoryRef = useRef<MemoryLibraryHandle>(null)
   const markdownStoreRef = useRef<MarkdownStoreHandle>(null)
   const shellRef = useRef<ShellActionsHandle>(null)
   const centralRef = useRef<CentralProviderSettingsHandle>(null)
   const voiceRef = useRef<SettingsDraftHandle>(null)
+  const typographyRef = useRef<SettingsDraftHandle>(null)
+  const memorySettingsRef = useRef<SettingsDraftHandle>(null)
+  const computePoolsRef = useRef<SettingsDraftHandle>(null)
   const vcsRef = useRef<SettingsDraftHandle>(null)
   const routingRef = useRef<ExecutionRoutingSettingsHandle>(null)
   const cleanupRef = useRef<SettingsDraftHandle>(null)
+  const automaticCleanupRef = useRef<SettingsDraftHandle>(null)
   const dataFolderRef = useRef<DataFolderSettingsHandle>(null)
   const providerAvailabilityRef = useRef<SettingsDraftHandle>(null)
   const customAcpRef = useRef<CustomAcpAgentSettingsHandle>(null)
@@ -1018,7 +1164,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   const [pendingDelete, setPendingDelete] = useState<{ kind: 'theme' | 'editor'; id: string; name: string } | null>(null)
   // An imported theme whose id matches a saved custom theme waits for Replace or Keep both.
   const [pendingThemeImport, setPendingThemeImport] = useState<{ theme: CustomTheme; existing: CustomTheme } | null>(null)
-  const memoryMenuRef = useRef<HTMLDivElement>(null)
   const editorMenuRef = useRef<HTMLDivElement>(null)
   const cliVersionMenuRef = useRef<HTMLDivElement>(null)
   const popupAnchorsRef = useRef(new Map<string, HTMLButtonElement>())
@@ -1043,6 +1188,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       else leaveCleanup()
     }
     else if (selectedSection === 'routing' && routingRef.current) routingRef.current.requestLeave(next)
+    else if (selectedSection === 'appearance' && typographyRef.current) typographyRef.current.requestLeave(next)
+    else if (selectedSection === 'memory-settings' && memorySettingsRef.current) memorySettingsRef.current.requestLeave(next)
+    else if (selectedSection === 'compute-pools' && computePoolsRef.current) computePoolsRef.current.requestLeave(next)
     else if (selectedSection === 'voice-input' && voiceRef.current) voiceRef.current.requestLeave(next)
     else if (CUSTOM_ACP_ENABLED && selectedSection === `provider:${CUSTOM_ACP_PROVIDER_ID}` && customAcpRef.current) {
       const leaveAvailability = () => providerAvailabilityRef.current ? providerAvailabilityRef.current.requestLeave(next) : next()
@@ -1053,7 +1201,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     else if (selectedSection === 'markdown-store' && markdownStoreRef.current) markdownStoreRef.current.requestLeave(next)
     else if (selectedSection === 'shell-actions' && shellRef.current) shellRef.current.requestLeave(next)
     else if ((selectedSection === 'central-configuration' || selectedSection === 'agents') && centralRef.current) centralRef.current.requestLeave(next)
-    else if ((selectedSection === 'mcp-servers' && mcpDraftDirty) || (selectedSection === 'chat-data' && importFiltersDirty) || (SSH_ENABLED && selectedSection === 'remote-hosts' && remoteHostOptionsDirty)) { setDiscardExit(() => next); setConfirmDiscard(true) }
+    else if (selectedSection === 'chat-data') {
+      const leaveFilters = () => { if (importFiltersDirty) { setDiscardExit(() => next); setConfirmDiscard(true) } else next() }
+      if (automaticCleanupRef.current) automaticCleanupRef.current.requestLeave(leaveFilters)
+      else leaveFilters()
+    }
+    else if ((selectedSection === 'mcp-servers' && mcpDraftDirty) || (SSH_ENABLED && selectedSection === 'remote-hosts' && remoteHostOptionsDirty)) { setDiscardExit(() => next); setConfirmDiscard(true) }
     else next()
   }
   const editorDirty = editorAssociationsDraft.some(item => {
@@ -1119,16 +1272,16 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const detail = [...result.errors, ...result.warnings][0]
     if (operation === 'export') {
       const text = result.status === 'complete'
-        ? `Exported ${result.exportedCount ?? 0} chats.`
+        ? `Exported ${result.exportedCount ?? 0} chats${detail ? ' with a warning' : ''}.`
         : `Exported ${result.exportedCount ?? 0} of ${result.totalCount} chats.`
-      if (result.status === 'complete') reportAppNotice(text, 'success', { detail: result.folder })
+      if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail: detail ? `${detail} Saved in ${result.folder}` : result.folder })
       else reportAppFailure(text, failureDetail(detail || 'The bundle is incomplete.', 'Check the chat data folder and try again.'))
       return
     }
     const text = result.status === 'complete'
-      ? `Imported ${result.importedCount ?? 0} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
+      ? `Imported ${result.importedCount ?? 0} chats${detail ? ' with a warning' : ''}${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
       : `Imported ${result.importedCount ?? 0} of ${result.totalCount} chats${result.renamedCount ? `; ${result.renamedCount} were given new IDs` : ''}.`
-    if (result.status === 'complete') reportAppNotice(text, 'success')
+    if (result.status === 'complete') reportAppNotice(text, detail ? 'warning' : 'success', { detail })
     else reportAppFailure(text, failureDetail(detail || 'Some chats could not be imported.', 'Check the chat data folder and try again.'))
   }
 
@@ -1166,12 +1319,22 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     const { host } = remotePreview
     // The dialog closes on confirm; the host row carries the progress and focus moves to it once it renders.
     setRemotePreview(null)
+    await runRemoteHostInstall(host, runnerDirectory)
+  }
+
+  // force is the user's Stop and update after a busy-host refusal; without it nothing on the host is stopped.
+  const runRemoteHostInstall = async (host: ExecutionHost, runnerDirectory: string, force = false) => {
+    if (isRemoteHostBusy(host.id)) return
     installFocusHostId.current = host.id
     setRemoteHostBusy(host.id, true)
-    const response = await sendToCEF({ action: 'installRemoteHost', payload: { ...host, runnerDirectory } })
+    const response = await sendToCEF({ action: 'installRemoteHost', payload: { ...host, runnerDirectory, ...(force ? { force: true } : {}) } })
     setRemoteHostBusy(host.id, false)
     setRemoteMessage(null)
     if (installFocusHostId.current === host.id) installFocusHostId.current = null
+    if (!response.ok && !force && response.code === REMOTE_HELPER_BUSY_CODE) {
+      setBusyRemoteInstall({ host, runnerDirectory, name: `${host.label} SSH helper`, reason: response.error?.trim() ?? '' })
+      return
+    }
     if (!response.ok) {
       failedInstallHostId.current = host.id
       settleFailedInstallFocus()
@@ -1220,8 +1383,18 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     dialogRef.current?.focus()
-    return () => openerRef.current?.focus()
+    // A window that opened as Settings closed, such as New chat, keeps the focus.
+    return () => { if (!getTopmostModal()) openerRef.current?.focus() }
   }, [])
+
+  // A link from another surface (the getting started guide, a notice) moves an open Settings through the usual unsaved-changes checks.
+  const requestedSection = useAppStore((s) => s.requestedSettingsSection)
+  useEffect(() => {
+    if (!requestedSection) return
+    useAppStore.setState({ requestedSettingsSection: null })
+    dialogRef.current?.focus()
+    changeSectionRef.current(requestedSection)
+  }, [requestedSection])
 
   useEffect(() => {
     if (!themeDraft) return
@@ -1231,7 +1404,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
+      // While text is being composed, Escape cancels the composition; that keypress belongs to the field.
+      if (e.defaultPrevented || e.isComposing) return
       const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
       const top = dialogs.item(dialogs.length - 1)
       if (top && top !== dialogRef.current && !top.hasAttribute('data-settings-owned-overlay')) return
@@ -1266,14 +1440,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [isMarkdownStoreOpen, mcpDraftDirty, openCliVersionMenu, openMemoryMenu, remotePreview, selectedSection, themeDraft, themeDirty, themeSaving, themeExit, pendingDelete, editorSaving, editorExit, editorDirty, confirmDiscard, setSettingsOpen])
+  }, [isMarkdownStoreOpen, mcpDraftDirty, openCliVersionMenu, openMemoryMenu, remotePreview, selectedSection, themeDraft, themeDirty, themeSaving, themeExit, pendingDelete, editorSaving, editorExit, editorDirty, importFiltersDirty, remoteHostOptionsDirty, mcpSaving, remoteBusy, confirmDiscard, setSettingsOpen])
 
   useEffect(() => {
     const handler = (event: MouseEvent) => {
       const target = event.target
       if (!(target instanceof Node)) return
       if (target instanceof Element && target.closest('[data-viewport-menu]')) return
-      if (!memoryMenuRef.current?.contains(target)) setOpenMemoryMenu(null)
       if (!cliVersionMenuRef.current?.contains(target)) setOpenCliVersionMenu(null)
     }
     document.addEventListener('mousedown', handler)
@@ -1292,32 +1465,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     if (activeSessionId) void refreshUamAgents(activeSessionId)
   }, [activeSessionId, refreshUamAgents])
 
-  const updateMemoryBinding = (providerId: string, binding: MemoryWorkerBinding) => {
-    void setMemorySettings({
-      memoryWorkerBindings: {
-        ...memoryWorkerBindings,
-        [providerId]: binding,
-      },
-    })
-  }
-
-  const defaultsForProvider = (provider: Provider): ProviderChatDefaults => {
-    const saved = providerChatDefaults[provider.id]
-    return {
-      modelId: saved?.modelId ?? '',
-      reviewerModelId: saved?.reviewerModelId ?? '',
-      featurePreference: saved?.featurePreference === 'provider' ? 'provider' : 'uam',
-      hiddenModelIds: saved?.hiddenModelIds ?? [],
-      hiddenProviderIds: saved?.hiddenProviderIds ?? [],
-      approvalMode: saved?.approvalMode ?? 'default',
-      commandSafetyTier: saved?.commandSafetyTier ?? 'off',
-      memoryLevel: saved?.memoryLevel ?? 'default',
-      memoryEnabled: saved?.memoryEnabled ?? memoryEnabledDefault,
-      smallModelMode: saved?.smallModelMode ?? false,
-      reasoningEffort: saved?.reasoningEffort ?? '',
-      serviceTier: saved?.serviceTier ?? '',
-    }
-  }
+  const defaultsForProvider = (provider: Provider) => completeProviderDefaults(providerChatDefaults[provider.id], memoryEnabledDefault)
 
   const updateProviderDefaults = (providerId: string, defaults: ProviderChatDefaults) => {
     void setProviderChatDefaults({
@@ -1556,22 +1704,21 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     <Card elevation={0} className="grid gap-4 p-3">
       <Swap swapKey={String(themeStep)}>
       {themeStep === 0 && <div className="grid gap-3 sm:grid-cols-2">
-        <label className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-          <span>Name</span>
+        <SettingsField label="Name" htmlFor="theme-name">
           <input
+            id="theme-name"
             aria-label="Theme name"
             value={themeDraft.name}
             maxLength={64}
             onChange={(event) => setThemeDraft({ ...themeDraft, name: event.target.value })}
             className="uam-field w-full"
           />
-        </label>
-        <fieldset className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-          <legend>Base</legend>
+        </SettingsField>
+        <SettingsField label="Base">
           <SegmentedControl aria-label="Theme base" value={themeDraft.base} disabled={themeSaving}
             options={[{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }]}
             onChange={(base) => setThemeDraft({ ...themeDraft, base })} />
-        </fieldset>
+        </SettingsField>
       </div>}
       {themeStep === 1 && <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {/* CEF native popup controls crash on macOS 26; keep theme editing in-app. */}
@@ -1606,13 +1753,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       </Reveal>
       {themeStep === 2 && <div className="grid gap-3">
         <div className="text-sm">{themeDraft.name} · {themeDraft.base}</div>
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{THEME_COLOR_FIELDS.map(({key,label}) => <div key={key} className="flex items-center gap-2 text-xs"><span aria-hidden className="w-4 h-4 border" style={{background:themeDraft.colors[key]}}/>{label}</div>)}</div>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{THEME_COLOR_FIELDS.map(({key,label}) => <div key={key} className="flex items-center gap-2 text-xs"><span aria-hidden className="h-5 w-5 rounded-full" style={{ background: themeDraft.colors[key], border: '1px solid var(--border)' }}/>{label}</div>)}</div>
       </div>}
       </Swap>
-      <div className="flex gap-2">
+      <div className="flex justify-end gap-2">
+        <Button size="sm" disabled={themeSaving} onClick={() => requestThemeExit(() => setThemeDraft(null))}>Cancel</Button>
         <Reveal open={themeStep > 0}><Button size="sm" disabled={themeSaving} onClick={() => setThemeStep(themeStep - 1)}>Back</Button></Reveal>
         <Swap swapKey={themeStep < 2 ? 'next' : 'save'}>{themeStep < 2 ? <Button size="sm" variant="primary" disabled={themeStep === 0 ? !themeDraft.name.trim() : !themeDraftValid} onClick={() => setThemeStep(themeStep + 1)}>Next</Button> : <SaveButton saving={themeSaving} disabled={!themeDirty || !themeDraftValid || themeSaving} onClick={() => void saveThemeDraft()}>Save theme</SaveButton>}</Swap>
-        <Button size="sm" disabled={themeSaving} onClick={() => requestThemeExit(() => setThemeDraft(null))}>Cancel</Button>
       </div>
     </Card>
   ) : null
@@ -1637,7 +1784,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
     if (response.data?.granted) {
       setComputerUseBusy(false)
-      reportAppNotice(`${permission === 'screenRecording' ? 'Screen Recording' : 'Accessibility'} permission is already granted.`, 'success')
+      reportAppNotice(`${permission === 'screenRecording' ? 'Screen recording' : 'Accessibility'} permission is already granted.`, 'success')
       return
     }
     const settingsResponse = await sendToCEF<{ opened?: boolean; error?: string }>({ action: 'openComputerUseSystemSettings', payload: { permission } })
@@ -1770,7 +1917,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     try { configuredHost = new URL(address).hostname } catch { /* No configured address. */ }
     const repairAddresses = configuredHost && configuredHost !== '127.0.0.1' && /^\d+\.\d+\.\d+\.\d+$/.test(configuredHost) && !currentAddresses.includes(configuredHost) ? currentAddresses : []
     // Load failures persist until a retry succeeds; action results are reported as app events.
-    const phoneFeedback = <Reveal open={Boolean(companionLoadError)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{companionLoadError}</Notice></Reveal>
+    const phoneFeedback = <Reveal open={Boolean(companionLoadError)}><Notice tone="error" title="Phone access did not load" dismissible={false}>{companionLoadError}</Notice></Reveal>
     return <div className="grid gap-0">
       <div className="uam-set-card">
         <SettingRow
@@ -1791,7 +1938,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <Reveal open={repairAddresses.length > 0}>{repairAddresses.length > 0 && <SettingRow title="Network address changed" description={`${configuredHost} is no longer on this computer.`}
           control={<div className="flex flex-wrap gap-2">{repairAddresses.map(localAddress => <Button key={localAddress} size="sm" variant="secondary" disabled={companionBusy} onClick={() => void changeCompanion('repairCompanionLanAddress', { address: localAddress })}>{companionBusyAction === `repairCompanionLanAddress:${localAddress}` ? 'Repairing…' : `Use ${localAddress}`}</Button>)}</div>} />}</Reveal>
         <Reveal open={Boolean(address)}><SettingRow title={ready ? 'Phone address' : 'Configured phone address'} description={!ready ? 'Available when phone access is ready.' : undefined}
-          control={<Button size="sm" variant="ghost" leadingIcon={copyIcon('url')} aria-label="Copy phone URL" disabled={!ready || companionBusy} onClick={() => void copyCompanion('url')}>{copyLabel('url', 'Copy URL')}</Button>}>
+          control={<Button size="sm" variant="secondary" leadingIcon={copyIcon('url')} aria-label="Copy phone URL" disabled={!ready || companionBusy} onClick={() => void copyCompanion('url')}>{copyLabel('url', 'Copy URL')}</Button>}>
           <code className="block truncate font-mono text-xs" title={address} style={{ color: 'var(--text-2)' }}>{ready ? companionSettings?.effectiveUrl : address}</code>
         </SettingRow></Reveal>
         <Reveal open={typeof companionSettings?.allowKeychainPrompts === 'boolean'}><SettingRow
@@ -1801,7 +1948,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           control={<Switch hideLabel label="Allow Keychain prompts from phone" checked={companionSettings?.allowKeychainPrompts === true}
             disabled={!companionSettings?.configured || companionBusy} onChange={(event) => void changeCompanion('setCompanionKeychainPrompts', { allowed: event.target.checked })} />}
         /></Reveal>
-        <SettingRow title="Access token" description="For manual entry in the iPhone app or browser. Copying keeps the current token, so paired devices stay connected. QR pairing also sets up certificate trust."
+        <SettingRow title="Access token" description="For manual entry in the iPhone app. Copying keeps the current token, so paired devices stay connected. QR pairing also sets up certificate trust."
           control={<Button size="sm" variant="secondary" leadingIcon={copyIcon('token')} aria-label="Copy token" disabled={!companionSettings?.configured || companionBusy} onClick={() => void copyCompanion('token')}>{copyLabel('token', 'Copy token')}</Button>} />
         <PhoneTokenRegenerateRow configured={Boolean(companionSettings?.configured)} disabled={companionBusy} />
         <Reveal open={Boolean(address)}><PhonePairingPanel url={companionSettings?.effectiveUrl || address} enabled={Boolean(ready)} /></Reveal>
@@ -1822,7 +1969,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       ),
     )
     const statusRows = [
-      ['Screen Recording', 'screenRecording', computerUseStatus?.screenRecording],
+      ['Screen recording', 'screenRecording', computerUseStatus?.screenRecording],
       ['Accessibility', 'accessibility', computerUseStatus?.accessibility],
     ] as const
     return <div className="grid gap-0">
@@ -1893,18 +2040,18 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             {state ? (state.available ? <StatusMark tone="success" label="Available" /> : <><StatusMark tone="error" label="Not available" />{state.error}</>) : <StatusMark tone="neutral" label="Not checked" />}
           </span>}
           control={<div className="flex flex-wrap justify-end gap-1">
-            <Button size="sm" variant="ghost" disabled={computerUseBusy} onClick={() => void openComputerUseSystemSettings(permission)}>Open settings</Button>
-            <Button size="sm" variant="secondary" disabled={computerUseBusy} onClick={() => void requestComputerUsePermission(permission)}>{state?.available ? 'Re-request' : 'Request'} {label}</Button>
+            <Button size="sm" variant="ghost" disabled={computerUseBusy} onClick={() => void openComputerUseSystemSettings(permission)}>System settings</Button>
+            <Button size="sm" variant="secondary" aria-label={`${state?.available ? 'Re-request' : 'Request'} ${label}`} disabled={computerUseBusy} onClick={() => void requestComputerUsePermission(permission)}>{state?.available ? 'Re-request' : 'Request'}</Button>
           </div>}
         />)}
       </SettingsSection>
       <SettingsSection
         title="Allowed targets"
-        actions={<Button size="sm" variant="secondary" onClick={() => void loadComputerUseApplications()}>Refresh applications</Button>}
+        actions={<IconButton size="sm" icon={<RefreshCw size={14} />} label="Refresh applications" onClick={() => void loadComputerUseApplications()} />}
       >
         <SettingRow
           title="Only listed apps"
-          description={computerUseAllowlistEnabled ? 'Chats can target only the apps checked below.' :'Each chat asks before targeting an app.'}
+          description={computerUseAllowlistEnabled ? 'Chats can use only the apps checked below, without asking.' : 'Each chat asks before it uses an app that is not checked below.'}
           control={<Switch hideLabel label="Restrict Computer Use to allowed applications" checked={computerUseAllowlistEnabled} disabled={computerUseSaveBusy} onChange={(event) => void saveComputerUseSettings(event.target.checked, computerUseAllowedApplications)} />}
         />
         <Reveal open={computerUseApps.length === 0}><SettingRow title={<span style={{ color: 'var(--text-3)' }}>Refresh to list apps UAM can target.</span>} /></Reveal>
@@ -2023,12 +2170,12 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               title="Manage themes"
               control={
                 <div className="flex flex-wrap justify-end gap-1">
-                  <IconButton icon={<Plus size={15}/>} label="Add theme" onClick={() => startNewTheme()}/>
-                  <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={cloneCurrentTheme}/>
-                  <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() }}/>
+                  <IconButton icon={<Plus size={15}/>} label="Add theme" onClick={() => requestSectionExit(() => startNewTheme())}/>
+                  <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={() => requestSectionExit(cloneCurrentTheme)}/>
+                  <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => requestSectionExit(() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() })}/>
                   <IconButton icon={<Trash2 size={15}/>} label="Delete theme" variant="danger" disabled={!selectedCustomTheme} onClick={() => selectedCustomTheme && setPendingDelete({kind:'theme',id:selectedCustomTheme.id,name:selectedCustomTheme.name})}/>
-                  <IconButton icon={<Upload size={15}/>} label="Import theme" onClick={() => themeImportRef.current?.click()}/>
-                  <IconButton icon={<Download size={15}/>} label="Export theme" disabled={!selectedCustomTheme} onClick={exportSelectedTheme}/>
+                  <IconButton icon={<Download size={15}/>} label="Import theme" onClick={() => themeImportRef.current?.click()}/>
+                  <IconButton icon={<Upload size={15}/>} label="Export theme" disabled={!selectedCustomTheme} onClick={exportSelectedTheme}/>
                   <input
                     ref={themeImportRef}
                     type="file"
@@ -2084,7 +2231,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               control={<Switch hideLabel label="Allow work sections to collapse" checked={collapsibleWorkSections} onChange={(event) => setCollapsibleWorkSections(event.target.checked)} />}
             />
           </SettingsSection>
-          <TypographySettings />
+          <TypographySettings ref={typographyRef} />
           <AppearanceDisplaySettings />
         </div>
       )
@@ -2135,7 +2282,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     permissionReviewerProviderId,
                     'AI permission reviewer provider',
                     [
-                      { id: '', label: 'Not configured', detail: 'AI review always falls back to you.' },
+                      { id: '', label: 'Same as chat', detail: 'Uses the small model of each chat’s provider; asks you when it cannot review.' },
                       ...providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => ({ id: provider.id, label: providerDisplayName(provider, provider.id), detail: provider.name ?? provider.id })),
                     ],
                     (providerId) => void setMemorySettings({ permissionReviewerProviderId: providerId, permissionReviewerModelId: '' }),
@@ -2334,7 +2481,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
 
     if (MOBILE_COMPANION_ENABLED && selectedSection === 'phone') return <div className="grid gap-0">{renderPhoneAccess()}</div>
-    if (MOBILE_COMPANION_ENABLED && selectedSection === 'automation' && AUTOMATION_SETTINGS_ENABLED) return <AutomationSettings />
+    if (MOBILE_COMPANION_ENABLED && selectedSection === 'automation') return <AutomationSettings />
 
     if (selectedSection === 'agents') {
       const selectableCustomAgents = activeUamAgents
@@ -2514,7 +2661,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                       <span className="mr-2 text-xs" style={{ color: 'var(--text-3)' }}>{index + 1}</span>
                       <IconButton icon={<ArrowUp size={14} />} label={`Move ${agentId} up`} disabled={index === 0} onClick={() => moveFavorite(index, -1)} />
                       <IconButton icon={<ArrowDown size={14} />} label={`Move ${agentId} down`} disabled={index === favoriteUamAgentIds.length - 1} onClick={() => moveFavorite(index, 1)} />
-                      <IconButton icon={<X size={14} />} label={`Remove ${agentId}`} variant="danger" onClick={() => updatePreferences(favoriteUamAgentIds.filter((id) => id !== agentId))} />
+                      <IconButton icon={<X size={14} />} label={`Remove ${agentId}`} onClick={() => updatePreferences(favoriteUamAgentIds.filter((id) => id !== agentId))} />
                     </div>
                   }
                 />
@@ -2551,7 +2698,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   : `${agentImportDiscovery.candidates.length} found`)}
               htmlFor="agent-import-candidate"
               control={
-                <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
+                <div className="flex justify-end gap-2" style={{ width: 440, maxWidth: '100%' }}>
                   {agentImportDiscovery && agentImportDiscovery.candidates.length > 0 && <div className="min-w-0 flex-1">
                     <MenuSelect
                       id="agent-import-candidate"
@@ -2579,7 +2726,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             </Reveal>
             <div className="grid gap-0">
               <SettingRow title="Or a file path" htmlFor="agent-import-path" control={
-                <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
+                <div className="flex items-center gap-2" style={{ width: 440, maxWidth: '100%' }}>
                   <input
                     id="agent-import-path"
                     aria-label="Native agent Markdown file"
@@ -2686,7 +2833,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               <Reveal open={importNeedsChat}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Open a workspace chat to import into this workspace, or choose All workspaces.</Notice></Reveal>
             </div>
           </SettingsSection>}
-          <ConfirmDialog open={confirmAgentReplace} title={`Replace ${importTargetId}?`} label={`Replace agent ${importTargetId}`} confirmLabel="Replace" busy={agentImportBusy} settingsOwned
+          <ConfirmDialog open={confirmAgentReplace} title={`Replace ${importTargetId}?`} label={`Replace agent ${importTargetId}`} confirmLabel="Replace agent" busy={agentImportBusy} settingsOwned
             onCancel={() => setConfirmAgentReplace(false)} onConfirm={() => void runImport(true)}>
             <p>{`This overwrites the saved ${importTargetId} agent ${importTargetWhere}. Running chats keep their current copy.`}</p>
             {replaceChanges.map((change) => <p key={change} className="mt-1">{change}</p>)}
@@ -2699,7 +2846,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       const managers = (effectiveProviderSettingsHostId === 'local' ? cliVersionManager.providers : (cliVersionManager.remoteProviders ?? []).filter(manager => manager.executionHostId === effectiveProviderSettingsHostId)).filter(manager => !scopedProviderId || manager.providerId === scopedProviderId)
       return (
         <div ref={cliVersionMenuRef} className="grid gap-0">
-          <Reveal open={Boolean(scopedProviderId && hasSshHosts && scopeValue === SETTINGS_ALL_ENVIRONMENTS)}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Choose a computer above to manage its CLI version.</Notice></Reveal>
+          <Reveal open={Boolean(scopedProviderId && hasSshHosts && scopeValue === SETTINGS_ALL_ENVIRONMENTS)}><div className="pb-4"><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Choose a computer above to manage its CLI version.</Notice></div></Reveal>
           <Reveal open={managers.length === 0}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">No CLI installation information is available. Check the provider on this host.</Notice></Reveal>
           {managers.map((manager) => {
             const cliVersionProvider = providers.find((provider) => provider.id === manager.providerId)
@@ -2708,6 +2855,11 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               ? manager.executionHostName || executionHosts.find((host) => host.id === manager.executionHostId)?.label || manager.executionHostId
               : 'this computer'
             const issues = cliVersionIssues(manager)
+            const remote = Boolean(manager.executionHostId && manager.executionHostId !== 'local')
+            const ownInstaller = manager.canInstall !== false && cliFromOwnInstaller(manager)
+            // Native reports a confirmed-missing CLI as unavailable with no checkError.
+            const missing = !manager.running && manager.status === 'unavailable' && !manager.checkError
+            const downloadable = manager.canInstall !== false && manager.installMethod !== 'unknown'
             const requestInstall = (version: string) => {
               setOpenCliVersionMenu(null)
               setPendingCliInstall({providerId:manager.providerId,providerName,version})
@@ -2716,8 +2868,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               <>
                 <Reveal open={issues.length > 0}>{issues.map(issue => <SettingRow key={issue} title="Version" status={<span className="inline-flex items-center gap-1.5"><TriangleAlert size={13} aria-hidden style={{ color: 'var(--warning)' }} />{issue}</span>} />)}</Reveal>
                 {/* The installed-version row is what the running task changes, so it alone is the progress track. */}
-                <ProgressFill label={`${providerName} CLI task running`} indeterminate active={manager.running}><SettingRow title="Installed" control={<span>{manager.installedVersion || 'Not detected'}</span>} /></ProgressFill>
+                <ProgressFill label={`${providerName} CLI task running`} indeterminate active={manager.running}><SettingRow title="Installed" status={ownInstaller ? 'Did not come from npm, so UAM asks before updating it.' : undefined} control={<span>{manager.installedVersion || 'Not detected'}</span>} /></ProgressFill>
                 <SettingRow title="Recommended" control={<span>{manager.preferredVersion || 'Unavailable'}</span>} />
+                <Reveal open={missing}><SettingRow
+                  title="Only have a desktop app?"
+                  description={downloadable ? 'UAM needs the CLI. A desktop app alone is not enough.' : `UAM needs the CLI. Install it on ${installHostName}, then check again.`}
+                  control={downloadable ? <Button size="sm" leadingIcon={<Download size={14} aria-hidden />} onClick={() => requestInstall(manager.preferredVersion || 'latest')}>Download CLI</Button> : undefined}
+                /></Reveal>
                 <Reveal open={pendingCliInstall?.providerId === manager.providerId}>{pendingCliInstall?.providerId === manager.providerId && <div role="group" aria-label="Confirm CLI installation">
                   <SettingRow
                     title={`Install ${pendingCliInstall.providerName} ${pendingCliInstall.version} on ${installHostName} using ${manager.installMethod || 'npm'}?`}
@@ -2774,8 +2931,9 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                       try { if (!await (manager.executionHostId && manager.executionHostId !== 'local' ? refreshCliProviderVersion(manager.providerId, manager.executionHostId) : refreshCliProviderVersion(manager.providerId))) reportAppFailure('Version check could not start.', 'Try again.') }
                       catch { reportAppFailure('Version check could not start.', 'Try again.') }
                     }}/>
-                    <Reveal open={manager.canInstall !== false}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
-                    {openCliVersionMenu === `${manager.providerId}:download` && <ViewportMenu anchorRef={{current:popupAnchorsRef.current.get(`${manager.providerId}:download`) ?? null}} role="menu" aria-label={`${providerName} download choices`} className="uam-settings-scope grid gap-1 p-2" style={{background:'var(--surface)',border:'1px solid var(--border)',borderRadius:'var(--r-md)'}}>
+                    <Reveal open={ownInstaller}><IconButton icon={<Download size={15}/>} label={`Update ${providerName} CLI`} disabled={manager.running} onClick={() => setOwnInstallerCli({ providerId: manager.providerId, name: providerName, version: manager.installedVersion, hostName: remote ? installHostName : undefined, command: manager.ownUpdateCommand })}/></Reveal>
+                    <Reveal open={downloadable}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
+                    {openCliVersionMenu === `${manager.providerId}:download` && <ViewportMenu anchorRef={{current:popupAnchorsRef.current.get(`${manager.providerId}:download`) ?? null}} role="menu" align="end" aria-label={`${providerName} download choices`} className="uam-settings-scope grid gap-1 p-2" >
                       <MenuItem label={`Download recommended${manager.preferredVersion ? ` ${manager.preferredVersion}` : ''}`} disabled={!manager.preferredVersion} onSelect={() => requestInstall(manager.preferredVersion)} />
                       <MenuItem label="Download latest" onSelect={() => requestInstall('latest')} />
                     </ViewportMenu>}
@@ -2786,6 +2944,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               </SettingsSection>
             )
           })}
+          <OwnInstallerDialog settingsOwned choice={ownInstallerCli} onLeave={() => setOwnInstallerCli(null)} onUpdate={async () => {
+            const pending = ownInstallerCli
+            setOwnInstallerCli(null)
+            if (!pending) return
+            try { if (!await applyCliProviderVersion(pending.providerId, 'latest', undefined, true)) reportAppFailure('Update could not start.', 'Stop this provider’s sessions or check its CLI version, then try again.') }
+            catch { reportAppFailure('Update could not start.', 'Check provider output.') }
+          }} />
           {!scopedProviderId && <SettingRow title="Install provider updates automatically" description="Active sessions delay installation." control={<Switch hideLabel label="Install provider updates automatically" checked={automaticProviderUpdates} onChange={(event) => { void setUpdateSettings({ automaticProviderUpdates: event.target.checked }) }} />} />}
         </div>
       )
@@ -2797,15 +2962,16 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       const remoteHosts = executionHosts.filter((host) => host.id !== 'local')
       const remoteHostStatus = (host: ExecutionHost) => (
         <span className="inline-flex flex-wrap items-center gap-1.5">
-          <StatusMark tone={host.runnerStatus === 'ready' ? 'success' : host.runnerStatus === 'error' ? 'error' : 'neutral'} label={host.runnerStatus === 'ready' ? 'Ready' : host.runnerStatus === 'error' ? 'Error' : host.runnerStatus} />
-          <Reveal as="span" open={Boolean(host.runnerVersion || host.platform)}><span style={{ color: 'var(--text-3)' }}>· {[host.runnerVersion ? `helper ${host.runnerBuildLabel || host.runnerVersion}` : '', host.platform ? `${host.platform} ${host.architecture}` : ''].filter(Boolean).join(' · ')}</span></Reveal>
+          <StatusMark tone={RUNNER_STATUS[host.runnerStatus]?.tone ?? 'neutral'} label={RUNNER_STATUS[host.runnerStatus]?.label ?? host.runnerStatus} />
+          <Reveal as="span" open={Boolean(host.runnerVersion || host.platform)}><span style={{ color: 'var(--text-3)' }}>{!['success', 'error'].includes(RUNNER_STATUS[host.runnerStatus]?.tone ?? '') && '· '}{[host.runnerVersion ? `helper ${host.runnerBuildLabel || host.runnerVersion}` : '', host.platform ? `${host.platform} ${host.architecture}` : ''].filter(Boolean).join(' · ')}</span></Reveal>
           {/* Only a recorded label can differ (older records and release installs have none), and only a different helper binary matters. */}
           {host.runnerBuildLabel && host.runnerBuildLabel !== appBuildLabel && host.runnerSha256 !== host.bundledRunnerSha256 && <StatusMark tone="warning" label={`App is ${appBuildLabel}`} />}
         </span>
       )
-      const remoteHostActions = (host: ExecutionHost) => <>
+      const remoteHostActions = (host: ExecutionHost, open?: ReactNode) => <>
         <IconButton icon={<RefreshCw size={14} />} label={`Reinstall helper on ${host.label}`} disabled={isRemoteHostBusy(host.id)} onClick={() => void previewRemoteHost(host)} />
-        <IconButton icon={<Trash2 size={14} />} label={`Remove ${host.label}`} variant="danger" disabled={isRemoteHostBusy(host.id)} onClick={() => setPendingHostRemoval(host)} />
+        {open}
+        <IconButton icon={<X size={14} />} label={`Remove ${host.label}`} disabled={isRemoteHostBusy(host.id)} onClick={() => setPendingHostRemoval(host)} />
       </>
       // Per-host sub-page, like provider pages: the list stays scannable and each host's options get a full page.
       if (openRemoteHost) return (
@@ -2818,22 +2984,20 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               status={remoteHostStatus(openRemoteHost)}
               control={<div className="flex items-center gap-1">{remoteHostActions(openRemoteHost)}</div>}
             />
-            <div ref={installFocusRef(openRemoteHost.id)} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
+            <div ref={installFocusRef(openRemoteHost.id)} data-host-helper={openRemoteHost.id} tabIndex={-1} role="group" aria-label={`${openRemoteHost.label} helper`}>
               <ProgressFill label={`Remote host task running on ${openRemoteHost.label}`} indeterminate active={isRemoteHostBusy(openRemoteHost.id)}>
                 <SettingRow title="Helper location" description={<span className="font-mono">home / {openRemoteHost.runnerDirectory || (openRemoteHost.platform === 'windows' ? '.uam/runner' : '.local/share/uam/runner')}</span>} />
               </ProgressFill>
             </div>
           </SettingsSection>
-          <SettingsSection title="Host options">
-            <RemoteHostOptionsForm
-              key={openRemoteHost.id}
-              host={openRemoteHost}
-              busy={isRemoteHostBusy(openRemoteHost.id)}
-              onDirtyChange={setRemoteHostOptionsDirty}
-              onSave={(draft) => void saveRemoteHostOptions(openRemoteHost, draft)}
-              onCheck={(instructionFile) => checkRemoteHostInstruction(openRemoteHost, instructionFile)}
-            />
-          </SettingsSection>
+          <RemoteHostOptionsForm
+            key={openRemoteHost.id}
+            host={openRemoteHost}
+            busy={isRemoteHostBusy(openRemoteHost.id)}
+            onDirtyChange={setRemoteHostOptionsDirty}
+            onSave={(draft) => void saveRemoteHostOptions(openRemoteHost, draft)}
+            onCheck={(instructionFile) => checkRemoteHostInstruction(openRemoteHost, instructionFile)}
+          />
         </div>
       )
       const addHostSection = (
@@ -2878,7 +3042,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <div className="grid gap-0">
           {addHostSection}
           <SettingsSection title="Configured hosts">
-            <Reveal open={remoteHosts.length === 0}><SettingRow title="No remote hosts yet" /></Reveal>
+            <Reveal open={remoteHosts.length === 0}><p className="uam-prov-sub">No remote hosts yet.</p></Reveal>
             <AnimatedRows items={remoteHosts} keyOf={(host) => host.id} render={(host) => (
               // A row holding controls cannot be a progressbar, so it takes the fill class as a busy group.
               <div className={isRemoteHostBusy(host.id) ? 'uam-progress-fill' : undefined} data-indeterminate={isRemoteHostBusy(host.id) || undefined} role={isRemoteHostBusy(host.id) ? 'group' : undefined} aria-busy={isRemoteHostBusy(host.id) || undefined} aria-label={isRemoteHostBusy(host.id) ? `Remote host task running on ${host.label}` : undefined}>
@@ -2889,8 +3053,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   status={remoteHostStatus(host)}
                   control={(
                     <div className="flex items-center gap-1">
-                      {remoteHostActions(host)}
-                      <IconButton ref={installFocusRef(host.id)} data-host-open={host.id} icon={<ChevronRight size={14} />} label={`Open ${host.label}`} onClick={() => setOpenRemoteHostId(host.id)} />
+                      {remoteHostActions(host, <IconButton ref={installFocusRef(host.id)} data-host-open={host.id} icon={<ChevronRight size={14} />} label={`Open ${host.label}`} onClick={() => setOpenRemoteHostId(host.id)} />)}
                     </div>
                   )}
                 />
@@ -2904,81 +3067,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     if (selectedSection === 'memory-settings') {
       return (
         <div className="grid gap-0">
-          <SettingsSection title="Memory defaults">
-            <SettingRow
-              title="Default memory level"
-              description={MEMORY_POLICY_CHOICES.find((option) => option.id === memoryLevelDefault)?.detail}
-              control={
-                <MenuSelect
-                  label="Default memory level"
-                  value={memoryLevelDefault}
-                  disabled={memoryPolicySaving.app}
-                  options={MEMORY_POLICY_CHOICES.filter((option) => option.id !== 'default').map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                  onChange={(level) => void saveMemoryPolicy('app', () => setMemorySettings({ memoryLevelDefault: level as MemoryLevel }))}
-                />
-              }
-            />
-            
-            <Reveal open={Boolean(sessions.find((session) => session.id === activeSessionId))}><SettingRow title="Current chat memory" description="Default follows the provider policy."
-              status={memoryPolicySaving.chat ? 'Saving…' : undefined}
-              control={<MenuSelect label="Current chat memory policy" value={sessions.find((session) => session.id === activeSessionId)?.memoryLevel ?? 'default'} disabled={memoryPolicySaving.chat}
-                options={MEMORY_POLICY_CHOICES.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                onChange={(level) => { if (activeSessionId) void saveMemoryPolicy('chat', () => setSessionMemoryLevel(activeSessionId, level as MemoryLevel)) }} />}>
-
-            </SettingRow></Reveal>
-            <SettingRow
-              title="Idle delay"
-              description="Idle time before a chat's memory is processed."
-              control={
-                <NumberField label="Idle delay (seconds)" value={memoryIdleDelaySeconds} min={MIN_MEMORY_IDLE_DELAY_SECONDS} max={MAX_MEMORY_IDLE_DELAY_SECONDS} unit="seconds"
-                  onCommit={(value) => void setMemorySettings({ memoryIdleDelaySeconds: value })} />
-              }
-            />
-            <SettingRow
-              title="Recall budget"
-              description="Most saved memory added to each prompt."
-              control={
-                <NumberField label="Recall budget (bytes)" value={memoryRecallBudgetBytes} min={MIN_MEMORY_RECALL_BUDGET_BYTES} max={MAX_MEMORY_RECALL_BUDGET_BYTES} step={256} unit="bytes"
-                  onCommit={(value) => void setMemorySettings({ memoryRecallBudgetBytes: value })} />
-              }
-            />
-            <SettingRow
-              title="Scan current chats"
-              description="Choose chats to extract memories from older history."
-              control={<Button size="sm" variant="secondary" leadingIcon={<Search size={14} />} onClick={() => void openMemoryScanModal()}>Scan chats</Button>}
-            />
-          </SettingsSection>
-
-          <SettingsSection title="Memory workers">
-            <div ref={memoryMenuRef}>
-              {providers.filter((provider) => providerSupportsTextWorkers(provider.id)).map((provider) => {
-                const binding = memoryWorkerBindings[provider.id] ?? { workerProviderId: provider.id, workerModelId: '' }
-                const workerProvider = providers.find((candidate) => candidate.id === binding.workerProviderId) ?? provider
-                const workerSession = latestLocalProviderSession(sessions, binding.workerProviderId)
-                const workerWorkspace = workerSession?.workspaceDirectory || localWorkspace
-                const workerAcp = (workerSession ? acpBindings[workerSession.id] : undefined)
-                  ?? providerModelCatalogs.find((catalog) => (catalog.executionHostId || 'local') === 'local' && catalog.providerId === binding.workerProviderId && workspaceKey(catalog.workspaceDirectory) === workspaceKey(workerWorkspace))
-                const modelOptions = memoryModelOptions(workerProvider, binding.workerProviderId, binding.workerModelId, workerAcp?.availableModels)
-                return (
-                  <SettingRow
-                    key={provider.id}
-                    icon={<ProviderLogo providerId={provider.id} />}
-                    title={`${providerDisplayName(provider, provider.id)} chats`}
-                    control={
-                    <div className="grid grid-cols-2 gap-2" style={{ width: 380 }}>
-                      <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker provider`} value={binding.workerProviderId}
-                        options={providers.filter((candidate) => providerSupportsTextWorkers(candidate.id)).map((candidate) => ({ value: candidate.id, label: providerDisplayName(candidate, candidate.id), icon: <ProviderLogo providerId={candidate.id} /> }))}
-                        onChange={(workerProviderId) => updateMemoryBinding(provider.id, { workerProviderId, workerModelId: '' })} />
-                      <MenuSelect label={`${providerDisplayName(provider, provider.id)} memory worker model`} value={binding.workerModelId}
-                        options={modelOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
-                        onChange={(workerModelId) => updateMemoryBinding(provider.id, { ...binding, workerModelId })} />
-                    </div>
-                    }
-                  />
-                )
-              })}
-            </div>
-          </SettingsSection>
+          <MemorySettingsControls ref={memorySettingsRef} providers={providers} />
 
           {/* The last run and its log are their own card after the workers, so a failure is a row status, not inline text. */}
           <Reveal open={Boolean(memoryLastStatus) || hasWorkerLog}><SettingsSection title="Last worker log">
@@ -3122,13 +3211,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     description={<span className="font-mono">{extensionsText(association) || 'No extensions set'}</span>}
                     control={<div className="flex items-center gap-2">
                       <span className="text-xs" style={{ color: 'var(--text-3)' }}>Opens in {editorPresetLabel(association.editorPresetId)}</span>
-                      <IconButton icon={<Trash2 size={14}/>} label={`Delete ${groupName} editor group`} variant="danger" size="sm" disabled={editorSaving || editorAssociationsDraft.length <= 1} onClick={() => setPendingDelete({kind:'editor',id:association.id,name:groupName})}/>
+                      <IconButton icon={<X size={14}/>} label={`Delete ${groupName} editor group`} size="sm" disabled={editorSaving || editorAssociationsDraft.length <= 1} onClick={() => setPendingDelete({kind:'editor',id:association.id,name:groupName})}/>
                     </div>}
                   >
                     <Reveal open={expanded} id={panelId} className="grid grid-cols-3 gap-2">
-                      <label className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-                        Name
+                      <SettingsField label="Name" htmlFor={`${panelId}-name`}>
                         <input
+                          id={`${panelId}-name`}
                           className="uam-field"
                           aria-label={`${groupName} group name`}
                           placeholder="Group name"
@@ -3139,10 +3228,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                           onBlur={() => commitEditorField(association.id,'name')}
                           onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
                         />
-                      </label>
-                      <label className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-                        Extensions
+                      </SettingsField>
+                      <SettingsField label="Extensions" htmlFor={`${panelId}-extensions`}>
                         <input
+                          id={`${panelId}-extensions`}
                           className="uam-field font-mono"
                           aria-label={`${groupName} file extensions`}
                           placeholder=".ts .tsx"
@@ -3153,9 +3242,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                           onBlur={() => commitEditorField(association.id,'extensions')}
                           onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
                         />
-                      </label>
-                      <div className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-                        Editor
+                      </SettingsField>
+                      <SettingsField label="Editor">
                         {renderEditorPresetMenu(
                           association.editorPresetId,
                           `${groupName} editor`,
@@ -3166,7 +3254,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                             saveEditorSettings(nextAssociations)
                           }
                         )}
-                      </div>
+                      </SettingsField>
                     </Reveal>
                   </SettingRow>
                 )
@@ -3181,7 +3269,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               description={customExplorer ? 'A custom application opens folders.' : 'Your system file manager opens folders.'}
               control={<MenuSelect label="File explorer" disabled={editorSaving} value={customExplorer ? 'custom' : 'system'} options={[{ value: 'system', label: 'System default' }, { value: 'custom', label: 'Custom application' }]} onChange={(value) => { setCustomExplorer(value === 'custom'); if (value === 'system') void saveExplorer('') }} />}
             >
-              <Reveal open={customExplorer}><div className="flex gap-2">
+              <Reveal open={customExplorer}><div className="flex items-center gap-2">
                 <input aria-label="File explorer application path" value={explorerDraft} onChange={(event) => setExplorerDraft(event.target.value)} className="uam-field min-w-0 flex-1 font-mono" placeholder="/Applications/Path Finder.app" />
                 <Button size="sm" onClick={async () => { const response = await sendToCEF<{ selectedPath: string }>({ action: 'browseFolderDirectory', payload: { currentValue: explorerDraft, application: true } }); if (!response.ok) reportAppFailure('Application picker could not be opened.', failureDetail(response.error, 'Try again.')); else if (response.data?.selectedPath) setExplorerDraft(response.data.selectedPath) }}>Browse</Button>
                 <Button size="sm" variant="primary" disabled={!explorerDraft.trim() || explorerDraft.trim() === fileExplorerApplication || editorSaving} onClick={() => void saveExplorer(explorerDraft.trim())}>Save</Button>
@@ -3197,7 +3285,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       )
     }
 
-    if (selectedSection === 'compute-pools') return <ComputePoolsSettings />
+    if (selectedSection === 'compute-pools') return <ComputePoolsSettings ref={computePoolsRef} />
     if (selectedSection === 'shell-actions') {
       return <ShellActionsSettings ref={shellRef}/>
     }
@@ -3218,7 +3306,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               control={
                 <Button
                   size="sm"
-                  leadingIcon={<Download size={14} />}
+                  leadingIcon={<Upload size={14} />}
                   aria-busy={chatDataBusy === 'export' || undefined}
                   disabled={chatDataBusy !== null}
                   onClick={() => void runChatDataAction('export')}
@@ -3234,7 +3322,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                 <Button
                   size="sm"
                   variant="secondary"
-                  leadingIcon={<FolderOpen size={14} />}
+                  leadingIcon={<Download size={14} />}
                   aria-busy={chatDataBusy === 'import' || undefined}
                   disabled={chatDataBusy !== null}
                   onClick={() => void runChatDataAction('import')}
@@ -3244,6 +3332,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               }
             />
           </SettingsSection>
+          <AutomaticCleanupSettingsSection ref={automaticCleanupRef} />
+          <UnusedWorktreesSettingsSection />
         </div>
       )
     }
@@ -3257,11 +3347,19 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             control={<Switch hideLabel label="Automatically check for updates" checked={updateChecksEnabled} onChange={(event) => { void setUpdateSettings({ updateChecksEnabled: event.target.checked }) }} />}
           />
         </SettingsSection>
+        <SettingsSection title="Help">
+          <SettingRow
+            title="Getting started guide"
+            description="Set up UAM step by step."
+            control={<Button size="sm" onClick={openGettingStarted}>Open guide</Button>}
+          />
+        </SettingsSection>
       </div>
     )
   }
 
   return (
+    <SettingsScopeContext.Provider value={true}>
     <div className="uam-settings-motion uam-settings-scope flex h-full min-h-0 min-w-0" style={{background:'var(--bg)',color:'var(--text)'}}>
       <div ref={dialogRef} role="region" aria-label="Settings" tabIndex={-1} className="w-full h-full min-h-0 flex flex-col overflow-hidden">
         <div className="grid flex-1 min-h-0" style={{gridTemplateColumns:'200px minmax(0,1fr)'}}>
@@ -3277,7 +3375,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               {navIndicator && <span aria-hidden className="uam-settings-nav__indicator uam-selected-item" style={{ transform: `translateY(${navIndicator.top}px)`, height: navIndicator.height }} />}
               <Reveal open={visibleSettingsGroups.length === 0}><p role="status" className="px-2 text-xs" style={{color:'var(--text-3)'}}>No settings found.</p></Reveal>
               {visibleSettingsGroups.map(group => <div key={group.label} className="mb-5 last:mb-0">
-                <h2 className="px-2 mb-1 text-[length:var(--fs-xs)] font-semibold uppercase tracking-[0.08em]" style={{color:'var(--text-3)'}}>{group.label}</h2>
+                <h2 className="uam-label px-2 mb-1">{group.label}</h2>
                 {group.sections.map(id => {
                   const section = SETTINGS_SECTIONS.find(item => item.id === id)!
                   const active = selectedSection === section.id
@@ -3316,7 +3414,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           </div>
         </div>
       </div>
-      <ConfirmDialog open={Boolean(editorExit)} tone="primary" title="Save editor changes?" label="Unsaved editor changes" confirmLabel="Save" cancelLabel="Stay" busy={editorSaving}
+      <ConfirmDialog open={Boolean(editorExit)} tone="primary" title="Save editor changes?" label="Unsaved editor changes" confirmLabel="Save" cancelLabel="Keep editing" busy={editorSaving}
         secondaryAction={{ label: 'Discard', onClick: () => { const next = editorExit; setEditorExit(null); next?.() } }}
         onCancel={() => setEditorExit(null)}
         onConfirm={async () => {
@@ -3328,7 +3426,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         {editorExitMcp && <p>MCP server changes have not been saved either. Discard drops both; Save keeps Settings open.</p>}
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(themeExit)} tone="primary" title="Save theme changes?" label="Unsaved theme changes" settingsOwned
-        confirmLabel="Save theme" cancelLabel="Stay" busy={themeSaving} confirmDisabled={!themeDirty || !themeDraftValid}
+        confirmLabel="Save theme" cancelLabel="Keep editing" busy={themeSaving} confirmDisabled={!themeDirty || !themeDraftValid}
         secondaryAction={{ label: 'Discard', onClick: () => { const next = themeExit; setThemeDraft(null); setThemeExit(null); next?.() } }}
         onCancel={() => setThemeExit(null)}
         onConfirm={async () => { if (await saveThemeDraft()) { const next = themeExit; setThemeExit(null); next?.() } }}>
@@ -3359,9 +3457,22 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   				  <Reveal open={!remoteDirectoryValidation}><span className="block break-all font-mono text-[length:var(--fs-xs)]" style={{ color: 'var(--accent)' }}>Linux: ~/{remoteDirectory.trim()}/{appVersion.replace(/^v/i, '')}<br />Windows: %USERPROFILE%\{remoteDirectory.trim().replace(/\//g, '\\')}\{appVersion.replace(/^v/i, '')}</span></Reveal>
   				</Reveal>
   			  </fieldset>
-  			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
+  			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-sm p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
         </Dialog>}
       </Presence>}
+      {SSH_ENABLED && <RemoteHelperBusyDialog
+        choice={busyRemoteInstall}
+        settingsOwned
+        // The host's Open button (list) or helper status (host page); the Install button is disabled while the request ran.
+        returnFocusTo={() => [...(dialogRef.current?.querySelectorAll<HTMLElement>('.uam-settings-page:not(.uam-settings-page--leaving) [data-host-open], .uam-settings-page:not(.uam-settings-page--leaving) [data-host-helper]') ?? [])]
+          .find((element) => (element.dataset.hostOpen ?? element.dataset.hostHelper) === busyRemoteInstall?.host.id) ?? dialogRef.current}
+        onLater={() => setBusyRemoteInstall(null)}
+        onStopAndUpdate={() => {
+          if (!busyRemoteInstall) return
+          setBusyRemoteInstall(null)
+          void runRemoteHostInstall(busyRemoteInstall.host, busyRemoteInstall.runnerDirectory, true)
+        }}
+      />}
       <ConfirmDialog open={confirmDiscard} tone="danger" title={selectedSection === 'chat-data' ? 'Discard import filter changes?' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'Discard host option changes?' : 'Discard MCP changes?'} label={selectedSection === 'chat-data' ? 'Discard unsaved import filters' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'Discard unsaved host options' : 'Discard unsaved MCP changes'}
         cancelLabel="Keep editing" confirmLabel="Discard changes"
         onCancel={() => { setConfirmDiscard(false); dialogRef.current?.focus() }}
@@ -3369,7 +3480,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <p>{selectedSection === 'chat-data' ? 'The import filters have unsaved changes.' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'The host options have unsaved changes.' : 'The MCP server configuration has unsaved changes.'}</p>
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(pendingDelete)} title={`Delete ${pendingDelete?.kind === 'theme' ? 'theme' : 'editor group'}?`} label={pendingDelete ? `Delete ${pendingDelete.name}` : undefined}
-        confirmLabel="Delete permanently" busy={themeSaving || editorSaving}
+        confirmLabel={pendingDelete?.kind === 'theme' ? 'Delete theme' : 'Delete group'} busy={themeSaving || editorSaving}
         onCancel={() => setPendingDelete(null)}
         onConfirm={async () => {
           if (!pendingDelete) return
@@ -3379,7 +3490,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <p>“{pendingDelete?.name}” will be permanently deleted. This cannot be undone or restored.</p>
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(pendingThemeImport)} title={`Replace “${pendingThemeImport?.existing.name ?? ''}”?`} label="Imported theme already exists"
-        confirmLabel="Replace" busy={themeSaving} secondaryAction={{ label: 'Keep both', onClick: () => void resolveThemeImport(true) }}
+        confirmLabel="Replace theme" busy={themeSaving} secondaryAction={{ label: 'Keep both', onClick: () => void resolveThemeImport(true) }}
         onCancel={() => setPendingThemeImport(null)} onConfirm={() => void resolveThemeImport(false)}>
         <p>Importing “{pendingThemeImport?.theme.name}” would overwrite your saved theme.</p>
       </ConfirmDialog>
@@ -3392,5 +3503,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         This removes the saved host configuration. Any helper files on that machine are left untouched.
       </ConfirmDialog>}
     </div>
+    </SettingsScopeContext.Provider>
   )
 })

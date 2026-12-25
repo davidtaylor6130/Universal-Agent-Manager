@@ -93,7 +93,8 @@ namespace
 	std::string InstallManager(std::string_view method)
 	{
 		if (method.starts_with("homebrew-")) return "homebrew";
-		return method == "winget" ? "winget" : "npm";
+		// An installation of unknown origin shares no package manager with another provider.
+		return method == "winget" || method == "npm" ? std::string(method) : std::string();
 	}
 
 	std::string LocalPlatform()
@@ -464,15 +465,21 @@ namespace
 		{
 			return BuildWingetUpgradeCommand(policy, version);
 		}
-		return BuildNpmGlobalInstallCommand(policy.npm_package, version);
+		if (install_method == "npm")
+		{
+			return BuildNpmGlobalInstallCommand(policy.npm_package, version);
+		}
+		return std::string(policy.self_update_command);
 	}
 
-	std::string InstallMethodFromProbeOutput(std::string_view output, bool remote = false)
+	/** npm only when the probe confirmed the command is the global npm package; every other installation is unknown. */
+	std::string InstallMethodFromProbeOutput(std::string_view output)
 	{
 		const std::size_t marker = output.find(kProviderCliPathMarker);
-		if (marker == std::string_view::npos)
+		// A probe that never ran reports its own script text, which names the npm package path.
+		if (marker == std::string_view::npos || output.starts_with(kCommandFailurePrefix))
 		{
-			return remote ? "unknown" : "npm";
+			return "unknown";
 		}
 		const std::size_t line_end = output.find('\n', marker);
 		const std::string_view path_line = output.substr(marker, line_end == std::string_view::npos ? output.size() - marker : line_end - marker);
@@ -488,7 +495,10 @@ namespace
 		{
 			return "winget";
 		}
-		return !remote || uam::strings::Contains(path_line, "node_modules/") || uam::strings::Contains(path_line, "node_modules\\") ? "npm" : "unknown";
+		// The probe keeps a node_modules target only for npm's own global package. The command path says nothing:
+		// a project's node_modules/.bin can be on PATH too.
+		const std::string_view target = path_line.substr(std::min(path_line.find('|'), path_line.size()));
+		return uam::strings::Contains(target, "node_modules/") || uam::strings::Contains(target, "node_modules\\") ? "npm" : "unknown";
 	}
 
 	std::string_view ProbeIdentity(std::string_view output)
@@ -497,6 +507,11 @@ namespace
 		if (marker == std::string_view::npos) return {};
 		const std::size_t begin = marker + kProviderCliPathMarker.size();
 		return uam::strings::TrimAsciiView(output.substr(begin, output.find('\n', begin) - begin));
+	}
+
+	bool ProbeConfirmsMissingCli(std::string_view output)
+	{
+		return ProbeIdentity(output).starts_with('|') && OutputIndicatesCommandMissing(output);
 	}
 
 	std::optional<bool> ProbeRemoteCliRunning(std::string_view output)
@@ -514,11 +529,11 @@ namespace
 	{
 		const std::string_view identity = ProbeIdentity(previous);
 		const std::size_t separator = identity.find('|');
-		const std::string method = InstallMethodFromProbeOutput(previous, true);
+		const std::string method = InstallMethodFromProbeOutput(previous);
 		if (identity.empty() || separator == std::string_view::npos ||
 		    !uam::execution_hosts::IsAbsoluteRemotePath(platform, identity.substr(0, separator)) ||
 		    method == "unknown" || identity != ProbeIdentity(current) ||
-		    method != InstallMethodFromProbeOutput(current, true) ||
+		    method != InstallMethodFromProbeOutput(current) ||
 		    OutputIndicatesCommandFailure(current))
 		{
 			return FailProviderCliInstall(error, "The CLI installation changed or is unknown, so no update was started; check again.");
@@ -578,11 +593,14 @@ namespace
 		}
 		if (platform != "windows")
 		{
+		// Only npm's own global link identifies npm ownership; a yarn, bun or project node_modules link does not.
+		// Linux SSH maintenance compares the prefix as text; elsewhere -ef also accepts a linked prefix, as Node version managers use.
 		std::string command = "uam_cli_path=$(command -v " + std::string(policy.executable_name) + " 2>/dev/null || true); ";
 		command += "uam_cli_target=$(readlink \"$uam_cli_path\" 2>/dev/null || true); ";
 		command += "case \"$uam_cli_target\" in *node_modules/" + std::string(policy.npm_package) + "/*) "
 		    "uam_npm_prefix=$(npm prefix -g 2>/dev/null); "
-		    "if [ \"$uam_cli_path\" != \"$uam_npm_prefix/bin/" + std::string(policy.executable_name) + "\" ]; then uam_cli_target=''; fi;; esac; ";
+		    "if [ ! \"$uam_cli_path\" " + std::string(platform == "linux" ? "=" : "-ef") + " \"$uam_npm_prefix/bin/" + std::string(policy.executable_name) + "\" ]; then uam_cli_target=''; fi;; "
+		    "*Cellar/*|*Caskroom/*) ;; *node_modules/*) uam_cli_target='';; esac; ";
 		command += "printf '[UAM CLI PATH] %s|%s\\n' \"$uam_cli_path\" \"$uam_cli_target\"; ";
 		command += "uam_cli_running=unknown; if command -v ps >/dev/null 2>&1; then uam_ps_output=$(ps -eo pid=,comm=,args= 2>/dev/null); uam_ps_status=$?; if [ $uam_ps_status -eq 0 ] && [ -n \"$uam_ps_output\" ]; then uam_cli_running=$(printf '%s\\n' \"$uam_ps_output\" | awk -v self=\"$$\" -v exe='" + std::string(policy.executable_name) + "' -v pkg='node_modules/" + std::string(policy.npm_package) + "/' '$1 != self { base=$2; sub(\".*/\",\"\",base); if (base == exe || (base == \"node\" && index($0,pkg)))  { found=1; if (count++ < 32) pids=pids (pids ? \",\" : \"\") $1 } } END { print found ? 1 : 0; if (found) print \"[UAM CLI PIDS] \" pids }'); if [ $? -ne 0 ]; then uam_cli_running=unknown; fi; fi; fi; ";
 		command += "printf '[UAM CLI RUNNING] %s\\n' \"$uam_cli_running\"; ";
@@ -596,13 +614,11 @@ namespace
 			std::string script =
 			    "$ErrorActionPreference='Stop';$ProgressPreference='SilentlyContinue';$p=(Get-Command '" + std::string(policy.executable_name) +
 			    "' -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1).Source;";
-			if (policy.provider_id == uam::provider_ids::kCopilotCli)
-			{
-				// UAM starts Copilot through Windows PowerShell and cmd.exe; it never requires PowerShell 7.
-				script += "if(-not $p){Write-Output '[UAM CLI PATH] |';Write-Output 'copilot was not found on PATH';exit 0};";
-			}
+			// cmd.exe reports a missing command in the Windows display language, so the probe says it in fixed words.
+			script += "if(-not $p){Write-Output '[UAM CLI PATH] |';Write-Output '" + std::string(policy.executable_name) + " was not found on PATH';exit 0};";
+			// Windows PowerShell turns any npm warning on stderr into an error under Stop, so npm alone runs under Continue.
 			script += "$t='';try{if($p -and [IO.Path]::GetExtension($p) -eq '.cmd'){"
-			    "$prefix=(& npm.cmd prefix -g 2>$null|Select-Object -Last 1);"
+			    "$ErrorActionPreference='Continue';$prefix=(& npm.cmd prefix -g 2>$null|Select-Object -Last 1);$ErrorActionPreference='Stop';"
 			    "if($LASTEXITCODE -eq 0 -and $prefix -and "
 			    "[IO.Path]::GetDirectoryName($p).TrimEnd('\\') -eq $prefix.Trim().TrimEnd('\\')){"
 			    "$pkg=Join-Path $prefix.Trim() 'node_modules\\" + package_path + "';"
@@ -682,39 +698,50 @@ namespace
 
 } // namespace
 
-std::vector<std::string> ProviderCliBlockingChatIds(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id)
+std::vector<ProviderCliBlockingChat> ProviderCliBlockingChats(const uam::AppState& app)
 {
-	const std::string_view host_id = execution_host_id.empty() ? "local" : execution_host_id;
-	std::vector<std::string> ids;
-	const auto add = [&ids](const std::string& id)
-	{
-		if (std::ranges::find(ids, id) == ids.end()) ids.push_back(id);
-	};
+	std::vector<ProviderCliBlockingChat> blocking;
 	for (const auto& session : app.acp_sessions)
 	{
-		if (!session || !uam::provider_ids::IsCliProviderAliasOf(session->provider_id, provider_id)) continue;
+		if (!session) continue;
 		const ChatSession* chat = ChatDomainService().FindChatById(app, session->chat_id);
 		if (!chat)
 		{
 			const auto found = std::ranges::find(app.model_discovery_chats, session->chat_id, &ChatSession::id);
 			if (found != app.model_discovery_chats.end()) chat = &*found;
 		}
-		if ((chat ? chat->execution_host_id == host_id : host_id == "local") &&
-		    (session->running || AcpSessionHasProviderInstallBlockingWork(app, *session, host_id == "local") || uam::AcpStopInProgress(app, session->chat_id))) add(session->chat_id);
+		const std::string host_id = chat ? chat->execution_host_id : "local";
+		if (session->running || AcpSessionHasProviderInstallBlockingWork(app, *session, host_id == "local") || uam::AcpStopInProgress(app, session->chat_id))
+			blocking.push_back({session->provider_id, host_id, session->chat_id});
 	}
 	for (const uam::AsyncAcpProcessStopTask& task : app.acp_process_stop_tasks)
 	{
-		if (task.finished && !task.finished->load() && task.execution_host_id == host_id &&
-		    uam::provider_ids::IsCliProviderAliasOf(task.provider_id, provider_id)) add(task.chat_id);
+		if (task.finished && !task.finished->load()) blocking.push_back({task.provider_id, task.execution_host_id, task.chat_id});
 	}
 	for (const auto& terminal : app.cli_terminals)
 	{
 		if (!terminal || (!terminal->running && !terminal->native_session_setup_cancel)) continue;
-		const ChatSession* chat = uam::FindChatForCliTerminal(app, *terminal);
-		if (chat && chat->execution_host_id == host_id &&
-		    uam::provider_ids::IsCliProviderAliasOf(ProviderResolutionService().ProviderForChatOrDefault(app, *chat).id, provider_id)) add(chat->id);
+		if (const ChatSession* chat = uam::FindChatForCliTerminal(app, *terminal))
+			blocking.push_back({ProviderResolutionService().ProviderForChatOrDefault(app, *chat).id, chat->execution_host_id, chat->id});
+	}
+	return blocking;
+}
+
+std::vector<std::string> ProviderCliBlockingChatIds(const std::vector<ProviderCliBlockingChat>& blocking, std::string_view provider_id, std::string_view execution_host_id)
+{
+	const std::string_view host_id = execution_host_id.empty() ? "local" : execution_host_id;
+	std::vector<std::string> ids;
+	for (const ProviderCliBlockingChat& chat : blocking)
+	{
+		if (chat.execution_host_id == host_id && uam::provider_ids::IsCliProviderAliasOf(chat.provider_id, provider_id) && std::ranges::find(ids, chat.chat_id) == ids.end())
+			ids.push_back(chat.chat_id);
 	}
 	return ids;
+}
+
+std::vector<std::string> ProviderCliBlockingChatIds(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id)
+{
+	return ProviderCliBlockingChatIds(ProviderCliBlockingChats(app), provider_id, execution_host_id);
 }
 
 std::string ProviderCliLaunchBlockReason(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id)
@@ -838,7 +865,7 @@ bool ProviderCliCompatibilityService::StartProviderVersionCheck(uam::AppState& a
 	return true;
 }
 
-bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState& app, std::string_view provider_id, std::string_view version, std::string* error_out, std::string_view execution_host_id, bool stop_sessions, bool prepare_only, bool allow_interactive_elevation) const
+bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState& app, std::string_view provider_id, std::string_view version, std::string* error_out, std::string_view execution_host_id, bool stop_sessions, bool prepare_only, bool allow_interactive_elevation, bool use_own_updater) const
 {
 	const OptionalProviderCliPolicy resolved = ResolveKnownProviderCliPolicy(provider_id);
 	const std::string unsupported_provider_id = uam::strings::NonEmptyOrFallback(resolved.provider_id, uam::strings::TrimAsciiView(provider_id));
@@ -875,20 +902,28 @@ bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState&
 	if (host->id != "local" && provider_state.install_method != "npm" && provider_state.install_method != "homebrew-formula" &&
 	    provider_state.install_method != "homebrew-cask" && provider_state.install_method != "winget")
 		return FailProviderCliInstall(error_out, "Could not tell how this CLI was installed; update it with its own installer.");
+	const bool local_unknown = host->id == uam::execution_hosts::kLocalHostId && provider_state.install_method == "unknown";
+	if (local_unknown && provider_state.installed_version.empty())
+		return FailProviderCliInstall(error_out, "Check this computer's installed CLI version before updating.");
+	// npm would add a second copy beside this CLI, so only its own updater may run, and only once the user confirmed it.
+	if (local_unknown && (!use_own_updater || resolved.policy->self_update_command.empty()))
+		return FailProviderCliInstall(error_out, "This CLI did not come from npm; update it with its own installer.");
+	if (use_own_updater && !local_unknown)
+		return FailProviderCliInstall(error_out, "This CLI's installation changed, so no update was started; check it again.");
 	// Cached process activity can be stale. RunCliCommand checks current activity before installing.
 	if (host->id != "local" &&
-	    (provider_state.install_method != InstallMethodFromProbeOutput(provider_state.raw_output, true) ||
+	    (provider_state.install_method != InstallMethodFromProbeOutput(provider_state.raw_output) ||
 	     !ValidateRemoteInstallIdentity(provider_state.raw_output, provider_state.raw_output, host->platform, error_out)))
 		return FailProviderCliInstall(error_out, "Check this machine's CLI installation again before updating.");
 	for (const auto& [key, task] : app.runtime_cli_install_tasks)
 	{
 		const auto installed = app.runtime_cli_versions_by_provider_id.find(key);
-		if (task.running && task.execution_host.id == host->id && installed != app.runtime_cli_versions_by_provider_id.end() &&
+		if (!use_own_updater && task.running && task.execution_host.id == host->id && installed != app.runtime_cli_versions_by_provider_id.end() &&
 		    InstallManager(installed->second.install_method) == InstallManager(provider_state.install_method))
 			return FailProviderCliInstall(error_out, "This machine's package manager is updating another provider; retry when it finishes.");
 	}
-	// Homebrew upgrades its current package; it does not install the requested pin.
-	const std::string_view install_version = InstallManager(provider_state.install_method) == "homebrew"
+	// Homebrew and a CLI's own updater move to their current release; they do not install the requested pin.
+	const std::string_view install_version = use_own_updater || InstallManager(provider_state.install_method) == "homebrew"
 	    ? std::string_view(kLatestVersion) : trimmed_version;
 	const std::string requested_minimum = install_version == kLatestVersion && trimmed_version != kLatestVersion
 	    ? std::string(trimmed_version) : std::string{};
@@ -906,12 +941,13 @@ bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState&
 	{
 		if (!stop_sessions) return FailProviderCliInstall(error_out, "Provider sessions are running; stop them and retry the update.");
 		app.pending_cli_updates[CliProviderVersionStateKey(resolved.provider_id, host->id)] =
-		    {resolved.provider_id, std::string(trimmed_version), *host, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() + 30.0};
+		    {resolved.provider_id, std::string(trimmed_version), *host, std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count() + 30.0, use_own_updater};
 		provider_state.provider_id = resolved.provider_id;
 		provider_state.execution_host = *host;
 		provider_state.selected_version.assign(install_version);
 		provider_state.requested_minimum_version.assign(requested_minimum);
 		provider_state.last_install_status = "running";
+		provider_state.install_attempt = ++app.runtime_cli_install_attempts;
 		provider_state.message = "Stopping provider sessions before installing the update.";
 		provider_state.install_output = allow_interactive_elevation ? std::string(kInteractiveConsentMarker) : "";
 		for (const std::string& chat_id : blocking)
@@ -933,6 +969,7 @@ bool ProviderCliCompatibilityService::StartInstallProviderVersion(uam::AppState&
 	provider_state.install_command = command;
 	provider_state.install_output.clear();
 	provider_state.last_install_status = "running";
+	provider_state.install_attempt = ++app.runtime_cli_install_attempts;
 	if (prepare_only) return true;
 	StartAsyncCommandTask(app.runtime_cli_install_tasks[CliProviderVersionStateKey(resolved.provider_id, host->id)], *host, resolved.provider_id, command, true, kProviderCliInstallTimeoutMs, provider_state.raw_output, InstallManager(provider_state.install_method), {}, allow_interactive_elevation);
 	app.status_line = ProviderTitleMessage("Running ", ProviderTitle(app, resolved.provider_id), " install command...");
@@ -989,6 +1026,7 @@ void ProviderCliCompatibilityService::StartInstallProviderVersions(uam::AppState
 			state.provider_id = uam::provider_ids::CanonicalCliProviderLookupId(provider);
 			if (const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, host_id)) state.execution_host = *host;
 			state.last_install_status = "failed";
+			state.install_attempt = ++app.runtime_cli_install_attempts;
 			state.message = error;
 			continue;
 		}
@@ -1065,7 +1103,7 @@ void ProviderCliCompatibilityService::Poll(uam::AppState& app) const
 		if (!host_matches(pending.execution_host)) error = "Machine configuration changed; check its CLI version again.";
 		else if (!stopped) error = "Could not confirm provider sessions stopped, so the update was not installed.";
 		else if (StartInstallProviderVersion(app, pending.provider_id, pending.version, &error, pending.execution_host.id, false, false,
-		    app.runtime_cli_versions_by_provider_id[key].install_output == kInteractiveConsentMarker)) continue;
+		    app.runtime_cli_versions_by_provider_id[key].install_output == kInteractiveConsentMarker, pending.use_own_updater)) continue;
 		auto& state = app.runtime_cli_versions_by_provider_id[key];
 		state.last_install_status = "failed";
 		state.message = error;
@@ -1085,7 +1123,9 @@ void ProviderCliCompatibilityService::Poll(uam::AppState& app) const
 			uam::CliProviderVersionState& provider_state = app.runtime_cli_versions_by_provider_id[CliProviderVersionStateKey(provider_id, check_host.id)];
 			const bool interactive_verification = provider_state.last_install_status == "awaiting-verification";
 			const std::string previous_probe = provider_state.raw_output;
-			provider_state.install_method = InstallMethodFromProbeOutput(output, check_host.id != "local");
+			const bool confirmed_missing = ProbeConfirmsMissingCli(output);
+			// With no CLI on this computer there is no copy to duplicate, so a first install may use npm.
+			provider_state.install_method = confirmed_missing && check_host.id == uam::execution_hosts::kLocalHostId ? "npm" : InstallMethodFromProbeOutput(output);
 			const std::string probe_output = output;
 			output = StripProbePathLine(std::move(output));
 			provider_state.checked = true;
@@ -1101,7 +1141,7 @@ void ProviderCliCompatibilityService::Poll(uam::AppState& app) const
 			const std::string minimum_version_error = requested_minimum_unmet
 			    ? "The installer finished, but the requested minimum version " + provider_state.requested_minimum_version + " was not installed." : "";
 
-			if (command_failed)
+			if (command_failed && !confirmed_missing)
 			{
 				provider_state.message = ProviderTitleMessage("Could not check ", ProviderTitle(app, provider_id), " version.");
 			}
@@ -1197,7 +1237,6 @@ void ProviderCliCompatibilityService::Poll(uam::AppState& app) const
 					provider_state.message = "Update not verified; finish it in the terminal and check this host again.";
 				}
 			}
-			const bool confirmed_missing = ProbeIdentity(probe_output).starts_with('|') && OutputIndicatesCommandMissing(output);
 			provider_state.check_error = (command_failed || !parsed) && !confirmed_missing ? provider_state.message : "";
 		}
 
@@ -1527,7 +1566,7 @@ std::string BuildLinuxNpmMaintenanceScript(const std::string& command,
 		if (selected == probes.end()) return {};
 		const auto& [provider, previous] = *selected;
 		const ProviderCliPolicy* policy = FindProviderCliPolicy(provider);
-		if (policy == nullptr || policy->npm_package.empty() || InstallMethodFromProbeOutput(previous, true) != "npm") return {};
+		if (policy == nullptr || policy->npm_package.empty() || InstallMethodFromProbeOutput(previous) != "npm") return {};
 		const std::string_view identity = ProbeIdentity(previous);
 		if (identity.size() > 8192 || std::ranges::any_of(identity, [](unsigned char character) { return character < 0x20 || character == 0x7f; })) return {};
 		const std::size_t separator = identity.find('|');

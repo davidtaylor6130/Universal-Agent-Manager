@@ -122,6 +122,8 @@ struct ProviderCliPolicy
 	std::string_view version_probe_command;
 	std::string_view homebrew_package;
 	std::string_view winget_package;
+	/// The CLI's own update command, run only after the user confirms its own installer was used; empty when it has none.
+	std::string_view self_update_command;
 	bool homebrew_cask = false;
 	const char* preferred_version = nullptr;
 	const char* fallback_version = nullptr;
@@ -193,7 +195,7 @@ class IProviderRuntime
   public:
 	virtual ~IProviderRuntime() = default;
 	/// Converts native setup payloads immediately before wire encoding; must be idempotent.
-	virtual void PrepareStructuredMessage(nlohmann::json&) const {}
+	virtual void PrepareStructuredMessage(const uam::AcpSessionState&, nlohmann::json&) const {}
 	/// Native side channels may accept a provider-owned response without writing it to ACP stdio.
 	virtual std::optional<bool> TryWriteAcpOutOfBandMessage(uam::AcpSessionState&, const nlohmann::json&, std::string*) const { return std::nullopt; }
 	/// Prepare a native decision before the shared caller durably admits any policy change.
@@ -498,6 +500,9 @@ class IProviderRuntime
 	virtual bool OnAcpHoldUnconfirmedInput(uam::AppState&, uam::AcpSessionState&, ChatSession&,
 	    const std::string&, std::optional<int> = std::nullopt) const { return false; }
 
+	/// <summary>True when provider error text says the conversation it was asked to resume no longer exists.</summary>
+	virtual bool ReportsMissingConversation(std::string_view) const { return false; }
+
 	/// <summary>Projects provider-owned child activity; managed UAM child runs are counted separately.</summary>
 	virtual std::size_t AcpBackgroundTaskCount(const uam::AcpSessionState& session) const;
 
@@ -635,6 +640,10 @@ class IProviderRuntime
 	/// <summary>Chooses mode-change transport, retaining provider-owned agent selection when needed.</summary>
 	virtual ProviderAcpSettingChangeAction AcpModeChangeAction(const uam::AcpSessionState&) const { return ProviderAcpSettingChangeAction::SendRequest; }
 
+	/// <summary>True when UAM may ask only for modes this agent listed for the session, because nothing else is known about
+	/// it. Named providers keep their own documented mode mapping.</summary>
+	virtual bool AcpUsesOnlyAdvertisedModes() const { return false; }
+
 	/// <summary>Chooses model-change transport and whether refreshed config options are required.</summary>
 	virtual ProviderAcpSettingChangeAction AcpModelChangeAction() const { return ProviderAcpSettingChangeAction::SendRequest; }
 
@@ -686,6 +695,8 @@ class IProviderRuntime
 	virtual nlohmann::json OnAcpBuildUserInputResponse(const uam::AcpSessionState& session, const std::map<std::string, std::vector<std::string>>& answers) const;
 
 	/// <summary>Preserves provider recovery decisions that must not be automatically approved.</summary>
+	/// False when the request's meaning is unknown: a read-only or Plan ceiling refuses it, otherwise only the user can allow it.
+	virtual bool AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState&) const { return true; }
 	virtual bool AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState&) const { return false; }
 
 	/// <summary>Identifies a native continuation question that grants no tool or filesystem action.</summary>

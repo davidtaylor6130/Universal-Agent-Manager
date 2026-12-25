@@ -29,6 +29,7 @@ namespace
 		std::set<std::string> folders{"/trunk", "/branches", "/branches/existing", "/tags"};
 		std::string status_entry;
 		std::string mixed_revision;
+		bool svnversion_ok = true;
 		bool copy_ok = true, copy_records = true, log_matches = true, switch_ok = true, list_ok = true, commit_despite_failure = false;
 		/// Repository paths that commits after the working copy's revision deleted.
 		std::vector<std::string> later_deletions;
@@ -73,15 +74,26 @@ namespace
 			return [this](const std::vector<std::string>& args, int timeout, std::string& output, auto&&...)
 			{
 				commands.push_back(args);
-				// Reads stay within a probe's 10 seconds; the commit, the switch and the main line's externals get longer.
-				Check(timeout > 0 && timeout <= (args[0] == "copy" || args[0] == "switch" || args[0] == "propget" ? 600000 : 10000), "command timeout is bounded");
+				// Reads stay within a probe's 10 seconds; the commit, the switch and reads of every file get longer.
+				const bool tree = args[0] == "svnversion" || args[0] == "status" || args[0] == "propget" || (args[0] == "info" && args[4] == "--depth" && args[5] == "infinity");
+				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : args[0] == "copy" || tree ? 120000 : 10000), "command timeout is bounded");
 				output.clear();
 				const std::string target = args.back();
 				const bool local = !target.starts_with("file:");
+				if (args[0] == "svnversion")
+				{
+					if (!svnversion_ok) return false;
+					output = mixed_revision.empty() ? revision : revision + ":" + mixed_revision;
+					return true;
+				}
 				if (args[0] == "info" && args[2] == "--xml")
 				{
-					output = "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\" revision=\"" + revision + "\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(directory) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry>"
-					    "<entry kind=\"file\" path=\"copy/file\" revision=\"" + (mixed_revision.empty() ? revision : mixed_revision) + "\"><wc-info><depth>infinity</depth></wc-info></entry></info>";
+					output = "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\" revision=\"" + revision + "\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(directory) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry></info>";
+					return true;
+				}
+				if (args[0] == "info" && args[4] == "--depth")
+				{
+					output = args[3] == "depth" ? "infinity   copy\n           copy/file\n" : revision + "          copy\n" + (mixed_revision.empty() ? revision : mixed_revision) + "          copy/file\n";
 					return true;
 				}
 				if (args[0] == "info")
@@ -337,8 +349,16 @@ namespace
 			for (const char* read : {"info", "list", "log", "status", "propget"}) Check(!uam::SvnCommandChangesRepository({read}), "reads can be stopped");
 			Check(!uam::SvnCommandChangesRepository({}), "an empty command changes nothing");
 		}
+		for (const bool svnversion : {true, false})
 		{
 			Repository r;
+			r.svnversion_ok = svnversion;
+			Check(r.Create("single").ok, "one revision throughout can be copied, with or without svnversion");
+		}
+		for (const bool svnversion : {true, false})
+		{
+			Repository r;
+			r.svnversion_ok = svnversion;
 			r.mixed_revision = "6";
 			const auto refused = r.Create("feature");
 			Check(!refused.ok && r.copies == 0 && refused.error.find("other revisions") != std::string::npos, "a mixed-revision working copy cannot be copied as URL@revision");
@@ -450,7 +470,8 @@ namespace
 		uam::SvnBranchScope scope{directory, directory, {}, true};
 		const uam::SvnBranchRunner run = [&](const std::vector<std::string>& args, int, std::string& output, auto&&...)
 		{
-			std::vector<std::string> command{"svn", "--config-dir", config, "--no-auth-cache"};
+			std::vector<std::string> command;
+			if (args[0] != "svnversion") command = {"svn", "--config-dir", config, "--no-auth-cache"};
 			command.insert(command.end(), args.begin(), args.end());
 #ifdef _WIN32
 			FILE* pipe = _popen(("\"" + uam::shell::JoinEscapedArgs(command) + "\"").c_str(), "r");

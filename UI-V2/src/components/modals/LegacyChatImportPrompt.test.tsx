@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const bridge = vi.hoisted(() => ({ send: vi.fn() }))
-vi.mock('../../ipc/cefBridge', async (original) => ({ ...await original<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => false, sendToCEF: bridge.send }))
+vi.mock('../../ipc/cefBridge', async (original) => ({ ...await original<typeof import('../../ipc/cefBridge')>(), sendToCEF: bridge.send }))
 import { LegacyChatImportPrompt } from './LegacyChatImportPrompt'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -44,6 +44,13 @@ describe('LegacyChatImportPrompt', () => {
     await act(async () => button('Copy chats').click())
     expect(view.dialog()?.querySelector('[role="alert"]')?.textContent).toBe('Could not import previous-version chat x')
     expect(view.dialog()?.textContent).toContain('C:\\old\\data')
+    view.close()
+  })
+
+  it('names the Copy chats button when it asks to try again', async () => {
+    const view = await mount(async () => ({ ok: true, data: { status: 'failed', importedCount: 0, failedCount: 2, errors: [] } }))
+    await act(async () => button('Copy chats').click())
+    expect(view.dialog()?.querySelector('[role="alert"]')?.textContent).toBe('2 chats could not be copied. Choose Copy chats to try again.')
     view.close()
   })
 

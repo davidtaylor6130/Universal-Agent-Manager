@@ -10,9 +10,9 @@ describe('SVN through Git bridge actions', () => {
   const actions = () => createSessionsSlice(vi.fn(), () => ({}) as unknown as AppState, true)
 
   it('reads the mirror state and drops malformed commits', async () => {
-    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42,
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c', 3, ''] }, { subject: 'no id' }, 'junk'] } as never)
-    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'trunk', branch: 'uam/chat-1', revision: 42, rebaseRequired: false,
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42, rebaseRequired: false,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c'] }] })
     expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'getSvnMirrorState', payload: { chatId: 'chat-1' } }, false)
   })
@@ -28,8 +28,8 @@ describe('SVN through Git bridge actions', () => {
   })
 
   it('sends Pull with its request id and reads the imported revisions', async () => {
-    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, imported: [5, 6, 7], revision: 7 } as never)
-    await expect(actions().pullSvnMirror('chat-1', 'pull-1')).resolves.toEqual({ ok: true, error: '', imported: [5, 6, 7], revision: 7 })
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, imported: [5, 6, 7], revision: 7, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r6).' } as never)
+    await expect(actions().pullSvnMirror('chat-1', 'pull-1')).resolves.toEqual({ ok: true, error: '', imported: [5, 6, 7], revision: 7, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r6).' })
     expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'pullSvnMirror', payload: { chatId: 'chat-1', requestId: 'pull-1' } }, false)
     vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.' } as never)
     await expect(actions().pullSvnMirror('chat-1', 'pull-2')).resolves.toMatchObject({ ok: false, error: 'SVN could not be reached.', imported: [] })
