@@ -930,6 +930,7 @@ namespace uam
 			w.Set("modelId", session.model_id);
 			w.Set("reviewerModelId", session.reviewer_model_id);
 			w.Set("reasoningEffort", session.reasoning_effort);
+			if (!session.provider_option_choices.empty()) w.Set("providerOptionChoices", nlohmann::json(session.provider_option_choices));
 			w.Set("serviceTier", session.service_tier);
 			w.Set("serviceTierExplicit", session.service_tier_explicit);
 			w.Set("approvalMode", session.approval_mode);

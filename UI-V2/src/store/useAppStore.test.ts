@@ -8610,6 +8610,29 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(useAppStore.getState().acpBindingBySessionId['chat-1'].configOptions?.[0].currentValue).toBe('balanced.v2')
   })
 
+  it('reports a refused ACP config choice with its reason, once', async () => {
+    const failures: AppFailure[] = []
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    ensureTestWindow().dispatchEvent = vi.fn((event: Event) => {
+      if (event.type === APP_FAILURE_EVENT) failures.push((event as CustomEvent<AppFailure>).detail)
+      return true
+    })
+    ensureTestWindow().cefQuery = ((params: { onFailure?: (code: number, message: string) => void }) => {
+      params.onFailure?.(409, 'OpenCode is not running.')
+    }) as unknown as TestWindow['cefQuery']
+    useAppStore.setState((state) => ({
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'],
+        configOptions: [{ id: 'effort', name: 'Effort', description: '', category: 'thought_level', currentValue: 'low',
+          options: [{ value: 'low', name: 'Low', description: '' }, { value: 'high', name: 'High', description: '' }] }] } },
+    }))
+    await expect(useAppStore.getState().setAcpConfigOption('chat-1', 'effort', 'high')).resolves.toBe(false)
+    expect(failures.map(({ message, detail }) => `${message} ${detail}`)).toEqual([expect.stringMatching(/^Effort was not changed.*OpenCode is not running\./)])
+    const onFailure = vi.fn()
+    await expect(useAppStore.getState().setAcpConfigOption('chat-1', 'effort', 'high', onFailure)).resolves.toBe(false)
+    expect(onFailure).toHaveBeenCalledExactlyOnceWith('OpenCode is not running.')
+    expect(failures).toHaveLength(1)
+  })
+
   it('removes and prioritizes individual queued ACP prompts through one backend action', async () => {
     const requests: Array<{ action: string; payload?: Record<string, unknown> }> = []
     ensureTestWindow().cefQuery = ((params: { request: string; onSuccess?: (response: string) => void }) => {

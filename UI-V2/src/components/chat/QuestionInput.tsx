@@ -179,7 +179,7 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
         </>}
     </>
     const body = <QuestionPanel input={input} drafts={drafts} step={current}
-        onDraft={(id, draft) => setDrafts(currentDrafts => ({ ...currentDrafts, [id]: draft }))} busy={busy} error={error}
+        onDraft={(id, draft) => setDrafts(currentDrafts => ({ ...currentDrafts, [id]: draft }))} onPick={() => { if (!last) setStep(current + 1) }} busy={busy} error={error}
         svnCard={svnCard} svnOpened={svnOpened} svnLocked={svnLocked}
         onSvnOpen={index => setSvnOpened(opened => opened.includes(index) ? opened : [...opened, index])} {...wait} />
     const svnPath = svnCard && <>
@@ -220,13 +220,14 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
     </section>
 }
 
-function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svnOpened, svnLocked, onSvnOpen, waitIsStale, waitStaleReason, waitSeconds, onCancelTurn, onStopRuntime }: Pick<Props, 'input' | 'waitIsStale' | 'waitStaleReason' | 'waitSeconds' | 'onCancelTurn' | 'onStopRuntime'> & {
-    drafts: Record<string, Draft>; step: number; onDraft: (id: string, draft: Draft) => void; busy: boolean; error: string
+function QuestionPanel({ input, drafts, step, onDraft, onPick, busy, error, svnCard, svnOpened, svnLocked, onSvnOpen, waitIsStale, waitStaleReason, waitSeconds, onCancelTurn, onStopRuntime }: Pick<Props, 'input' | 'waitIsStale' | 'waitStaleReason' | 'waitSeconds' | 'onCancelTurn' | 'onStopRuntime'> & {
+    drafts: Record<string, Draft>; step: number; onDraft: (id: string, draft: Draft) => void; onPick: () => void; busy: boolean; error: string
     svnCard?: AcpSvnPublishCard; svnOpened: number[]; svnLocked: boolean; onSvnOpen: (index: number) => void
 })
 {
     const headingRef = useRef<HTMLLegendElement>(null)
     const textRef = useRef<HTMLInputElement>(null)
+    const movingRef = useRef(false)
     const id = useId()
     const question = input.questions[step]
     const draft = drafts[question?.id] ?? { choice: null, text: '' }
@@ -246,9 +247,9 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
     }
     const previousStep = useRef(step)
     useEffect(() => {
-        if (previousStep.current !== step) headingRef.current?.focus()
+        if (previousStep.current !== step) (question?.options.length === 0 ? textRef : headingRef).current?.focus()
         previousStep.current = step
-    }, [step])
+    }, [step, question])
     const otherSelected = question?.isMultiple ? draft.selections?.includes('other') ?? false : draft.choice === 'other'
     const textInput = question && <input ref={textRef} id={`${id}-answer`} className="qr-text-input"
         aria-label={question.options.length ? 'Write your own answer' : question.question || question.header || question.id}
@@ -278,10 +279,14 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
                 event.preventDefault()
                 const next = movable[(from + (event.key === 'ArrowDown' ? 1 : -1) + movable.length) % movable.length]
                 next.focus()
+                // Moving past an option is not choosing it, so only a click, Space or number key goes to the next question.
+                movingRef.current = true
                 if (next.type === 'radio' && !next.checked) next.click()
+                movingRef.current = false
                 return
             }
-            if (typing || !/^[1-9]$/.test(event.key)) return
+            // A held number key answers one question, not the ones that follow it.
+            if (typing || event.repeat || !/^[1-9]$/.test(event.key)) return
             // Number keys follow the option's state: key 1 does nothing while Allow waits for every SVN commit to be opened.
             const option = choices[Number(event.key) - 1]
             if (option) { event.preventDefault(); if (!option.disabled) { option.focus(); option.click() } }
@@ -298,11 +303,13 @@ function QuestionPanel({ input, drafts, step, onDraft, busy, error, svnCard, svn
                 return <legend ref={headingRef} tabIndex={-1} className={text.includes('\n') ? 'qr-question-lines' : undefined}>{text}</legend>
             })()}
             {question.isMultiple && question.options.length > 0 && <p className="qr-multiple-hint">Select one or more.</p>}
-            {question.options.length > 0 && <div className="qr-options">
+            {/* The next question takes this one's place, so the second click of a double-click must not answer it. */}
+            {question.options.length > 0 && <div className="qr-options" onClickCapture={event => { if (event.detail > 1) { event.preventDefault(); event.stopPropagation() } }}>
                 {question.options.map((option, index) => { const locked = svnLocked && option.label === ALLOW; return <label className="qr-option" key={`${index}-${option.label}`}
                     title={locked ? 'Open every commit to enable Allow.' : undefined}>
                     <input type={question.isMultiple ? 'checkbox' : 'radio'} name={`${id}-${question.id}`} disabled={locked || undefined}
-                        aria-describedby={locked ? `${id}-svn-progress` : undefined} checked={question.isMultiple ? draft.selections?.includes(index) ?? false : draft.choice === index} onChange={() => choose(index)} />
+                        aria-describedby={locked ? `${id}-svn-progress` : undefined} checked={question.isMultiple ? draft.selections?.includes(index) ?? false : draft.choice === index} onChange={() => choose(index)}
+                        onClick={question.isMultiple ? undefined : () => { if (!movingRef.current) onPick() }} />
                     <span className="qr-number" aria-hidden>{index + 1}</span>
                     <span className="qr-option-copy"><span className="qr-option-label">{option.label}</span>{option.description && <small className="qr-option-description">{option.description}</small>}</span>
                     <Check className="qr-selected" size={14} aria-hidden />

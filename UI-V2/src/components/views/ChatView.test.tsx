@@ -4922,7 +4922,6 @@ describe('ChatView', () => {
     expect(dialog.textContent).toContain('Focused')
     expect(dialog.textContent).not.toContain('Any extra detail?')
     act(() => dialog.querySelector<HTMLInputElement>('input[type="radio"]')!.click())
-    act(() => Array.from(dialog.querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
     const noteInput = dialog.querySelector<HTMLInputElement>('input[aria-label="Any extra detail?"]')!
     expect(noteInput).toBeTruthy()
     act(() => {
@@ -5073,7 +5072,6 @@ describe('ChatView', () => {
     const panel = () => host.querySelector<HTMLElement>('.qr-panel')!
     const radio = (label: string) => Array.from(panel().querySelectorAll<HTMLInputElement>('input[type="radio"]')).find((input) => input.closest('label')?.textContent?.includes(label))!
     act(() => radio('Broad').click())
-    act(() => Array.from(panel().querySelectorAll('button')).find((button) => button.textContent === 'Next')!.click())
     act(() => radio('Focused').click())
 
     setLifecycle('waitingPermission')
@@ -10875,6 +10873,256 @@ describe('ChatView', () => {
       expect(reportedText()).not.toContain('The notes folder could not be added.')
       expect(host.querySelector('button[aria-label="Remove notes attachment"]')).toBeNull()
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  // ChatView unmounts on every chat and view switch, so each case leaves the chat by unmounting and comes back.
+  const openChat = async () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    await act(async () => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    return { host, leave: () => { act(() => root.unmount()); host.remove() } }
+  }
+  const readyBinding = (extra: Partial<AcpBinding> = {}) => useAppStore.setState((state) => ({
+    acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'],
+      lifecycleState: 'ready', processing: false, pendingPermission: null, pendingUserInput: null, ...extra } },
+  }))
+  const setDraftText = (host: HTMLElement, text: string) => act(() => setInputValue(composerInput(host), text))
+  const sendButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('.uam-composer-surface button[type="submit"]')!
+
+  it('keeps an unfinished copy and its progress across a chat switch, and sends it once finished', async () => {
+    let finish!: (items: Array<{ id: string; name: string; type: string; size: number; path: string }>) => void
+    const stageChatAttachments = vi.fn((_sessionId: string, _items: Array<{ id: string }>) => new Promise<never>((resolve) => { finish = resolve as never }))
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ stageChatAttachments, sendAcpPrompt })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      const id = stageChatAttachments.mock.calls[0][1][0].id
+      setDraftText(chat.host, 'Read the attached file')
+      chat.leave()
+      act(() => { window.dispatchEvent(new CustomEvent('uam-attachment-progress', { detail: { chatId: 'chat-1', attachmentId: id, copiedBytes: 40, totalBytes: 100 } })) })
+
+      chat = await openChat()
+      expect(chat.host.querySelector('button[aria-label="Remove large attachment"]')).toBeTruthy()
+      expect(chat.host.textContent).toContain('copying 40%')
+      expect(sendButton(chat.host).disabled).toBe(true)
+      expect(readChatComposerDraft('chat-1').attachments).toEqual([])
+
+      await act(async () => { finish([{ id, name: 'large', type: 'directory', size: 0, path: '/Users/me/large' }]); await Promise.resolve() })
+      expect(chat.host.textContent).not.toContain('copying')
+      expect(sendButton(chat.host).disabled).toBe(false)
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(sendAcpPrompt.mock.calls[0])).toContain(id)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('cancels a copy that is removed after coming back to its chat', async () => {
+    let finish!: (items: Array<{ id: string; name: string; type: string; size: number; path: string }>) => void
+    const stageChatAttachments = vi.fn((_sessionId: string, _items: Array<{ id: string }>) => new Promise<never>((resolve) => { finish = resolve as never }))
+    useAppStore.setState({ stageChatAttachments })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      const id = stageChatAttachments.mock.calls[0][1][0].id
+      chat.leave()
+      chat = await openChat()
+      act(() => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Remove large attachment"]')!.click())
+      await act(async () => { finish([{ id, name: 'large', type: 'directory', size: 0, path: '/Users/me/large' }]); await Promise.resolve() })
+      expect(chat.host.querySelector('button[aria-label="Remove large attachment"]')).toBeNull()
+      expect(readChatComposerDraft('chat-1').attachments).toEqual([])
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('reports a copy that fails while its chat is closed and still shows it there', async () => {
+    let fail!: (error: Error) => void
+    useAppStore.setState({ stageChatAttachments: vi.fn(() => new Promise<never>((_resolve, reject) => { fail = reject })) })
+    readyBinding()
+    let chat = await openChat()
+    try {
+      await dropUriList(chat.host, 'file:///Users/me/large\n')
+      chat.leave()
+      await act(async () => { fail(new Error('The disk is full.')); await Promise.resolve() })
+      const name = useAppStore.getState().sessions[0].name
+      expect(appFailures.map(({ message, detail }) => ({ message, detail }))).toEqual([{ message: `An attachment could not be added to ${name}. The disk is full.`, detail: '' }])
+      chat = await openChat()
+      expect(chat.host.querySelector('.uam-context-chip.is-error')?.getAttribute('data-detail')).toBe('The disk is full.')
+      expect(sendButton(chat.host).disabled).toBe(true)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('keeps typed text and a removal when the chat is open in two panes', async () => {
+    vi.useFakeTimers()
+    const saved = { id: 'saved', name: 'saved.png', type: 'image', size: 4, path: '/tmp/saved.png' }
+    const stageChatAttachments = vi.fn((_sessionId: string, items: Array<{ id: string }>) => Promise.resolve([{ ...saved, id: items[0].id, name: 'second.png' }]))
+    useAppStore.setState({ stageChatAttachments })
+    readyBinding()
+    writeChatComposerDraft('chat-1', { text: '', attachments: [saved] })
+    const first = await openChat()
+    const second = await openChat()
+    let third: typeof first | undefined
+    try {
+      setDraftText(first.host, 'Typed in the first pane')
+      act(() => { vi.advanceTimersByTime(300) })
+      await dropUriList(first.host, 'file:///Users/me/second\n')
+      act(() => { vi.advanceTimersByTime(300) })
+      expect(readChatComposerDraft('chat-1').text).toBe('Typed in the first pane')
+      expect(second.host.textContent).toContain('second.png')
+
+      // Another pane that opens straight after a removal does not bring the attachment back.
+      act(() => first.host.querySelector<HTMLButtonElement>('button[aria-label="Remove saved.png attachment"]')!.click())
+      act(() => { vi.advanceTimersByTime(200) })
+      third = await openChat()
+      expect([first, second, third].map((pane) => Boolean(pane.host.querySelector('button[aria-label="Remove saved.png attachment"]')))).toEqual([false, false, false])
+      expect(readChatComposerDraft('chat-1').attachments.map((item) => item.name)).toEqual(['second.png'])
+    } finally { third?.leave(); second.leave(); first.leave(); removeComposerDrafts(['chat-1']); vi.useRealTimers() }
+  })
+
+  const question = (id: string, extra = {}) => ({ id, header: id, question: `${id}?`, isOther: true, isSecret: false, options: [], ...extra })
+  const typeAnswer = (host: HTMLElement, id: string, text: string) => act(() => {
+    const field = host.querySelector<HTMLInputElement>(`input[aria-label="${id}?"]`)!
+    setInputValue(field, text)
+    field.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const answer = (host: HTMLElement, id: string) => host.querySelector<HTMLInputElement>(`input[aria-label="${id}?"]`)?.value
+
+  it('keeps a typed answer when the chat is left, until its question is gone', async () => {
+    const asked = { requestId: '7', itemId: 'ask', status: 'pending', questions: [question('note')] }
+    readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput: asked })
+    let chat = await openChat()
+    try {
+      typeAnswer(chat.host, 'note', 'Half an answer')
+      chat.leave()
+      chat = await openChat()
+      expect(answer(chat.host, 'note')).toBe('Half an answer')
+      expect(JSON.stringify({ ...localStorage })).not.toContain('Half an answer')
+
+      // The question settles while the chat is closed; the provider then reuses its request id for a new one.
+      chat.leave()
+      act(() => readyBinding())
+      act(() => readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput: asked }))
+      chat = await openChat()
+      expect(answer(chat.host, 'note')).toBe('')
+    } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
+  it('keeps an answer while another question takes its place, but never a secret one after leaving', async () => {
+    const asked = { requestId: '8', itemId: 'ask', status: 'pending', questions: [question('token', { isSecret: true })] }
+    const plain = { requestId: '9', itemId: 'ask', status: 'pending', questions: [question('note')] }
+    const waiting = (pendingUserInput: typeof asked) => act(() => readyBinding({ lifecycleState: 'waitingUserInput', processing: true, pendingUserInput }))
+    waiting(plain)
+    let chat = await openChat()
+    try {
+      typeAnswer(chat.host, 'note', 'Kept')
+      waiting(asked)
+      typeAnswer(chat.host, 'token', 'hunter2')
+      chat.leave()
+      chat = await openChat()
+      expect(answer(chat.host, 'token')).toBe('')
+      waiting(plain)
+      expect(answer(chat.host, 'note')).toBe('Kept')
+    } finally { chat.leave(); act(() => readyBinding()) }
+  })
+
+  it('applies local commands from Send exactly as Enter does', async () => {
+    const setSessionPermissionMode = vi.fn(() => Promise.resolve(true))
+    const setSessionMemoryLevel = vi.fn(() => Promise.resolve(true))
+    const setSessionCodexOptions = vi.fn(() => Promise.resolve(true))
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState((state) => ({
+      setSessionMemoryLevel, setSessionCodexOptions, sendAcpPrompt, setAcpMode: setSessionPermissionMode as never,
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerId: 'codex-cli', modelId: 'gpt-5.4' } : session),
+    }))
+    readyBinding({ providerId: 'codex-cli', protocolKind: 'codex-app-server', currentModelId: 'gpt-5.4',
+      availableModels: [{ id: 'gpt-5.4', name: 'GPT-5.4', description: '', supportedReasoningEfforts: ['low', 'high'], defaultReasoningEffort: 'low' }] as never })
+    const chat = await openChat()
+    const send = async (text: string) => {
+      setDraftText(chat.host, text)
+      const label = sendButton(chat.host).getAttribute('aria-label')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      return label
+    }
+    try {
+      expect(await send('/reasoning high')).toBe('Change reasoning')
+      expect(setSessionCodexOptions).toHaveBeenCalledWith('chat-1', { reasoningEffort: 'high' }, expect.any(Function))
+      expect(inputValue(composerInput(chat.host))).toBe('')
+      expect(await send('/memory off')).toBe('Change memory level')
+      expect(setSessionMemoryLevel).toHaveBeenCalledWith('chat-1', 'off')
+      expect(await send('/permission default')).toBe('Change permission mode')
+      expect(await send('/model')).toBe('Choose model')
+      // A command without its choice lists the choices, and a wrong one keeps the text and says so.
+      await send('/memory')
+      expect(inputValue(composerInput(chat.host))).toBe('/memory ')
+      await send('/memory nonsense')
+      expect(inputValue(composerInput(chat.host))).toBe('/memory nonsense')
+      expect(reportedText()).toContain('Unsupported memory level "nonsense"')
+      expect(sendAcpPrompt).not.toHaveBeenCalled()
+      // Text that only starts like a command is still a message.
+      await send('/memory off please')
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('sends a provider command that UAM does not offer itself', async () => {
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ sendAcpPrompt })
+    readyBinding({ availableCommands: [{ name: 'variants', description: 'Provider variants' }] as never })
+    const chat = await openChat()
+    try {
+      setDraftText(chat.host, '/variants')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+      expect(JSON.stringify(sendAcpPrompt.mock.calls[0])).toContain('/variants')
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+  })
+
+  it('sends a library skill named like a command UAM does not offer', async () => {
+    const sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState({ sendAcpPrompt, markdownStoreEntries: [{ id: 'skill-speed', title: 'Speed', filePath: '/skills/speed.md', command: 'speed', favorite: false }] as never })
+    readyBinding()
+    const chat = await openChat()
+    try {
+      setDraftText(chat.host, '/speed')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(sendAcpPrompt).toHaveBeenCalledTimes(1)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']); useAppStore.setState({ markdownStoreEntries: [] }) }
+  })
+
+  it.each([
+    { state: 'stopped', running: false, notice: 'Effort High will be used when OpenCode starts.' },
+    { state: 'starting', running: true, notice: 'Effort High requested.' },
+  ])('chooses OpenCode effort while the provider is $state and shows the saved choice', async ({ state: lifecycleState, running, notice }) => {
+    const setAcpConfigOption = vi.fn(() => Promise.resolve(true))
+    useAppStore.setState((state) => ({
+      setAcpConfigOption,
+      providers: [...state.providers, { id: 'opencode-cli', name: 'OpenCode', shortName: 'OpenCode', color: '#14b8a6', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'opencode-acp' }],
+      sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerId: 'opencode-cli' } : session),
+    }))
+    readyBinding({ providerId: 'opencode-cli', protocolKind: 'opencode-acp', running, lifecycleState: lifecycleState as AcpBinding['lifecycleState'], configOptions: [
+      { id: 'effort', name: 'Effort', description: '', category: 'thought_level', currentValue: 'low', options: [{ value: 'low', name: 'Low', description: '' }, { value: 'high', name: 'High', description: '' }] },
+    ] })
+    const chat = await openChat()
+    const trigger = () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Effort"]')!
+    try {
+      expect(trigger().textContent).toContain('Low')
+      act(() => trigger().click())
+      const high = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((option) => option.textContent?.startsWith('High'))!
+      await act(async () => { high.click(); await Promise.resolve() })
+      expect(setAcpConfigOption).toHaveBeenCalledExactlyOnceWith('chat-1', 'effort', 'high')
+      setDraftText(chat.host, '/variants high')
+      await act(async () => { sendButton(chat.host).click(); await Promise.resolve() })
+      expect(setAcpConfigOption).toHaveBeenCalledTimes(2)
+      expect(reportedText()).toContain(notice)
+    } finally { chat.leave(); removeComposerDrafts(['chat-1']) }
+    // A choice this model does not offer leaves the provider's own value showing.
+    for (const [effort, shown] of [['high', 'High'], ['maximum', 'Low']]) {
+      useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => session.id === 'chat-1' ? { ...session, providerOptionChoices: { effort } } : session) }))
+      const reopened = await openChat()
+      try { expect(reopened.host.querySelector('button[aria-label="Effort"]')?.textContent).toContain(shown) } finally { reopened.leave() }
+    }
   })
 
   it('does not block normal text paste in the composer', async () => {

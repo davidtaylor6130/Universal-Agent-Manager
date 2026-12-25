@@ -1855,6 +1855,60 @@ describe('FolderTree', () => {
     host.remove()
   })
 
+  it('counts a branch waiting for approval as its row does, and Clear all leaves that row', () => {
+    const setChatSettled = vi.fn(() => Promise.resolve(true))
+    const original = useAppStore.getState().setChatSettled
+    act(() => useAppStore.setState((state) => ({
+      setChatSettled,
+      sessions: [...state.sessions, { ...makeSession(8), id: 'branch', parentChatId: 'chat-1', branchRootChatId: 'chat-1' }],
+      acpBindingBySessionId: {
+        'chat-1': { running: true, processing: true, lifecycleState: 'processing' } as never,
+        branch: { running: true, processing: false, lifecycleState: 'waitingPermission', attentionKind: 'permission' } as never,
+        'chat-2': { running: true, processing: true, lifecycleState: 'processing' } as never,
+      },
+    })))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<FolderTree searchQuery="" />))
+      expect(host.querySelector('[aria-label="Active chat status counts"]')?.textContent).toBe('1 running · 1 attention')
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Clear all active chats"]')!.click())
+      expect(setChatSettled.mock.calls).toEqual([['chat-2', true]])
+      // Closed, the list says nothing about a branch.
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Collapse Active chats"]')!.click())
+      expect(host.querySelector('[data-testid="active-attention-strip"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ setChatSettled: original }) }
+  })
+
+  it('opens the collection rename field on the saved name after a refused rename', async () => {
+    const renameResourceCollection = vi.fn(() => Promise.resolve(false))
+    const original = useAppStore.getState().renameResourceCollection
+    useAppStore.setState({ renameResourceCollection, resourceCollections: [{ id: 'work', name: 'Work', collapsed: false, references: [] }] })
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const field = () => host.querySelector<HTMLInputElement>('input[aria-label="Rename Work"]')
+    const open = () => {
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Actions for Work"]')!.click())
+      act(() => Array.from(document.body.querySelectorAll<HTMLElement>('[role="menuitem"]')).find((element) => element.textContent?.trim() === 'Rename')!.click())
+    }
+    try {
+      act(() => root.render(<FolderTree searchQuery="" />))
+      open()
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field()!, 'Refused')
+        field()!.dispatchEvent(new Event('input', { bubbles: true }))
+      })
+      await act(async () => field()!.blur())
+      expect(renameResourceCollection).toHaveBeenCalledExactlyOnceWith('work', 'Refused')
+      open()
+      expect(field()!.value).toBe('Work')
+      await act(async () => field()!.blur())
+      expect(renameResourceCollection).toHaveBeenCalledTimes(1)
+    } finally { act(() => root.unmount()); host.remove(); useAppStore.setState({ renameResourceCollection: original }) }
+  })
+
   it('shows a started automation chat as Working through the worktree wait even if it was settled', () => {
     const chat = useAppStore.getState().sessions.find((session) => session.id === 'chat-2')!
     const started = { ...chat, automationTokenName: 'n8n', updatedAt: new Date(0), settledAt: new Date().toISOString() }

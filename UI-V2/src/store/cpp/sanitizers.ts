@@ -1348,6 +1348,7 @@ export function sanitizeCppChat(value: unknown): CppChat | null {
     modelId: normalizeAcpModelId(value.modelId),
     reviewerModelId: normalizeAcpModelId(value.reviewerModelId),
     reasoningEffort: normalizeCodexReasoningEffort(value.reasoningEffort),
+    ...(isRecord(value.providerOptionChoices) ? { providerOptionChoices: Object.fromEntries(Object.entries(value.providerOptionChoices).filter((entry): entry is [string, string] => isString(entry[1]))) } : {}),
     serviceTier: normalizeCodexServiceTier(value.serviceTier),
     serviceTierExplicit: booleanOr(value.serviceTierExplicit, normalizeCodexServiceTier(value.serviceTier) !== ''),
     approvalMode: normalizeAgentMode(value.approvalMode),

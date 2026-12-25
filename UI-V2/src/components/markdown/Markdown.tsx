@@ -240,11 +240,13 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
     if (BULLET_ITEM.test(trimmed) || ORDERED_ITEM.test(trimmed)) {
       flushParagraph()
       const ordered = !BULLET_ITEM.test(trimmed)
+      // Sub-bullets and code blocks split a list, so each part keeps the number its first step was written with.
+      const start = ordered ? parseInt(trimmed, 10) : undefined
       const list = readListItems(lines, index, ordered ? ORDERED_ITEM : BULLET_ITEM)
       const key = `${blockKey}-${ordered ? 'ol' : 'ul'}-${index}`
       index = list.next
       const items = list.items.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInlineMarkdown(item, `${key}-${itemIndex}`, inspect, chipBranches, skills)}</li>)
-      nodes.push(ordered ? <ol key={key}>{items}</ol> : <ul key={key}>{items}</ul>)
+      nodes.push(ordered ? <ol key={key} start={start}>{items}</ol> : <ul key={key}>{items}</ul>)
       continue
     }
 

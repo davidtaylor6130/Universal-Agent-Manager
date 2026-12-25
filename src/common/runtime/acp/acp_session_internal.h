@@ -457,6 +457,10 @@ bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, 
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details);
 bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat);
 bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat);
+/// <summary>Sends one option the user chose for the chat that its session does not use yet. True while the prompt must wait for the answer.</summary>
+bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& chat);
+/// <summary>Keeps the option value the provider now uses as the chat's choice and ends the request.</summary>
+void KeepConfirmedConfigOption(AppState& app, AcpSessionState& session, ChatSession& chat);
 /// <summary>Only a definite pre-delivery transport failure may retain transport reconnect/FIFO policy.</summary>
 enum class AcpPromptFailurePurpose
 {

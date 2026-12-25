@@ -46,6 +46,7 @@ export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, 
       open={open}
       role="alertdialog"
       size="sm"
+      className="uam-dialog--confirm"
       title={title}
       label={label ?? title}
       description={children}

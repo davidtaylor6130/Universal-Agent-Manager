@@ -302,6 +302,49 @@ describe('production sequential questions', () => {
         expect(onResolve).toHaveBeenCalledExactlyOnceWith('request-1', { scope: ['Focused', 'Broad', 'Custom check'], secret: ['secret'] })
     })
 
+    it('goes to the next question when an answer is chosen, not while the arrow keys move', async () => {
+        const question = (id: string) => ({ ...request.questions[0], id, question: `${id}?` })
+        await render(<UserInputInlineCard input={{ ...request, questions: [question('first'), question('second'), question('third')] }} onResolve={vi.fn()} />)
+        const asked = () => document.querySelector('legend')?.textContent
+        const radios = () => document.querySelectorAll<HTMLInputElement>('input[type="radio"]')
+        const press = (target: Element, key: string) => act(async () => { target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })) })
+        await press(radios()[0], 'ArrowDown')
+        expect([asked(), radios()[1].checked]).toEqual(['first?', true])
+        await press(radios()[1], 'Enter')
+        expect(asked()).toBe('second?')
+        await press(document.querySelector('fieldset')!, '1')
+        expect(asked()).toBe('third?')
+        // Choosing the same answer again still goes on, Other waits for its text, and the last question waits for Submit.
+        await click('Back')
+        await act(async () => { radios()[0].click() })
+        expect(asked()).toBe('third?')
+        await click('Back')
+        await act(async () => { radios()[2].click() })
+        expect(asked()).toBe('second?')
+        await click('Back')
+        await act(async () => { radios()[0].click() })
+        await enter('Mine')
+        await press(document.querySelector('.qr-text-answer input')!, 'Enter')
+        await act(async () => { radios()[0].click() })
+        expect(asked()).toBe('third?')
+    })
+
+    it('answers only one question with a double-click or a held number key', async () => {
+        const question = (id: string) => ({ ...request.questions[0], id, question: `${id}?` })
+        await render(<UserInputInlineCard input={{ ...request, questions: [question('first'), question('second'), question('third')] }} onResolve={vi.fn()} />)
+        const asked = () => document.querySelector('legend')?.textContent
+        const clickRow = (detail: number) => act(async () => { document.querySelector('.qr-option')!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail })) })
+        const hold = (repeat: boolean) => act(async () => { document.querySelector('fieldset')!.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat, bubbles: true })) })
+        await clickRow(1)
+        await clickRow(2)
+        expect(asked()).toBe('second?')
+        expect(document.querySelector('input[type="radio"]:checked')).toBeNull()
+        await hold(false)
+        await hold(true)
+        expect(asked()).toBe('third?')
+        expect(document.querySelector('input[type="radio"]:checked')).toBeNull()
+    })
+
     it('toggles multiple choices with number shortcuts and requires text when Other is selected', async () => {
         const onResolve = vi.fn().mockResolvedValue(true)
         await render(<UserInputInlineCard input={{ ...request, questions: [{ ...request.questions[0], isMultiple: true }] }} onResolve={onResolve} />)
@@ -358,8 +401,8 @@ describe('production sequential questions', () => {
         expect(button('Next').disabled).toBe(true)
         await enter('  custom scope  ')
         act(() => document.querySelector<HTMLInputElement>('input[type="radio"]')!.click())
-        await click('Next')
         expect(document.querySelector('.qr-text-answer input')?.getAttribute('type')).toBe('password')
+        expect(document.activeElement).toBe(document.querySelector('.qr-text-answer input'))
         await enter('  a secret  ')
         await click('Back')
         expect(document.querySelector<HTMLInputElement>('.qr-text-answer input')?.value).toBe('  custom scope  ')
@@ -408,6 +451,7 @@ describe('production sequential questions', () => {
         expect(button('Answer questions').getAttribute('aria-expanded')).toBe('false')
         await click('Answer questions')
         expect(panel().dataset.open).toBe('true')
+        await click('Back')
         expect(document.querySelector<HTMLInputElement>('input[type="radio"]')!.checked).toBe(true)
     })
 

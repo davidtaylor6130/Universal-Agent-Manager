@@ -218,6 +218,7 @@ namespace
 	constexpr std::string_view kChatModelIdField = "model_id";
 	constexpr std::string_view kChatReviewerModelIdField = "reviewer_model_id";
 	constexpr std::string_view kChatReasoningEffortField = "reasoning_effort";
+	constexpr std::string_view kChatProviderOptionChoicesField = "provider_option_choices";
 	constexpr std::string_view kChatServiceTierField = "service_tier";
 	constexpr std::string_view kChatServiceTierExplicitField = "service_tier_explicit";
 	constexpr std::string_view kChatExtraFlagsField = "extra_flags";
@@ -1631,7 +1632,7 @@ namespace
 		{
 			return false;
 		}
-		if (lhs.reasoning_effort != rhs.reasoning_effort || lhs.service_tier != rhs.service_tier || lhs.service_tier_explicit != rhs.service_tier_explicit)
+		if (lhs.reasoning_effort != rhs.reasoning_effort || lhs.provider_option_choices != rhs.provider_option_choices || lhs.service_tier != rhs.service_tier || lhs.service_tier_explicit != rhs.service_tier_explicit)
 		{
 			return false;
 		}
@@ -2567,6 +2568,9 @@ namespace
 		chat.model_id = JsonStringOrEmpty(root.Find(kChatModelIdField));
 		chat.reviewer_model_id = JsonStringOrEmpty(root.Find(kChatReviewerModelIdField));
 		chat.reasoning_effort = JsonStringOrEmpty(root.Find(kChatReasoningEffortField));
+		if (const JsonValue* choices = root.Find(kChatProviderOptionChoicesField); choices != nullptr && choices->type == JsonValue::Type::Object)
+			for (const auto& [option_id, value] : choices->object_value)
+				if (const std::string choice = JsonStringOrEmpty(&value); !option_id.empty() && !choice.empty()) chat.provider_option_choices[option_id] = choice;
 		chat.service_tier = JsonStringOrEmpty(root.Find(kChatServiceTierField));
 		chat.service_tier_explicit = JsonBoolOrDefault(root.Find(kChatServiceTierExplicitField), !chat.service_tier.empty());
 		chat.extra_flags = JsonStringOrEmpty(root.Find(kChatExtraFlagsField));
@@ -4640,6 +4644,12 @@ try
 	uam::json::SetString(root, kChatModelIdField, chat.model_id);
 	uam::json::SetString(root, kChatReviewerModelIdField, chat.reviewer_model_id);
 	uam::json::SetString(root, kChatReasoningEffortField, chat.reasoning_effort);
+	if (!chat.provider_option_choices.empty())
+	{
+		JsonValue choices = uam::json::Object();
+		for (const auto& [option_id, value] : chat.provider_option_choices) uam::json::SetString(choices, option_id, value);
+		uam::json::SetValue(root, kChatProviderOptionChoicesField, std::move(choices));
+	}
 	uam::json::SetString(root, kChatServiceTierField, chat.service_tier);
 	uam::json::SetBool(root, kChatServiceTierExplicitField, chat.service_tier_explicit);
 	uam::json::SetString(root, kChatExtraFlagsField, chat.extra_flags);
@@ -6167,6 +6177,7 @@ namespace
 		hydrated.model_id = summary.model_id;
 		hydrated.reviewer_model_id = summary.reviewer_model_id;
 		hydrated.reasoning_effort = summary.reasoning_effort;
+		hydrated.provider_option_choices = summary.provider_option_choices;
 		hydrated.service_tier = summary.service_tier;
 		hydrated.service_tier_explicit = summary.service_tier_explicit;
 		hydrated.extra_flags = summary.extra_flags;
@@ -7247,6 +7258,7 @@ try
 	    candidate.remote_process_control_token != previous.remote_process_control_token ||
 	    candidate.remote_structured_protocol != previous.remote_structured_protocol ||
 	    candidate.model_id != previous.model_id || candidate.reasoning_effort != previous.reasoning_effort ||
+	    candidate.provider_option_choices != previous.provider_option_choices ||
 	    candidate.approval_mode != previous.approval_mode || candidate.command_safety_tier != previous.command_safety_tier ||
 	    candidate.uam_agent_id != previous.uam_agent_id || candidate.extra_flags != previous.extra_flags ||
 	    candidate.reviewer_model_id != previous.reviewer_model_id || candidate.small_model_mode != previous.small_model_mode ||
