@@ -13152,6 +13152,43 @@ UAM_TEST(AcpStopWhileATimedOutCancelStopsTheProviderEndsTheQueue)
 	UAM_ASSERT_EQ(uam::KnownUnsentAcpMessageIndices(fixture.app, fixture.Chat()).size(), static_cast<std::size_t>(2));
 }
 
+UAM_TEST(AcpSteerWhoseTimedOutCancelNeverShowsTheExitKeepsItsQueueForResume)
+{
+	StartingProviderFixture fixture("exit 1", 0);
+	SteerIntoATimedOutCancel(fixture);
+	uam::AsyncAcpProcessStopTask& task = fixture.app.acp_process_stop_tasks.back();
+	const double limit = uam::GetAppTimeSeconds() + 20.0;
+	while (!task.finished->load() && uam::GetAppTimeSeconds() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	UAM_ASSERT(task.finished->load());
+	// A process that outlives every attempt takes the place of the one that did exit.
+	auto live = std::make_shared<uam::platform::StdioProcessPlatformFields>();
+	UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(*live, fixture.temp.root, {"/bin/sleep", "600"}, &fixture.error));
+	task.owned_process = live;
+	task.result->exit_confirmed = false;
+	task.exit_wait_started_s = uam::GetAppTimeSeconds() - 60.0;
+	UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().local_stop_pending; }));
+	UAM_ASSERT(uam::AcpStopExitUnobserved(fixture.app, fixture.Chat().id));
+	const auto queue = [&]
+	{
+		std::vector<std::pair<std::string, int>> rows;
+		for (const auto& prompt : fixture.Session().queued_user_prompts) rows.emplace_back(prompt.id, prompt.revision);
+		return rows;
+	};
+	UAM_ASSERT(fixture.Session().queue_held && fixture.Chat().acp_queue_held);
+	UAM_ASSERT_EQ(queue().size(), static_cast<std::size_t>(2));
+	// Resume starts nothing beside a process that may be alive, and leaves the queue ready for another Resume.
+	UAM_ASSERT(uam::ResumeQueuedAcpPrompts(fixture.app, fixture.Chat().id, queue(), &fixture.error));
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().queue_held; }));
+	UAM_ASSERT(fixture.Session().last_error.find(uam::kAcpProcessExitUnobservedMessage) != std::string::npos);
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+	PlatformServicesFactory::Instance().process_service.TerminateStdioProcess(*live, true);
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.acp_process_stop_tasks.empty() && fixture.app.pending_chat_save_at_by_chat_id.empty() && fixture.app.pending_chat_save_tasks.empty(); }));
+	UAM_ASSERT(fixture.Session().queue_held);
+	UAM_ASSERT(uam::ResumeQueuedAcpPrompts(fixture.app, fixture.Chat().id, queue(), &fixture.error));
+	fixture.ExpectDelivered({"Steered message.", "Queued message."});
+	UAM_ASSERT_EQ(fixture.Launches(), 2);
+}
+
 UAM_TEST(AcpRetriedMessageStoppedAfterDeliveryIsNotOfferedAgain)
 {
 	for (const bool retry_last : {true, false})

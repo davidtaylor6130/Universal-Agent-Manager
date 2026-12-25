@@ -7214,15 +7214,19 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return true;
 	}
 
+	/** Keeps input queued behind an ended turn held for Resume, in the session and in the chat its caller saves. */
+	static void HoldAcpQueueBehindStoppedTurn(AcpSessionState& session, ChatSession& chat)
+	{
+		if (session.queued_user_prompts.empty()) return;
+		session.queue_held = chat.acp_queue_held = true;
+		chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
+		chat.acp_dispatched_queued_prompt_count = 0;
+	}
+
 	/** Stops a turn that will not end by itself. Input queued behind it stays held, in the session and in the saved chat. */
 	static void StopAcpTurnHoldingQueue(AppState& app, AcpSessionState& session, ChatSession& chat)
 	{
-		if (!session.queued_user_prompts.empty())
-		{
-			session.queue_held = chat.acp_queue_held = true;
-			chat.acp_queued_prompts.assign(session.queued_user_prompts.begin(), session.queued_user_prompts.end());
-			chat.acp_dispatched_queued_prompt_count = 0;
-		}
+		HoldAcpQueueBehindStoppedTurn(session, chat);
 		(void)StopAcpSession(app, session.chat_id, AcpStopPurpose::Interrupt, session.queue_held);
 	}
 
@@ -8481,13 +8485,15 @@ For desktop observation and input, use only the provider's built-in controller; 
 				if (task.observe_exit && task.result != nullptr && (task.result->exit_confirmed || task.exit_abandoned))
 					(void)acp_detail::SettleClaudeBackgroundTasks(*stopped, chat, uam::acp_statuses::kCancelled);
 				// A cancel kept this queue to send it next, whether or not the steer that asked for it is still there.
-				const bool cancelled = AcpSessionHasPendingCancel(*stopped);
+				const bool send_next = task.preserve_queued_prompts && !stopped->queue_held && !stopped->queued_user_prompts.empty() &&
+				    (AcpSessionHasPendingCancel(*stopped) || stopped->queued_user_prompts.front().priority_steer);
+				// Without an observed exit nothing may start, so the queue waits for Resume.
+				if (send_next && !reaped && chat != nullptr) HoldAcpQueueBehindStoppedTurn(*stopped, *chat);
 				// Stop ownership is settled here even while the final history save is still pending: that save keeps
 				// retrying on its own, and holding the chat "stopping" behind it blocked every later action.
 				(void)FinalizeStoppedAcpSession(app, *stopped, chat, task.preserve_queued_prompts || stopped->queue_held);
 				// Steering starts a process, so it waits for the observed exit like every other launch.
-				if (reaped && task.preserve_queued_prompts && !stopped->queue_held && !stopped->queued_user_prompts.empty() &&
-				    (cancelled || stopped->queued_user_prompts.front().priority_steer))
+				if (send_next && reaped && !stopped->queued_user_prompts.empty())
 					ready_steers.emplace_back(task.chat_id, stopped->queued_user_prompts.front().id);
 				changed = true;
 			}
