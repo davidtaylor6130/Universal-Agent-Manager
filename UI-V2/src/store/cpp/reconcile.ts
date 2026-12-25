@@ -718,9 +718,11 @@ export function acpBindingFromCppChat(chat: CppChat, previous: AcpBinding | unde
   const acp = chat.acpSession
   const running = Boolean(acp?.running)
   const processing = Boolean(acp?.processing)
-  const lifecycleState = normalizeAcpLifecycleState(acp?.lifecycleState, running, processing)
+  // UAM did not continue the chat after Claude's limit: nothing runs, and its `lastError` asks for a message.
+  const limitWaitEnded = acp?.lifecycleState === 'quota_held'
+  const lifecycleState = normalizeAcpLifecycleState(acp?.lifecycleState, running, processing && !limitWaitEnded)
   const effectiveProcessing =
-    lifecycleState === 'error'
+    lifecycleState === 'error' || limitWaitEnded
       ? false
       : processing ||
         lifecycleState === 'processing' ||
