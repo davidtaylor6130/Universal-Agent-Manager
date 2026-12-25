@@ -52,6 +52,8 @@ afterEach(() => {
 })
 
 const failed = (error: string): VcsCommitStatus => ({ available: false, vcsTypes: [], activeVcsType: 'git', workspaceDirectory: '', branchOrRevision: '', changedFiles: [], lineStatsReady: true, warning: '', error })
+const chat = (id: string, extra = {}) => ({ id, name: id, viewMode: 'chat', folderId: null, workspaceDirectory: '/tmp/' + id, createdAt: new Date(), updatedAt: new Date(), ...extra }) as never
+const menu = () => host.querySelector('[role="combobox"][aria-label="VCS"]')
 
 describe('external VCS adapters in the commit panel', () => {
   it('offers a registered adapter beside Git, reads it with its id and greys every write with the reason', async () => {
@@ -221,5 +223,47 @@ describe('external VCS adapters in the commit panel', () => {
     await chooseSystem('Folder')
     await act(async () => finish({ ok: true, message: '' }))
     expect(host.querySelector('[role="combobox"][aria-label="VCS"]')!.textContent).toContain('Folder')
+  })
+
+  it('shows Git again on returning to a chat whose adapter was removed meanwhile', async () => {
+    let gone = false
+    useAppStore.setState({ sessions: [chat('chat-a'), chat('chat-b')], getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? (gone ? failed('This version-control adapter is no longer registered.') : adapterStatus()) : gitStatus()) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    gone = true
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(menu()).not.toBeNull()
+  })
+
+  it('leaves the adapter when the chat moves to an SSH host', async () => {
+    let remote = false
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? (remote ? failed('VCS adapters run only on this computer for now.') : adapterStatus()) : gitStatus()) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    remote = true
+    await act(async () => useAppStore.setState({ sessions: [chat('chat-a', { executionHostId: 'ssh-1' })] }))
+    expect(menu()).not.toBeNull()
+  })
+
+  it('starts no adapter by itself on returning to a chat', async () => {
+    let hang = false
+    useAppStore.setState({ sessions: [chat('chat-a'), chat('chat-b')], getVcsCommitStatus: vi.fn((_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? (hang ? new Promise(() => {}) : Promise.resolve(adapterStatus())) : Promise.resolve(gitStatus())) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    hang = true
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(menu()).not.toBeNull()
+  })
+
+  it('keeps the system menu when Git is turned off while the adapter cannot be read', async () => {
+    let gone = false
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? (gone ? failed('gone') : adapterStatus()) : gitStatus()) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    gone = true
+    await act(async () => useAppStore.setState({ gitEnabled: false }))
+    expect(menu()).not.toBeNull()
   })
 })

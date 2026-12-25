@@ -577,12 +577,14 @@ export function VcsCommitPanel() {
     setMirror(null)
     setMirrorAction(null)
     setPublish(null)
+    // An adapter runs only after the person chooses it for the chat and folder in front of them.
+    if (VCS_ADAPTERS_ENABLED) setAdapterChoice((choice) => choice.id ? { chatId: '', id: '' } : choice)
   }, [activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
 
   useEffect(() => {
     latestStatusRequestRef.current = ''
     latestGenerateRequestRef.current += 1
-    setStatus(emptyStatus(session?.workspaceDirectory ?? ''))
+    setStatus((previous) => ({ ...emptyStatus(session?.workspaceDirectory ?? ''), ...(VCS_ADAPTERS_ENABLED ? { adapters: previous.adapters } : {}) }))
     setDiffSelection(null)
     setLoading(false)
     setGenerating(false)
@@ -833,7 +835,7 @@ export function VcsCommitPanel() {
   useEffect(() => {
     const running = activeSessionId ? updatesInFlight.get(activeSessionId) : undefined
     if (running && activeSessionId) void followUpdate(activeSessionId, running.vcsType, running)
-    // Only on arriving at a chat; followUpdate itself changes with every refresh.
+    // Only on arriving at a chat.
   }, [activeSessionId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const update = async () => {
