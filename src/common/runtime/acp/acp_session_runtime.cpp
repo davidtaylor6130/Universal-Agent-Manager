@@ -8031,9 +8031,22 @@ For desktop observation and input, use only the provider's built-in controller; 
 	}
 
 
+	AcpChatSetting ChatSettingOfAcpConfigOption(const AppState& app, const std::string& chat_id, const std::string& config_id)
+	{
+		if (const AcpSessionState* session = FindAcpSessionForChat(app, chat_id); session != nullptr && !session->available_config_options.empty())
+			return ChatSettingOfConfigOption(session->available_config_options, config_id);
+		// Before the provider has started, a client chooses from the options it offered last.
+		AcpSessionState cached;
+		const ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
+		if (chat != nullptr && app.provider_model_catalog != nullptr)
+			(void)acp_detail::UpdateAcpConfigOptions(cached, app.provider_model_catalog->GetCachedProviderConfigOptions(chat->provider_id, AcpWorkspaceDirectory(app, *chat), chat->execution_host_id));
+		return ChatSettingOfConfigOption(cached.available_config_options, config_id);
+	}
+
 	bool SetAcpSessionConfigOption(AppState& app, const std::string& chat_id, const std::string& config_id, const std::string& value, std::string* error_out)
 	{
 		AcpSessionState* session = FindAcpSessionForChat(app, chat_id);
+		const bool chat_setting = ChatSettingOfAcpConfigOption(app, chat_id, config_id) != AcpChatSetting::None;
 		const auto save_choice = [&]
 		{
 			ChatSession* chat = ChatDomainService().FindChatById(app, chat_id);
@@ -8049,7 +8062,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 			return false;
 		};
 		// Nothing to ask yet: the choice is saved with the chat and sent before the next message.
-		if (session == nullptr || !session->running || !session->session_ready || session->session_id.empty()) return save_choice();
+		if (session == nullptr || !session->running || !session->session_ready || session->session_id.empty())
+		{
+			if (!chat_setting) return save_choice();
+			if (error_out != nullptr) *error_out = "Use the chat's own model and mode settings while the provider is stopped.";
+			return false;
+		}
 		if (uam::AcpSessionHasCancelableWork(*session) || session->config_option_change_request_id != 0 || session->reasoning_change_request_id != 0 || session->mode_change_request_id != 0 || session->model_change_request_id != 0 || session->awaiting_model_config_options)
 		{
 			if (error_out != nullptr) *error_out = "Cannot change a model variant while the provider is busy.";
@@ -8067,7 +8085,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			return false;
 		}
 		// The provider is already there, but an earlier saved choice would change it back before the next message.
-		if (option->current_value == value) return save_choice();
+		if (option->current_value == value) return chat_setting || save_choice();
 
 		const int id = NextAcpRequestId(*session, uam::acp_methods::kSessionSetConfigOption);
 		session->config_option_change_request_id = id;

@@ -3701,6 +3701,7 @@ bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& 
 		const auto saved = chat.provider_option_choices.find(option.id);
 		// A value this model does not offer stays saved for a model that does.
 		if (saved == chat.provider_option_choices.end() || saved->second == option.current_value ||
+		    ChatSettingOfConfigOption(session.available_config_options, option.id) != AcpChatSetting::None ||
 		    std::ranges::none_of(option.choices, [&](const AcpConfigOptionChoiceState& choice) { return choice.value == saved->second; })) continue;
 		const int id = NextAcpRequestId(session, uam::acp_methods::kSessionSetConfigOption);
 		session.config_option_change_request_id = id;
@@ -3719,6 +3720,11 @@ bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& 
 
 void KeepConfirmedConfigOption(AppState& app, AcpSessionState& session, ChatSession& chat)
 {
+	if (ChatSettingOfConfigOption(session.available_config_options, session.config_option_change_id) != AcpChatSetting::None)
+	{
+		ClearAcpConfigOptionChangeRequest(session);
+		return;
+	}
 	std::string& saved = chat.provider_option_choices[session.config_option_change_id];
 	const bool changed = saved != session.config_option_change_requested_value;
 	saved = session.config_option_change_requested_value;

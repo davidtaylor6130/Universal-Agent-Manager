@@ -7937,6 +7937,115 @@ UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(AcpModelAndModeOptionsNeverReplaceTheChatsOwnSettings)
+{
+	// OpenCode names them by ID; a Custom ACP agent may only give the category.
+	struct Case { const char* provider; const char* protocol; const char* model_option; const char* mode_option; };
+	for (const Case& test : {Case{uam::provider_ids::kOpenCodeCli, uam::provider_profile_constants::kProtocolOpenCodeAcp, "model", "mode"},
+	         Case{uam::provider_ids::kCustomAcp, uam::provider_profile_constants::kProtocolCustomAcp, "llm", "persona"}})
+	{
+		if (test.provider == std::string_view(uam::provider_ids::kExcludedCliProviderId)) continue;
+		TempDir temp("uam-acp-model-option");
+		uam::AppState app;
+		app.data_root = temp.root;
+		ChatSession chat;
+		chat.id = "chat-model-option";
+		chat.provider_id = test.provider;
+		chat.model_id = "provider/chosen";
+		chat.approval_mode.clear();
+		// Saved by an earlier version from the phone's provider options.
+		chat.provider_option_choices = {{test.model_option, "provider/other"}, {test.mode_option, "loose"}, {"effort", "high"}};
+		app.chats.push_back(std::move(chat));
+		const std::string chat_id = app.chats.front().id;
+		auto owned = std::make_unique<uam::AcpSessionState>();
+		owned->chat_id = chat_id;
+		owned->provider_id = test.provider;
+		owned->protocol_kind = test.protocol;
+		owned->running = owned->initialized = owned->session_ready = true;
+		owned->session_id = "model-option-session";
+		owned->current_model_id = "provider/other";
+		owned->lifecycle_state = uam::acp_detail::kAcpLifecycleReady;
+		uam::AcpSessionState& session = *owned;
+		app.acp_sessions.push_back(std::move(owned));
+#if defined(_WIN32)
+		const std::vector<std::string> sink_argv = {"cmd", "/C", "more > NUL"};
+#else
+		const std::vector<std::string> sink_argv = {"/bin/sh", "-c", "cat >/dev/null"};
+#endif
+		std::string error;
+		UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(session, temp.root, sink_argv, &error));
+		std::string model = "provider/other", mode = "ask", effort = "low";
+		const auto options = [&]
+		{
+			const auto option = [](const std::string& id, const char* category, const std::string& current, const std::string& other)
+			{
+				return nlohmann::json{{"id", id}, {"name", id}, {"category", category}, {"currentValue", current},
+				    {"options", {{{"value", current}, {"name", current}}, {{"value", other}, {"name", other}}}}};
+			};
+			return nlohmann::json::array({option(test.model_option, "model", model, model == "provider/other" ? "provider/chosen" : "provider/other"),
+			    option(test.mode_option, "mode", mode, mode == "ask" ? "loose" : "ask"), option("effort", "thought_level", effort, effort == "low" ? "high" : "low")});
+		};
+		const auto line = [&](nlohmann::json body)
+		{
+			body["jsonrpc"] = "2.0";
+			return uam::ProcessAcpLineForTests(app, session, app.chats.front(), body.dump());
+		};
+		session.processing = true;
+		session.queued_prompt = "One message.";
+		session.goal_turn_model_id = app.chats.front().model_id;
+		UAM_ASSERT(line({{"method", "session/update"}, {"params", {{"update", {{"sessionUpdate", "config_option_update"}, {"configOptions", options()}}}}}}));
+		// The provider confirms every change with its full option list, until the message is sent.
+		int model_changes = 0, option_changes = 0;
+		for (int step = 0; step < 10 && session.prompt_request_id == 0; ++step)
+		{
+			if (session.model_change_request_id != 0 || session.startup_model_request_id != 0)
+			{
+				++model_changes;
+				const int id = session.model_change_request_id != 0 ? session.model_change_request_id : session.startup_model_request_id;
+				model = "provider/chosen";
+				UAM_ASSERT(line({{"id", id}, {"result", {{"configOptions", options()}}}}));
+			}
+			else if (session.config_option_change_request_id != 0)
+			{
+				++option_changes;
+				UAM_ASSERT_EQ(session.config_option_change_id, std::string("effort"));
+				effort = session.config_option_change_requested_value;
+				UAM_ASSERT(line({{"id", session.config_option_change_request_id}, {"result", {{"configOptions", options()}}}}));
+			}
+			else break;
+		}
+		UAM_ASSERT(session.prompt_request_id != 0 && session.queued_prompt.empty());
+		UAM_ASSERT_EQ(model_changes, 1);
+		UAM_ASSERT_EQ(option_changes, 1);
+		UAM_ASSERT_EQ(session.current_model_id, std::string("provider/chosen"));
+		UAM_ASSERT_EQ(app.chats.front().model_id, std::string("provider/chosen"));
+		UAM_ASSERT_EQ(effort, std::string("high"));
+
+		// A client that still sends the options cannot save them again, running or stopped.
+		UAM_ASSERT(uam::ChatSettingOfAcpConfigOption(app, chat_id, test.model_option) == uam::AcpChatSetting::Model);
+		UAM_ASSERT(uam::ChatSettingOfAcpConfigOption(app, chat_id, test.mode_option) == uam::AcpChatSetting::Mode);
+		UAM_ASSERT(uam::ChatSettingOfAcpConfigOption(app, chat_id, "effort") == uam::AcpChatSetting::None);
+		app.chats.front().provider_option_choices.clear();
+		session.processing = false;
+		session.prompt_request_id = 0;
+		session.pending_request_methods.clear();
+		session.goal_turn_model_id.clear();
+		UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, test.mode_option, "ask", &error));
+		UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, test.mode_option, "loose", &error));
+		mode = "loose";
+		UAM_ASSERT(line({{"id", session.config_option_change_request_id}, {"result", {{"configOptions", options()}}}}));
+		UAM_ASSERT_EQ(session.config_option_change_request_id, 0);
+		UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+		PlatformServicesFactory::Instance().process_service.StopStdioProcess(session, true);
+		PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(session);
+		session.running = false;
+		UAM_ASSERT(!uam::SetAcpSessionConfigOption(app, chat_id, test.model_option, "provider/other", &error));
+		UAM_ASSERT(!uam::SetAcpSessionConfigOption(app, chat_id, test.mode_option, "loose", &error));
+		UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+		UAM_ASSERT(uam::SetAcpSessionConfigOption(app, chat_id, "effort", "low", &error));
+	}
+}
+
 UAM_TEST(OpenCodeAcpBlocksStaleStartupModelWithoutRetry)
 {
 	TempDir temp("uam-opencode-stale-startup-model");
