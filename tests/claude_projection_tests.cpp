@@ -2,6 +2,7 @@
 #include "test_harness.h"
 #include "app/goal_service.h"
 #include "app/uam_control_service.h"
+#include "app/worktree_launch_preparation_service.h"
 #include "common/provider/native_agent_history.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_goal_loop.h"
@@ -2499,6 +2500,50 @@ UAM_TEST(ClaudeQuotaContinuesOnceInAChatWithItsOwnWorktree)
 		UAM_ASSERT_EQ(QuotaUserLines(input), std::size_t{1});
 		UAM_ASSERT_EQ(chat.messages.size(), std::size_t{2});
 	}
+	{
+		// Over SSH the worktree is checked again before any turn, also while its provider is still running.
+		ClaudeQuotaFixture fixture;
+		auto& app = fixture.app;
+		auto& chat = app.chats.front();
+#if !defined(_WIN32)
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "ssh", "#!/bin/sh\nexit 255\n"));
+		fs::permissions(fixture.temp.root / "ssh", fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write);
+#endif
+		chat.workspace_directory = chat.workspace_source_directory = "/srv/project";
+		chat.workspace_isolation_kind = "gitWorktree";
+		chat.workspace_worktree_directory = "/srv/project-worktree";
+		PrepareAutomaticQuotaSink(fixture, true);
+		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60));
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("waiting"));
+		const auto task = app.worktree_launch_preparations.at(chat.id);
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+		while (!task->prepared && std::chrono::steady_clock::now() < deadline)
+		{
+			(void)uam::PollWorktreeLaunchPreparations(app);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		UAM_ASSERT(task->prepared && !task->error.empty());
+		task->error.clear(); // No host answers here, so this stands in for its confirmation of the unchanged worktree.
+		task->prepared->operation.ok = task->merged = true;
+		task->saved = true;
+		while (fixture.injected_input.Bytes().empty() && chat.claude_quota_continuation.state != "held" && std::chrono::steady_clock::now() < deadline)
+		{
+			(void)uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60);
+			(void)uam::acp_detail::PollTurnCheckpointTasks(app, nullptr);
+			(void)uam::FlushPendingChatSaves(app);
+			(void)uam::acp_detail::SendQueuedPromptIfReady(app, *fixture.session, chat);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		UAM_ASSERT_EQ(fixture.session->last_error, std::string());
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("continued"));
+		UAM_ASSERT(fixture.injected_input.writer->Flush(std::chrono::seconds(5)));
+		const std::string wire = fixture.injected_input.Bytes();
+		UAM_ASSERT_EQ(std::ranges::count(wire, '\n'), std::ptrdiff_t{1});
+		std::string payload;
+		UAM_ASSERT(uam::base64::Decode(wire.substr(wire.rfind(' ') + 1), payload));
+		UAM_ASSERT(payload.find(uam::acp_detail::kClaudeQuotaContinuationPrompt) != std::string::npos);
+		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 120));
+	}
 #if !defined(_WIN32)
 	// The provider had stopped during the wait, without and with the UAM tools that prepare its launch separately.
 	for (const bool uam_tools : {false, true})
@@ -2514,6 +2559,84 @@ UAM_TEST(ClaudeQuotaContinuesOnceInAChatWithItsOwnWorktree)
 		ContinueStoppedQuotaChat(app, fixture.temp.root, fixture.now + 60, true);
 	}
 #endif
+#endif
+}
+
+UAM_TEST(ClaudeQuotaContinuesOnceAfterARestartInAGitRepository)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	for (const bool own_worktree : {false, true})
+	{
+		ClaudeQuotaFixture fixture;
+		(void)PlaceQuotaChatInGit(fixture, own_worktree);
+		PrepareAutomaticQuotaSink(fixture);
+		uam::AppState restarted;
+		restarted.data_root = fixture.app.data_root;
+		restarted.provider_profiles = fixture.app.provider_profiles;
+		restarted.settings = fixture.app.settings;
+		restarted.folders = fixture.app.folders;
+		restarted.runtime_cli_versions_by_provider_id = fixture.app.runtime_cli_versions_by_provider_id;
+		restarted.chats = ChatRepository::LoadLocalChatSummaries(restarted.data_root);
+		fixture.app.acp_sessions.clear();
+		struct Cleanup
+		{
+			uam::AppState& app;
+			~Cleanup() { SettleAppBackgroundWork(app); uam::FastStopAcpSessionsForExit(app); }
+		} cleanup{restarted};
+		UAM_ASSERT_EQ(uam::RestoreRemoteAcpSessionsAfterRestart(restarted), std::size_t{0});
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (restarted.repository_baseline_preparations.empty() && std::chrono::steady_clock::now() < deadline)
+		{
+			(void)uam::acp_detail::PollClaudeQuotaContinuations(restarted, fixture.now + 60);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		// The baseline is being read again; the wait goes on until it is ready.
+		UAM_ASSERT(!restarted.repository_baseline_preparations.empty());
+		UAM_ASSERT_EQ(restarted.chats.front().claude_quota_continuation.state, std::string("waiting"));
+#if !defined(_WIN32)
+		ContinueStoppedQuotaChat(restarted, fixture.temp.root, fixture.now + 60, own_worktree);
+#endif
+	}
+#endif
+}
+
+UAM_TEST(ClaudeQuotaContinuationThatCannotRunSaysWhy)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	ClaudeQuotaFixture fixture;
+	auto& app = fixture.app;
+	auto& chat = app.chats.front();
+	chat.execution_host_id = fixture.session->process_execution_host_id = "removed-host";
+	chat.workspace_isolation_kind = "gitWorktree";
+	chat.workspace_source_directory = "/srv/project";
+	chat.workspace_worktree_directory = "/srv/project-worktree";
+	fixture.Wait();
+	app.acp_sessions.clear();
+	UAM_ASSERT(uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60));
+	UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("held"));
+	UAM_ASSERT_EQ(chat.messages.size(), std::size_t{1});
+	const auto shown = [&app]() { return uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"]["lastError"].get<std::string>(); };
+	UAM_ASSERT_EQ(shown(), std::string("This chat's SSH host no longer exists, so its isolated worktree cannot be prepared."));
+	UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 120));
+	app.acp_sessions.clear(); // After a restart no session holds the specific reason.
+	UAM_ASSERT_EQ(shown(), std::string(uam::acp_detail::kClaudeQuotaHeldReason));
+	UAM_ASSERT(uam::CancelAcpTurn(app, chat.id));
+	UAM_ASSERT_EQ(shown(), std::string());
+
+	// The CLI is gone when the limit resets. A check that is still running may find it again, so only its answer ends the wait.
+	ClaudeQuotaFixture missing;
+	missing.Wait();
+	missing.app.acp_sessions.clear();
+	uam::CliProviderVersionState& version = missing.app.runtime_cli_versions_by_provider_id["claude-cli"];
+	version.supported = false;
+	version.message = "Claude Code is not installed.";
+	missing.app.runtime_cli_version_check_queue.push_back({"claude-cli", "local"});
+	UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(missing.app, missing.now + 60));
+	UAM_ASSERT_EQ(missing.app.chats.front().claude_quota_continuation.state, std::string("waiting"));
+	missing.app.runtime_cli_version_check_queue.clear();
+	UAM_ASSERT(uam::acp_detail::PollClaudeQuotaContinuations(missing.app, missing.now + 60));
+	UAM_ASSERT_EQ(missing.app.chats.front().claude_quota_continuation.state, std::string("held"));
+	UAM_ASSERT_EQ(uam::StateSerializer::Serialize(missing.app)["chats"][0]["acpSession"]["lastError"].get<std::string>(), version.message);
 #endif
 }
 

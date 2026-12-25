@@ -5,6 +5,9 @@
 
 namespace uam::acp_detail
 {
+	/// <summary>Shown when a held continuation has no more specific reason, for example after a restart.</summary>
+	inline constexpr const char* kClaudeQuotaHeldReason = "UAM did not continue this chat by itself after Claude's five-hour limit. Send a message to continue.";
+
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
 	inline constexpr const char* kClaudeQuotaContinuationPrompt = "Continue the interrupted turn from this native conversation. Preserve completed work. Do not repeat accepted prompts or completed tool calls. Check the outcome of any incomplete tool before deciding whether more work is needed.";
 
