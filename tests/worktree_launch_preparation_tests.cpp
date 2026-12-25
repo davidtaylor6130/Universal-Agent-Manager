@@ -594,6 +594,7 @@ propget) printf '%s\n' '<properties/>' ;;
 status)
     if [ "$UAM_TEST_SVN_MODE" = status-failure ]; then printf '%s\n' "svn: E155037: Previous operation has not finished" >&2; exit 1; fi
     if [ -f "$UAM_TEST_SVN_ROOT/locked" ]; then printf '%s\n' '  L     .'; fi
+    if [ "$UAM_TEST_SVN_MODE" = unfinished-switch ]; then printf '%s\n' '!       .' '    S   docs'; fi
     if [ "$UAM_TEST_SVN_MODE" = conflict ] && [ -f "$UAM_TEST_SVN_ROOT/updates.log" ]; then
         printf '%s\n' 'C       source.txt'
     fi ;;
@@ -722,6 +723,19 @@ UAM_TEST(SvnUpdateBeforeChatFailureAndConflictBlockLaunch)
 		if (behavior == "failure") UAM_ASSERT(task->error.find("E155004: Run 'svn cleanup' to remove locks") != std::string::npos);
 		UAM_ASSERT(fixture.app.pending_chat_save_at_by_chat_id.empty());
 	}
+#endif
+}
+
+UAM_TEST(SvnUpdateBeforeChatLeavesAnUnfinishedSwitchForTheBranchPicker)
+{
+#if !defined(_WIN32)
+	// An update would drop svn's mark and settle the mix of two branches.
+	FakeSvnLaunchFixture fixture("unfinished-switch");
+	const auto task = fixture.Start();
+	fixture.Wait(task);
+	UAM_ASSERT(!task->merged);
+	UAM_ASSERT(task->error.find("A branch switch did not finish") != std::string::npos);
+	UAM_ASSERT(!fs::exists(fixture.log));
 #endif
 }
 
