@@ -2663,6 +2663,43 @@ UAM_TEST(ClaudeQuotaShowsTheWaitHasEndedWhenAnotherAgentIsChosen)
 #endif
 }
 
+UAM_TEST(ClaudeQuotaShowsALaterMessagesOwnErrorWhileAGoalWaits)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	ClaudeQuotaFixture fixture;
+	ChatSession& chat = fixture.app.chats.front();
+	Goal goal;
+	goal.id = chat.active_goal_id = "limited-goal"; goal.objective = "Finish the work"; goal.loop_count = 1;
+	chat.goals.push_back(goal);
+	chat.goal_command_revision = fixture.session->goal_command_revision = "revision-1";
+	fixture.session->turn_user_message_index = -1;
+	fixture.session->goal_turn_kind = "worker_continuation";
+	fixture.Send(fixture.Event());
+	fixture.Send(fixture.Result());
+	StartManualQuotaSink(fixture, true);
+	const auto shown = [&fixture]() { return uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]; };
+	UAM_ASSERT_EQ(shown()["lifecycleState"], nlohmann::json("waiting_quota"));
+
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, chat.id, "An ordinary message during the wait", &error));
+	(void)DeliverManualQuotaInput(fixture, "An ordinary message during the wait");
+	UAM_ASSERT(fixture.session->processing);
+	fixture.Send({{"type", "result"}, {"session_id", chat.native_session_id}, {"subtype", "success"}, {"is_error", true}, {"result", "The network connection was lost"}});
+	const nlohmann::json failed = shown();
+	UAM_ASSERT_EQ(failed["lifecycleState"], nlohmann::json("error"));
+	UAM_ASSERT(!failed.contains("limitResetsAt"));
+	UAM_ASSERT(failed["lastError"].get<std::string>().find("The network connection was lost") != std::string::npos);
+
+	// The goal keeps its own wait and continues after the reset.
+	fixture.session->last_runtime_activity_time_s = 1.0;
+	UAM_ASSERT_EQ(chat.goals.front().limit_resets_at_epoch_s, fixture.now + 60);
+	UAM_ASSERT(!uam::ResumeStalledGoalLoopForTests(fixture.app, *fixture.session, chat, 100000.0));
+	chat.goals.front().limit_resets_at_epoch_s = uam::time::TimestampNowSec() - 1;
+	UAM_ASSERT(uam::ResumeStalledGoalLoopForTests(fixture.app, *fixture.session, chat, 100000.0));
+	UAM_ASSERT_EQ(chat.goals.front().status, GoalStatus::Active);
+#endif
+}
+
 UAM_TEST(ClaudeQuotaAutomaticClaimAndSettlementRequireSeparateOwnedFullReceipts)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI

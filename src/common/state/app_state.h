@@ -967,6 +967,8 @@ namespace uam
 		int claude_quota_evidence_turn_serial = 0;
 		int64_t claude_quota_reset_epoch_s = 0;
 		int64_t claude_quota_observed_epoch_s = 0;
+		/// The goal turn that met the limit. The chat shows the goal's wait only while that turn is its last one.
+		int goal_limit_turn_serial = 0;
 		int cancel_request_id = 0;
 		int current_assistant_message_index = -1;
 		int turn_first_user_message_index = -1;

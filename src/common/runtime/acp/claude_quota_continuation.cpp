@@ -55,12 +55,13 @@ namespace uam::acp_detail
 		/// A goal's own worker and review turns have no user message to continue from, so the goal keeps the reset time and
 		/// the stalled-loop resume starts its next turn then. The refused turn was the limit's doing, not a stall of the goal.
 		/// </summary>
-		void HoldGoalUntilReset(AppState& app, const AcpSessionState& session, const ChatSession& chat, int64_t reset_s)
+		void HoldGoalUntilReset(AppState& app, AcpSessionState& session, const ChatSession& chat, int64_t reset_s)
 		{
 			const ChatSession* owner = GoalOwner(app, chat);
 			Goal* goal = owner == nullptr ? nullptr : GoalService::FindActiveGoal(app, owner->id);
 			if (goal == nullptr || GoalService::IsProviderManaged(*goal) || session.goal_command_revision != owner->goal_command_revision) return;
 			goal->limit_resets_at_epoch_s = reset_s;
+			session.goal_limit_turn_serial = session.turn_serial;
 			goal->last_diagnostic = "Waiting for Claude's five-hour limit to reset.";
 			if (goal->unreviewed_resume_count > 0) --goal->unreviewed_resume_count;
 		}
@@ -344,7 +345,8 @@ namespace uam::acp_detail
 	{
 		if (chat.claude_quota_continuation.state == "waiting") return chat.claude_quota_continuation.resets_at_epoch_s;
 		// A goal waits only while the refused turn is the last thing that happened and its loop may still continue.
-		if (session == nullptr || !session->running || session->processing || session->goal_resume_suppressed || session->lifecycle_state != kAcpLifecycleError) return 0;
+		if (session == nullptr || !session->running || session->processing || session->goal_resume_suppressed || session->lifecycle_state != kAcpLifecycleError ||
+		    session->goal_limit_turn_serial != session->turn_serial) return 0;
 		const ChatSession* owner = GoalOwner(app, chat);
 		if (owner == nullptr) return 0;
 		for (const Goal& goal : owner->goals)
