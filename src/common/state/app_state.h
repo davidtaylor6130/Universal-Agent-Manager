@@ -1957,6 +1957,8 @@ namespace uam
 		std::function<void()> poll_after_action;
 		/// Starts removing one stopped side chat off the UI thread; false tries again later. Unset without a bridge.
 		std::function<bool(const std::string& chat_id)> delete_side_chat_in_background;
+		/// How often each side chat's deletion was tried since it was asked for, so one that keeps failing is tried less and less.
+		std::unordered_map<std::string, int> side_cleanup_attempts;
 		std::vector<std::unique_ptr<PendingAcpRemoteStop>> pending_acp_remote_stops;
 		std::vector<AsyncAcpProcessStopTask> acp_process_stop_tasks;
 		std::vector<CliContextPreparationTask> cli_context_preparation_tasks;

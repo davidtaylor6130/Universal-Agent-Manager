@@ -4,6 +4,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 /// <summary>
 /// Resolves canonical file-system paths used by the application.
@@ -23,6 +24,14 @@ class AppPaths
 	static std::filesystem::path GeminiHomePath();
 	/// <summary>Resolves Gemini's per-project temp directory for a workspace, when available.</summary>
 	static std::optional<std::filesystem::path> ResolveGeminiProjectTmpDir(const std::filesystem::path& project_root);
+	struct GeminiProject
+	{
+		std::filesystem::path store;
+		std::filesystem::path normalized_root;
+	};
+	/// <summary>Reads every recorded project once, for work that resolves many workspaces: a home can hold thousands.</summary>
+	static std::vector<GeminiProject> ReadGeminiProjects();
+	static std::optional<std::filesystem::path> ResolveGeminiProjectTmpDir(const std::filesystem::path& project_root, const std::vector<GeminiProject>& projects);
 	/// <summary>Returns the UAM chat files root directory (separate from native history).</summary>
 	static std::filesystem::path UamChatsRootPath(const std::filesystem::path& data_root);
 	/// <summary>Returns the UAM chat JSON file path for a specific chat id.</summary>

@@ -27,6 +27,7 @@
 #include "common/chat/chat_repository.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/runtime/acp/acp_goal_loop.h"
+#include "common/runtime/app_time.h"
 #include "common/utils/diagnostic_log.h"
 #include "common/security/permission_change_log.h"
 #include "common/config/provider_chat_defaults.h"
@@ -4254,6 +4255,41 @@ UAM_TEST(TemporarySideChatCleanupHandsTheDeletionToTheBridge)
 	UAM_ASSERT_EQ(started.size(), std::size_t{2});
 	UAM_ASSERT(ChatDomainService().FindChatById(app, side_id) != nullptr);
 	UAM_ASSERT(fs::exists(AppPaths::UamChatFilePath(temp.root, side_id)));
+}
+
+UAM_TEST(TemporarySideChatThatCannotBeDeletedIsTriedLessAndLess)
+{
+	TempDir temp("uam-side-cleanup-backoff");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession parent = ChatDomainService().CreateNewChat("project", "codex-cli");
+	parent.workspace_directory = temp.root.string();
+	app.chats.push_back(parent);
+	std::string side_id;
+	UAM_ASSERT(uam::CreateTemporarySideChat(app, parent.id, &side_id));
+	UAM_ASSERT(uam::RequestTemporarySideChatCleanup(app, side_id));
+	int tries = 0;
+	app.delete_side_chat_in_background = [&](const std::string&) { return ++tries > 0; }; // Starts, but never removes the chat.
+	const auto next_wait = [&]
+	{
+		ChatDomainService().FindChatById(app, side_id)->side_cleanup_retry_time_s = 0.0;
+		const double before = uam::GetAppTimeSeconds();
+		UAM_ASSERT(uam::PollTemporarySideChatCleanup(app));
+		return ChatDomainService().FindChatById(app, side_id)->side_cleanup_retry_time_s - before;
+	};
+	double previous = next_wait();
+	UAM_ASSERT(previous >= 5.0 && previous < 10.0);
+	for (int attempt = 0; attempt < 12; ++attempt)
+	{
+		const double wait = next_wait();
+		UAM_ASSERT(wait + 1.0 >= previous);
+		previous = wait;
+	}
+	UAM_ASSERT(previous >= 3600.0 && previous < 3660.0);
+	UAM_ASSERT_EQ(tries, 13);
+	// Asking again starts over.
+	UAM_ASSERT(uam::RequestTemporarySideChatCleanup(app, side_id));
+	UAM_ASSERT(next_wait() < 10.0);
 }
 
 UAM_TEST(TemporarySideChatCleanupSaveFailureKeepsItsRecoveryMetadata)

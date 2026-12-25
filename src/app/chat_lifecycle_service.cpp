@@ -877,19 +877,27 @@ namespace
 			}
 	}
 
-	std::string NativeDeletionStore(const std::string& directory, std::unordered_map<std::string, std::string>& cache)
+	/// <summary>The Gemini stores one deletion step looked up, with the recorded projects read once for all of them.</summary>
+	struct NativeStoreCache
+	{
+		std::unordered_map<std::string, std::string> by_directory;
+		std::optional<std::vector<AppPaths::GeminiProject>> projects;
+	};
+
+	std::string NativeDeletionStore(const std::string& directory, NativeStoreCache& cache)
 	{
 		if (directory.empty()) return {};
-		const std::unordered_map<std::string, std::string>::const_iterator found = cache.find(directory);
-		if (found != cache.end()) return found->second;
-		const std::optional<std::filesystem::path> store = AppPaths::ResolveGeminiProjectTmpDir(uam::paths::ExpandTrimmedWorkspacePath(directory));
+		const std::unordered_map<std::string, std::string>::const_iterator found = cache.by_directory.find(directory);
+		if (found != cache.by_directory.end()) return found->second;
+		if (!cache.projects) cache.projects = AppPaths::ReadGeminiProjects();
+		const std::optional<std::filesystem::path> store = AppPaths::ResolveGeminiProjectTmpDir(uam::paths::ExpandTrimmedWorkspacePath(directory), *cache.projects);
 		const std::string key = store ? uam::paths::Utf8PathString(*store) : std::string{};
-		cache.emplace(directory, key);
+		cache.by_directory.emplace(directory, key);
 		return key;
 	}
 
 	void CollectRetainedNativeStores(const std::vector<uam::NativeDeletionOwner>& owners,
-	                                std::unordered_map<std::string, std::string>& cache,
+	                                NativeStoreCache& cache,
 	                                std::unordered_set<std::string>& stores,
 	                                std::unordered_set<std::string>& sessions)
 	{
@@ -906,7 +914,7 @@ namespace
 	/// <summary>Resolves physical shared-session ownership on a worker, keeping opaque import keys intact.</summary>
 	void ProtectSharedNativeDeletionKeys(const uam::AppState& app, const std::vector<ChatSession>& deleted_chats,
 	                                    const std::vector<uam::NativeDeletionOwner>& owners, std::unordered_set<std::string>& retained_keys,
-	                                    std::unordered_map<std::string, std::string>& cache)
+	                                    NativeStoreCache& cache)
 	{
 		std::unordered_set<std::string> stores;
 		std::unordered_set<std::string> sessions;
@@ -1065,7 +1073,7 @@ namespace
 		if (!failures.empty()) return false;
 
 		// Gemini resolves related working directories to one physical project store.
-		std::unordered_map<std::string, std::string> stores_by_directory;
+		NativeStoreCache stores_by_directory;
 		std::unordered_set<std::string> retained_stores;
 		std::unordered_set<std::string> retained_sessions;
 		CollectRetainedNativeStores(retained_native_owners, stores_by_directory, retained_stores, retained_sessions);
@@ -1129,7 +1137,7 @@ namespace
 
 	/// <summary>Until a deletion's ownership is final, a chat without a known session may own any session in its provider folder.</summary>
 	void RetainUnresolvedNativeSessions(const uam::AppState& app, const std::vector<ChatSession>& deleted_chats, const std::vector<uam::NativeDeletionOwner>& owners,
-	                                    std::unordered_set<std::string>& retained_keys, std::unordered_map<std::string, std::string>& cache)
+	                                    std::unordered_set<std::string>& retained_keys, NativeStoreCache& cache)
 	{
 		std::unordered_set<std::string> retained_stores;
 		for (const uam::NativeDeletionOwner& owner : owners)
@@ -1172,7 +1180,7 @@ namespace
 		std::vector<uam::NativeDeletionOwner> retained_native_owners;
 		const uam::DeletionOwnershipFacts facts = CaptureDeletionOwnership(app, {intent.chat_ids.begin(), intent.chat_ids.end()}, intent.folder_ids);
 		CollectRetainedDeletionOwnership(app, facts, retained_native_keys, retained_workspace_keys, retained_native_owners);
-		std::unordered_map<std::string, std::string> native_stores_by_directory;
+		NativeStoreCache native_stores_by_directory;
 		retained_native_keys.insert(intent.retained_native_keys.begin(), intent.retained_native_keys.end());
 		retained_native_owners.insert(retained_native_owners.end(), intent.retained_native_owners.begin(), intent.retained_native_owners.end());
 		ProtectSharedNativeDeletionKeys(app, deleted_chats, retained_native_owners, retained_native_keys, native_stores_by_directory);
@@ -1662,6 +1670,7 @@ bool uam::RequestTemporarySideChatCleanup(AppState& app, const std::string& chat
 		return false;
 	}
 	chat->side_cleanup_retry_time_s = 0.0;
+	app.side_cleanup_attempts.erase(chat_id);
 	app.latest_side_cleanup_chat_id = chat_id;
 	return true;
 }
@@ -1727,7 +1736,12 @@ bool uam::PollTemporarySideChatCleanup(AppState& app)
 		if (ChatHasDeletionBlockingRuntime(app, id)) continue;
 		if (app.pending_deletion) continue; // Only one deletion can be recorded at a time; this one waits for the unfinished one.
 		++removals;
-		changed = (app.delete_side_chat_in_background ? app.delete_side_chat_in_background(id) : RemoveChatById(app, id)) || changed;
+		const bool accepted = app.delete_side_chat_in_background ? app.delete_side_chat_in_background(id) : RemoveChatById(app, id);
+		changed = accepted || changed;
+		if (app.delete_side_chat_in_background && !accepted) continue; // Another deletion is running; nothing was tried.
+		// A deletion that keeps failing is tried ever later, up to an hour, because every try reads all kept chats.
+		if (ChatSession* kept = ChatDomainService().FindChatById(app, id); kept == nullptr) app.side_cleanup_attempts.erase(id);
+		else kept->side_cleanup_retry_time_s = now + std::min(3600.0, 5.0 * (1 << std::min(app.side_cleanup_attempts[id]++, 10)));
 	}
 	return changed;
 }
@@ -3087,7 +3101,7 @@ void uam::ResolveDeletionOwnership(WorkspaceDeletionTask& task)
 {
 	// Keys stay retained once an earlier phase saw them owned.
 	CollectRetainedDeletionOwnership(task.snapshot, task.ownership, task.retained_native_keys, task.retained_workspace_keys, task.retained_native_owners);
-	std::unordered_map<std::string, std::string> native_stores_by_directory;
+	NativeStoreCache native_stores_by_directory;
 	ProtectSharedNativeDeletionKeys(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, native_stores_by_directory);
 }
 
@@ -3095,7 +3109,7 @@ bool uam::StageWorkspaceDeletion(WorkspaceDeletionTask& task)
 {
 	if (task.resume_pending)
 	{
-		std::unordered_map<std::string, std::string> native_stores_by_directory;
+		NativeStoreCache native_stores_by_directory;
 		DeletionIntent intent;
 		if (!LoadDeletionIntent(task.snapshot.data_root, intent))
 		{
