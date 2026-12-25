@@ -9,7 +9,7 @@ Built-in definitions are read-only; custom definitions can be created, edited or
 ## Create your first agent
 
 1. Open Settings › Central Setup and find the agent store. Until an agent of your own exists it offers **Create your first agent**; choose **Start**. **Add agent** opens the same questions on one page.
-2. Name it, for example `reader`, and describe it in one line, such as “Explains the code”. The name cannot be changed later. A line beside **Next** says what is still missing.
+2. Name it, for example `reader`, and describe it in one line, such as “Explains the code”. The name has up to 64 lowercase letters, numbers or dashes, with no dash at either end, and cannot be changed later. A line beside **Next** says what is still missing.
 3. Choose what it may do. **No file edits** suits an agent that only answers questions. The Git and SVN choices limit which commands it runs; a note says whether an agent with command limits can start on this computer, and **Next** stays off for one that cannot.
 4. Say how it works in the instructions, for example “Explain how the code works and name the files you used.” Skills are optional.
 5. Save it, then choose it in the Agent menu of a new chat. The menu shows its limits before you pick it.

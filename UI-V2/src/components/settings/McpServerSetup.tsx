@@ -230,7 +230,8 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
   try {
     if (view === 'json') ({ servers: preparedServers, uamEnabled: preparedUam } = fromJsonText(jsonText, servers))
     if (scoped && preparedUam !== savedUam) throw Error('Could not save MCP servers.')
-    preparedServers = preparedServers.map(server => ({ ...server, name: server.name.trim(), command: server.command.trim(), url: server.url.trim(), workspaceDirectory: server.workspaceDirectory.trim() }))
+    // UAM refuses fields of another connection type. The draft keeps them until the save, for switching back.
+    preparedServers = preparedServers.map(server => ({ ...server, name: server.name.trim(), workspaceDirectory: server.workspaceDirectory.trim(), ...(server.transport === 'stdio' ? { command: server.command.trim(), url: '', headers: [] } : { command: '', args: [], url: server.url.trim(), environment: [] }) }))
     const issue = preparedServers.map(problem).find(Boolean)
     if (issue) throw Error(issue)
     const keys = preparedServers.map(server => `${server.name.toLowerCase()}|${server.workspaceDirectory}|${server.executionHostId}`)

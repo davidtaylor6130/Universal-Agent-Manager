@@ -285,6 +285,21 @@ it('keeps new agent Save disabled for invalid names and allows a valid new draft
   expect(save.disabled).toBe(true)
   change('reviewer')
   expect(save.disabled).toBe(false)
+  // agent_command_limits_tests.cpp checks the same names against the native save.
+  for (const accepted of ['a', '7', 'a-b', 'a--b', 'a'.repeat(64)]) {
+    change(accepted)
+    expect(save.disabled, accepted).toBe(false)
+  }
+  const rule = 'Use up to 64 lowercase letters, numbers or dashes, with no dash at either end.'
+  for (const refused of ['a_b', 'a-', '-a', 'a b', 'a'.repeat(65)]) {
+    change(refused)
+    expect(save.disabled, refused).toBe(true)
+    expect(save.parentElement!.querySelector('[role="status"]')!.textContent).toBe(rule)
+  }
+  expect(name.closest('.uam-set-field')!.textContent).toContain(rule)
+  // Built in, so also refused while the saved agents cannot be read.
+  change('plan')
+  expect(save.disabled).toBe(true)
 })
 
 it('keeps file changes unavailable for an agent imported from a read-only source', async () => {
@@ -598,7 +613,7 @@ it('walks through a first agent one question at a time', async () => {
   expect(next().disabled).toBe(true)
   expect(missing()).toBe('Enter a name.')
   typeInto('[aria-label="Agent name"]', 'My reader')
-  expect(missing()).toBe('Use lowercase letters, numbers, - or _.')
+  expect(missing()).toBe('Use up to 64 lowercase letters, numbers or dashes, with no dash at either end.')
   typeInto('[aria-label="Agent name"]', 'reader')
   expect(next().disabled).toBe(true)
   expect(missing()).toBe('Enter a description.')

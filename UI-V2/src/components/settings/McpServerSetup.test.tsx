@@ -71,6 +71,32 @@ it('adds a server through the form and blocks a relative program path', async ()
   expect(saveServers.mock.calls[0][0][1]).toMatchObject({ name: 'docs', transport: 'stdio', command: '/opt/docs/server', args: ['--stdio'] })
 })
 
+it('saves only the fields of the chosen connection type after it changed', async () => {
+  const choose = async (label: string) => {
+    await act(async () => button('Connection type').click())
+    await act(async () => [...document.querySelectorAll<HTMLElement>('[role="option"], [role="menuitemradio"]')].find(item => item.textContent?.includes(label))!.click())
+  }
+  const field = (label: string) => document.getElementById([...document.querySelectorAll<HTMLLabelElement>('label')].find(item => item.textContent === label)!.htmlFor) as HTMLInputElement
+  const saved = () => saveServers.mock.calls[saveServers.mock.calls.length - 1][0][0]
+  await click('Edit playwright')
+  await choose('Remote URL (HTTP)')
+  await type(field('URL'), 'https://mcp.example.com/mcp')
+  // Until the save, going back shows the earlier details again.
+  await choose('Local program')
+  expect(field('Program path').value).toBe(server.command)
+  await choose('Remote URL (HTTP)')
+  await click('Add header')
+  await type(document.querySelector<HTMLInputElement>('input[aria-label="Variable name 1"]')!, 'Authorization')
+  await type(document.querySelector<HTMLInputElement>('input[aria-label="Value 1"]')!, 'Bearer t')
+  await click('Save')
+  expect(saved()).toEqual({ ...server, transport: 'http', command: '', args: [], environment: [], url: 'https://mcp.example.com/mcp', headers: [{ name: 'Authorization', environmentVariable: '', value: 'Bearer t' }] })
+
+  await choose('Local program')
+  await type(field('Program path'), '/opt/docs/server')
+  await click('Save')
+  expect(saved()).toEqual({ ...server, command: '/opt/docs/server', args: [], environment: [] })
+})
+
 it('edits in JSON, toggles the built-in UAM service and saves both', async () => {
   await click('JSON')
   const area = document.querySelector('textarea[aria-label="MCP JSON"]') as HTMLTextAreaElement
