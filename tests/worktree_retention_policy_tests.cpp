@@ -183,13 +183,17 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	uam::AppState app;
 	app.data_root = temp.root / "data";
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, "snapshot-live");
-	// About one storage key in sixteen is shorter than the rest; those snapshots are cleaned up like any other.
+	// About one storage key in sixteen is shorter than the rest; those snapshots are kept and cleaned up like any other.
 	const auto short_key = [](const std::string& value) { return uam::hashing::Hex64(uam::hashing::Fnv1a64(value)).size() < 16; };
-	std::string orphan_id = "snapshot-orphan";
-	for (int attempt = 0; !short_key(orphan_id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (orphan_id + "-folder"))); ++attempt)
-		orphan_id = "snapshot-orphan-" + std::to_string(attempt);
-	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, orphan_id);
+	const auto short_keyed_id = [&](const std::string& prefix)
+	{
+		std::string id = prefix;
+		for (int attempt = 0; !short_key(id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (id + "-folder"))); ++attempt)
+			id = prefix + "-" + std::to_string(attempt);
+		return id;
+	};
+	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, short_keyed_id("snapshot-live"));
+	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, short_keyed_id("snapshot-orphan"));
 	// Every chat's first launch records how it found its files, in the snapshot's own repository.
 	std::string error;
 	if (!uam::VcsCommitService().CaptureChatBaseline(app, orphan.chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
