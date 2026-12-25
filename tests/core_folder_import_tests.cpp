@@ -2744,6 +2744,29 @@ UAM_TEST(GeminiAndCopilotScansSkipOwnedWorktreeSessions)
 #endif
 }
 
+UAM_TEST(ImportedChatsLinkRemovedManagedWorktreesWhoseSourceKeyIsShort)
+{
+	// About one storage key in sixteen has fewer than 16 digits, and its folder is named exactly like that.
+	TempDir temp("uam-import-link-short");
+	fs::path repo;
+	std::string key;
+	for (int index = 0; repo.empty(); ++index)
+	{
+		const fs::path candidate = temp.root / ("repo-" + std::to_string(index));
+		key = uam::hashing::Hex64(uam::hashing::Fnv1a64(uam::paths::NormalizedPortablePathString(candidate)));
+		if (key.size() < 16) repo = candidate;
+	}
+	fs::create_directories(repo);
+	ChatFolder folder;
+	folder.id = "repo-folder";
+	folder.directory = repo.string();
+	const fs::path worktrees = temp.root / "other-data-root" / "worktrees", removed = worktrees / key / "codex" / "fix-login";
+	UAM_ASSERT(uam::ImportedWorkspaceMatchesFolder(removed, repo));
+	const ChatFolder* owner = uam::FindImportedWorkspaceFolder({folder}, removed / "src");
+	UAM_ASSERT(owner != nullptr);
+	UAM_ASSERT(!uam::ImportedWorkspaceMatchesFolder(worktrees / ("1" + key) / "codex" / "fix-login", repo));
+}
+
 UAM_TEST(ImportedChatsLinkRemovedManagedWorktreesAndBundlesToWorkspaceFolders)
 {
 	TempDir temp("uam-import-link");

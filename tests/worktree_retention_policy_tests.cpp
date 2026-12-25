@@ -1,5 +1,7 @@
 #include "test_harness.h"
+#include "app/vcs_commit_service.h"
 #include "app/worktree_retention_service.h"
+#include "app/svn_git_mirror_service.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "common/config/settings_frontend_json.h"
 #include "common/utils/hash_utils.h"
@@ -24,7 +26,7 @@ namespace
 
 	void WaitForRetention(uam::WorktreeRetentionService& service, uam::AppState& app, std::chrono::steady_clock::time_point now)
 	{
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120); // Aged files make Git read all of them again, which is slow on a Mac.
 		while (service.WorkerPending() && std::chrono::steady_clock::now() < deadline)
 		{
 			service.Poll(app, now);
@@ -181,13 +183,20 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	uam::AppState app;
 	app.data_root = temp.root / "data";
 	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
-	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, "snapshot-live");
-	// About one storage key in sixteen is shorter than the rest; those snapshots are cleaned up like any other.
+	// About one storage key in sixteen is shorter than the rest; those snapshots are kept and cleaned up like any other.
 	const auto short_key = [](const std::string& value) { return uam::hashing::Hex64(uam::hashing::Fnv1a64(value)).size() < 16; };
-	std::string orphan_id = "snapshot-orphan";
-	for (int attempt = 0; !short_key(orphan_id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (orphan_id + "-folder"))); ++attempt)
-		orphan_id = "snapshot-orphan-" + std::to_string(attempt);
-	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, orphan_id);
+	const auto short_keyed_id = [&](const std::string& prefix)
+	{
+		std::string id = prefix;
+		for (int attempt = 0; !short_key(id) || !short_key(uam::paths::NormalizedPortablePathString(temp.root / (id + "-folder"))); ++attempt)
+			id = prefix + "-" + std::to_string(attempt);
+		return id;
+	};
+	PlainFolderSnapshot live = CreatePlainFolderSnapshot(app, temp.root, short_keyed_id("snapshot-live"));
+	PlainFolderSnapshot orphan = CreatePlainFolderSnapshot(app, temp.root, short_keyed_id("snapshot-orphan"));
+	// Every chat's first launch records how it found its files, in the snapshot's own repository.
+	std::string error;
+	if (!uam::VcsCommitService().CaptureChatBaseline(app, orphan.chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
 	PlainFolderSnapshot committed = CreatePlainFolderSnapshot(app, temp.root, "snapshot-committed");
 	PlainFolderSnapshot dirty = CreatePlainFolderSnapshot(app, temp.root, "snapshot-dirty");
 	// Agent work committed on the snapshot branch is kept with its repository, like any branch.
@@ -244,6 +253,163 @@ UAM_TEST(WorktreeRetentionRemovesOrphanedPlainFolderSnapshotsOnlyWhenNothingIsLo
 	UAM_ASSERT(!fs::exists(patches / "old-chat-1.patch"));
 	UAM_ASSERT(fs::exists(patches / "new-chat-2.patch"));
 	UAM_ASSERT(fs::exists(patches / "notes.txt"));
+}
+
+UAM_TEST(WorktreeRetentionRemovesADeletedSvnChatsRepositoryOnceNothingIsLeftToPublish)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	TempDir temp("uam-retention-svn-through-git");
+	const fs::path root = fs::canonical(temp.root), checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+	UAM_ASSERT(RunTestCommand("svn checkout --non-interactive -q " + ShellQuoteForTest(SvnFileUrlForTest(root / "repository")) + " " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "source.txt", "from svn\n"));
+	UAM_ASSERT(RunTestCommand("svn add --non-interactive -q -- " + ShellQuoteForTest((checkout / "source.txt").string())));
+	UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m source -- " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(checkout.string())));
+	uam::AppState app;
+	app.data_root = root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.svn_git_mirror_workspaces = {checkout.string()};
+	const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+	std::map<std::string, fs::path> worktrees, repositories;
+	std::string error, branch;
+	for (const std::string id : {"svn-published", "svn-unpublished"})
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.workspace_directory = checkout.string();
+		const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+		if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+		if (!uam::VcsCommitService().CaptureChatBaseline(app, chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		worktrees[id] = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+		repositories[id] = uam::SvnGitMirrorChatRepositoryOf(worktrees[id], run);
+		UAM_ASSERT(!uam::SvnGitMirrorOfChatRepository({app.data_root}, repositories[id], run).empty());
+		branch = chat.workspace_branch_name;
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+	}
+	const fs::path worktree = worktrees["svn-unpublished"], repository = repositories["svn-unpublished"];
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "agent.txt", "not in SVN yet\n"));
+	UAM_ASSERT(RunGitForTest(worktree, "add agent.txt"));
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.name=UAM -c user.email=uam@example.test commit -q -m work"));
+	const auto scan = [&]
+	{
+		AgeTree(app.data_root);
+		uam::WorktreeRetentionService service;
+		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		RunRetentionPasses(service, app, now);
+		service.Stop();
+	};
+	// The worktree goes first; that touches its repository, which then ages again before it can go.
+	scan();
+	UAM_ASSERT(!fs::exists(worktrees["svn-published"]));
+	scan();
+	UAM_ASSERT(!fs::exists(repositories["svn-published"]));
+
+	// A commit that is not in SVN is asked about, and outlives its folder.
+	UAM_ASSERT(fs::exists(worktree / "agent.txt"));
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+	const uam::WorktreeCleanupQuestion question = app.worktree_cleanup_questions.front();
+	UAM_ASSERT_EQ(question.commits, std::size_t{1});
+	const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::Remove, question.id, question.state, error);
+	if (!task || !uam::WorktreeRetentionService::Run(*task, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	if (!task->tombstone.empty()) UAM_ASSERT(uam::FinishWorktreeTombstone(task->tombstone));
+	uam::WorktreeRetentionService::Finish(app, *task, true);
+	scan();
+	UAM_ASSERT(!fs::exists(worktree));
+	UAM_ASSERT(RunGitForTest(repository, "cat-file -e " + ShellQuoteForTest(branch + ":agent.txt")));
+}
+
+UAM_TEST(WorktreeRetentionKeepsADeletedSvnChatsRepositoryThatStillHoldsSomethingOfItsOwn)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	TempDir temp("uam-retention-svn-own-files");
+	const fs::path root = fs::canonical(temp.root), checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+	UAM_ASSERT(RunTestCommand("svn checkout --non-interactive -q " + ShellQuoteForTest(SvnFileUrlForTest(root / "repository")) + " " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "source.txt", "from svn\n"));
+	UAM_ASSERT(RunTestCommand("svn add --non-interactive -q -- " + ShellQuoteForTest((checkout / "source.txt").string())));
+	UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m source -- " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(checkout.string())));
+	uam::AppState app;
+	app.data_root = root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.svn_git_mirror_workspaces = {checkout.string()};
+	const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+	std::map<std::string, fs::path> worktrees, repositories;
+	const auto commit_work = [&](const std::string& id)
+	{
+		UAM_ASSERT(uam::io::WriteTextFile(worktrees[id] / "agent.txt", id + "\n"));
+		UAM_ASSERT(RunGitForTest(worktrees[id], "add agent.txt"));
+		UAM_ASSERT(RunGitForTest(worktrees[id], "-c user.name=UAM -c user.email=uam@example.test commit -q -m work"));
+	};
+	std::string error;
+	fs::path mirror;
+	for (const std::string id : {"published", "reset", "ignored", "hook", "note", "rewritten"})
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.workspace_directory = checkout.string();
+		const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+		if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+		if (!uam::VcsCommitService().CaptureChatBaseline(app, chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		worktrees[id] = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+		repositories[id] = uam::SvnGitMirrorChatRepositoryOf(worktrees[id], run);
+		mirror = uam::SvnGitMirrorOfChatRepository({app.data_root}, repositories[id], run);
+		UAM_ASSERT(!mirror.empty());
+		if (id == "published")
+		{
+			// The chats made after it know this revision from SVN.
+			commit_work(id);
+			const uam::SvnGitMirrorScope scope{app.data_root, checkout};
+			const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState(scope, repositories[id], chat.workspace_branch_name, run);
+			UAM_ASSERT_EQ(state.commits.size(), std::size_t{1});
+			uam::SvnGitPublishRequest request;
+			request.approval = {uam::SvnGitMirrorRequester::Person};
+			const uam::SvnGitPublishResult published = uam::PublishSvnGitMirrorChat(scope, repositories[id], id, chat.workspace_branch_name, {state.commits.front().commit}, state.svn_path, request, run);
+			if (!published.ok) uam_test::Fail(published.error.c_str(), __FILE__, __LINE__);
+		}
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+	}
+	commit_work("reset");
+	UAM_ASSERT(RunGitForTest(worktrees["reset"], "reset -q --hard HEAD~1"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["ignored"] / ".git" / "info" / "exclude", "*.log\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["ignored"] / "build.log", "beside .git\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["hook"] / ".git" / "hooks" / "pre-commit", "mine\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["note"] / ".git" / "note.txt", "mine\n"));
+	const auto mirror_output = [&](const std::vector<std::string>& arguments)
+	{
+		std::string output;
+		UAM_ASSERT(run(uam::SvnGitMirrorCommand{true, mirror, arguments}, output));
+		return uam::strings::Trim(output);
+	};
+	const std::string upstream = mirror_output({"for-each-ref", "--format=%(refname)", "refs/uam-svn/upstream"}), tip = mirror_output({"rev-parse", "--verify", upstream});
+	const auto scan = [&]
+	{
+		AgeTree(app.data_root);
+		uam::WorktreeRetentionService service;
+		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		RunRetentionPasses(service, app, now);
+		service.Stop();
+	};
+	// Kept by this file until its upstream changed.
+	const fs::path later = repositories["rewritten"] / "later.txt";
+	UAM_ASSERT(uam::io::WriteTextFile(later, "later\n"));
+	// The worktrees go first; that touches their repositories, which then age again before they can go.
+	scan();
+	for (const auto& [id, worktree] : worktrees) if (fs::exists(worktree)) uam_test::Fail(id.c_str(), __FILE__, __LINE__);
+	scan();
+	UAM_ASSERT(app.worktree_cleanup_questions.empty());
+	for (const auto& [id, repository] : repositories) if (fs::exists(repository) != (id != "published")) uam_test::Fail(id.c_str(), __FILE__, __LINE__);
+
+	// What this chat saw in SVN is no longer what the mirror has from there.
+	UAM_ASSERT(fs::remove(later));
+	mirror_output({"update-ref", upstream, tip + "~1"});
+	scan();
+	UAM_ASSERT(fs::exists(repositories["rewritten"]));
+	// With SVN as the chat knew it, nothing in it is its own.
+	mirror_output({"update-ref", upstream, tip});
+	scan();
+	UAM_ASSERT(!fs::exists(repositories["rewritten"]));
 }
 
 #if !defined(_WIN32)
@@ -917,6 +1083,111 @@ UAM_TEST(WorktreeCleanupCountsEveryChatThatWorksInTheFolder)
 	UAM_ASSERT_EQ(found, std::size_t{1});
 }
 
+UAM_TEST(WorktreeCleanupQuestionsFollowDeletedChatsWithoutWaitingForTheNextScan)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-deleted-chats");
+	uam::AppState& app = fixture.app;
+	const auto add_visitor = [&](const std::string& id, const fs::path& worktree)
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.workspace_directory = worktree.string();
+		app.chats.push_back(chat);
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	};
+	const fs::path shared = fixture.AddWorktree("shared", true), own = fixture.AddWorktree("own", true), visited = fixture.AddWorktree("visited", true);
+	for (const fs::path& worktree : {shared, own, visited}) UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "unsaved\n"));
+	add_visitor("shared-other", shared);
+	add_visitor("visited-other", visited);
+	fixture.Age();
+	uam::WorktreeRetentionService service;
+	std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{3});
+	UAM_ASSERT(fixture.QuestionFor(shared)->shared && fixture.QuestionFor(visited)->shared && !fixture.QuestionFor(own)->shared);
+	UAM_ASSERT(!service.Poll(app, now));
+
+	uam::WorkspaceDeletionTask deletion;
+	UAM_ASSERT(uam::PrepareChatDeletion(app, {"shared-other", "own", "visited"}, deletion));
+	UAM_ASSERT(uam::StageWorkspaceDeletion(deletion));
+	uam::CommitWorkspaceDeletion(app, deletion);
+	UAM_ASSERT(!deletion.commit_rejected);
+	UAM_ASSERT(uam::CleanupWorkspaceDeletion(deletion));
+	UAM_ASSERT(service.Poll(app, now));
+	UAM_ASSERT(!service.Poll(app, now));
+	UAM_ASSERT(!fixture.QuestionFor(shared)->shared);
+	UAM_ASSERT_EQ(fixture.QuestionFor(shared)->chat_id, std::string("shared"));
+	UAM_ASSERT(fixture.QuestionFor(own)->chat_id.empty());
+	// Only a chat that does not own the worktree is left in it, so it is in use and nobody can be asked.
+	UAM_ASSERT(fixture.QuestionFor(visited) == nullptr);
+
+	std::string error;
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, own, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(own) && fs::exists(shared) && fs::exists(visited));
+	const uam::WorktreeCleanupQuestion question = *fixture.QuestionFor(shared);
+	const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::Remove, question.id, question.state, error);
+	if (!task) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(task->discard_chat_id, std::string("shared"));
+	UAM_ASSERT(uam::WorktreeRetentionService::StillAsShown(*task));
+	const uam::GitWorktreeOperationResult removed = uam::GitWorktreeService().DiscardChatChanges(app, *ChatDomainService().FindChatById(app, "shared"), question.state);
+	if (!removed.ok) uam_test::Fail(removed.message.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(shared));
+	uam::WorktreeRetentionService::Finish(app, *task, true);
+	service.Stop();
+}
+
+UAM_TEST(WorktreeCleanupAnswerAfterAChatWasDeletedNeedsNoScanInBetween)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-deleted-now");
+	const fs::path worktree = fixture.AddWorktree("own", true);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "unsaved\n"));
+	fixture.Age();
+	fixture.Scan();
+	UAM_ASSERT_EQ(fixture.QuestionFor(worktree)->chat_id, std::string("own"));
+	fixture.app.chats.clear();
+	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(fixture.app.data_root, "own").Failed());
+	std::string error;
+	UAM_ASSERT(!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, worktree, error) && fs::exists(worktree / "notes.txt"));
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(worktree));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "rev-parse --verify " + ShellQuoteForTest(fixture.branches["own"])));
+}
+
+UAM_TEST(WorktreeCleanupIsNotHeldUpByTheFinishedAgentsOfADeletedChat)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-finished-agents");
+	uam::AppState& app = fixture.app;
+	const fs::path clean = fixture.AddWorktree("clean", true), changed = fixture.AddWorktree("changed", true), orphan = fixture.AddWorktree("orphan", false);
+	UAM_ASSERT(uam::io::WriteTextFile(changed / "notes.txt", "unsaved\n"));
+	for (const auto& [root, worktree] : {std::pair<std::string, fs::path>("clean", clean), std::pair<std::string, fs::path>("changed", changed)})
+	{
+		ChatSession agent;
+		agent.id = root + "-agent";
+		agent.agent_run_id = agent.id + "-run";
+		agent.workspace_directory = worktree.string();
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, agent));
+		ChatHistorySyncService().RetainHiddenAgentChatOwnership(app, agent);
+		AgentRun run;
+		run.id = agent.agent_run_id;
+		run.root_chat_id = root;
+		run.transcript_chat_id = agent.id;
+		run.status = "completed";
+		app.agent_runs.push_back(run);
+	}
+	for (const char* root : {"clean", "changed"}) UAM_ASSERT(RemoveChatById(app, root));
+	UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(app.data_root, "clean-agent")) && !fs::exists(AppPaths::UamChatFilePath(app.data_root, "changed-agent")));
+	// The runs' own records outlive the chat and stop nothing.
+	UAM_ASSERT_EQ(app.agent_runs.size(), std::size_t{2});
+	fixture.Age();
+	fixture.Scan();
+	UAM_ASSERT(!fs::exists(clean) && !fs::exists(orphan) && fs::exists(changed / "notes.txt"));
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+	UAM_ASSERT(fixture.QuestionFor(changed) != nullptr && fixture.QuestionFor(changed)->chat_id.empty());
+}
+
 UAM_TEST(WorktreeCleanupKeepsAWorktreeUsedWhileItIsSavedOrChecked)
 {
 	if (!GitAvailableForTests()) return;
@@ -996,4 +1267,346 @@ UAM_TEST(WorktreeCleanupDiscardAlsoRemovesACopyAnInterruptedSaveLeft)
 	UAM_ASSERT(copies.front().files == std::vector<std::string>{"notes.txt"});
 	UAM_ASSERT(uam::GitWorktreeService().DiscardChatChanges(fixture.app, fixture.app.chats.front()).ok);
 	UAM_ASSERT(uam::ListSavedWorktreeChanges(fixture.app.data_root).empty());
+}
+
+UAM_TEST(WorktreeCleanupSavedFilesKeepTheirPlaceFromAChatWithTheSameName)
+{
+	if (!GitAvailableForTests()) return;
+	for (const bool plain : {false, true})
+	{
+		CleanupFixture fixture(plain ? "uam-cleanup-name-plain" : "uam-cleanup-name-git");
+		uam::AppState& app = fixture.app;
+		fs::path source = fixture.repo;
+		if (plain)
+		{
+			source = fixture.temp.root / "plain";
+			UAM_ASSERT(uam::io::WriteTextFile(source / "app.txt", "one\n"));
+		}
+		const auto add_chat = [&](const std::string& id)
+		{
+			ChatSession chat;
+			chat.id = id;
+			chat.title = "Fix login";
+			chat.workspace_directory = source.string();
+			const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+			if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+			UAM_ASSERT_EQ(created.status.managed_repository, plain);
+			app.chats.push_back(chat);
+			const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+			UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "written for " + id + "\n"));
+			UseOrdinaryPermissions(worktree);
+			return worktree;
+		};
+		const auto age = [&] { fixture.Age(); AgeTree(app.data_root); };
+		const auto saved_files = [&] { return uam::ListSavedWorktreeChanges(app.data_root).size(); };
+		std::string error;
+		const fs::path first = add_chat("first");
+		const std::string branch = std::as_const(app.chats).front().workspace_branch_name;
+		age();
+		fixture.Scan();
+		if (!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, first, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		UAM_ASSERT(!fs::exists(first) && saved_files() == 1);
+		// Without the branch, only the saved files and the first chat itself still say that the place is taken.
+		if (!plain) UAM_ASSERT(RunGitForTest(source, "branch -D " + ShellQuoteForTest(branch)));
+
+		const fs::path second = add_chat("second");
+		UAM_ASSERT(uam::WorktreeFolderKey(second) != uam::WorktreeFolderKey(first));
+		age();
+		fixture.Scan();
+		if (!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, second, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		UAM_ASSERT_EQ(saved_files(), std::size_t{2});
+		if (!fixture.Restore(error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(first / "notes.txt"), std::string("written for first\n"));
+
+		// The place stays taken when the chat is gone and only its saved files are left.
+		age();
+		fixture.Scan();
+		if (!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, first, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		app.chats.clear();
+		for (const char* id : {"first", "second"}) UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+		if (!plain) (void)RunGitForTest(source, "branch -D " + ShellQuoteForTest(branch));
+		const fs::path third = add_chat("third");
+		UAM_ASSERT(uam::WorktreeFolderKey(third) != uam::WorktreeFolderKey(first) && uam::WorktreeFolderKey(third) != uam::WorktreeFolderKey(second));
+		UAM_ASSERT(uam::GitWorktreeService().DiscardChatChanges(app, app.chats.front()).ok);
+		UAM_ASSERT_EQ(saved_files(), std::size_t{2});
+	}
+}
+
+UAM_TEST(WorktreeNamesAvoidAPlaceThatAStoredChatStillRecords)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-worktree-recorded-place");
+	ChatSession first, second;
+	first.id = "first";
+	second.id = "second";
+	first.title = second.title = "Fix login";
+	first.workspace_directory = second.workspace_directory = fixture.repo.string();
+	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(fixture.app, first).ok);
+	// The person removed the folder and the branch by hand; only the stored chat still names them.
+	UAM_ASSERT(RunGitForTest(fixture.repo, "worktree remove --force " + ShellQuoteForTest(first.workspace_worktree_directory)));
+	UAM_ASSERT(RunGitForTest(fixture.repo, "branch -D " + ShellQuoteForTest(first.workspace_branch_name)));
+	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(fixture.app, second).ok);
+	UAM_ASSERT(second.workspace_worktree_directory != first.workspace_worktree_directory);
+}
+
+UAM_TEST(WorktreeNamesOfABranchedChatComeFromTheChatsInMemory)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-worktree-branched-names");
+	uam::AppState& app = fixture.app;
+	const auto place = [&](const std::string& id, const std::string& title)
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.title = title;
+		chat.workspace_directory = fixture.repo.string();
+		UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, chat).ok);
+		// The person removed the folder and the branch by hand; only the chat still names them.
+		UAM_ASSERT(RunGitForTest(fixture.repo, "worktree remove --force " + ShellQuoteForTest(chat.workspace_worktree_directory)));
+		UAM_ASSERT(RunGitForTest(fixture.repo, "branch -D " + ShellQuoteForTest(chat.workspace_branch_name)));
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+		return chat;
+	};
+	ChatSession source;
+	source.id = "source";
+	source.title = "Source";
+	source.workspace_directory = fixture.repo.string();
+	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, source).ok);
+	const ChatSession listed = place("listed", "Listed"), hidden = place("hidden", "Hidden"), excluded = place("excluded", "Excluded"), unknown = place("unknown", "Unknown");
+	app.chats.push_back(listed);
+	app.hidden_agent_chat_ownership.chats.push_back(hidden);
+	app.excluded_provider_chats.push_back(excluded);
+	const auto branched_place = [&](const std::string& title)
+	{
+		ChatSession branch;
+		branch.id = "branch-" + title;
+		branch.title = title;
+		const uam::GitWorktreeOperationResult result = uam::GitWorktreeService().CreateBranchForChat(app, source, branch, source.workspace_base_ref);
+		if (!result.ok) uam_test::Fail(result.message.c_str(), __FILE__, __LINE__);
+		return branch.workspace_worktree_directory;
+	};
+	UAM_ASSERT(branched_place("Listed") != listed.workspace_worktree_directory);
+	UAM_ASSERT(branched_place("Hidden") != hidden.workspace_worktree_directory);
+	UAM_ASSERT(branched_place("Excluded") != excluded.workspace_worktree_directory);
+	// Branching runs on the app's own thread, which knows every chat and must not read them all from disk again.
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, unknown));
+	UAM_ASSERT_EQ(branched_place("Unknown"), unknown.workspace_worktree_directory);
+}
+
+UAM_TEST(WorktreeCleanupNeverReplacesACopySavedFromAnotherWorktree)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-foreign-copy");
+	uam::AppState& app = fixture.app;
+	const fs::path worktree = fixture.AddWorktree("owner", true);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "only in the copy\n"));
+	UseOrdinaryPermissions(worktree);
+	fixture.Age();
+	fixture.Scan();
+	std::string error;
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+
+	// Another worktree with the same branch name stands in the same folder, as an earlier version could make.
+	const std::string branch = ShellQuoteForTest(fixture.branches["owner"]);
+	const auto stand_in = [&]
+	{
+		UAM_ASSERT(RunGitForTest(fixture.repo, "branch -D " + branch));
+		UAM_ASSERT(RunGitForTest(fixture.repo, "worktree add -b " + branch + " " + ShellQuoteForTest(worktree.string())));
+		UAM_ASSERT(uam::io::WriteTextFile(worktree / "other.txt", "of another chat\n"));
+		UseOrdinaryPermissions(worktree);
+		fixture.Age();
+		fixture.Scan();
+	};
+	const auto copy_is_whole = [&]
+	{
+		const std::vector<uam::SavedWorktreeChanges> copies = uam::ListSavedWorktreeChanges(app.data_root);
+		return copies.size() == 1 && copies.front().files == std::vector<std::string>{"notes.txt"};
+	};
+	stand_in();
+	UAM_ASSERT(!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, worktree, error));
+	UAM_ASSERT(error.find("The whole worktree was kept.") != std::string::npos);
+	UAM_ASSERT(copy_is_whole() && fs::exists(worktree / "other.txt"));
+	UAM_ASSERT(uam::GitWorktreeService().DiscardChatChanges(app, app.chats.front(), fixture.QuestionFor(worktree)->state).ok);
+	UAM_ASSERT(!fs::exists(worktree) && copy_is_whole());
+
+	// Likewise without a chat.
+	app.chats.clear();
+	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, "owner").Failed());
+	stand_in();
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(!fs::exists(worktree) && copy_is_whole());
+
+	// Nor by a chat that only records this folder and worked on another branch.
+	ChatSession other;
+	other.id = "other";
+	other.workspace_source_directory = fixture.repo.string();
+	other.workspace_directory = other.workspace_worktree_directory = worktree.string();
+	other.workspace_isolation_kind = "gitWorktree";
+	other.workspace_branch_name = "another-branch";
+	app.chats.push_back(other);
+	const uam::GitWorktreeOperationResult discarded = uam::GitWorktreeService().DiscardChatChanges(app, app.chats.front());
+	if (!discarded.ok) uam_test::Fail(discarded.message.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(copy_is_whole());
+}
+
+UAM_TEST(WorktreeCleanupRestoreThatStoppedBeforeRemovingItsCopyCanSaveAgain)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-cleanup-restore-crash");
+	const fs::path worktree = fixture.AddWorktree("owner", true);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "notes.txt", "unsaved\n"));
+	UseOrdinaryPermissions(worktree);
+	fixture.Age();
+	fixture.Scan();
+	std::string error;
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	const uam::SavedWorktreeChanges copy = uam::ListSavedWorktreeChanges(fixture.app.data_root).front();
+	const fs::path aside = fixture.temp.root / "copy";
+	fs::copy(copy.folder, aside, fs::copy_options::recursive);
+	if (!fixture.Restore(error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	fs::copy(aside, copy.folder, fs::copy_options::recursive);
+	fixture.Age();
+	fixture.Scan();
+	if (!fixture.Answer(uam::WorktreeCleanupAnswer::SaveChanges, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(uam::ListSavedWorktreeChanges(fixture.app.data_root).size(), std::size_t{1});
+	if (!fixture.Restore(error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(worktree / "notes.txt"), std::string("unsaved\n"));
+}
+
+namespace
+{
+	/// Stops a save right before its worktree is removed, as when UAM is killed there.
+	void InterruptSave(uam::AppState& app, const fs::path& worktree)
+	{
+		const auto found = std::ranges::find(app.worktree_cleanup_questions, uam::WorktreeFolderKey(worktree), &uam::WorktreeCleanupQuestion::id);
+		UAM_ASSERT(found != app.worktree_cleanup_questions.end());
+		std::string error;
+		const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::SaveChanges, found->id, found->state, error);
+		if (!task) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		const uam::GitWorktreeService stops([](const uam::GitWorktreeCleanupStage stage) { if (stage == uam::GitWorktreeCleanupStage::BeforeWorktreeRemoval) throw std::runtime_error("stopped"); });
+		bool stopped = false;
+		try { (void)uam::WorktreeRetentionService::Run(*task, error, stops); }
+		catch (const std::runtime_error&) { stopped = true; }
+		if (!stopped) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	}
+}
+
+UAM_TEST(WorktreeCleanupRemovesASnapshotAfterAnInterruptedSave)
+{
+	if (!GitAvailableForTests()) return;
+	enum class Stopped { WithFinishedCopy, BeforeTheDescription, BeforeTheRename, DuringTheCheck };
+	for (const Stopped stopped : {Stopped::WithFinishedCopy, Stopped::BeforeTheDescription, Stopped::BeforeTheRename, Stopped::DuringTheCheck})
+	{
+		TempDir temp("uam-cleanup-interrupted-snapshot");
+		uam::AppState app;
+		app.data_root = temp.root / "data";
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		const PlainFolderSnapshot snapshot = CreatePlainFolderSnapshot(app, temp.root, "stopped-snapshot");
+		app.chats.push_back(snapshot.chat);
+		UAM_ASSERT(uam::io::WriteTextFile(snapshot.worktree / "notes.txt", "changed in the snapshot\n"));
+		UseOrdinaryPermissions(snapshot.worktree);
+		// Quitting and starting again in between: each scan is a new service.
+		const auto scan = [&]
+		{
+			uam::WorktreeRetentionService service;
+			std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+			RunRetentionPasses(service, app, now);
+			service.Stop();
+		};
+		AgeTree(app.data_root);
+		scan();
+		InterruptSave(app, snapshot.worktree);
+		const std::string id = uam::WorktreeFolderKey(snapshot.worktree);
+		const fs::path saved = app.data_root / "worktrees" / "saved", copy = saved / id, partial = saved / (id + ".partial");
+		UAM_ASSERT(RunGitForTest(snapshot.repository, "show-ref --verify refs/uam/saved/" + id));
+		if (stopped != Stopped::WithFinishedCopy) UAM_ASSERT(fs::remove(copy / "copy.json"));
+		if (stopped == Stopped::BeforeTheRename || stopped == Stopped::DuringTheCheck) fs::rename(copy, partial);
+		if (stopped == Stopped::DuringTheCheck)
+		{
+			UAM_ASSERT(RunGitForTest(snapshot.repository, "update-ref -d refs/uam/saved/" + id));
+			UAM_ASSERT(RunGitForTest(snapshot.repository, "worktree add --detach " + ShellQuoteForTest((partial / "checkout").string()) + " HEAD"));
+		}
+
+		// Removed soon after the restart, before what the save left behind is old enough to go by itself.
+		AgeTree(app.data_root);
+		for (const fs::directory_entry& entry : fs::directory_iterator(saved)) fs::last_write_time(entry.path(), fs::file_time_type::clock::now());
+		scan();
+		UAM_ASSERT_EQ(std::distance(fs::directory_iterator(saved), fs::directory_iterator()), std::ptrdiff_t{1});
+		UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+		const uam::GitWorktreeOperationResult removed = uam::GitWorktreeService().DiscardChatChanges(app, app.chats.front(), app.worktree_cleanup_questions.front().state);
+		if (!removed.ok) uam_test::Fail(removed.message.c_str(), __FILE__, __LINE__);
+		app.worktree_cleanup_questions.clear();
+		app.chats.clear();
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, snapshot.chat.id).Failed());
+		for (int pass = 0; pass < 2; ++pass)
+		{
+			AgeTree(app.data_root);
+			scan();
+		}
+		// Only the empty folder that held the worktree remains.
+		for (const fs::directory_entry& entry : fs::directory_iterator(snapshot.repository.parent_path())) if (!fs::is_empty(entry.path())) uam_test::Fail(entry.path().string().c_str(), __FILE__, __LINE__);
+		UAM_ASSERT(fs::is_empty(saved) && app.worktree_cleanup_questions.empty());
+		UAM_ASSERT(fs::exists(snapshot.folder / "notes.txt"));
+	}
+}
+
+UAM_TEST(WorktreeRetentionRemovesASnapshotThatOnlyRecordedWhereItsChatStarted)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-retention-baseline");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	std::map<std::string, PlainFolderSnapshot> snapshots;
+	for (const char* id : {"started", "committed", "stashed", "saved"})
+	{
+		const PlainFolderSnapshot& snapshot = snapshots[id] = CreatePlainFolderSnapshot(app, temp.root, id);
+		std::string error;
+		if (!uam::VcsCommitService().CaptureChatBaseline(app, snapshot.chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	}
+	const std::string author = "-c user.name=UAM -c user.email=uam@example.test ";
+	const auto change = [&](const std::string& id, const std::string& command)
+	{
+		const PlainFolderSnapshot& snapshot = snapshots[id];
+		UAM_ASSERT(uam::io::WriteTextFile(snapshot.worktree / "notes.txt", id + "\n"));
+		if (command.empty()) return;
+		// Only the snapshot itself still holds the work.
+		UAM_ASSERT(RunGitForTest(snapshot.worktree, author + command));
+		UAM_ASSERT(RunGitForTest(snapshot.repository, "worktree remove " + ShellQuoteForTest(snapshot.worktree.string())));
+	};
+	change("committed", "commit -am work");
+	change("stashed", "stash");
+	change("saved", {});
+	UseOrdinaryPermissions(snapshots["saved"].worktree);
+	app.chats.push_back(snapshots["saved"].chat);
+	uam::WorktreeRetentionService service;
+	std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+	AgeTree(app.data_root);
+	for (const char* id : {"started", "committed", "stashed"}) UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+	RunRetentionPasses(service, app, now);
+	UAM_ASSERT_EQ(app.worktree_cleanup_questions.size(), std::size_t{1});
+	const uam::WorktreeCleanupQuestion question = app.worktree_cleanup_questions.front();
+	std::string error;
+	const auto task = uam::WorktreeRetentionService::Begin(app, uam::WorktreeCleanupAnswer::SaveChanges, question.id, question.state, error);
+	if (!task || !uam::WorktreeRetentionService::Run(*task, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(uam::FinishWorktreeTombstone(task->tombstone));
+	uam::WorktreeRetentionService::Finish(app, *task, true);
+
+	app.chats.clear();
+	UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, "saved").Failed());
+	for (int round = 0; round < 2; ++round)
+	{
+		// Removing a worktree touches its repository, which then ages again before it can go.
+		AgeTree(app.data_root);
+		RunRetentionPasses(service, app, now);
+	}
+	service.Stop();
+	for (const auto& [id, snapshot] : snapshots)
+	{
+		UAM_ASSERT(!fs::exists(snapshot.worktree));
+		if (fs::exists(snapshot.repository / ".git") != (id != "started")) uam_test::Fail(id.c_str(), __FILE__, __LINE__);
+	}
+	UAM_ASSERT(RunGitForTest(snapshots["committed"].repository, "rev-parse --verify " + ShellQuoteForTest(snapshots["committed"].chat.workspace_branch_name + "~1")));
+	UAM_ASSERT(RunGitForTest(snapshots["stashed"].repository, "rev-parse --verify refs/stash"));
+	UAM_ASSERT_EQ(uam::ListSavedWorktreeChanges(app.data_root).size(), std::size_t{1});
 }

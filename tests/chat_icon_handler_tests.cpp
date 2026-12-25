@@ -15,6 +15,7 @@
 #include "app/attachment_preview_service.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/provider_availability.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/provider/native_agent_history.h"
 #include "common/chat/chat_branching.h"
@@ -85,6 +86,10 @@ struct ChatIconHandlerTestAccess
 	static void SaveComputerUseSettings(UamQueryHandler& handler, const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
 		handler.HandleSetComputerUseSettings(nullptr, payload, callback);
+	}
+	static void SaveVcsSettings(UamQueryHandler& handler, const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
+	{
+		handler.HandleSetVcsSettings(nullptr, payload, callback);
 	}
 	static void GetComputerUseSettings(UamQueryHandler& handler, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
@@ -2350,6 +2355,37 @@ UAM_TEST(ChoosingAModelThatNamesItsEffortForgetsTheSavedEffort)
 	choose("vendor/family/two/high");
 	UAM_ASSERT(app.chats.front().provider_option_choices.empty());
 	UAM_ASSERT(ChatRepository::LoadLocalChats(temp.root).front().provider_option_choices.empty());
+}
+
+UAM_TEST(ChoosingTheProvidersModelOptionSetsTheChatsOwnModel)
+{
+	// The phone's provider options also list the model, by the ID the provider gave it.
+	for (const bool known : {true, false})
+	{
+		TempDir temp("uam-model-option");
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession chat = HandlerChat("opencode-model-option");
+		chat.provider_id = uam::provider_ids::kOpenCodeCli;
+		chat.model_id = "vendor/one";
+		app.chats.push_back(chat);
+		if (known)
+		{
+			auto session = std::make_unique<uam::AcpSessionState>();
+			session->chat_id = chat.id;
+			session->provider_id = chat.provider_id;
+			session->available_config_options.push_back({.id = "llm", .category = "model", .current_value = "vendor/one", .choices = {{"vendor/one", "One", ""}, {"vendor/two", "Two", ""}}});
+			app.acp_sessions.push_back(std::move(session));
+		}
+		auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler, "setAcpConfigOption", {{"chatId", chat.id}, {"configId", known ? "llm" : "model"}, {"value", "vendor/two"}}, callback));
+		UAM_ASSERT_EQ(callback->successes, 1);
+		const ChatSession saved = ChatRepository::LoadLocalChats(temp.root).front();
+		UAM_ASSERT_EQ(saved.model_id, std::string("vendor/two"));
+		UAM_ASSERT(saved.provider_option_choices.empty());
+	}
 }
 
 // Native child lineage handler packet: existing tests above remain unchanged.
@@ -6661,4 +6697,27 @@ UAM_TEST(BridgeRequestsWaitForStartupChatsAndDropCancelledOnes)
 	UAM_ASSERT_EQ(parked[2]->failures, 1);
 	handler.ResumeParkedQueries();
 	UAM_ASSERT_EQ(parked[0]->failures, 1);
+}
+
+UAM_TEST(VcsSettingsHandlerSavesTheNewChoiceInPlaceOfTheOlderOne)
+{
+	TempDir temp("uam-vcs-choice-handler");
+	const fs::path folder = temp.root / "repo";
+	fs::create_directories(folder / "src");
+	const std::string path = uam::paths::Utf8PathString(folder);
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	// The same folder written another way, which the screen compares as text and therefore sends back.
+	app.settings.vcs_workspace_choices = {{"local", uam::paths::Utf8PathString(folder / "src" / ".."), "git"}, {"build-box", path, "git"}};
+	auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	std::vector<VcsWorkspaceChoice> sent = app.settings.vcs_workspace_choices;
+	sent.push_back({"local", path, "svn"});
+	CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+	ChatIconHandlerTestAccess::SaveVcsSettings(*handler, {{"gitEnabled", true}, {"svnEnabled", true}, {"vcsWorkspaceChoices", uam::vcs_choice::ToJson(sent)}}, callback);
+	UAM_ASSERT_EQ(callback->successes, 1);
+	const std::vector<VcsWorkspaceChoice> expected = {{"build-box", path, "git"}, {"local", path, "svn"}};
+	UAM_ASSERT(app.settings.vcs_workspace_choices == expected);
+	AppSettings stored;
+	UAM_ASSERT(SettingsStore::LoadPrimary(AppPaths::SettingsFilePath(app.data_root), stored).loaded);
+	UAM_ASSERT(stored.vcs_workspace_choices == expected);
 }

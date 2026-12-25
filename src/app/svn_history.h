@@ -69,6 +69,9 @@ namespace uam::svn_history
 	/// `blocking` gets the `/` paths of unversioned items an update found in the way of an incoming one (VcsChangedFile::blocks_incoming).</summary>
 	bool ConflictLeftovers(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, std::vector<std::string>& leftovers, std::string& error, std::vector<std::string>* blocking = nullptr);
 
+	/// <summary>The working copy's top folder from one `svn info --xml` reply; empty when it names none. The XML is UTF-8 everywhere,
+	/// while Windows svn writes `--show-item wc-root` in the ANSI code page.</summary>
+	std::string WorkingCopyRoot(std::string_view info_xml);
 	/// <summary>`file` or `dir` for each of `paths` svn knows, keyed with forward slashes. A deleted folder is no longer on disk to
 	/// ask, and `svn status` does not say. A path svn does not know or could not read is left out.</summary>
 	std::map<std::string, std::string> Kinds(const VcsCommandRunner& svn, const std::vector<std::string>& paths);

@@ -941,6 +941,8 @@ namespace uam
 		std::string manual_compaction_instructions;
 		bool recovering_remote_turn = false;
 		bool recovering_remote_process = false;
+		/// The SSH proxy ended before provider setup finished, so a surviving provider process can only be stopped and replaced.
+		bool remote_setup_unfinished = false;
 		bool waiting_for_permission = false;
 		bool waiting_for_user_input = false;
 		bool cancel_requested = false;
@@ -951,6 +953,8 @@ namespace uam
 		/// The isolated worktree's commit when this turn was sent; empty until its preflight finished.
 		std::string turn_start_head_sha;
 		bool turn_checkpoint_preflight_pending = false;
+		/// The process was replaced while a message waited: the worktree is read again before that message is sent.
+		bool turn_checkpoint_preflight_due = false;
 		bool turn_checkpoint_commit_pending = false;
 		int next_request_id = 1;
 		int initialize_request_id = 0;
@@ -967,6 +971,8 @@ namespace uam
 		int claude_quota_evidence_turn_serial = 0;
 		int64_t claude_quota_reset_epoch_s = 0;
 		int64_t claude_quota_observed_epoch_s = 0;
+		/// The goal turn that met the limit. The chat shows the goal's wait only while that turn is its last one.
+		int goal_limit_turn_serial = 0;
 		int cancel_request_id = 0;
 		int current_assistant_message_index = -1;
 		int turn_first_user_message_index = -1;
@@ -1162,6 +1168,8 @@ namespace uam
 		std::uintmax_t pending_remote_stdout_cursor = 0;
 		std::uintmax_t pending_remote_stderr_cursor = 0;
 		std::uintmax_t remote_consumed_stderr_cursor = 0;
+		/// Provider output position reached by the lines already handled; it can be ahead of the last output marker.
+		std::uintmax_t remote_consumed_stdout_cursor = 0;
 		std::string pending_remote_source_exit_ack_line;
 		bool remote_source_exit_reported = false;
 		int remote_source_exit_code = -1;
@@ -1595,7 +1603,7 @@ namespace uam
 		std::string install_method = "unknown";
 		std::string install_command;
 		std::string last_install_status = "none";
-		// Counts installs asked for, so the page can tell a repeated failure from the same one sent again.
+		// Number of the latest install asked for, so the page can tell a repeated failure from the same one sent again.
 		int install_attempt = 0;
 		std::string raw_output;
 		std::string message;
@@ -2009,6 +2017,8 @@ namespace uam
 		std::unordered_map<std::string, MemoryWorkerFailureStreak> memory_failure_streak_by_chat_id;
 		double memory_failure_pause_recheck_at = 0.0;
 		std::unordered_map<std::string, CliProviderVersionState> runtime_cli_versions_by_provider_id;
+		// Never reset: a version state is recreated when its host's connection changes and must not repeat an attempt number.
+		int runtime_cli_install_attempts = 0;
 		std::unordered_map<std::string, ComputerUseRuntimeState> computer_use_by_chat_id;
 		std::unordered_set<std::string> computer_use_revocation_pending_chat_ids;
 		std::string memory_last_status;

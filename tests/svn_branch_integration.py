@@ -42,8 +42,8 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
     subprocess.run(["svnadmin", "create", str(repository)], check=True, timeout=30)
     svn = ["svn", "--config-dir", str(config), "--no-auth-cache", "--non-interactive"]
 
-    def run(*args, cwd=None):
-        subprocess.run(svn + list(args), check=True, timeout=30, stdout=subprocess.DEVNULL, cwd=cwd, env=fixture_environment)
+    def run(*args, cwd=None, timeout=30):
+        subprocess.run(svn + list(args), check=True, timeout=timeout, stdout=subprocess.DEVNULL, cwd=cwd, env=fixture_environment)
 
     def revisions(path):
         """Lowest and highest working revision of every node, from svn's own recursive info."""
@@ -117,9 +117,10 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
     for number in range(5000):
         (files / ("file-%d.txt" % number)).write_text("%d\n" % number)
     run("mkdir", large_url + "/branches", "-m", "large layout")
-    run("import", "large-files", large_url + "/branches/c%2B%2B%20%28v1%29", "-m", "many files", cwd=root)
+    # Preparing thousands of files is slow on a busy or scanned disk; the discovery itself keeps its own limits.
+    run("import", "large-files", large_url + "/branches/c%2B%2B%20%28v1%29", "-m", "many files", cwd=root, timeout=300)
     run("copy", large_url + "/branches/c%2B%2B%20%28v1%29", large_url + "/branches/fix%402@", "-m", "second branch")
-    run("checkout", large_url + "/branches/fix%402@", "large copy", cwd=root)
+    run("checkout", large_url + "/branches/fix%402@", "large copy", cwd=root, timeout=300)
     subprocess.run([str(binary), "--large-integration", str(root / "large copy"), str(config)], check=True, timeout=300)
 
     if posix:

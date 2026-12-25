@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/vcs_commit_service.h"
+#include "app/vcs_provider.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "remote/runner_protocol.h"
 #include "remote/runner_client.h"
@@ -426,6 +427,12 @@ UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
 		const std::string update = service.Update(fixture.app, chat, uam::VcsType::Svn).error;
 		const std::string expected = choice.empty() ? "UAM does not know which to follow" : choice == "git" ? "This workspace follows Git" : "";
 		UAM_ASSERT(expected.empty() ? update.find("follow") == std::string::npos : update.find(expected) != std::string::npos);
+		{
+			// The app's own thread waits for this answer: it must not need the host. The merge itself asks and refuses.
+			ScopedEnvVar no_ssh{"PATH", (fixture.temp.root / "no-tools").string()};
+			UAM_ASSERT_EQ(uam::VcsMergeRefusal(fixture.app, chat, uam::VcsType::Svn), std::string());
+		}
+		if (!expected.empty()) UAM_ASSERT(service.RunMerge(fixture.app, chat, uam::VcsType::Svn, {}).error.find(expected) != std::string::npos);
 		std::string error;
 		if (service.CaptureChatBaseline(fixture.app, chat, &error) != (choice == "git")) Fail((choice + ": " + error).c_str(), __FILE__, __LINE__);
 		IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
@@ -436,6 +443,121 @@ UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
 		fixture.app.settings.svn_enabled = false;
 		UAM_ASSERT(service.Status(fixture.app, chat).available);
 	}
+#endif
+}
+
+UAM_TEST(RemoteBaselineRestartsOnlyForAChoiceThatChangesItsOwnFolder)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	RemoteWorktreeFixture fixture;
+	fs::create_directory(fixture.source / ".svn");
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_isolation_kind.clear();
+	chat.messages.clear();
+	std::vector<VcsWorkspaceChoice>& choices = fixture.app.settings.vcs_workspace_choices;
+	choices = {{chat.execution_host_id, fixture.source.string(), "git"}};
+	std::string error;
+	const auto settled = [&] { return uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(chat.id), {}, &error); };
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	if (settled() != uam::ChatBaselineReadiness::Ready) throw TestFailure("The SSH baseline was not recorded: " + error);
+	chat.persisted_message_count = 2; // The first goal turn has run.
+	choices.push_back({chat.execution_host_id, "/another/checkout", "svn"});
+	choices.push_back({"local", fixture.source.string(), "svn"});
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Ready);
+	choices.front().vcs_type = "svn";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Unavailable);
+	// An answer that was no use to Git before is used as soon as it is changed back.
+	choices.erase(choices.begin() + 1);
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Unavailable);
+	choices.front().vcs_type = "git";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Ready);
+#endif
+}
+
+UAM_TEST(RemoteActionsWorkWhereTheHelperCannotInspectAFolder)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	RemoteWorktreeFixture fixture;
+	const fs::path root = fs::canonical(fixture.temp.root);
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_isolation_kind.clear();
+	chat.messages.clear();
+	const uam::VcsCommitService service;
+	uam::VcsMergeRequest sources;
+	sources.kind = uam::VcsMergeRequest::Kind::Sources;
+	std::string error;
+
+	// A linked .git: Git reads it, while the helper refuses every link.
+	fs::rename(fixture.source / ".git", root / "metadata");
+	fs::create_directory_symlink(root / "metadata", fixture.source / ".git");
+	if (!service.CaptureChatBaseline(fixture.app, chat, &error)) throw TestFailure("A linked .git has no baseline: " + error);
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(chat.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
+	const uam::VcsMergeResult git_sources = service.RunMerge(fixture.app, chat, uam::VcsType::Git, sources);
+	if (!git_sources.ok) throw TestFailure("A linked .git cannot merge: " + git_sources.error);
+
+	// An SVN working copy below a folder the helper cannot look into, as an installed older helper reports it.
+	const fs::path checkout = root / "closed" / "checkout";
+	const std::string url = SvnFileUrlForTest(root / "repository");
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+	UAM_ASSERT(RunTestCommand("svn mkdir --parents -m layout " + ShellQuoteForTest(url + "/trunk") + " " + ShellQuoteForTest(url + "/branches/topic")));
+	UAM_ASSERT(RunTestCommand("svn checkout " + ShellQuoteForTest(url + "/trunk") + " " + ShellQuoteForTest(checkout.string())));
+	chat.workspace_directory = checkout.string();
+	ChatFolder folder; // Branches are listed for the project folder itself.
+	folder.id = chat.folder_id = "ssh-svn-folder";
+	folder.directory = chat.workspace_directory;
+	folder.execution_host_id = chat.execution_host_id;
+	fixture.app.folders.push_back(folder);
+	ScopedEnvVar executable("UAM_PRIVATE_WORKTREE_FIXTURE", PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath().string());
+	ScopedEnvVar log("UAM_PRIVATE_WORKTREE_BRIDGE_LOG", (root / "bridge.log").string());
+	ScopedEnvVar mode("UAM_PRIVATE_WORKTREE_OUTCOME", "inspection-error");
+	ScopedEnvVar target("UAM_PRIVATE_WORKTREE_TARGET", (root / "closed" / ".git").string());
+	fixture.UseReceiptRunner();
+	const uam::VcsUpdateResult update = service.Update(fixture.app, chat, uam::VcsType::Svn);
+	if (!update.ok) throw TestFailure("SVN Update was refused: " + update.error);
+	const uam::VcsMergeResult svn_sources = service.RunMerge(fixture.app, chat, uam::VcsType::Svn, sources);
+	if (!svn_sources.ok) throw TestFailure("SVN merge was refused: " + svn_sources.error);
+	const uam::VcsBranchListing branches = uam::VcsProviderFor(uam::VcsType::Svn).ListBranches(fixture.app, chat, "");
+	if (!branches.ok) throw TestFailure("The SVN branch list was refused: " + branches.error);
+	const uam::VcsResolveResult resolved = service.Resolve(fixture.app, chat, uam::VcsType::Svn, "file.txt", "working");
+	UAM_ASSERT(resolved.error.find("inspection") == std::string::npos);
+
+	// Both systems really answer, so an unknown folder still needs its check and nothing is changed.
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(checkout.string())));
+	ScopedEnvVar marker("UAM_PRIVATE_WORKTREE_TARGET", (checkout / ".svn").string());
+	UAM_ASSERT(service.Update(fixture.app, chat, uam::VcsType::Svn).error.find("inspection") != std::string::npos);
+	UAM_ASSERT(!service.CaptureChatBaseline(fixture.app, chat, &error));
+#endif
+}
+
+UAM_TEST(RemoteBaselineCancellationStopsTheQuestionToAHostThatDoesNotAnswer)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	RemoteWorktreeFixture fixture;
+	const fs::path root = fs::canonical(fixture.temp.root);
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_isolation_kind.clear();
+	chat.messages.clear();
+	// A linked .git makes UAM ask Git itself where the repository is, and this Git never answers that.
+	fs::rename(fixture.source / ".git", root / "metadata");
+	fs::create_directory_symlink(root / "metadata", fixture.source / ".git");
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "git", "#!/bin/sh\ncase \"$*\" in *--show-toplevel*) : > '" + (root / "asked").string() + "'; exec sleep 100;; esac\nexit 1\n"));
+	fs::permissions(fixture.temp.root / "git", fs::perms::owner_all);
+	std::string error;
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	const std::shared_ptr<uam::ChatBaselinePreparation> task = fixture.app.repository_baseline_preparations.at(chat.id);
+	const auto started = std::chrono::steady_clock::now();
+	while (!fs::exists(root / "asked") && std::chrono::steady_clock::now() - started < std::chrono::seconds(30)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	UAM_ASSERT(fs::exists(root / "asked"));
+	uam::CancelChatRepositoryBaseline(fixture.app, chat.id);
+	const auto canceled = std::chrono::steady_clock::now();
+	(void)uam::WaitForChatRepositoryBaseline(task, {}, &error);
+	UAM_ASSERT(std::chrono::steady_clock::now() - canceled < std::chrono::seconds(30));
 #endif
 }
 

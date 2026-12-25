@@ -792,6 +792,8 @@ namespace uam::svn_history
 		return true;
 	}
 
+	std::string WorkingCopyRoot(const std::string_view xml) { return ElementText(xml, "wcroot-abspath"); }
+
 	std::map<std::string, std::string> Kinds(const VcsCommandRunner& svn, const std::vector<std::string>& paths)
 	{
 		std::map<std::string, std::string> kinds;

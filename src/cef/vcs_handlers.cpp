@@ -1425,8 +1425,8 @@ void UamQueryHandler::HandleGetSvnMirrorState(CefRefPtr<CefBrowser> /*browser*/,
 		        for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
 		        nlohmann::json left_out = nlohmann::json::array();
 		        for (const auto& item : state.left_out) left_out.push_back({{"path", item.path}, {"revision", item.revision}});
-		        return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"upstream", uam::SvnGitMirrorUpstreamName(state.svn_path)}, {"branch", state.branch}, {"revision", state.revision},
-		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}, {"leftOut", std::move(left_out)}});
+		        return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"upstream", uam::SvnGitMirrorUpstreamName(state.upstream_ref)}, {"branch", state.branch}, {"revision", state.revision},
+		            {"rebaseRequired", state.rebase_required}, {"rebaseCommand", state.rebase_command}, {"commits", std::move(commits)}, {"leftOut", std::move(left_out)}});
 	        },
 	        [this, request_id, stop](AsyncCefResult&)
 	        {
