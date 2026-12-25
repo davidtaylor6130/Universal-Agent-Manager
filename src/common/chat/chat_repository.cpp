@@ -7541,9 +7541,17 @@ try
 		bool exists = false, managed = false;
 		const auto queue = ReadQueueJournal(queue_path, exists, &managed);
 		// A matching revision is already consumed: its historical base is not replay authority.
-		if (!exists || !queue || managed || !queue->prompts.empty() || queue->dispatched != 0 ||
-		    queue->revision != chat.acp_queue_storage_revision || queue->owner != QueueOwner(*document) ||
-		    queue->owner != QueueOwner(chat) || !journal->Current()) return {};
+		if (!exists || !queue || managed || queue->revision != chat.acp_queue_storage_revision || !journal->Current()) return {};
+		// It can still list input that was sent since. Input whose own row is saved here is settled, and that row also
+		// ties the journal to this chat: it may have been written before the chat had its native identity.
+		const bool settled = !queue->prompts.empty() && queue->revision == JsonStringOrEmpty(document->Find(kQueueRevisionField)) &&
+		    std::ranges::all_of(queue->prompts, [&](const uam::AcpQueuedUserPromptState& prompt)
+		    {
+			    return prompt.native_input_id && std::ranges::any_of(decoded.chat->messages, [&](const Message& row)
+			        { return row.role == MessageRole::User && row.native_input_id == prompt.native_input_id; });
+		    });
+		if (!settled && (!queue->prompts.empty() || queue->dispatched != 0 || queue->owner != QueueOwner(*document) ||
+		    queue->owner != QueueOwner(chat))) return {};
 	}
 	if (!owned() || !primary->Current() || (summary && !summary->Current()) || (journal && !journal->Current())) return {};
 	proof->root = root; proof->primary_path = primary_path; proof->summary_path = summary_path; proof->queue_path = queue_path;
