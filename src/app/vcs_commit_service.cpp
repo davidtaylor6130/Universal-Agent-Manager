@@ -4136,7 +4136,10 @@ namespace uam
 	{
 		if (chat.imported_read_only) return "This chat's workspace is read-only.";
 		if (VcsChatRuntimeBusy(app, chat.id)) return "Stop the chat's agent before merging.";
-		return MergeGateError(VcsProviderFor(type), app, chat);
+		const VcsProvider& provider = VcsProviderFor(type);
+		// The app's own thread waits for this answer, so an SSH host is only asked by RunMerge on its worker.
+		if (!uam::paths::IsControllerLocalWorkspace(chat)) return HistoryGateError(provider, app.settings, vcs::VcsCapability::Merge);
+		return MergeGateError(provider, app, chat);
 	}
 
 	VcsMergeResult VcsCommitService::RunMerge(const AppState& app, const ChatSession& chat, const VcsType type, const VcsMergeRequest& request, const std::stop_token stop) const
