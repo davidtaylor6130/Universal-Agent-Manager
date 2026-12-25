@@ -4532,6 +4532,19 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return StartAcpUserPrompt(app, session, chat, queued, error_out, true, admission_out);
 	}
 
+	/** Sends the queue left by an ended turn. A stopped provider that can't take it yet starts again and sends it then. */
+	static bool DrainQueueOrRestart(AppState& app, AcpSessionState& session, ChatSession& chat)
+	{
+		if (DrainNextQueuedAcpUserPrompt(app, session, chat)) return true;
+		if (session.running || session.queue_held || session.queued_user_prompts.empty() || session.pending_local_launch ||
+		    !session.transport_ownership_error.empty() || chat.acp_queue_storage_error || uam::AcpSessionHasPendingCancel(session)) return false;
+		if (session.reconnect_pending || session.worktree_launch_pending) return true;
+		session.reconnect_pending = true;
+		session.reconnect_not_before_time_s = 0.0;
+		session.lifecycle_state = kAcpLifecycleStarting;
+		return true;
+	}
+
 	bool SteerAcpPrompt(AppState& app, const std::string& chat_id, const std::string& text, const std::vector<std::string>& markdown_store_files, const std::vector<MessageAttachment>& attachments, bool goal_mode, std::string* error_out, const std::string& goal_id, bool computer_use_mode)
 	{
 		if (const auto* initial_chat = ChatDomainService().FindChatById(app, chat_id); initial_chat && !AgentRunScheduler::InitialSendAllowed(app, *initial_chat, std::string{}))
@@ -4620,7 +4633,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			(void)acp_detail::SaveChatQuietly(app, *chat);
 			return false;
 		}
-		return uam::AcpSessionHasPendingCancel(session) || DrainNextQueuedAcpUserPrompt(app, session, *chat);
+		return uam::AcpSessionHasPendingCancel(session) || DrainQueueOrRestart(app, session, *chat);
 	}
 
 	/// <summary>Referenced held drafts can change only while both queue and raw unsent row still match.</summary>
@@ -5067,7 +5080,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			(void)acp_detail::SaveChatQuietly(app, *chat);
 			return false;
 		}
-		return uam::AcpSessionHasPendingCancel(*session) || DrainNextQueuedAcpUserPrompt(app, *session, *chat);
+		return uam::AcpSessionHasPendingCancel(*session) || DrainQueueOrRestart(app, *session, *chat);
 	}
 
 	bool ResumeQueuedAcpPrompts(AppState& app, const std::string& chat_id,
@@ -6467,6 +6480,16 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return true;
 	}
 
+	/** Starting the provider clears the session's turn rows, so a retried unsent row travels with its input and is marked sent.
+	    A saved-image retry already keeps its own row. */
+	static void BindRetryToUnsentRow(AcpQueuedUserPromptState& queued, const ChatSession& chat, int index)
+	{
+		const Message& row = chat.messages[static_cast<std::size_t>(index)];
+		if (!row.acp_prompt_not_sent) return;
+		queued.existing_user_message_index = index;
+		queued.existing_user_message_created_at = row.created_at;
+	}
+
 	bool RetryFailedAcpMessage(AppState& app, const std::string& chat_id, int message_index, std::string* error_out)
 	{
 		if (const auto* initial_chat = ChatDomainService().FindChatById(app, chat_id); initial_chat && !AgentRunScheduler::InitialSendAllowed(app, *initial_chat, std::string{}))
@@ -6680,6 +6703,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 		session->saved_image_retry = std::move(image_permission);
 		session->saved_image_retry_turn_serial = -1;
 		session->turn_user_message_index = message_index;
+		if (!owned_images) BindRetryToUnsentRow(queued, *chat, message_index);
 		const bool started = RetryWaitsForWorkspace(app, *chat, session)
 		    ? RetainAcpRetryBeforeWorkspace(app, *session, *chat, queued, message_index, error_out)
 		    : StartAcpUserPrompt(app, *session, *chat, queued, error_out, local_async);
@@ -6809,6 +6833,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (!image_permission)
 				return false;
 		}
+		if (!owned_images) BindRetryToUnsentRow(queued, *chat, message_index);
 		if (needs_workspace)
 		{
 			queued.include_prior_context = true;
@@ -8434,11 +8459,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 				}
 				if (task.observe_exit && task.result != nullptr && (task.result->exit_confirmed || task.exit_abandoned))
 					(void)acp_detail::SettleClaudeBackgroundTasks(*stopped, chat, uam::acp_statuses::kCancelled);
+				// A cancel kept this queue to send it next, whether or not the steer that asked for it is still there.
+				const bool cancelled = AcpSessionHasPendingCancel(*stopped);
 				// Stop ownership is settled here even while the final history save is still pending: that save keeps
 				// retrying on its own, and holding the chat "stopping" behind it blocked every later action.
 				(void)FinalizeStoppedAcpSession(app, *stopped, chat, task.preserve_queued_prompts || stopped->queue_held);
 				// Steering starts a process, so it waits for the observed exit like every other launch.
-				if (reaped && task.preserve_queued_prompts && !stopped->queue_held && !stopped->queued_user_prompts.empty() && stopped->queued_user_prompts.front().priority_steer)
+				if (reaped && task.preserve_queued_prompts && !stopped->queue_held && !stopped->queued_user_prompts.empty() &&
+				    (cancelled || stopped->queued_user_prompts.front().priority_steer))
 					ready_steers.emplace_back(task.chat_id, stopped->queued_user_prompts.front().id);
 				changed = true;
 			}
@@ -8450,8 +8478,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		{
 			AcpSessionState* session = FindAcpSessionForChat(app, chat_id);
 			ChatSession* chat = FindAcpRuntimeChatById(app, chat_id);
-			if (session && chat && !session->queue_held && !session->queued_user_prompts.empty() && session->queued_user_prompts.front().id == prompt_id && session->queued_user_prompts.front().priority_steer)
-				(void)DrainNextQueuedAcpUserPrompt(app, *session, *chat);
+			if (session && chat && !session->queue_held && !session->queued_user_prompts.empty() && session->queued_user_prompts.front().id == prompt_id)
+				(void)DrainQueueOrRestart(app, *session, *chat);
 		}
 		return changed;
 	}
@@ -8906,14 +8934,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 					changed = true;
 					continue;
 				}
-				std::deque<AcpQueuedUserPromptState> queued = std::move(session.queued_user_prompts);
 				AppendAcpDiagnostic(session, "cancel", "timeout_restart", "", "", false, 0, "Cancellation timed out; restarting the structured runtime.");
-				(void)StopAcpSession(app, session.chat_id);
-				session.queued_user_prompts = std::move(queued);
-				if (!session.queued_user_prompts.empty())
-				{
-					(void)DrainNextQueuedAcpUserPrompt(app, session, chat);
-				}
+				// A stop that waits for the provider's exit keeps the queue and sends it once that exit is seen.
+				if (StopAcpSession(app, session.chat_id, AcpStopPurpose::Interrupt, !session.queued_user_prompts.empty()) &&
+				    !session.queued_user_prompts.empty())
+					(void)DrainQueueOrRestart(app, session, chat);
 				changed = true;
 				continue;
 			}
@@ -10330,6 +10355,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 	}
 
+	/** True while a Send, Steer or provider start waits for this chat's save. */
+	static bool HasPendingMessageSave(const std::shared_ptr<PendingChatSaveTask>& task)
+	{
+		return task && (task->queued_admission || !task->admissions.empty() || task->initial_prompt_failure_owned);
+	}
+
 	static bool HasPendingRemoteAck(const std::shared_ptr<PendingChatSaveTask>& task)
 	{
 		return task && std::ranges::any_of(task->remote_ack_receipts, [](const auto& weak)
@@ -11506,7 +11537,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					const bool failed = !published && task->publication_owned->load(std::memory_order_acquire);
 					if (task->binding_receipt || failed) defer_results(task, false);
 					const ChatSaveFailure cause{"background_publication_not_confirmed", false};
-					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : 1.0);
+					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : HasPendingMessageSave(task) ? 0.0 : 1.0);
 				}
 				const bool icon_published = published && metadata_matches && task->publishing && app.data_root == task->data_root &&
 				    ChatRepository::ChatStorageRevision(app.data_root, chat_id) == std::optional<std::string>(task->publishing->primary_revision);
@@ -11592,8 +11623,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 						continue;
 					}
 					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : 1.0);
-					// A revoked snapshot owes a waiting receipt (control audit, remote acknowledgement) a new one at once.
-					if (!failed && (HasPendingControlAudit(task) || HasPendingRemoteAck(task))) app.pending_chat_save_at_by_chat_id[chat_id] = now;
+					// A revoked snapshot owes a waiting receipt (control audit, remote acknowledgement, message) a new one at once.
+					if (!failed && (HasPendingControlAudit(task) || HasPendingRemoteAck(task) || HasPendingMessageSave(task))) app.pending_chat_save_at_by_chat_id[chat_id] = now;
 				}
 			}
 			if (task && task->binding_terminal)
