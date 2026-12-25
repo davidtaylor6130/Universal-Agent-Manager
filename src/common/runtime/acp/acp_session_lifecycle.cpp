@@ -489,7 +489,7 @@ bool ShouldRetainPendingLocalAcpControlCapability(const AppState& app,
 	    pending->ownership != LocalLaunchOwnership(app, *session, *chat) ||
 	    std::ranges::find(app.local_acp_launch_tasks, pending) == app.local_acp_launch_tasks.end() ||
 	    (pending->finished.load(std::memory_order_acquire) && !pending->success) ||
-	    app.worktree_operation_chat_ids.contains(chat->id) ||
+	    (app.worktree_operation_chat_ids.contains(chat->id) && !OwnTurnCheckpointPreflightRunning(app, *session)) ||
 	    (branch != app.branch_preparations.end() && !branch->second.expired()) ||
 	    (workspace != app.worktree_launch_preparations.end() && !(workspace->second->saved && *workspace->second->saved)) ||
 	    !AgentRunScheduler::InitialLaunchAllowed(app, *session, *chat, nullptr))
@@ -589,7 +589,7 @@ namespace
 		    session.pending_prompt_delivery || session.pending_local_session_receipt) return "pending_input";
 		if (!task.cold_recovery && AcpSessionHasPendingRuntimeRequest(session)) return "runtime_request";
 		if (session.manual_compaction_pending || session.context_compaction_in_progress) return "compaction";
-		if (app.worktree_operation_chat_ids.contains(chat.id)) return "worktree_operation";
+		if (app.worktree_operation_chat_ids.contains(chat.id) && !OwnTurnCheckpointPreflightRunning(app, session)) return "worktree_operation";
 		if (!provider_availability::IsEnabled(app.settings, chat.provider_id, chat.execution_host_id)) return "provider_disabled";
 		if (!AgentRunScheduler::InitialLaunchAllowed(app, session, chat, nullptr)) return "managed_launch";
 		if (task.ownership != ColdLaunchConfiguration(app, session, chat, task)) return "configuration";

@@ -969,6 +969,8 @@ namespace uam
 		int claude_quota_evidence_turn_serial = 0;
 		int64_t claude_quota_reset_epoch_s = 0;
 		int64_t claude_quota_observed_epoch_s = 0;
+		/// The goal turn that met the limit. The chat shows the goal's wait only while that turn is its last one.
+		int goal_limit_turn_serial = 0;
 		int cancel_request_id = 0;
 		int current_assistant_message_index = -1;
 		int turn_first_user_message_index = -1;
@@ -1584,7 +1586,7 @@ namespace uam
 		std::string install_method = "unknown";
 		std::string install_command;
 		std::string last_install_status = "none";
-		// Counts installs asked for, so the page can tell a repeated failure from the same one sent again.
+		// Number of the latest install asked for, so the page can tell a repeated failure from the same one sent again.
 		int install_attempt = 0;
 		std::string raw_output;
 		std::string message;
@@ -1998,6 +2000,8 @@ namespace uam
 		std::unordered_map<std::string, MemoryWorkerFailureStreak> memory_failure_streak_by_chat_id;
 		double memory_failure_pause_recheck_at = 0.0;
 		std::unordered_map<std::string, CliProviderVersionState> runtime_cli_versions_by_provider_id;
+		// Never reset: a version state is recreated when its host's connection changes and must not repeat an attempt number.
+		int runtime_cli_install_attempts = 0;
 		std::unordered_map<std::string, ComputerUseRuntimeState> computer_use_by_chat_id;
 		std::unordered_set<std::string> computer_use_revocation_pending_chat_ids;
 		std::string memory_last_status;
