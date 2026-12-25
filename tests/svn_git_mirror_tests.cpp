@@ -1850,7 +1850,10 @@ namespace
 		WriteAll(chat.repository / ".git" / "info" / "exclude", rules + "notes.txt\n");
 		const auto published = publish();
 		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/Build/a.txt"}) == "new\n", "a name SVN does not ignore is published: " + published.error);
-		Check(ReadAll(chat.repository / ".git" / "info" / "exclude") == rules + "notes.txt\n", "a rule somebody added to the chat stays: " + ReadAll(chat.repository / ".git" / "info" / "exclude"));
+		// SVN holds Build now, so its new files show whatever this repository makes of upper and lower case.
+		std::string later = rules;
+		later.insert(later.find(uam::kSvnExceptionsHeading), "!/Build/\n");
+		Check(ReadAll(chat.repository / ".git" / "info" / "exclude") == later + "notes.txt\n", "a rule somebody added to the chat stays: " + ReadAll(chat.repository / ".git" / "info" / "exclude"));
 		commit(fs::path("deep") / "forced.o");
 		const auto refused = publish();
 		Check(!refused.ok && refused.error == "deep/forced.o is ignored by SVN and would not be published; remove it from the branch.", "an ignored name is still refused: " + refused.error);
