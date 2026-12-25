@@ -844,7 +844,10 @@ void ScheduleGoalReviewAfterSuccessfulTurn(AppState& app, AcpSessionState& sessi
 	    active_goal->same_assistant_text_count, model_chat->small_model_mode, review_workspace.changes, review_workspace.vcs);
 	AppendGoalLoopDiagnostic(session, "schedule_review", goal_id, recent_assistant_text);
 	std::string queue_error;
-	const bool queued = goal_iteration
+	// A review runs in Plan. Without that mode every review would be refused, so stop before more unreviewed work.
+	const bool reviewable = ResolveAcpModeTarget(session, uam::approval_modes::kPlanApprovalMode).error.empty();
+	if (!reviewable) queue_error = "This agent has no Plan mode, so UAM cannot review the goal without risking changes.";
+	const bool queued = !reviewable ? false : goal_iteration
 	                      ? ContinueGoalIterationInChat(app, chat, session, review_prompt,
 	                                                    kGoalTurnKindReview, 0,
 	                                                    GoalService::ReviewerModelId(*model_chat, *active_goal, &session),

@@ -354,6 +354,8 @@ export function ComposerToolbar({
   })
   const goalPairLocked = featurePreference === 'uam' && smallModelMode && goalActive
   const modelDisabled = acpRuntimeBlocksControlChanges(acp) || goalPairLocked
+  // Nothing to choose then, so the mode is shown as text.
+  const onlyDefaultMode = providerModes.length === 1 && providerModes[0].id === 'default' && (providerModeId ?? 'default') === 'default'
   const architectModelsInOptions = featurePreference === 'uam' && smallModelMode
   const selectorDisabled = architectModelsInOptions || (modelDisabled && !canChangeProvider)
   const modelBlockReason = architectModelsInOptions ? 'Worker model is managed in Options'
@@ -590,7 +592,13 @@ export function ComposerToolbar({
                 />
               </div>
             )}
-            {featurePreference === 'provider' && providerModes.length > 0 && (
+            {featurePreference === 'provider' && providerModes.length > 0 && (onlyDefaultMode ? <>
+              <div className="uam-cmenu__setting">
+                <span>Mode</span>
+                <span>{providerModes[0].name}</span>
+              </div>
+              <p className="px-2 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }}>This agent has no Plan mode.</p>
+            </> : (
               <div className="uam-cmenu__setting">
                 <span>Mode</span>
                 <MenuSelect
@@ -606,7 +614,7 @@ export function ComposerToolbar({
                   disabled={modelDisabled}
                 />
               </div>
-            )}
+            ))}
             <div className="uam-cmenu__setting">
               <span>Permissions</span>
               <MenuSelect

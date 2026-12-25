@@ -7975,6 +7975,18 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 		{
 			const std::string previous_mode_id = session->current_mode_id;
+			std::string provider_mode_id;
+			if (mode_action == ProviderAcpSettingChangeAction::SendRequest)
+			{
+				acp_detail::AcpModeTarget target = acp_detail::ResolveAcpModeTarget(*session, mode_id);
+				if (!target.error.empty())
+				{
+					if (error_out != nullptr) *error_out = std::move(target.error);
+					return false;
+				}
+				if (target.provider_mode_id.empty()) return true;
+				provider_mode_id = std::move(target.provider_mode_id);
+			}
 			session->current_mode_id = mode_id;
 			if (mode_action == ProviderAcpSettingChangeAction::ApplyLocally)
 			{
@@ -7991,7 +8003,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			session->mode_change_previous_chat_id = std::move(previous_chat_mode_id);
 			session->mode_change_previous_command_safety_tier = std::move(previous_command_safety_tier);
 			session->mode_change_requested_id = mode_id;
-			if (!acp_detail::WriteAcpMessage(*session, BuildSetModeRequest(id, session->session_id, ProviderApprovalModeId(*session, mode_id)), error_out))
+			if (!acp_detail::WriteAcpMessage(*session, BuildSetModeRequest(id, session->session_id, provider_mode_id), error_out))
 			{
 				session->pending_request_methods.erase(id);
 				if (ChatSession* chat = ChatDomainService().FindChatById(app, chat_id); chat != nullptr)

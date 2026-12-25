@@ -34,6 +34,7 @@
 #include "common/config/approval_modes.h"
 #include "common/config/mcp_server_config.h"
 #include "common/paths/workspace_root.h"
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "common/runtime/acp/acp_session_runtime.h"
@@ -1148,6 +1149,7 @@ namespace uam
 				transcript.workspace_directory = transcript.routing_source_directory;
 			}
 		}
+		custom_acp::InheritChatAgent(transcript, *root, *root);
 		transcript.model_id = root->model_id;
 		transcript.reasoning_effort = root->reasoning_effort;
 		transcript.service_tier = root->service_tier;
@@ -3717,6 +3719,7 @@ namespace uam
 			}
 		}
 
+		custom_acp::InheritChatAgent(transcript, *root_chat, *root_chat);
 		const bool same_provider = selected_provider == provider_ids::NormalizeCliProviderAliasOrSelf(root_chat->provider_id);
 		transcript.model_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(model_id), same_provider ? root_chat->model_id : std::string{});
 		if (same_provider)

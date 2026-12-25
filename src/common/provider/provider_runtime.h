@@ -638,6 +638,10 @@ class IProviderRuntime
 	/// <summary>Chooses mode-change transport, retaining provider-owned agent selection when needed.</summary>
 	virtual ProviderAcpSettingChangeAction AcpModeChangeAction(const uam::AcpSessionState&) const { return ProviderAcpSettingChangeAction::SendRequest; }
 
+	/// <summary>True when UAM may ask only for modes this agent listed for the session, because nothing else is known about
+	/// it. Named providers keep their own documented mode mapping.</summary>
+	virtual bool AcpUsesOnlyAdvertisedModes() const { return false; }
+
 	/// <summary>Chooses model-change transport and whether refreshed config options are required.</summary>
 	virtual ProviderAcpSettingChangeAction AcpModelChangeAction() const { return ProviderAcpSettingChangeAction::SendRequest; }
 

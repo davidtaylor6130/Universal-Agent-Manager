@@ -250,7 +250,7 @@ void HandleSessionUpdate(AppState& app, AcpSessionState& session, ChatSession& c
 		const std::string current_mode_id = uam::nlohmann_json::TrimmedStringValue(update, {"currentModeId"});
 		if (!current_mode_id.empty())
 		{
-			session.current_mode_id = AppApprovalModeId(current_mode_id);
+			SetReportedAcpMode(session, current_mode_id);
 		}
 		return;
 	}

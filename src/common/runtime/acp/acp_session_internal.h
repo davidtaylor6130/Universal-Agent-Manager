@@ -360,6 +360,16 @@ bool WordMatchesAnyCaseInsensitive(std::string_view text, std::initializer_list<
 bool AcpSessionCanSendQueuedPrompt(const AcpSessionState& session);
 std::string AppApprovalModeId(std::string_view mode_id);
 std::string ProviderApprovalModeId(const AcpSessionState& session, const std::string& mode_id);
+/// <summary>Records the mode the agent says it is in.</summary>
+void SetReportedAcpMode(AcpSessionState& session, const std::string& provider_mode_id);
+/// <summary>The mode id to send for `mode_id`. Both fields empty means the agent keeps its current mode; `error` is one
+/// plain sentence when the turn or change must not go ahead.</summary>
+struct AcpModeTarget
+{
+	std::string provider_mode_id;
+	std::string error;
+};
+AcpModeTarget ResolveAcpModeTarget(const AcpSessionState& session, const std::string& mode_id);
 
 // Launch argv + request id helpers
 std::vector<std::string> BuildAcpLaunchArgv(const ProviderProfile& provider, const ChatSession& chat);
@@ -487,7 +497,7 @@ bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, Ch
 /// <summary>Prepares the replacement session and restarts the running process for it.</summary>
 bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, ChatSession& chat);
 bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, ChatSession& chat, const AcpResponseFailureDetails& details);
-bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat);
+bool SendStartupModeIfNeeded(AcpSessionState& session, ChatSession& chat);
 bool SendStartupModelIfNeeded(AcpSessionState& session, ChatSession& chat);
 /// <summary>Sends one option the user chose for the chat that its session does not use yet. True while the prompt must wait for the answer.</summary>
 bool SendSavedConfigOptionIfNeeded(AcpSessionState& session, const ChatSession& chat);

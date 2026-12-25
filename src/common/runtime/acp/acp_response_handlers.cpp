@@ -300,7 +300,7 @@ void UpdateAcpModesFromJson(AcpSessionState& session, const nlohmann::json& mode
 	const std::string current_mode_id = uam::nlohmann_json::TrimmedStringValue(modes, {"currentModeId"});
 	if (!current_mode_id.empty())
 	{
-		session.current_mode_id = AppApprovalModeId(current_mode_id);
+		SetReportedAcpMode(session, current_mode_id);
 	}
 }
 
@@ -365,7 +365,7 @@ bool UpdateAcpConfigOptions(AcpSessionState& session, const nlohmann::json& conf
 		}
 		if (!option.current_value.empty())
 		{
-			if (option.category == "mode" || option.id == "mode") session.current_mode_id = AppApprovalModeId(option.current_value);
+			if (option.category == "mode" || option.id == "mode") SetReportedAcpMode(session, option.current_value);
 		}
 		parsed.push_back(std::move(option));
 	}

@@ -3250,6 +3250,15 @@ bool DecorateAcpSessionSetupRequest(AppState& app, AcpSessionState& session, std
 	return AddWorkspaceMcpServers(app, session, method, cwd, request);
 }
 
+/// The modes an agent listed belong to one session; a new or reloaded session that lists none has none.
+static void ForgetAcpModesOfEarlierSession(AcpSessionState& session)
+{
+	if (!ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpUsesOnlyAdvertisedModes()) return;
+	session.available_modes.clear();
+	session.current_mode_id.clear();
+	session.agent_own_mode_id.clear();
+}
+
 namespace
 {
 // Setup repeats every poll while the process runs, and a process whose setup was refused cannot be used.
@@ -3348,6 +3357,7 @@ bool SendOwnedSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatS
 		return true;
 	}
 
+	ForgetAcpModesOfEarlierSession(session);
 	session.pending_request_methods[id] = method;
 	session.session_setup_request_id = id;
 	session.ignore_session_updates_until_ready = method == uam::acp_methods::kSessionLoad;
@@ -3430,6 +3440,7 @@ bool RetrySessionNewAfterInvalidLoad(AppState& app, AcpSessionState& session, Ch
 	const std::filesystem::path workspace_root = uam::paths::ResolveWorkspaceRootPath(app, chat);
 	const std::string cwd = AcpWorkingDirectoryString(workspace_root);
 	const int retry_id = NextAcpRequestId(session, uam::acp_methods::kSessionNew);
+	ForgetAcpModesOfEarlierSession(session);
 	session.session_setup_request_id = retry_id;
 	session.ignore_session_updates_until_ready = false;
 	session.load_replay_quiet_until_s = 0.0;
@@ -3580,7 +3591,7 @@ bool RestartInReplacementNativeSession(AppState& app, AcpSessionState& session, 
 	return true;
 }
 
-bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat)
+bool SendStartupModeIfNeeded(AcpSessionState& session, ChatSession& chat)
 {
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(session.provider_id);
 	if (!session.running || !session.session_ready || session.mode_change_request_id != 0 || session.session_id.empty() || runtime.AcpModeChangeAction(session) != ProviderAcpSettingChangeAction::SendRequest)
@@ -3598,11 +3609,19 @@ bool SendStartupModeIfNeeded(AcpSessionState& session, const ChatSession& chat)
 		return false;
 	}
 
+	const AcpModeTarget target = ResolveAcpModeTarget(session, desired_mode);
+	if (!target.error.empty())
+	{
+		FailAcpTurnOrSession(session, &chat, target.error);
+		return true;
+	}
+	if (target.provider_mode_id.empty()) return false;
+
 	const int id = NextAcpRequestId(session, uam::acp_methods::kSessionSetMode);
 	session.mode_change_request_id = id;
 	session.mode_change_previous_id = session.current_mode_id;
 	session.mode_change_requested_id = desired_mode;
-	if (!WriteAcpMessage(session, BuildSetModeRequest(id, session.session_id, ProviderApprovalModeId(session, desired_mode))))
+	if (!WriteAcpMessage(session, BuildSetModeRequest(id, session.session_id, target.provider_mode_id)))
 	{
 		session.pending_request_methods.erase(id);
 		session.current_mode_id = session.mode_change_previous_id;
@@ -4442,6 +4461,11 @@ bool SendQueuedPromptIfReady(AppState& app, AcpSessionState& session, ChatSessio
 	}
 	if (SendStartupModeIfNeeded(session, chat))
 	{
+		if (session.mode_change_request_id == 0 && !session.processing) // Refused, so nothing later saves the failed turn.
+		{
+			ScheduleChatSave(app, chat, 0.0);
+			MarkAcpChatUnseenIfBackground(app, chat);
+		}
 		return false;
 	}
 	if (SendStartupModelIfNeeded(session, chat) || SendSavedConfigOptionIfNeeded(session, chat))

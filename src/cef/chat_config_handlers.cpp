@@ -1138,7 +1138,7 @@ uam::query_handler_async::AsyncCefResult UamQueryHandler::FinishOpenNativeSessio
 	return AsyncSuccess(nlohmann::json{{"chatId", target_chat_id}});
 }
 
-/// Maps the runtime's busy/pending/not-ready refusals to one plain sentence; nullopt for anything else.
+/// Maps the runtime's busy/pending/not-ready/unavailable-mode refusals to one plain sentence; nullopt for anything else.
 static std::optional<std::string> LiveSettingBusyRefusal(const std::string& error, std::string_view setting)
 {
 	const std::string busy_prefix = "Cannot change structured runtime " + std::string(setting) + " while ";
@@ -1149,6 +1149,7 @@ static std::optional<std::string> LiveSettingBusyRefusal(const std::string& erro
 		return runtime + " is busy; try again after the current turn.";
 	}
 	if (error == busy_prefix + "another session setting change is pending.") return std::string("Another setting change is still pending; try again when it finishes.");
+	if (error == uam::kAgentHasNoPlanMode || error == uam::kAgentStaysInAutopilot || error == uam::kAgentStaysInAcceptEdits) return error;
 	if (error == "ACP session is not ready.") return std::string("The provider is still starting; try again when it is ready.");
 	return std::nullopt;
 }
