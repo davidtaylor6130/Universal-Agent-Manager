@@ -1241,7 +1241,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
-      if (e.defaultPrevented) return
+      // While text is being composed, Escape cancels the composition; that keypress belongs to the field.
+      if (e.defaultPrevented || e.isComposing) return
       const dialogs = document.querySelectorAll<HTMLElement>('[aria-modal="true"]')
       const top = dialogs.item(dialogs.length - 1)
       if (top && top !== dialogRef.current && !top.hasAttribute('data-settings-owned-overlay')) return

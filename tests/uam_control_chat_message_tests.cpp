@@ -200,6 +200,11 @@ UAM_TEST(ChatMessageRefusedForReaderOrSideChat)
 		fixture.Chat("receiver").agent_run_id.clear();
 		fixture.Chat("receiver").goal_owner_chat_id = "goal-owner";
 		fixture.AssertRefused("goal-target", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "That chat is a goal iteration");
+		// A chat still waiting to create the branch the user chose would start on the wrong one.
+		fixture.Chat("receiver").goal_owner_chat_id.clear();
+		fixture.Chat("receiver").pending_git_branch_name = "feature/x";
+		fixture.AssertRefused("pending-branch-target", "chat_message", {{"chatId", "receiver"}, {"text", "Hi."}}, "feature/x");
+		UAM_ASSERT_EQ(fixture.Chat("receiver").pending_git_branch_name, std::string("feature/x"));
 	}
 	{
 		// A goal iteration cannot send.

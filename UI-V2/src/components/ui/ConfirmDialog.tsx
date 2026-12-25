@@ -16,7 +16,7 @@ export interface ConfirmDialogProps {
   onDismiss?: () => void
   /** Accessible name; defaults to the title. */
   label?: string
-  tone?: 'danger' | 'primary'
+  tone?: 'danger' | 'primary' | 'neutral'
   busy?: boolean
   /** The action goes on without the dialog: while busy, Cancel reads Close and it, Escape and backdrop clicks close the dialog. */
   background?: boolean
@@ -62,7 +62,7 @@ export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, 
       actions={<>
         <Button ref={cancelRef} size="sm" disabled={locked} onClick={onCancel}>{busy && background ? 'Close' : cancelLabel}</Button>
         {secondaryAction && <Button size="sm" disabled={busy} onClick={secondaryAction.onClick}>{secondaryAction.label}</Button>}
-        <Button size="sm" variant={tone === 'danger' ? 'danger' : 'primary'} loading={busy} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Button>
+        <Button size="sm" variant={tone === 'neutral' ? 'secondary' : tone} loading={busy} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Button>
       </>}
     >
       {error ? <FieldError>{error}</FieldError> : null}
