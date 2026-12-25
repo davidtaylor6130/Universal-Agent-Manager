@@ -2866,7 +2866,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const uamAgents = useMemo(() => selectableUamAgents.map((agent) => ({
     id: agent.id,
     name: uamAgentDisplayName(agent.id),
-    description: agent.description,
+    description: [agent.permissions, agent.description].filter(Boolean).join(' · '),
     ...(agent.delegateOnly ? { delegateOnly: true } : {}),
   })), [selectableUamAgents])
   const uamAgentCycle = useMemo(

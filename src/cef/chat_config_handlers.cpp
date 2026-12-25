@@ -1768,6 +1768,9 @@ void UamQueryHandler::HandleListUamAgents(CefRefPtr<CefBrowser>, const nlohmann:
 		    {"description", agent.description},
 		    {"mode", agent.mode},
 		    {"builtIn", agent.built_in},
+		    {"workspaceAccess", agent.workspace_access},
+		    {"allowCommands", agent.command_limits.allow},
+		    {"denyCommands", agent.command_limits.deny},
 		});
 	}
 	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", catalog.errors}}.dump());
@@ -1871,7 +1874,8 @@ void UamQueryHandler::HandleListAgentDefinitions(CefRefPtr<CefBrowser>, const nl
 	{
 		agents.push_back({{"id", agent.id}, {"description", agent.description}, {"mode", agent.mode}, {"workspaceAccess", agent.workspace_access},
 		                  {"skills", agent.skills}, {"delegates", agent.delegates}, {"instructions", agent.instructions}, {"builtIn", agent.built_in},
-		                  {"maxWorkspaceAccess", agent.max_workspace_access}, {"scope", scope}});
+		                  {"maxWorkspaceAccess", agent.max_workspace_access}, {"scope", scope},
+		                  {"allowCommands", agent.command_limits.allow}, {"denyCommands", agent.command_limits.deny}, {"outsideReads", agent.outside_reads}});
 	};
 	for (const uam::AgentDefinition& agent : global.definitions) append(agent, "global");
 	if (!workspace_root.empty())
@@ -1886,14 +1890,28 @@ void UamQueryHandler::HandleListAgentDefinitions(CefRefPtr<CefBrowser>, const nl
 			if (std::ranges::find(errors, error) == errors.end()) errors.push_back(error);
 		}
 	}
-	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", std::move(errors)}}.dump());
+	// Copilot CLI is the one provider route that can keep command limits; the editor says when this computer cannot use it.
+	const std::string copilot = uam::provider_ids::kCopilotCli;
+	const std::string limits_refusal = uam::AgentDefinitionService::CommandLimitsRouteRefusal(copilot,
+	    uam::AgentDefinitionService::LaunchExecutionCapability(m_app.settings, copilot, std::string(uam::execution_hosts::kLocalHostId),
+	        uam::AgentDefinitionService::ExecutionCapabilityForProvider(copilot)), true);
+	cb->Success(nlohmann::json{{"agents", std::move(agents)}, {"errors", std::move(errors)}, {"commandLimitsRunHere", limits_refusal.empty()}}.dump());
 }
 
 void UamQueryHandler::HandleSaveAgentDefinition(CefRefPtr<CefBrowser>, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
 	uam::AgentDefinition agent;
+	bool is_new = false;
+	// Only an editor that shows the agent's permissions sends them, and then all of them; otherwise the saved file keeps its own.
+	const bool permissions = payload.contains("allowCommands") || payload.contains("denyCommands") || payload.contains("outsideReads");
 	try
 	{
+		if (permissions)
+		{
+			agent.command_limits.allow = payload.at("allowCommands").get<std::vector<std::string>>();
+			agent.command_limits.deny = payload.at("denyCommands").get<std::vector<std::string>>();
+			agent.outside_reads = payload.at("outsideReads").get<std::string>();
+		}
 		agent.id = payload.at("id").get<std::string>();
 		agent.description = payload.at("description").get<std::string>();
 		agent.mode = payload.at("mode").get<std::string>();
@@ -1901,10 +1919,11 @@ void UamQueryHandler::HandleSaveAgentDefinition(CefRefPtr<CefBrowser>, const nlo
 		agent.skills = payload.value("skills", std::vector<std::string>{});
 		agent.delegates = payload.value("delegates", std::vector<std::string>{});
 		agent.instructions = payload.at("instructions").get<std::string>();
+		is_new = payload.value("isNew", false);
 	}
 	catch (const nlohmann::json::exception&) { cb->Failure(400, "Agent fields are missing or invalid."); return; }
 	std::string error;
-	if (!uam::AgentDefinitionService::SaveGlobalAgent(m_app.data_root, agent, &error)) { cb->Failure(400, error); return; }
+	if (!uam::AgentDefinitionService::SaveGlobalAgent(m_app.data_root, agent, &error, permissions, is_new)) { cb->Failure(400, error); return; }
 	cb->Success("{}");
 }
 

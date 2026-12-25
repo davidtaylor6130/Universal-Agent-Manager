@@ -122,6 +122,7 @@ namespace uam::settings_frontend_json
 		settings_json["steerActiveTurnOnSend"] = settings.steer_active_turn_on_send;
 		settings_json["permissionCommandRules"] = uam::permission_command_rules::Serialize(settings.permission_command_rules);
 		settings_json["permissionAiReviewEnabled"] = settings.permission_ai_review_enabled;
+		settings_json["permissionAiReviewOutsideReads"] = settings.permission_ai_review_outside_reads;
 		settings_json["gitEnabled"] = settings.git_enabled;
 		settings_json["gitAutoWorktree"] = settings.git_auto_worktree;
 		settings_json["gitSnapshotSvn"] = settings.git_snapshot_svn;

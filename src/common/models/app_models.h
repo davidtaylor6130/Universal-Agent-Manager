@@ -1294,6 +1294,8 @@ struct AppSettings
 	std::vector<uam::command_rules::Rule> permission_command_rules;
 	/// <summary>Whether AI Review asks the reviewer model about requests no rule decides; off leaves them for the user.</summary>
 	bool permission_ai_review_enabled = true;
+	/// <summary>Whether AI Review may judge reads outside the workspace; an agent's own outsideReads choice wins.</summary>
+	bool permission_ai_review_outside_reads = false;
 	/// <summary>Hidden advanced override, settings key only (permission_remote_commits_without_approval=1): lets pushes,
 	/// merges and other remote commits follow the chat's permission level. Off by default, so they ask below YOLO.</summary>
 	bool permission_remote_commits_without_approval = false;

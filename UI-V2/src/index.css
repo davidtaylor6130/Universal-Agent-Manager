@@ -2575,8 +2575,8 @@ button.uam-commit-check { cursor: pointer; }
 @keyframes uam-copy-pop { 0% { transform: scale(.6); opacity: 0; } 60% { transform: scale(1.18); opacity: 1; } 100% { transform: scale(1); } }
 .uam-copy-pop { animation: uam-copy-pop var(--dur-enter) var(--ease) both; }
 @media (prefers-reduced-motion: reduce) { .uam-copy-pop { animation: none; } }
-/* UAM checkbox: one style for every native checkbox instead of the OS default. */
-input[type="checkbox"] {
+/* UAM checkbox: one style for every native checkbox instead of the OS default. A choice row's radio shares it. */
+input[type="checkbox"], .uam-choice > input[type="radio"] {
   appearance: none;
   flex-shrink: 0;
   width: 15px;
@@ -2590,7 +2590,7 @@ input[type="checkbox"] {
   cursor: pointer;
   transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
-input[type="checkbox"]::after {
+input[type="checkbox"]::after, .uam-choice > input[type="radio"]::after {
   content: "";
   width: 9px;
   height: 9px;
@@ -2599,11 +2599,16 @@ input[type="checkbox"]::after {
   transform: scale(0);
   transition: transform var(--dur-fast) var(--ease);
 }
-input[type="checkbox"]:checked { background: var(--accent); border-color: var(--accent); }
-input[type="checkbox"]:checked::after { transform: scale(1); }
-input[type="checkbox"]:hover:not(:disabled) { border-color: var(--accent); }
+input[type="checkbox"]:checked, .uam-choice > input[type="radio"]:checked { background: var(--accent); border-color: var(--accent); }
+input[type="checkbox"]:checked::after, .uam-choice > input[type="radio"]:checked::after { transform: scale(1); }
+input[type="checkbox"]:hover:not(:disabled), .uam-choice > input[type="radio"]:hover:not(:disabled) { border-color: var(--accent); }
 input[type="checkbox"]:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 input[type="checkbox"]:disabled { opacity: .45; cursor: not-allowed; }
+.uam-choice > input[type="radio"]:disabled { opacity: .45; cursor: not-allowed; }
+/* Forced colours repaint every fill as Canvas, which would hide the tick. */
+@media (forced-colors: active) {
+  input[type="checkbox"]::after, .uam-choice > input[type="radio"]::after { background: Highlight; forced-color-adjust: none; }
+}
 
 /* Custom icon library grid (components/shared/LucideIcons.tsx): tokens only, calm state changes. */
 .uam-icon-cell { display: grid; place-items: center; width: 32px; height: 32px; border-radius: var(--r-md); transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }

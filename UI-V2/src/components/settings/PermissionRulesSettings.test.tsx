@@ -10,7 +10,7 @@ vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect()
 
 const denyForce: PermissionCommandRule = { id: 'deny-force', action: 'deny', tool: 'command', pattern: 'git ** push ** --force*', providerId: '', workspace: '', enabled: true }
 const readOnly: PermissionCommandRule = { id: 'read-only', action: 'allow', tool: 'readOnly', pattern: '', providerId: '', workspace: '', enabled: true }
-const save = vi.fn(async (_patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean }) => ({ ok: true } as { ok: boolean; error?: string }))
+const save = vi.fn(async (_patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean; aiReviewOutsideReads?: boolean }) => ({ ok: true } as { ok: boolean; error?: string }))
 const testRules = vi.fn(async (_rules: PermissionCommandRule[], command: string) =>
   command.includes('--force') ? { outcome: 'deny' as const, ruleId: 'deny-force', reason: 'A deny rule matched.', readOnly: false } : { outcome: 'none' as const, ruleId: '', reason: '', readOnly: false })
 
@@ -33,9 +33,9 @@ describe('PermissionRulesSettings', () => {
   const show = () => { host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host); act(() => root.render(<PermissionRulesSettings />)) }
 
   beforeEach(() => {
-    save.mockClear()
+    save.mockReset().mockResolvedValue({ ok: true })
     testRules.mockClear()
-    useAppStore.setState({ permissionCommandRules: [], permissionAiReviewEnabled: true, providers: [], setPermissionCommandRules: save, testPermissionCommandRules: testRules })
+    useAppStore.setState({ permissionCommandRules: [], permissionAiReviewEnabled: true, permissionAiReviewOutsideReads: false, providers: [], setPermissionCommandRules: save, testPermissionCommandRules: testRules })
   })
   afterEach(() => { act(() => root.unmount()); host.remove(); vi.useRealTimers() })
 
@@ -122,6 +122,35 @@ describe('PermissionRulesSettings', () => {
     expect(save.mock.calls[0][0].rules).toEqual([{ ...denyForce, enabled: false }])
     await act(async () => { input('Ask the AI reviewer').click() })
     expect(save.mock.calls[1][0]).toEqual({ aiReviewEnabled: false })
+  })
+
+  it('turns a command group off as one rule for every chat and back on', async () => {
+    save.mockImplementation(async (patch) => { if (patch.rules) useAppStore.setState({ permissionCommandRules: patch.rules }); return { ok: true } })
+    useAppStore.setState({ permissionCommandRules: [denyForce] })
+    show()
+    expect(input('Git write commands').checked).toBe(true)
+    await act(async () => { input('Git write commands').click() })
+    const group = { id: 'command-group-git-write', action: 'deny', tool: 'command', pattern: '@git-write', providerId: '', workspace: '', enabled: true }
+    expect(save.mock.calls[0][0]).toEqual({ rules: [denyForce, group] })
+    expect(input('Git write commands').checked).toBe(false)
+    expect(input('Git read commands').checked).toBe(true)
+    // The switch is the only place it shows; the list keeps the user's own rules.
+    expect(document.querySelector('[aria-label="Delete rule Git write commands"]')).toBeNull()
+    testRules.mockResolvedValueOnce({ outcome: 'deny', ruleId: group.id, reason: '', readOnly: false })
+    type('Command to test', 'git push')
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 260)) })
+    expect(document.body.textContent).toContain('Denied: Git write commands are turned off.')
+    await act(async () => { input('Git write commands').click() })
+    expect(save.mock.calls[1][0]).toEqual({ rules: [denyForce] })
+  })
+
+  it('keeps AI review of outside reads off until it is switched on', async () => {
+    show()
+    expect(input('Review reads outside the workspace').checked).toBe(false)
+    await act(async () => { input('Review reads outside the workspace').click() })
+    expect(save.mock.calls[0][0]).toEqual({ aiReviewOutsideReads: true })
+    act(() => useAppStore.setState({ permissionAiReviewEnabled: false }))
+    expect(input('Review reads outside the workspace').disabled).toBe(true)
   })
 
   it('names the scope of a scoped rule in the test result', async () => {

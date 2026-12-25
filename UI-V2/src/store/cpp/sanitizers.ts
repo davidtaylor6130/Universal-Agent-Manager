@@ -1716,7 +1716,7 @@ function svnRevisionNumber(value: unknown): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : 0
 }
 
-function stringList(value: unknown): string[] {
+export function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.length > 0) : []
 }
 
@@ -2206,6 +2206,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
       steerActiveTurnOnSend: false,
       permissionCommandRules: [],
       permissionAiReviewEnabled: true,
+      permissionAiReviewOutsideReads: false,
       gitEnabled: true,
       svnEnabled: true,
       memoryEnabledDefault: true,
@@ -2383,6 +2384,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
     steerActiveTurnOnSend: booleanOr(value.steerActiveTurnOnSend, false),
     permissionCommandRules: sanitizePermissionCommandRules(value.permissionCommandRules),
     permissionAiReviewEnabled: booleanOr(value.permissionAiReviewEnabled, true),
+    permissionAiReviewOutsideReads: booleanOr(value.permissionAiReviewOutsideReads, false),
     gitEnabled: booleanOr(value.gitEnabled, true),
     svnEnabled: booleanOr(value.svnEnabled, true),
     memoryEnabledDefault: normalizeMemoryLevel(value.memoryLevelDefault, booleanOr(value.memoryEnabledDefault, true), false) !== 'off',

@@ -826,10 +826,22 @@ void UamQueryHandler::HandleSetPermissionCommandRules(CefRefPtr<CefBrowser> brow
 		const std::optional<bool> enabled = uam::nlohmann_json::BoolFieldStrict(payload, "aiReviewEnabled");
 		if (!enabled)
 		{
+			m_app.settings = previous;
 			cb->Failure(400, "aiReviewEnabled must be a boolean.");
 			return;
 		}
 		m_app.settings.permission_ai_review_enabled = *enabled;
+	}
+	if (payload.contains("aiReviewOutsideReads"))
+	{
+		const std::optional<bool> enabled = uam::nlohmann_json::BoolFieldStrict(payload, "aiReviewOutsideReads");
+		if (!enabled)
+		{
+			m_app.settings = previous;
+			cb->Failure(400, "aiReviewOutsideReads must be a boolean.");
+			return;
+		}
+		m_app.settings.permission_ai_review_outside_reads = *enabled;
 	}
 	if (!PersistenceCoordinator().SaveSettings(m_app))
 	{

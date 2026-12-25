@@ -8,6 +8,8 @@
 #include <utility>
 #include <vector>
 
+struct AppSettings;
+
 namespace uam
 {
 	struct AgentDefinition
@@ -29,6 +31,9 @@ namespace uam
 		std::string max_workspace_access;
 		/// allowCommands / denyCommands: a ceiling on the shell commands the agent may run in every permission level.
 		agent_command_limits::Limits command_limits;
+		/// outsideReads: "review" lets AI Review judge reads outside the workspace, "ask" keeps them for the user, and
+		/// empty follows the Permission rules setting.
+		std::string outside_reads;
 	};
 
 	struct AgentDefinitionCatalog
@@ -142,10 +147,18 @@ namespace uam
 		                                const ProviderAgentImportRequest& request,
 		                                AgentDefinition* imported_out = nullptr,
 		                                std::string* error_out = nullptr);
-		/// <summary>Write or replace a global agent under data_root/agents after canonical validation.</summary>
-		static bool SaveGlobalAgent(const std::filesystem::path& data_root, const AgentDefinition& agent, std::string* error_out = nullptr);
+		/// <summary>Write or replace a global agent under data_root/agents after canonical validation. A stored file keeps its own
+		/// command limits and outside-read choice unless `replace_permissions` says the caller shows and edits them.
+		/// `must_be_new` refuses a name that is already saved, so creating an agent never replaces one.</summary>
+		static bool SaveGlobalAgent(const std::filesystem::path& data_root, const AgentDefinition& agent, std::string* error_out = nullptr,
+		                            bool replace_permissions = false, bool must_be_new = false);
 		static bool DeleteGlobalAgent(const std::filesystem::path& data_root, const std::string& id, std::string* error_out = nullptr);
 		static std::string ExecutionCapabilityForProvider(const std::string& provider_id);
+		/// <summary>The capability a chat really launches with: a remote computer, Central Setup (or the provider's own
+		/// Shared setup) and preferred provider features each replace the captured one. Settings and the launch check
+		/// share it, so an agent the editor saves is not refused at launch for its settings.</summary>
+		static std::string LaunchExecutionCapability(const AppSettings& settings, const std::string& provider_id,
+		    const std::string& execution_host_id, const std::string& captured_capability);
 		/// <summary>Read a validated provider-bound policy from the immutable canonical snapshot.</summary>
 		/// Decode an immutable primary snapshot without reading the current definition.
 		static bool DecodeCapturedPrimary(const std::string& agent_id, const std::string& snapshot,
@@ -161,6 +174,8 @@ namespace uam
 		/// snapshot. False when the snapshot cannot be read, which callers treat as refusing every command.</summary>
 		static bool CapturedCommandLimits(const std::string& agent_id, const std::string& snapshot,
 		                                  agent_command_limits::Limits& limits, bool* writable_snapshot = nullptr);
+		/// <summary>A captured definition's outsideReads choice; "ask" when the snapshot cannot be read.</summary>
+		static std::string CapturedOutsideReads(const std::string& agent_id, const std::string& snapshot);
 		/// <summary>Why this provider route cannot keep an agent's command limits (empty when it can): every shell command must
 		/// reach UAM as a permission request or be disabled at launch.</summary>
 		static std::string CommandLimitsRouteRefusal(const std::string& provider_id, const std::string& execution_capability,

@@ -155,6 +155,27 @@ describe('MenuSelect disabled options', () => {
 
 })
 
+describe('MenuSelect list height', () => {
+  it.each([['ends a list that scrolls after a whole option', 7, '226px'], ['leaves a list that fits alone', 3, '240px']] as const)('%s', (_name, count, maxHeight) => {
+    // jsdom has no layout: options are 44 px tall below 4 px of padding, in a list with a 1 px border.
+    const client = Math.min(238, count * 44 + 8)
+    const size = (name: 'offsetTop' | 'offsetHeight', read: (element: HTMLElement) => number) =>
+      vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) { return read(this) })
+    size('offsetTop', (element) => 4 + 44 * [...element.parentElement!.children].indexOf(element))
+    size('offsetHeight', (element) => element.getAttribute('role') === 'option' ? 44 : client + 2)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(client)
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(count * 44 + 8)
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(createElement(MenuSelect, { label: 'Agent', value: '0', options: Array.from({ length: count }, (_, index) => ({ value: String(index), label: `Agent ${index}` })), onChange: vi.fn() })))
+      act(() => host.querySelector<HTMLButtonElement>('[role="combobox"]')!.click())
+      expect(document.body.querySelector<HTMLElement>('[role="listbox"]')!.style.maxHeight).toBe(maxHeight)
+    } finally { act(() => root.unmount()); host.remove(); vi.restoreAllMocks() }
+  })
+})
+
 describe('MenuSelect inside a dialog', () => {
   const rect = (top: number, bottom: number) => ({ top, bottom, left: 0, right: 400, width: 400, height: bottom - top, x: 0, y: top, toJSON: () => ({}) }) as DOMRect
 

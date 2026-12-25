@@ -441,6 +441,9 @@ bool ValidateCapturedAcpAgentPolicy(const AppState& app, const ChatSession& chat
 /// every command) plus those its delegating callers passed down to the chat's managed run.</summary>
 std::vector<agent_command_limits::Limits> CapturedAgentCommandLimits(const AppState& app, const ChatSession& chat,
     const std::string& agent_id, const std::string& snapshot);
+/// <summary>The agent's choice about AI Review judging reads outside the workspace: "review", "ask", or empty to follow
+/// Settings. For a managed run, any agent above it that keeps those reads for the user wins.</summary>
+std::string CapturedAgentOutsideReads(const AppState& app, const ChatSession& chat, const std::string& agent_id, const std::string& snapshot);
 /// <summary>The agent command-limit ceiling for a pending request: allowed unless it is a shell command the session's
 /// limits refuse. Checked before user rules, review and automatic approval under every permission level.</summary>
 agent_command_limits::Verdict AgentCommandLimitsVerdict(const AcpSessionState& session, const AcpPendingPermissionState& pending);

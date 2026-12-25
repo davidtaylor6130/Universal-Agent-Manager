@@ -170,6 +170,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   permissionCommandRules: PermissionCommandRule[]
   /** Whether AI Review asks the reviewer model about requests no rule decides. */
   permissionAiReviewEnabled: boolean
+  permissionAiReviewOutsideReads: boolean
   gitEnabled: boolean
   svnEnabled: boolean
   updateChecksEnabled: boolean
@@ -518,7 +519,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   /** Saves what composer Send does while a turn runs: steer it (true) or queue for the next turn (false). */
   setSteerActiveTurnOnSend: (steer: boolean) => Promise<boolean>
   /** Saves the permission rules and/or the AI review switch; resolves with the native validation error on failure. */
-  setPermissionCommandRules: (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean }) => Promise<{ ok: boolean; error?: string }>
+  setPermissionCommandRules: (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean; aiReviewOutsideReads?: boolean }) => Promise<{ ok: boolean; error?: string }>
   /** Asks the native matcher which of these (draft) rules decides a typed command. */
   testPermissionCommandRules: (rules: PermissionCommandRule[], command: string) => Promise<PermissionRuleTestResult | { error: string }>
   setNewChatModalOpen: (open: boolean, folderId?: string | null, worktreeContext?: NewChatWorktreeContext | null) => void

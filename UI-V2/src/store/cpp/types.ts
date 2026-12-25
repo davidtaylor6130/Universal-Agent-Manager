@@ -966,6 +966,7 @@ export interface CppSettings extends VoiceInputSettings, Partial<VcsStorageSetti
   steerActiveTurnOnSend?: boolean
   permissionCommandRules?: PermissionCommandRule[]
   permissionAiReviewEnabled?: boolean
+  permissionAiReviewOutsideReads?: boolean
   gitEnabled?: boolean
   svnEnabled?: boolean
   memoryEnabledDefault: boolean
@@ -1035,6 +1036,8 @@ export interface UamAgentSummary {
   builtIn: boolean
   /** Only other agents can delegate to it: listed for visibility, never selectable as a chat's own agent. */
   delegateOnly?: boolean
+  /** What its permissions limit, in a few words; absent for built-in agents and ones without limits. */
+  permissions?: string
 }
 
 /** Where a saved agent definition lives: every workspace, or only the active chat's workspace. */

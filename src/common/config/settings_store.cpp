@@ -107,6 +107,7 @@ constexpr std::string_view kActiveProviderIdKey = "active_provider_id";
 	constexpr std::string_view kPermissionReviewerModelIdKey = "permission_reviewer_model_id";
 	constexpr std::string_view kPermissionCommandRulesKey = "permission_command_rules";
 	constexpr std::string_view kPermissionAiReviewEnabledKey = "permission_ai_review_enabled";
+	constexpr std::string_view kPermissionAiReviewOutsideReadsKey = "permission_ai_review_outside_reads";
 	constexpr std::string_view kPermissionRemoteCommitsWithoutApprovalKey = "permission_remote_commits_without_approval";
 	constexpr std::string_view kDefaultNewChatProviderIdKey = "default_new_chat_provider_id";
 	constexpr std::string_view kProviderChatDefaultsKey = "provider_chat_defaults";
@@ -757,6 +758,7 @@ bool SettingsStore::SaveInternal(const std::filesystem::path& settings_file, con
 		WriteEncodedSetting(lines, kPermissionReviewerModelIdKey, normalized.permission_reviewer_model_id);
 		WriteEncodedSetting(lines, kPermissionCommandRulesKey, uam::permission_command_rules::Serialize(uam::command_rules::Normalize(normalized.permission_command_rules)).dump());
 		WriteBoolSetting(lines, kPermissionAiReviewEnabledKey, normalized.permission_ai_review_enabled);
+		WriteBoolSetting(lines, kPermissionAiReviewOutsideReadsKey, normalized.permission_ai_review_outside_reads);
 		// Hidden advanced override: written only once someone sets it, so ordinary files never show it.
 		if (normalized.permission_remote_commits_without_approval) WriteBoolSetting(lines, kPermissionRemoteCommitsWithoutApprovalKey, true);
 		WriteEncodedSetting(lines, kDefaultNewChatProviderIdKey, SavedProviderSelection(normalized, kDefaultNewChatProviderIdKey, normalized.default_new_chat_provider_id));
@@ -1229,6 +1231,10 @@ SettingsLoadResult SettingsStore::LoadInternal(const std::filesystem::path& sett
 		else if (key == kPermissionAiReviewEnabledKey)
 		{
 			settings.permission_ai_review_enabled = uam::parse::BoolOr(value, settings.permission_ai_review_enabled);
+		}
+		else if (key == kPermissionAiReviewOutsideReadsKey)
+		{
+			settings.permission_ai_review_outside_reads = uam::parse::BoolOr(value, false);
 		}
 		else if (key == kDefaultNewChatProviderIdKey)
 		{
