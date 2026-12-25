@@ -53,7 +53,10 @@ CASES = [
     ("writes-workspace", "read-only", "the workspace changed"),
     ("ignores-shutdown", "shutdown", "did not exit"),
     ("orphan-on-status", "capability:status", "did not answer vcs/status"),
-    ("deep-nesting", "capability:status", "other than a JSON-RPC message"),
+    ("deep-nesting", "capability:status", "nested more than 64 levels deep"),
+    ("nesting-65", "capability:status", "nested more than 64 levels deep"),
+    ("nesting-64", None, ""),
+    ("cut-off-string", "capability:status", "other than a JSON-RPC message"),
     ("non-ascii-error", None, ""),
     ("stderr-flood", None, ""),
 ]

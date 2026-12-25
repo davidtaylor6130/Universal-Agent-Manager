@@ -59,6 +59,7 @@ DEFAULT_TIMEOUT_MS = 10000
 DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 SHUTDOWN_TIMEOUT_S = 2.0
 DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+MAX_NESTING = 64
 STDERR_KEEP_BYTES = 64 * 1024
 MAX_ERROR_MESSAGE = 200
 MAX_STATUS_FILES = 10000
@@ -83,6 +84,19 @@ def minimal_environment() -> dict[str, str]:
         # Without this, Windows looks for a program the adapter runs by bare name in its current folder first.
         env["NoDefaultCurrentDirectoryInExePath"] = "1"
     return env
+
+
+def nesting(message: bytes) -> int:
+    """How many arrays and objects are open at once at the deepest point, brackets inside strings aside."""
+    depth = deepest = 0
+    # The closing quote is optional, so a string that is cut off is read once and its brackets do not count.
+    for token in re.findall(rb'"(?:[^"\\]+|\\.)*"?|[\[\]{}]', message, re.DOTALL):
+        if token in b"[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif token in b"]}":
+            depth -= 1
+    return deepest
 
 
 def one_line(text, limit: int = 160) -> str:
@@ -220,6 +234,9 @@ class Session:
                 raise self.fail(f"exited (code {code}) while answering {method}")
             if kind == "oversize":
                 raise self.fail(f"sent a message of more than {self.max_bytes} bytes while answering {method}")
+            # Counted here, because how deep a value json.loads refuses depends on the Python version.
+            if nesting(value) > MAX_NESTING:
+                raise self.fail(f"sent a message nested more than {MAX_NESTING} levels deep while answering {method}")
             try:
                 reply = json.loads(value.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, RecursionError):
