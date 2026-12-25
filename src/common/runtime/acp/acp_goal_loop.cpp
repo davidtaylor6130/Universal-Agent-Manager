@@ -166,8 +166,15 @@ namespace uam::acp_detail
 		session.turn_checkpoint_eligible = false;
 		session.turn_start_head_sha.clear();
 		session.turn_checkpoint_preflight_pending = false;
-		if (!app.settings.git_enabled || !uam::paths::IsGitWorktreeIsolated(chat) || HasTurnCheckpointTask(app, chat.id))
+		session.turn_checkpoint_preflight_due = false;
+		if (!app.settings.git_enabled || !uam::paths::IsGitWorktreeIsolated(chat))
 		{
+			return false;
+		}
+		if (HasTurnCheckpointTask(app, chat.id))
+		{
+			// The earlier check or checkpoint still reads this worktree; the waiting message is checked after it.
+			session.turn_checkpoint_preflight_due = true;
 			return false;
 		}
 
@@ -1152,6 +1159,7 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 				const bool same_turn_waiting = session->turn_serial == task.turn_serial && session->processing && !session->queued_prompt.empty();
 				session->turn_checkpoint_eligible = same_turn_waiting && task.state->eligible;
 				session->turn_start_head_sha = same_turn_waiting ? task.state->head_sha : std::string();
+				session->turn_checkpoint_preflight_due = !same_turn_waiting;
 				if (same_turn_waiting && chat != nullptr)
 				{
 					(void)SendQueuedPromptIfReady(app, *session, *chat);

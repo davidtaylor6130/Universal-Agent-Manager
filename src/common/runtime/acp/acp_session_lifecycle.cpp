@@ -1616,6 +1616,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.turn_checkpoint_eligible = false;
 	session.turn_start_head_sha.clear();
 	session.turn_checkpoint_preflight_pending = false;
+	session.turn_checkpoint_preflight_due = true;
 	session.turn_checkpoint_commit_pending = false;
 	session.initialize_request_id = 0;
 	session.session_setup_request_id = 0;
@@ -4456,6 +4457,11 @@ static bool SendQueuedPromptIfReadyUnguarded(AppState& app, AcpSessionState& ses
 	if (!AcpSessionCanSendQueuedPrompt(session))
 	{
 		return false;
+	}
+	if (session.turn_checkpoint_preflight_due)
+	{
+		(void)ScheduleTurnCheckpointPreflight(app, session, chat);
+		if (session.turn_checkpoint_preflight_due || session.turn_checkpoint_preflight_pending) return false;
 	}
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
 	if (session.protocol_kind == provider_profile_constants::kProtocolOpenCodeAcp)

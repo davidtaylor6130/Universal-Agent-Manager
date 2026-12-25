@@ -3722,6 +3722,103 @@ UAM_TEST(AcpClaudeConversationNamedInTheTerminalIsResumedAndReplacedWhenItsTrans
 	}
 }
 
+UAM_TEST(AcpMessageSentToAReplacedProcessKeepsItsWorktreeCheckpoint)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-replaced-process-checkpoint");
+	LostClaudeConversationFixture fixture(temp);
+	auto& app = fixture.app;
+	const fs::path repo = temp.root / "repo";
+	fs::create_directories(repo);
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repo.string())));
+	UAM_ASSERT(RunGitForTest(repo, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repo, "config user.name UAM"));
+	UAM_ASSERT(RunGitForTest(repo, "config core.autocrlf false"));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "app.txt", "before\n"));
+	UAM_ASSERT(RunGitForTest(repo, "add -A"));
+	UAM_ASSERT(RunGitForTest(repo, "commit -m initial"));
+	ChatFolder folder;
+	folder.id = "folder";
+	folder.directory = repo.string();
+	app.folders.push_back(folder);
+	ChatSession& chat = fixture.ReviewChat();
+	chat.folder_id = folder.id;
+	chat.workspace_directory = repo.string();
+	chat.active_goal_id.clear();
+	chat.goals.clear();
+	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, chat).ok);
+	const fs::path worktree = chat.workspace_worktree_directory;
+	auto& session = fixture.Session();
+	const auto head = [&]()
+	{
+		const ProcessExecutionResult result = PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " rev-parse HEAD", 120000);
+		UAM_ASSERT(result.ok);
+		return uam::strings::Trim(result.output);
+	};
+	const auto settle = [&]()
+	{
+		WaitUntilGoalReady([&]()
+		{
+			(void)uam::PollAllAcpSessions(app);
+			return app.turn_checkpoint_tasks.empty();
+		});
+		UAM_ASSERT(app.turn_checkpoint_tasks.empty());
+	};
+	const std::string native = "99999999-9999-4999-8999-999999999999";
+	/// The turn changes a file and answers; its reply must carry a rollback point that starts where the turn did.
+	const auto answer = [&](const std::string& file)
+	{
+		const std::string start = head();
+		UAM_ASSERT(session.turn_checkpoint_eligible);
+		UAM_ASSERT_EQ(session.turn_start_head_sha, start);
+		UAM_ASSERT(uam::io::WriteTextFile(worktree / file, "changed\n"));
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, chat, nlohmann::json{{"type", "assistant"}, {"session_id", native},
+		    {"message", {{"role", "assistant"}, {"content", {{{"type", "text"}, {"text", "Changed " + file}}}}}}}.dump()));
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, chat, nlohmann::json{{"type", "result"}, {"subtype", "success"}, {"session_id", native}, {"result", "Changed " + file}}.dump()));
+		settle();
+		const Message& reply = std::as_const(chat.messages).back();
+		UAM_ASSERT(reply.role == MessageRole::Assistant);
+		UAM_ASSERT_EQ(reply.checkpoint_sha, head());
+		UAM_ASSERT_EQ(reply.checkpoint_parent_sha, start);
+		UAM_ASSERT(reply.checkpoint_sha != start);
+	};
+
+#if defined(_WIN32)
+	fixture.Run("more > NUL");
+#else
+	fixture.Run("cat >/dev/null");
+#endif
+	fixture.Refuse();
+	fixture.WaitForPrompt();
+	answer("replaced.txt");
+
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "One more change", &error));
+	fixture.WaitForPrompt();
+	answer("next.txt");
+
+	// The process was already gone when the message was sent, and is replaced while its worktree is still being read.
+	UAM_ASSERT(uam::StopAcpSession(app, chat.id));
+	WaitUntilGoalReady([&]()
+	{
+		(void)uam::PollAllAcpSessions(app);
+		return !session.running && !session.local_stop_pending;
+	});
+	chat.messages.push_back(Message{MessageRole::User, "And another"});
+	session.queued_prompt = "And another";
+	session.processing = true;
+	session.session_ready = false;
+	session.prompt_request_id = 0;
+	session.cancel_requested = false;
+	++session.turn_serial;
+	session.turn_first_user_message_index = session.turn_user_message_index = static_cast<int>(std::as_const(chat.messages).size()) - 1;
+	session.current_assistant_message_index = session.turn_assistant_message_index = -1;
+	UAM_ASSERT(uam::acp_detail::ScheduleTurnCheckpointPreflight(app, session, chat));
+	fixture.ExitBeforeDelivery();
+	fixture.WaitForPrompt();
+	answer("restarted.txt");
+}
+
 UAM_TEST(AcpManagedFollowupNeverReplacesItsLostConversation)
 {
 	TempDir temp("uam-managed-conversation-missing");
