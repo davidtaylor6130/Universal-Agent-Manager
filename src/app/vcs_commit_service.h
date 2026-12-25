@@ -258,6 +258,7 @@ namespace uam
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
 		/// SVN: the person's own files that the abort kept and that are unversioned now.
+		/// After a committed Git merge: submodules whose folder is on another commit than the merge recorded.
 		std::vector<std::string> remaining_files;
 		/// Sources: where a merge goes (SVN: the working copy's repository path, Git: the current branch) and what it can merge from.
 		std::string target;

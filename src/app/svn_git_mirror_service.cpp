@@ -2205,10 +2205,13 @@ namespace uam
 						const std::string message = request.copy_message.empty() ? "Create branch " + target + " from " + DisplayPath(source) + "@" + std::to_string(from_revision) : request.copy_message;
 						if (ask && !request.approve(SvnGitPublishStep{true, target, source, from_revision, base, message}))
 							throw MirrorError{"Creating " + target + " in SVN was not approved, so nothing was written."};
+						const fs::path message_file = m_home / kPublishMessage;
 						std::string output;
 						const bool ok = CommitWithFallback(m_home, [&](bool property)
 						{
-							std::vector<std::string> args{"copy", "-m", property ? message : message + "\nUAM-Git-Branch: " + branch};
+							// A file, because Windows drops the line breaks in an argument and the trailer needs a line of its own.
+							if (!WriteFileBytes(message_file, property ? message : message + "\nUAM-Git-Branch: " + branch)) throw MirrorError{"UAM could not write the SVN mirror's records."};
+							std::vector<std::string> args{"copy", "-F", PathArgument(message_file), "--encoding", "UTF-8"};
 							if (property) args.insert(args.end(), {"--with-revprop", std::string(kBranchProperty) + "=" + branch});
 							args.insert(args.end(), {"--", Peg(Url(source)) + std::to_string(from_revision), Peg(Url(target))});
 							return args;

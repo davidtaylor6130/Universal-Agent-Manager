@@ -2338,15 +2338,15 @@ UAM_TEST(VcsCommitServiceUsesResolvedWorkspaceForGitStatusDiffAndCommit)
 	UAM_ASSERT(!status.changed_files.front().binary);
 
 	std::string error = "stale error";
-	const std::string diff = service.Diff(app, chat, " app.txt ", uam::VcsType::Git, &error);
+	const std::string diff = service.Diff(app, chat, "app.txt", uam::VcsType::Git, &error);
 	UAM_ASSERT(error.empty());
 	UAM_ASSERT(diff.find("worktree") != std::string::npos);
 
 	error = "stale error";
-	UAM_ASSERT(service.Diff(app, chat, "   ", uam::VcsType::Git, &error).empty());
+	UAM_ASSERT(service.Diff(app, chat, "", uam::VcsType::Git, &error).empty());
 	UAM_ASSERT_EQ(error, std::string("No file selected."));
 
-	uam::VcsCommitResult committed = service.Commit(app, chat, uam::VcsType::Git, "worktree commit", {" app.txt "});
+	uam::VcsCommitResult committed = service.Commit(app, chat, uam::VcsType::Git, "worktree commit", {"app.txt"});
 	UAM_ASSERT(committed.ok);
 	UAM_ASSERT(RunGitForTest(worktree, "log --oneline --grep " + ShellQuoteForTest("worktree commit")));
 	UAM_ASSERT_EQ(ReadFile(source / "app.txt"), std::string("source\n"));
@@ -3219,13 +3219,13 @@ UAM_TEST(VcsCommitServiceShowsDiffForUntrackedFilesFromWorkspaceSubdirectories)
 	UAM_ASSERT(diff.find("+second line") != std::string::npos);
 }
 
-UAM_TEST(VcsCommitServiceRejectsBlankCommitMessageSelectionsBeforeWorkerLookup)
+UAM_TEST(VcsCommitServiceRejectsEmptyCommitMessageSelectionsBeforeWorkerLookup)
 {
 	uam::AppState app;
 	ChatSession chat;
 	chat.id = "chat-vcs-message-selection";
 
-	const uam::VcsCommitMessageSuggestion suggestion = uam::VcsCommitService().GenerateMessage(app, chat, uam::VcsType::Git, {"   ", "\t"});
+	const uam::VcsCommitMessageSuggestion suggestion = uam::VcsCommitService().GenerateMessage(app, chat, uam::VcsType::Git, {"", ""});
 
 	UAM_ASSERT(!suggestion.ok);
 	UAM_ASSERT_EQ(suggestion.error, std::string("Select at least one changed file before generating a commit message."));
@@ -3259,17 +3259,19 @@ UAM_TEST(VcsCommitServiceBlocksCopilotWorkerWhileCompatibilityCheckIsPending)
 #endif
 }
 
-UAM_TEST(VcsCommitServiceTrimsSelectedFilesForCommitMessagePrompt)
+UAM_TEST(VcsCommitServiceUsesSelectedFileNamesExactlyInTheCommitMessagePrompt)
 {
 	uam::VcsCommitStatus status;
 	status.active_vcs_type = uam::VcsType::Git;
 	status.branch_or_revision = "main";
 	status.changed_files.push_back({"app.txt", " M", false, 2, 1, false});
+	status.changed_files.push_back({" app.txt ", " M", false, 3, 1, false});
 	status.changed_files.push_back({"other.txt", " M", false, 5, 0, false});
 
 	const std::string prompt = uam::VcsCommitService::BuildCommitMessagePromptForTests(status, {" app.txt ", ""});
 
-	UAM_ASSERT(prompt.find("-  M app.txt +2 -1") != std::string::npos);
+	UAM_ASSERT(prompt.find("-  M  app.txt  +3 -1") != std::string::npos);
+	UAM_ASSERT(prompt.find("-  M app.txt +2 -1") == std::string::npos);
 	UAM_ASSERT(prompt.find("other.txt") == std::string::npos);
 }
 

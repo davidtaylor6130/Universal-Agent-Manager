@@ -473,8 +473,27 @@ describe('merge in progress', () => {
     await act(async () => commit.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'git', { commit: true, message: '' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merge committed as def5678. Nothing was pushed.')
+    expect(host.querySelector('[role="status"]')?.textContent).not.toContain('submodule')
     expect(button('Commit merge')).toBeUndefined()
     expect(button('Merge')).toBeDefined()
+  })
+
+  it('names the submodules a merge commit left on their old commit', async () => {
+    let inProgress = true
+    const merge = vi.fn(async () => { inProgress = false; return { ok: true, conflicts: false, conflictedFiles: [], remainingFiles: ['libs/module'], revision: 'def5678', output: '', error: '' } })
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => status(inProgress ? [{ path: 'shared.txt', status: 'M ' }] : [], inProgress)) as never, mergeVcsBranch: merge })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Commit merge')!.click())
+    const notice = host.querySelector('[role="status"]')?.textContent
+    expect(notice).toContain('Merge committed as def5678.')
+    expect(notice).toContain('This submodule does not match the merge:libs/moduleBefore the next commit, run:git submodule update')
+    expect(notice).toContain('If you moved it yourself, commit it first.')
+    expect([...host.querySelectorAll('[role="status"] code')].map((code) => code.textContent)).toEqual(['libs/module', 'git submodule update'])
+    const writeText = vi.fn(async () => undefined)
+    vi.stubGlobal('navigator', { clipboard: { writeText } })
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Copy command"]')!.click())
+    vi.unstubAllGlobals()
+    expect(writeText).toHaveBeenCalledWith('git submodule update')
   })
 
   it('disables Merge while an update runs', async () => {
