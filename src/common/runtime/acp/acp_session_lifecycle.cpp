@@ -1951,8 +1951,9 @@ WorktreeLaunchPreparationState PrepareAcpWorkspaceForLaunch(AppState& app, AcpSe
 {
 	if (session.running) return WorktreeLaunchPreparationState::Ready;
 	// A reattach starts nothing in the workspace: its process already runs there. Preparing it again needs the host, which
-	// can still be away, and that failure would hold the chat's input for good.
-	if (chat.execution_host_id != uam::execution_hosts::kLocalHostId && (session.recovering_remote_turn || session.recovering_remote_process) &&
+	// can still be away, and that failure would hold the chat's input for good. A branch switch does hold it: the process
+	// must not work on in files that are being replaced.
+	if (!VcsWorkingCopyBeingSwitched(app, chat) && chat.execution_host_id != uam::execution_hosts::kLocalHostId && (session.recovering_remote_turn || session.recovering_remote_process) &&
 	    chat.workspace_isolation_kind != uam::paths::kPendingGitWorktreeIsolationKind && !chat.svn_update_pending)
 	{
 		session.worktree_launch_pending = false;
