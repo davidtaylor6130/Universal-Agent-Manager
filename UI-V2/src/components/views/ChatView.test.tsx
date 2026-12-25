@@ -10965,6 +10965,30 @@ describe('ChatView', () => {
     }
   })
 
+  it('keeps every notice in one scrollable area above the message box, Restore worktree first', () => {
+    useAppStore.setState((state) => ({
+      worktreeCleanup: { questions: [], saved: [{ folder: '/data/worktrees/one', savedAt: '', fileCount: 3, chatIds: ['chat-1'] }] },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], running: false, processing: false, lifecycleState: 'error', lastError: 'The provider stopped.', pendingPermission: null, pendingUserInput: null, turnEvents: [], queueHeld: true,
+        queuedPrompts: [1, 2, 3, 4].map((id) => ({ id: `held-${id}`, revision: 1, text: `Held ${id}`, uamAgentId: 'build', markdownStoreFiles: [], attachments: [], goalMode: false, goalId: '' })) } },
+    }))
+    const host = document.createElement('div'); document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+      const notices = host.querySelector<HTMLElement>('.uam-composer-notices')!
+      const names = Array.from(notices.querySelectorAll('button'), (button) => button.getAttribute('aria-label') ?? button.textContent)
+      expect(names[0]).toBe('Restore worktree')
+      expect(names).toEqual(expect.arrayContaining(['Dismiss composer error', 'Resume queue']))
+      expect(names.filter((name) => name === 'Remove queued prompt')).toHaveLength(4)
+      // The message box stays outside, so it never scrolls away.
+      expect(notices.querySelector('.uam-composer-surface')).toBeNull()
+      expect(notices.parentElement!.querySelector(':scope > .uam-composer-surface')).toBeTruthy()
+    } finally {
+      act(() => root.unmount()); host.remove()
+      useAppStore.setState({ worktreeCleanup: { questions: [], saved: [] } })
+    }
+  })
+
   it('clears transient worktree action messages when the active chat changes', async () => {
     const originalDiscardChatWorktreeChanges = useAppStore.getState().discardChatWorktreeChanges
     const discardChatWorktreeChanges = vi.fn(() => Promise.resolve({ ok: true, message: 'Discarded changes in the chat worktree.', patchPath: '' }))

@@ -4323,9 +4323,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             event.preventDefault()
             questionSubmitRef.current?.()
           }}
-          className={showComposer ? "flex-shrink-0" : "contents"}
+          className={showComposer ? "flex min-h-0 flex-col justify-end" : "contents"}
         >
-            <div className={showComposer ? "uam-chat-content uam-composer-region flex flex-col p-3" : "uam-chat-content flex shrink-0 flex-col"}>
+            <div className={showComposer ? "uam-chat-content uam-composer-region flex flex-col p-3" : "uam-chat-content flex min-h-0 flex-col"}>
             <ConfirmDialog
               open={confirmYolo}
               title="Enable YOLO?"
@@ -4362,6 +4362,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             >
               This deletes the worktree and its branch{session.workspaceBranchName ? <> <span className="font-mono">{session.workspaceBranchName}</span></> : null}, with every uncommitted file and every commit made only there. The chat then works in its original folder again. This cannot be undone.
             </ConfirmDialog>
+            {/* Scrolls when the pane is too short for every notice, so each button stays in reach above the message box. */}
+            <div className="uam-composer-notices">
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">
                 {unsupportedProviderMessage}
@@ -4456,6 +4458,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 onStopRuntime={stopLiveRuntime}
               />
             )}
+            </div>
             {(showComposer || editTabMounted || questionTabMounted) && <div className="uam-composer-tabs" data-workspace={showComposer ? 'true' : undefined}>
             {showComposer && <div className="uam-composer-workspace-tab" data-worktree={isGitWorktree || undefined}>
               <>
