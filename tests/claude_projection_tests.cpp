@@ -2640,6 +2640,40 @@ UAM_TEST(ClaudeQuotaContinuationThatCannotRunSaysWhy)
 #endif
 }
 
+UAM_TEST(ClaudeQuotaSaysWhyWhenClaudeCodeIsSwitchedOff)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	for (const std::string kind : {"stopped", "running", "ssh"})
+	{
+		ClaudeQuotaFixture fixture;
+		PrepareAutomaticQuotaSink(fixture, kind == "ssh");
+		auto& app = fixture.app;
+		auto& chat = app.chats.front();
+		const std::string host = chat.execution_host_id;
+		if (kind == "stopped")
+		{
+			// After a restart the start-up version check skips a provider that is switched off, so it never answers.
+			app.acp_sessions.clear();
+			app.runtime_cli_versions_by_provider_id.clear();
+			UAM_ASSERT(uam::provider_availability::Set(app.settings, "claude-cli", "another-host", false));
+			UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60));
+			UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("waiting")); // Only this chat's own host counts.
+		}
+		UAM_ASSERT(uam::provider_availability::Set(app.settings, "claude-cli", host, false));
+		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 59));
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("waiting")); // It may be switched on again before the reset.
+		UAM_ASSERT(uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60));
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("held"));
+		const nlohmann::json shown = uam::StateSerializer::Serialize(app)["chats"][0]["acpSession"];
+		UAM_ASSERT_EQ(shown["lifecycleState"], nlohmann::json("quota_held"));
+		UAM_ASSERT_EQ(shown["lastError"], nlohmann::json(uam::provider_availability::DisabledReason()));
+		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 120));
+		UAM_ASSERT_EQ(chat.messages.size(), std::size_t{1});
+		UAM_ASSERT(fixture.injected_input.Bytes().empty());
+	}
+#endif
+}
+
 UAM_TEST(ClaudeQuotaContinuesAfterAVersionCheckThatFailed)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI

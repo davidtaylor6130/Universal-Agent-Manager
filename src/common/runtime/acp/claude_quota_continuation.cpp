@@ -593,6 +593,13 @@ namespace uam::acp_detail
 			    !session->claude_live_background_task_ids.empty() || session->claude_self_started_turn || session->queue_held ||
 			    (session->running && (!session->session_ready || session->session_id != owner.native_session_id))))) continue;
 			if (chat->remote_turn_reconnect_pending || chat->remote_stop_cleanup_pending || chat->remote_restart_pending || chat->acp_queue_held) continue;
+			// Checked first: a provider that is switched off is skipped by the version check, so its answer would never come.
+			if (!provider_availability::IsEnabled(app.settings, chat->provider_id, chat->execution_host_id))
+			{
+				HoldQuotaContinuation(app, *chat, provider_availability::DisabledReason());
+				changed = true;
+				continue;
+			}
 			if (chat->execution_host_id == execution_hosts::kLocalHostId)
 			{
 				const std::unordered_map<std::string, CliProviderVersionState>::const_iterator version = app.runtime_cli_versions_by_provider_id.find("claude-cli");
