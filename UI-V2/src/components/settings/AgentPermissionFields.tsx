@@ -1,4 +1,5 @@
 import { useId } from 'react'
+import { COPILOT_ENABLED } from '../../config/buildFeatures'
 import { ChoiceList, ChoiceRow, FieldError, Notice, Reveal, type ChoiceListOption } from '../ui'
 import { AGENT_PERMISSION_PRESETS, COMMAND_GROUPS, agentCommandListError, agentPermissionPreset, agentStartProblem, cleanCommandList, type AgentPermissions } from '../../types/permissionRules'
 import type { AgentDefinition } from './agentDefinitions'
@@ -69,7 +70,9 @@ export function AgentPermissionFields({ draft, disabled, runHere, custom, onKeep
     <Reveal open={limited}>
       {startProblem
         ? <Notice tone="warning" dismissible={false}>{startProblem.message}</Notice>
-        : <Notice dismissible={false}>Starts only in a local Copilot CLI 1.0.112 chat, where every command asks you first. Other providers refuse it, because they can run commands without asking UAM. File edits still follow the chat’s permission level.</Notice>}
+        : <Notice dismissible={false}>{COPILOT_ENABLED
+          ? 'Starts only in a local Copilot CLI 1.0.112 chat, where every command asks you first. Other providers refuse it, because they can run commands without asking UAM.'
+          : 'Does not start in this version of UAM, because its providers can run commands without asking UAM.'} File edits still follow the chat’s permission level.</Notice>}
     </Reveal>
     <SettingsField label="Workspace access">
       <ChoiceRow type="checkbox" label="Can change files" description={imported ? 'Not available: imported from a read-only source.' : 'Edits still follow the chat’s permission level.'}
