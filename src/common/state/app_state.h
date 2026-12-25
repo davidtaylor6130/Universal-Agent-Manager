@@ -1378,6 +1378,16 @@ namespace uam
 			m_state->running.fetch_sub(1);
 			return {};
 		}
+		/// Hold for a branch switch, which can take an hour but leaves work outside its folder free to run.
+		std::shared_ptr<void> HoldForSwitch() const
+		{
+			std::shared_ptr<void> running = Hold();
+			if (!running) return {};
+			m_state->switches.fetch_add(1);
+			void* const token = running.get();
+			// The switch count goes first, so no other work is ever taken for the switch.
+			return std::shared_ptr<void>(token, [running = std::move(running), state = m_state](void*) mutable { state->switches.fetch_sub(1); running.reset(); });
+		}
 		/// Held from the moment work is queued until it has run or been dropped.
 		std::shared_ptr<void> Queue() const { m_state->queued.fetch_add(1); return Token(&State::queued); }
 		std::shared_ptr<void> Fence() const { m_state->fences.fetch_add(1); return Token(&State::fences); }
@@ -1385,11 +1395,14 @@ namespace uam
 		bool expired() const { return m_state->running.load() == 0; }
 		/// Nothing is running or waiting to run.
 		bool idle() const { return expired() && m_state->queued.load() == 0; }
+		/// As idle, not counting branch switches.
+		bool IdleBesidesSwitches() const { return m_state->queued.load() == 0 && m_state->running.load() <= m_state->switches.load(); }
 
 	  private:
 		struct State
 		{
 			std::atomic<int> running{0};
+			std::atomic<int> switches{0};
 			std::atomic<int> queued{0};
 			std::atomic<int> fences{0};
 		};

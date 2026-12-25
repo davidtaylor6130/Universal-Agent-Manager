@@ -428,7 +428,7 @@ void UamQueryHandler::ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, co
 	// branch_switch_folders, because an SVN switch can take an hour.
 	request->lease = m_app.worktree_retention_gate.TryAcquireMutation();
 	if (!request->lease) { cb->Failure(409, "Workspace cleanup is finishing; try again shortly."); return; }
-	if (!uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id).Hold(request->remote_vcs_lease))
+	if (!uam::query_handler_internal::QueueRemoteVcsWork(m_app, request->chat.execution_host_id).HoldForSwitch(request->remote_vcs_lease))
 	{ cb->Failure(409, uam::query_handler_internal::kRemoteHelperSetupRunning); return; }
 	m_app.worktree_operation_chat_ids.insert(chat->id);
 	m_app.branch_switch_folders[chat->id] = uam::paths::ResolveWorkspaceRootPath(m_app, *chat);

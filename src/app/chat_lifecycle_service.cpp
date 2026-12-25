@@ -2742,9 +2742,14 @@ namespace
 		bool remote_stop_started = false;
 		for (const ChatSession* chat : deleted.chats)
 		{
+			if (uam::VcsWorkingCopyBeingSwitched(app, *chat))
+			{
+				app.status_line = "Wait for the chat worktree operation to finish.";
+				return false;
+			}
 			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
 			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.IdleBesidesSwitches())
 			{
 				app.status_line = "Wait for the workspace operation to finish.";
 				return false;
@@ -2802,7 +2807,7 @@ namespace
 			deleted.chats.push_back(chat);
 			CancelWorktreeLaunchPreparation(app, id);
 			CancelGitPortRequest(app, id);
-			if (app.worktree_operation_chat_ids.contains(id))
+			if (app.worktree_operation_chat_ids.contains(id) || uam::VcsWorkingCopyBeingSwitched(app, *chat))
 			{
 				app.status_line = "Wait for the chat worktree operation to finish.";
 				return false;
@@ -2830,7 +2835,7 @@ namespace
 			}
 			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
 			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.IdleBesidesSwitches())
 			{
 				app.status_line = "Wait for the workspace operation to finish.";
 				return false;

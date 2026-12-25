@@ -1380,6 +1380,7 @@ UAM_TEST(BranchSwitchClosesOnlyItsOwnFolderToOtherChats)
 	added.execution_host_id = "ssh-host";
 	app.chats.push_back(added);
 	const auto chat = [&](const std::string& id) -> ChatSession& { return *ChatDomainService().FindChatById(app, id); };
+	const auto deletable = [&](const std::string& id) { uam::WorkspaceDeletionTask task; return uam::PrepareChatDeletion(app, {id}, task); };
 
 	const std::shared_ptr<uam::WorkspaceLeaseGate::Lease> lease = app.worktree_retention_gate.TryAcquireMutation();
 	app.worktree_operation_chat_ids.insert("switching");
@@ -1395,9 +1396,37 @@ UAM_TEST(BranchSwitchClosesOnlyItsOwnFolderToOtherChats)
 	for (const char* action : {"commitVcsChanges", "updateVcsWorkspace", "createSession"})
 		UAM_ASSERT(uam::cef::PendingOperationRefusal(action, uam::VcsWorkingCopyBeingSwitched(app, chat("other")), true, false).empty());
 	UAM_ASSERT(uam::cef::PendingOperationRefusal("cancelVcsRequest", true, true, false).empty());
+	UAM_ASSERT(!deletable("switching"));
+	UAM_ASSERT(!deletable("added"));
 	// Neither the switched folder's own record nor another one can be pointed at different files meanwhile.
 	UAM_ASSERT(!RenameFolderById(app, "folder-switching", "switching", uam::paths::Utf8PathString(moved)));
 	UAM_ASSERT(!RenameFolderById(app, "folder-other", "other", uam::paths::Utf8PathString(switched / "below")));
+
+	// On an SSH host the switch keeps helper setup away all the while, but only other work there holds a deletion back.
+	{
+		app.branch_switch_folders["switching-remote"] = "/srv/switched";
+		for (const char* id : {"switching-remote", "below-remote", "elsewhere-remote"})
+		{
+			ChatSession on_host;
+			on_host.id = id;
+			on_host.execution_host_id = "ssh-host";
+			on_host.workspace_directory = std::string(id) == "switching-remote" ? "/srv/switched" : std::string(id) == "below-remote" ? "/srv/switched/below" : "/srv/elsewhere";
+			app.chats.push_back(on_host);
+		}
+		const uam::RemoteVcsActivity& host = app.remote_vcs_operation_leases_by_host_id["ssh-host"];
+		std::shared_ptr<void> held = host.HoldForSwitch();
+		UAM_ASSERT(!host.expired() && !host.idle());
+		UAM_ASSERT(!deletable("below-remote"));
+		std::shared_ptr<void> commit = host.Hold();
+		UAM_ASSERT(!deletable("elsewhere-remote"));
+		commit.reset();
+		if (!deletable("elsewhere-remote")) throw TestFailure(app.status_line);
+		held.reset();
+		UAM_ASSERT(host.idle());
+		const std::shared_ptr<void> fence = host.Fence();
+		UAM_ASSERT(!host.HoldForSwitch() && host.idle());
+		app.branch_switch_folders.erase("switching-remote");
+	}
 
 	app.worktree_operation_chat_ids.clear();
 	app.branch_switch_folders.clear();

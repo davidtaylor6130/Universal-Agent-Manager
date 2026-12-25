@@ -1055,6 +1055,7 @@ UAM_TEST(BranchSwitchLeavesOtherChatsUsableAndStopsOnCancelOrQuit)
 	const fs::path root = fs::canonical(temp.root), repository = root / "repository", bin = root / "bin", pids = root / "switch.pids", cleanups = root / "cleanups";
 	const fs::path switching = root / "switching", elsewhere = root / "elsewhere";
 	fs::create_directories(bin);
+	fs::create_directories(root / "unrelated");
 	const std::string url = SvnFileUrlForTest(repository);
 	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
 	UAM_ASSERT(RunTestCommand("svn mkdir --non-interactive -m layout " + url + "/trunk " + url + "/branches " + url + "/branches/next"));
@@ -1128,6 +1129,18 @@ UAM_TEST(BranchSwitchLeavesOtherChatsUsableAndStopsOnCancelOrQuit)
 	succeeds("updateVcsWorkspace", {{"chatId", "elsewhere"}, {"vcsType", "svn"}, {"requestId", "update"}});
 	succeeds("createSession", {{"folderId", "folder-elsewhere"}, {"providerId", "codex-cli"}, {"title", "Meanwhile"}});
 	UAM_ASSERT_EQ(app.chats.size(), std::size_t{3});
+	// Folders and chats elsewhere can be deleted too, but nothing of the switched folder.
+	succeeds("createFolder", {{"title", "Unrelated"}, {"directory", (root / "unrelated").string()}});
+	const std::string unrelated = app.folders.back().id;
+	succeeds("deleteSession", {{"chatId", "elsewhere"}});
+	succeeds("deleteFolder", {{"folderId", unrelated}});
+	UAM_ASSERT(ChatDomainService().FindFolderById(app, unrelated) == nullptr);
+	UAM_ASSERT_EQ(app.chats.size(), std::size_t{2});
+	{
+		const CefRefPtr<RecordingInstructionCallback> refused = invoke("deleteFolder", {{"folderId", "folder-switching"}});
+		await(refused);
+		UAM_ASSERT_EQ(refused->body, std::string("Wait for the chat worktree operation to finish."));
+	}
 	// The folder being switched stays closed, also to a chat made in it meanwhile.
 	succeeds("createSession", {{"folderId", "folder-switching"}, {"providerId", "codex-cli"}, {"title", "Below"}});
 	for (const std::string& id : {std::string("switching"), app.chats.back().id})
