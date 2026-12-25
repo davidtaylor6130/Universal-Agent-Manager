@@ -3153,7 +3153,7 @@ namespace uam
 			    {"annotations", {{"readOnlyHint", true}}},
 			    {"description", "SVN through Git: list this chat's commits that svn_publish would write to SVN (subject and files, oldest first) with the SVN path. Changes nothing. Only for a chat that works on a UAM SVN mirror."}};
 			nlohmann::json svn_pull = MutationToolSchema("svn_pull", nlohmann::json::object(), nlohmann::json::array());
-			svn_pull["description"] = "SVN through Git: pull new SVN revisions into this chat's mirror. Writes nothing to SVN and never changes your branch or files; afterwards rebase onto the upstream (svn/<path>) yourself. Below YOLO the user must Allow it in UAM first.";
+			svn_pull["description"] = "SVN through Git: pull new SVN revisions into this chat's mirror. Writes nothing to SVN and never changes your branch or files; afterwards rebase onto the upstream the reply names (svn/<path>, percent-encoded where the SVN path has dots or spaces) yourself. Below YOLO the user must Allow it in UAM first.";
 			nlohmann::json svn_publish = MutationToolSchema("svn_publish", {{"commits", {{"type", "array"}, {"items", {{"type", "string"}}},
 			    {"description", "The commit ids exactly as the last svn_publish_preview listed them, in that order."}}}}, {"commits"});
 			svn_publish["description"] = "SVN through Git: publish this chat's commits as SVN revisions, one per commit, in order, with their messages. Call svn_publish_preview first and pass its list unchanged. Below YOLO the user approves the whole list on one card; a changed list (new commits, a rebase) needs a new preview and approval. Stops and asks for svn_pull when SVN has newer revisions; failures keep every Git commit.";

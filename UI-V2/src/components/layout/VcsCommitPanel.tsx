@@ -1036,7 +1036,7 @@ export function VcsCommitPanel() {
       setPublish(null)
       setNoticeTone('warning')
       setNotice(next && !next.ok ? `The branch changed, and its commits could not be read again: ${next.error}`
-        : next?.rebaseRequired ? `The branch changed. Rebase onto svn/${next.svnPath} first.`
+        : next?.rebaseRequired ? `The branch changed. Rebase onto ${next.svnPath || 'the repository root'} first.`
         : 'The branch changed and has no commits left to publish.')
       setNoticeLines([])
       await refresh(selectedVcsType, true)
@@ -1181,7 +1181,10 @@ export function VcsCommitPanel() {
             </Button>
             </span>
           </div>}
-          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>Rebase onto svn/{mirror.svnPath} first.</p>}
+          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
+            Rebase onto {mirror.svnPath || 'the repository root'} first: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>git rebase {mirror.upstream}</code>
+            {mirror.upstream.includes('%') && ' (Git needs the % codes)'}
+          </p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn
               ? `Commits stay in this hidden copy. Publishing to SVN happens after you port the chat's changes back to ${snapshotSourceName}${historyAvailable || updateAvailable ? '; SVN history and Update use that working copy' : ''}.`
@@ -1468,7 +1471,7 @@ export function VcsCommitPanel() {
             <span className="block font-medium" style={{ color: 'var(--text)' }}>{commit.subject || commit.commit.slice(0, 12)}</span>
             {commit.files.length > 0 && <ul aria-label={`Files in ${commit.subject || commit.commit.slice(0, 12)}`} className="mt-1 font-mono text-xs" style={{ color: 'var(--text-2)' }}>
               {/* Every file of every commit, in full (David, 2026-12-15): the dialog body scrolls when the list is long. */}
-              {commit.files.map((file) => <li key={file} className="break-words">{file}</li>)}
+              {commit.files.map((file) => <li key={file} className="whitespace-pre-wrap break-words">{file}</li>)}
             </ul>}
           </li>)}
         </ol>

@@ -1254,10 +1254,12 @@ export interface SvnMirrorState {
   error: string
   mirror: boolean
   svnPath: string
+  /** The upstream as Git names it (`svn/branches/rel-1%2E0`): what the chat rebases onto. */
+  upstream: string
   branch: string
   revision: number
   commits: SvnMirrorCommit[]
-  /** The branch must be rebased onto svn/<svnPath> before it can be published; `commits` is then empty. */
+  /** The branch must be rebased onto `upstream` before it can be published; `commits` is then empty. */
   rebaseRequired: boolean
 }
 
