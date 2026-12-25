@@ -501,6 +501,11 @@ UAM_TEST(RemoteActionsWorkWhereTheHelperCannotInspectAFolder)
 	UAM_ASSERT(RunTestCommand("svn mkdir --parents -m layout " + ShellQuoteForTest(url + "/trunk") + " " + ShellQuoteForTest(url + "/branches/topic")));
 	UAM_ASSERT(RunTestCommand("svn checkout " + ShellQuoteForTest(url + "/trunk") + " " + ShellQuoteForTest(checkout.string())));
 	chat.workspace_directory = checkout.string();
+	ChatFolder folder; // Branches are listed for the project folder itself.
+	folder.id = chat.folder_id = "ssh-svn-folder";
+	folder.directory = chat.workspace_directory;
+	folder.execution_host_id = chat.execution_host_id;
+	fixture.app.folders.push_back(folder);
 	ScopedEnvVar executable("UAM_PRIVATE_WORKTREE_FIXTURE", PlatformServicesFactory::Instance().process_service.ResolveCurrentExecutablePath().string());
 	ScopedEnvVar log("UAM_PRIVATE_WORKTREE_BRIDGE_LOG", (root / "bridge.log").string());
 	ScopedEnvVar mode("UAM_PRIVATE_WORKTREE_OUTCOME", "inspection-error");
