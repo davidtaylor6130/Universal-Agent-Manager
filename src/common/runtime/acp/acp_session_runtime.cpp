@@ -4545,6 +4545,19 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return true;
 	}
 
+	/** True while a failed provider restarts with a message it was never given: the restart sends that message by itself, so there
+	    is nothing for a steer to stop. Local only, where an unwritten request proves the provider can't have the message. */
+	static bool RestartStillSendsMessage(const AcpSessionState& session, const ChatSession& chat)
+	{
+		const bool restarting = session.reconnect_pending || session.crash_restart_attempts > 0 || session.reconnect_first_failure_turn_serial == session.turn_serial;
+		if (!restarting || chat.execution_host_id != uam::execution_hosts::kLocalHostId || !session.processing || session.prompt_request_id != 0 ||
+		    session.queued_prompt.empty() || !session.transport_ownership_error.empty() || acp_detail::HasPendingAcpColdLaunch(session)) return false;
+		const int index = session.turn_user_message_index;
+		if (index < 0 || index >= static_cast<int>(chat.messages.size())) return false;
+		const Message& row = chat.messages[static_cast<std::size_t>(index)];
+		return row.role == MessageRole::User && row.acp_prompt_not_sent && !row.acp_prompt_discarded;
+	}
+
 	bool SteerAcpPrompt(AppState& app, const std::string& chat_id, const std::string& text, const std::vector<std::string>& markdown_store_files, const std::vector<MessageAttachment>& attachments, bool goal_mode, std::string* error_out, const std::string& goal_id, bool computer_use_mode)
 	{
 		if (const auto* initial_chat = ChatDomainService().FindChatById(app, chat_id); initial_chat && !AgentRunScheduler::InitialSendAllowed(app, *initial_chat, std::string{}))
@@ -4626,6 +4639,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			chat->acp_queued_prompts.assign(existing_queue.begin(), existing_queue.end());
 			return false;
 		}
+		if (RestartStillSendsMessage(session, *chat)) return true;
 		if (!CancelAcpTurn(app, chat_id, error_out, true, true, false))
 		{
 			session.queued_user_prompts = existing_queue;
@@ -5070,7 +5084,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			session->lifecycle_state = kAcpLifecycleStarting;
 			return true;
 		}
-		if (deferred_queue) return true;
+		if (deferred_queue || RestartStillSendsMessage(*session, *chat)) return true;
 		if (!uam::AcpSessionHasActiveTurn(*session))
 			return DrainNextQueuedAcpUserPrompt(app, *session, *chat);
 		if (!CancelAcpTurn(app, chat_id, error_out, true, true, false))

@@ -13144,11 +13144,15 @@ UAM_TEST(AcpRetriedMessageStoppedAfterDeliveryIsNotOfferedAgain)
 
 UAM_TEST(AcpSteerWhileTheProviderRestartsAfterACrashIsDelivered)
 {
-	// The provider fails while it starts, before the first message reached it, or dies during that message's turn.
-	for (const bool delivered : {false, true})
+	// The first message reached the provider that died or the one started after it, or it still waits: for the next start,
+	// for a start that is under way after a refused setup, or for the immediate start after an exit.
+	enum class Crash { Delivered, DeliveredByRestart, WaitingForStart, StartingAgain, StartingAtOnce };
+	for (const Crash crash : {Crash::Delivered, Crash::DeliveredByRestart, Crash::WaitingForStart, Crash::StartingAgain, Crash::StartingAtOnce})
 	for (const bool queued : {true, false})
 	{
-		StartingProviderFixture fixture(kRejectStart, delivered ? 0 : 1);
+		const bool delivered = crash == Crash::Delivered || crash == Crash::DeliveredByRestart;
+		const bool at_once = crash == Crash::StartingAtOnce || crash == Crash::DeliveredByRestart;
+		StartingProviderFixture fixture(at_once ? "exit 1" : kRejectStart, crash == Crash::Delivered ? 0 : 1);
 		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
 		// The restart is held from the poll that schedules it, so the steer always arrives before it.
 		const auto hold_restart = [&]
@@ -13159,21 +13163,38 @@ UAM_TEST(AcpSteerWhileTheProviderRestartsAfterACrashIsDelivered)
 		};
 		send("Crashed message.");
 		if (delivered) UAM_ASSERT(fixture.PollUntil([&] { return fixture.Received("Crashed message.") == 1 && fixture.Session().prompt_request_id != 0; }));
+		else if (at_once) UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().crash_restart_attempts == 1; }));
 		else UAM_ASSERT(fixture.PollUntil(hold_restart));
 		send("Queued message.");
 		if (queued) send("Steered message.");
-		if (delivered)
+		if (crash == Crash::Delivered)
 		{
 			UAM_ASSERT_EQ(kill(fixture.Session().child_pid, SIGKILL), 0);
 			UAM_ASSERT(fixture.PollUntil([&] { return hold_restart() && fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
 		}
+		if (crash == Crash::StartingAgain)
+		{
+			fixture.Session().reconnect_not_before_time_s = 0.0;
+			UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().reconnect_pending; }));
+		}
+		const int running_request = fixture.Session().prompt_request_id;
+		if (!delivered) UAM_ASSERT(running_request == 0 && fixture.Chat().messages.front().acp_prompt_not_sent);
 		if (queued) UAM_ASSERT(uam::SteerQueuedAcpPrompt(fixture.app, fixture.Chat().id, 1, &fixture.error));
 		else UAM_ASSERT(uam::SteerAcpPrompt(fixture.app, fixture.Chat().id, "Steered message.", {}, {}, false, &fixture.error));
+		if (crash == Crash::DeliveredByRestart)
+		{
+			UAM_ASSERT(fixture.Session().cancel_requested); // A steer still stops a turn the provider has.
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, fixture.Session(), fixture.Chat(),
+			    nlohmann::json{{"jsonrpc", "2.0"}, {"id", running_request}, {"result", {{"stopReason", "cancelled"}}}}.dump()));
+		}
 		fixture.Session().reconnect_not_before_time_s = 0.0; // The held wait passes.
-		fixture.ExpectDelivered({"Steered message.", "Queued message."});
-		UAM_ASSERT_EQ(fixture.Received("Crashed message."), delivered ? 1 : 0);
-		// A steer replaces the message it stops, so one the provider never got stays in the chat as Not sent.
-		UAM_ASSERT(uam::KnownUnsentAcpMessageIndices(fixture.app, fixture.Chat()) == (delivered ? std::vector<int>{} : std::vector<int>{0}));
+		// A message the provider never got goes out on the restart, ahead of the steer; one it had is not sent twice.
+		fixture.ExpectDelivered(delivered ? std::vector<std::string>{"Steered message.", "Queued message."}
+		                                  : std::vector<std::string>{"Crashed message.", "Steered message.", "Queued message."});
+		UAM_ASSERT_EQ(fixture.Received("Crashed message."), 1);
+		UAM_ASSERT_EQ(fixture.Launches(), 2);
+		UAM_ASSERT(uam::KnownUnsentAcpMessageIndices(fixture.app, fixture.Chat()).empty());
+		UAM_ASSERT_EQ(std::ranges::count(fixture.Chat().messages, MessageRole::User, &Message::role), 3);
 	}
 }
 
