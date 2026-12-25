@@ -7872,7 +7872,12 @@ For desktop observation and input, use only the provider's built-in controller; 
 		if (session->local_stop_pending)
 		{
 			for (AsyncAcpProcessStopTask& task : app.acp_process_stop_tasks)
-				if (task.chat_id == chat_id) ForceUnconfirmedAcpProcessStop(task);
+			{
+				if (task.chat_id != chat_id) continue;
+				// This later stop also ends the queue a timed-out cancel kept to send next.
+				if (!preserve_held_queue) task.preserve_queued_prompts = false;
+				ForceUnconfirmedAcpProcessStop(task);
+			}
 			return false;
 		}
 		if (!session->remote_stop_pending && !session->remote_stop_unconfirmed) { session->stop_purpose = purpose; session->stop_outcome = platform::ProcessStopOutcome::Unknown; }

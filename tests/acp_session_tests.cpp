@@ -13120,6 +13120,38 @@ UAM_TEST(AcpSteerWhoseCancelTimesOutBesideASubAgentIsStillDelivered)
 	}
 }
 
+namespace
+{
+	/// <summary>Steers the second queued message while a sub-agent runs; the cancel times out and the stop waits for the exit.</summary>
+	void SteerIntoATimedOutCancel(StartingProviderFixture& fixture)
+	{
+		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
+		send("Running message.");
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Received("Running message.") == 1 && fixture.Session().prompt_request_id != 0; }));
+		send("Queued message.");
+		send("Steered message.");
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		fixture.Session().claude_live_background_task_ids.insert("sub-agent");
+		UAM_ASSERT(uam::SteerQueuedAcpPrompt(fixture.app, fixture.Chat().id, 1, &fixture.error));
+		fixture.Session().cancel_requested_time_s = 0.001; // The stand-in never answers the cancel.
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().local_stop_pending; }));
+	}
+}
+
+UAM_TEST(AcpStopWhileATimedOutCancelStopsTheProviderEndsTheQueue)
+{
+	StartingProviderFixture fixture("exit 1", 0);
+	SteerIntoATimedOutCancel(fixture);
+	(void)uam::StopAcpSession(fixture.app, fixture.Chat().id);
+	UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().local_stop_pending && fixture.app.acp_process_stop_tasks.empty(); }));
+	(void)fixture.PollUntil([] { return false; }, 0.5);
+	UAM_ASSERT(!fixture.Session().running && !fixture.Session().reconnect_pending && !fixture.Session().queue_held);
+	UAM_ASSERT(fixture.Session().queued_user_prompts.empty() && fixture.Chat().acp_queued_prompts.empty());
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+	UAM_ASSERT_EQ(fixture.Received("Steered message.") + fixture.Received("Queued message."), 0);
+	UAM_ASSERT_EQ(uam::KnownUnsentAcpMessageIndices(fixture.app, fixture.Chat()).size(), static_cast<std::size_t>(2));
+}
+
 UAM_TEST(AcpRetriedMessageStoppedAfterDeliveryIsNotOfferedAgain)
 {
 	for (const bool retry_last : {true, false})
