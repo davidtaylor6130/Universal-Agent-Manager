@@ -366,6 +366,36 @@ describe('NewChatBranchPicker', () => {
       expect(labels()).toHaveLength(3)
     })
 
+    it('hands over the refreshed list\'s context for a branch chosen before the refresh', async () => {
+      const onSvnChange = vi.fn()
+      send.mockImplementation(reply() as never)
+      const props = { svnAvailable: true, onSvnChange, svnValue: '^/branches/newest' }
+      await act(async () => render({ svnAvailable: true, onSvnChange }))
+      choose('newest')
+      await act(async () => render(props))
+      expect(onSvnChange).toHaveBeenCalledTimes(1)
+      // Someone commits elsewhere in the repository, so the switch is only accepted with the newer revision.
+      const newer = { ...listed, repositoryRevision: '10' }
+      const refreshed = reply()
+      send.mockImplementation(((request: Parameters<typeof refreshed>[0]) => refreshed(request).then((response) =>
+        'svnContext' in response.data && response.data.svnContext === listed ? { ...response, data: { ...response.data, svnContext: newer } } : response)) as never)
+      const refresh = () => act(async () => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent === 'Refresh branches')!.click())
+      await refresh()
+      expect(onSvnChange).toHaveBeenCalledTimes(2)
+      expect(onSvnChange).toHaveBeenLastCalledWith({ path: '^/branches/newest', context: newer })
+      // A refresh that fails keeps both the list and the choice.
+      send.mockResolvedValue({ ok: false, error: 'Unreachable.' })
+      await refresh()
+      expect(onSvnChange).toHaveBeenCalledTimes(2)
+    })
+
+    it('says why the branches could not be listed', async () => {
+      const reason = 'Could not verify the full SVN working-copy root. This working copy has more files and folders than UAM can check.'
+      send.mockImplementation(((request: { action: string }) => Promise.resolve(request.action === 'getWorkspaceVcsContext' ? { ok: true, data: { vcs: 'svn' } } : { ok: false, error: reason })) as never)
+      await act(async () => render({ svnAvailable: true }))
+      expect(host.textContent).toContain(`SVN branches could not be listed; the chat starts on the working copy's current branch. ${reason}`)
+    })
+
     it('greys the other branches with the reason when another chat uses the working copy', async () => {
       const refusal = 'Another chat uses this SVN working copy; use a separate working copy before switching.'
       send.mockImplementation(reply(refusal) as never)

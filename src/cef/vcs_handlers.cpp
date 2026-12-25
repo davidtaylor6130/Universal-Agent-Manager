@@ -341,6 +341,7 @@ namespace
 			    {"binary", file.binary},
 			    {"contentFingerprint", file.content_fingerprint},
 			    {"external", file.external},
+			    {"blocksIncoming", file.blocks_incoming},
 			});
 			if (!file.commit_with.empty()) files.back()["commitWith"] = file.commit_with;
 			if (!file.commit_blocked.empty()) files.back()["commitBlocked"] = file.commit_blocked;
@@ -1580,7 +1581,7 @@ void UamQueryHandler::HandleMergeVcsBranch(CefRefPtr<CefBrowser> browser, const 
 		                 nlohmann::json previewed = nlohmann::json::array();
 		                 for (const uam::VcsHistoryPath& row : result.previewed) previewed.push_back({{"action", row.action}, {"path", row.path}});
 		                 return AsyncDisplaySuccess(WithOptionalRequestId(nlohmann::json{{"ok", true}, {"conflicts", result.conflicts}, {"upToDate", result.up_to_date}, {"conflictedFiles", result.conflicted_files}, {"remainingFiles", result.remaining_files}, {"revision", result.revision}, {"output", result.output},
-		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"skipped", result.skipped}}, request_id));
+		                     {"target", result.target}, {"sources", std::move(sources)}, {"previewed", std::move(previewed)}, {"skipped", result.skipped}, {"revisionsLeft", result.revisions_left}}, request_id));
 	                 },
 	                 [this, browser, fenced, request_id, stop](AsyncCefResult& result)
 	                 {

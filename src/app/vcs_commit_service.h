@@ -58,6 +58,9 @@ namespace uam
 		bool folder = false;
 		/// SVN: a deleted, copied, moved or replaced folder. SVN commits it whole, with contents the list does not show.
 		bool whole_folder = false;
+		/// SVN tree conflict: an update brought in an item where this unversioned one was. svn has scheduled the repository's for
+		/// deletion, so the conflict is settled by keeping either version, never by leaving it as it is.
+		bool blocks_incoming = false;
 	};
 
 	/// Both Git and SVN files claim the workspace. `follow` is what the person chose: `git`, `svn`, `svn-git` for SVN
@@ -291,6 +294,9 @@ namespace uam
 		std::vector<VcsHistoryPath> previewed;
 		/// SVN Merge: incoming paths svn left out because something it does not track was in the way. The merge is not complete.
 		std::vector<std::string> skipped;
+		/// SVN Preview and Merge: svn stops at the first conflicts when it merges in steps, so the source has later revisions that
+		/// this merge does not bring in. Merging again after this one is resolved and committed brings them in.
+		bool revisions_left = false;
 		/// SVN Commit: refused because this branch has newer commits; Update runs despite the merge, and then the commit can.
 		bool update_needed = false;
 		std::string output;

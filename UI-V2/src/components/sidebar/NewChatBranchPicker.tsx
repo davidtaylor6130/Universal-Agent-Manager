@@ -31,15 +31,19 @@ function isSvnContext(value: unknown): value is SvnBranchContext {
   return ['directory', 'url', 'repository', 'uuid', 'revision', 'parent', 'repositoryRevision'].every((key) => typeof record[key] === 'string')
 }
 
-/** Lists the layout's branches for a new chat in the workspace; resolves to undefined when it is not an SVN working copy. */
-async function readSvnBranches(folderId: string): Promise<SvnListing | undefined> {
+/** Native checks every file of the working copy first, which takes a while on a large one; its own limits end it sooner. */
+const SVN_READ_LIMIT_MS = 300_000
+
+/** Lists the layout's branches for a new chat in the workspace; resolves to the reason (empty when none was given) when it cannot. */
+async function readSvnBranches(folderId: string): Promise<SvnListing | string> {
   type Reply = { vcsType?: string; svnContext?: unknown; svnBranchLocations?: { branches?: unknown }; branches?: unknown; svnSwitchRefusal?: unknown }
-  const located = await boundedRead(sendToCEF<Reply>({ action: 'listChatBranches', payload: { folderId, vcsType: 'svn', svnParent: '' } }, false), 'Branches did not load in time.')
-  if (!located.ok || located.data?.vcsType !== 'svn' || !isSvnContext(located.data.svnContext)) return undefined
+  const located = await boundedRead(sendToCEF<Reply>({ action: 'listChatBranches', payload: { folderId, vcsType: 'svn', svnParent: '' } }, false), 'Branches did not load in time.', SVN_READ_LIMIT_MS)
+  if (!located.ok) return located.error ?? ''
+  if (located.data?.vcsType !== 'svn' || !isSvnContext(located.data.svnContext)) return ''
   const parent = located.data.svnBranchLocations?.branches
   const base: SvnListing = { context: located.data.svnContext, branches: [], refusal: typeof located.data.svnSwitchRefusal === 'string' ? located.data.svnSwitchRefusal : '', note: '' }
   if (typeof parent !== 'string' || !parent) return { ...base, note: "Set this repository's branches folder in Settings, under SVN repository layouts, to list its branches." }
-  const listed = await boundedRead(sendToCEF<Reply>({ action: 'listChatBranches', payload: { folderId, vcsType: 'svn', svnParent: parent } }, false), 'Branches did not load in time.')
+  const listed = await boundedRead(sendToCEF<Reply>({ action: 'listChatBranches', payload: { folderId, vcsType: 'svn', svnParent: parent } }, false), 'Branches did not load in time.', SVN_READ_LIMIT_MS)
   if (!listed.ok || !isSvnContext(listed.data?.svnContext) || !Array.isArray(listed.data?.branches)) return { ...base, note: listed.error || `The branches in ${parent} could not be listed.` }
   const branches = listed.data.branches.flatMap((entry) => {
     if (!entry || typeof entry !== 'object') return []
@@ -106,6 +110,8 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
     onUndecidedChange?.(undecided)
     return () => onUndecidedChange?.(false)
   }, [undecided, onUndecidedChange])
+  // Why the SVN branches could not be listed, shown while there is no list.
+  const [svnFailure, setSvnFailure] = useState('')
   // Which preference picked the branch shown as preselected, for its helper line.
   const [autoReason, setAutoReason] = useState<'recent' | 'ahead'>('ahead')
   // While the SVN list is open its header carries the refusal, so the line under the field is hidden from screen readers.
@@ -126,8 +132,10 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
     let busyRetry: ReturnType<typeof setTimeout> | undefined
     setLoading(true)
     setSettled(false)
-    const finishSvn = (listing: SvnListing | undefined) => {
+    const finishSvn = (result: SvnListing | string) => {
       if (cancelled) return
+      const listing = typeof result === 'string' ? undefined : result
+      setSvnFailure(typeof result === 'string' ? result : '')
       // A refresh that cannot list keeps the list already shown.
       setSvn((previous) => listing ?? previous)
       if (listing && listing.branches.length > 0) setListed(true)
@@ -144,8 +152,8 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
       }, () => undefined) : Promise.resolve(undefined)
       void checked.then((found) => {
         if (cancelled) return
-        if (found?.follow === '' || found?.follow === 'git') { setSvn(undefined); finishSvn(undefined); return }
-        return readSvnBranches(folderId).then(finishSvn, () => finishSvn(undefined))
+        if (found?.follow === '' || found?.follow === 'git') { setSvn(undefined); finishSvn(''); return }
+        return readSvnBranches(folderId).then(finishSvn, () => finishSvn(''))
       })
       return () => { cancelled = true }
     }
@@ -167,7 +175,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
       if (next && next.vcs !== 'svn') setSvn(undefined)
       if (next?.vcs === 'svn' && svnAvailable) {
         setContext(next)
-        void readSvnBranches(folderId).then(finishSvn, () => finishSvn(undefined))
+        void readSvnBranches(folderId).then(finishSvn, () => finishSvn(''))
         return
       }
       if (next?.vcs === 'git' && !next.detached) {
@@ -231,10 +239,16 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
     if (disabled || loading || unavailableReason || value === undefined || (!context && !settled)) return
     if (!ready || (value !== '' && !attachedContext?.localBranches.some((branch) => branch.name === value))) onChange(undefined)
   }, [disabled, loading, unavailableReason, value, context, settled, ready, attachedContext, onChange])
-  // While creation is in progress the submitted SVN choice stands; a refreshed list that lost it clears it.
+  // While creation is in progress the submitted SVN choice stands. Otherwise a refreshed list that lost it clears it, and one
+  // that still has it hands over the list's own context: the switch is refused unless it names the revision last listed.
+  const svnContextSent = useRef<SvnBranchContext>()
   useEffect(() => {
     if (disabled || loading || !svn || svnValue === undefined) return
     if (!svn.branches.some((branch) => branch.path === svnValue && !branch.current) || svn.refusal) onSvnChange?.(undefined)
+    else if (svnContextSent.current !== svn.context) {
+      svnContextSent.current = svn.context
+      onSvnChange?.({ path: svnValue, context: svn.context })
+    }
   }, [disabled, loading, svn, svnValue, onSvnChange])
 
   if (svn && svnAvailable) {
@@ -270,6 +284,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
           options={svnOptions}
           onChange={(next) => {
             const branch = svn.branches.find((entry) => `svn:${entry.path}` === next)
+            svnContextSent.current = svn.context
             onSvnChange?.(branch ? { path: branch.path, context: svn.context } : undefined)
           }}
         />
@@ -296,7 +311,7 @@ export function NewChatBranchPicker({ folderId, defaultBranch, value, onChange, 
   }
 
   const message = (loading ? 'Loading branches…' : unavailableReason) || (context?.vcs === 'svn'
-    ? svnAvailable ? "SVN branches could not be listed; the chat starts on the working copy's current branch." : 'Enable SVN in Version Control settings to choose an SVN branch.'
+    ? svnAvailable ? `SVN branches could not be listed; the chat starts on the working copy's current branch.${svnFailure ? ` ${svnFailure}` : ''}` : 'Enable SVN in Version Control settings to choose an SVN branch.'
     : undecided ? 'Branches are listed once you choose Git or SVN.'
     : context?.vcs === '' ? 'This workspace has no enabled Git repository.'
     : attachedContext ? "The chat's isolated worktree starts from the chosen branch."

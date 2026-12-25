@@ -1687,12 +1687,14 @@ namespace uam
 			// would let a commit publish them, so they are hidden and refused until the conflict is resolved.
 			std::string leftover_error;
 			const VcsCommandRunner timed = [&svn](const std::vector<std::string>& args, int) { return svn(args); };
-			if (!svn_history::ConflictLeftovers(timed, status.changed_files, status.conflict_leftovers, leftover_error))
+			std::vector<std::string> blocking;
+			if (!svn_history::ConflictLeftovers(timed, status.changed_files, status.conflict_leftovers, leftover_error, &blocking))
 			{
 				status.conflict_leftovers_unknown = true;
 				status.warning = "SVN could not read its conflict details (" + leftover_error + "), so new files cannot be committed until the conflicts are resolved.";
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
+			for (VcsChangedFile& file : status.changed_files) file.blocks_incoming = std::ranges::find(blocking, SlashKey(file.path)) != blocking.end();
 			status.merge_in_progress = svn_history::MergePending(timed, status.changed_files);
 			LinkSvnCommitRows(SvnRowsByKey(status.changed_files));
 			const auto takes_whole = [](const VcsChangedFile& file) { return !file.external && (file.status.front() == 'D' || file.status.front() == 'R' || IsSvnCopy(file)); };
@@ -2737,7 +2739,9 @@ namespace uam
 				const bool changes_repository = SvnCommandChangesRepository(args);
 				output.clear();
 				if (changes_repository && stop.stop_requested()) { failure = "Canceled."; return false; }
-				std::vector<std::string> argv = {"svn"};
+				const bool svnversion = !args.empty() && args.front() == "svnversion";
+				std::vector<std::string> argv;
+				if (!svnversion) argv.push_back("svn");
 				argv.insert(argv.end(), args.begin(), args.end());
 				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, changes_repository ? std::stop_token{} : stop);
 				output = result.output;
@@ -2746,7 +2750,8 @@ namespace uam
 				else
 				{
 					failure = SvnFailureMessage(result, {});
-					LogSvnFailure(result, args.empty() ? "command" : args.front());
+					// Without svnversion the service reads the same from svn itself, so that is no failure to report.
+					if (!svnversion) LogSvnFailure(result, args.empty() ? "command" : args.front());
 				}
 				return succeeded;
 			};

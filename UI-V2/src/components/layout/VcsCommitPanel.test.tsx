@@ -454,7 +454,8 @@ describe('branch merge', () => {
     expect(host.textContent).toContain('chat-b.ts')
     getStatus.mockClear()
     await act(async () => finish({ ok: true, conflicts: false, conflictedFiles: [], revision: 'abc1234', output: '', error: '' }))
-    expect(getStatus).not.toHaveBeenCalled()
+    // The chat on screen may share the merged folder, so it is read again; the one left behind is not.
+    expect(getStatus.mock.calls.every(([id]) => id === 'chat-b')).toBe(true)
     expect(host.textContent).toContain('chat-b.ts')
     expect(host.textContent).not.toContain('chat-a.ts')
   })
@@ -726,6 +727,80 @@ describe('SVN merge', () => {
     await act(async () => button('Abort merge')!.click())
     await act(async () => dialogButton('Abort merge')!.click())
     expect(host.textContent).not.toContain('This merge is not complete')
+  })
+
+  it('keeps the merge\'s message through a visit to another chat, also when the merge ends there, and shares it on the same working copy', async () => {
+    let waiting = false
+    let finish!: () => void
+    const merge = vi.fn(async (_id: string, _type: string, request: Record<string, unknown>) => {
+      if (request.sources) return { ...ok, target: '/branches/feature', sources: [{ path: '/trunk', reintegrate: false, eligible: 1, blocked: '' }] }
+      if (request.preview) return { ...ok, revision: '7', previewed: [{ action: 'A', path: 'n.txt' }] }
+      if (request.abort) { waiting = false; return ok }
+      await new Promise<void>((resolve) => { finish = resolve })
+      waiting = true
+      return { ...ok, revision: '7', output: "--- Merging r3 through r5 into '.':\nA    n.txt", skipped: ['n.txt'] }
+    })
+    const status = vi.fn(async (id: string) => id === 'chat-b' ? { ...svnStatus([], false), workspaceDirectory: '/tmp/b' } : svnStatus(waiting ? [{ path: '.', status: ' M' }] : [], waiting))
+    useAppStore.setState((state) => ({ getVcsCommitStatus: status as never, mergeVcsBranch: merge as never, sessions: [...state.sessions, { ...state.sessions[0], id: 'chat-c', name: 'C' }] }))
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    const open = (chat: string) => act(async () => useAppStore.setState({ activeSessionId: chat }))
+    await startMerge()
+    await open('chat-b')
+    await act(async () => finish())
+    // The other chat's panel keeps showing its own working copy.
+    expect(summary().value).toBe('')
+    expect(button('Abort merge')).toBeUndefined()
+    await open('chat-a')
+    expect(summary().value).toBe('Merge ^/trunk r3:r5 into ^/branches/feature')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), 'My own words')
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await open('chat-c')
+    expect(summary().value).toBe('My own words')
+    expect(host.textContent).toContain('This merge is not complete')
+    expect(button('Commit merge')!.disabled).toBe(true)
+    // Aborted from one chat, it is over for the other.
+    await act(async () => button('Abort merge')!.click())
+    await act(async () => dialogButton('Abort merge')!.click())
+    await open('chat-a')
+    expect(summary().value).toBe('')
+    expect(host.textContent).not.toContain('This merge is not complete')
+  })
+
+  it('keeps a message typed for a merge it did not start itself, as after a restart', async () => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async (id: string) => id === 'chat-b' ? { ...svnStatus([], false), workspaceDirectory: '/tmp/b' } : svnStatus([{ path: '.', status: ' M' }], true)) as never })
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    await act(async () => root.render(<VcsCommitPanel />))
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), 'Typed after a restart')
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    expect(summary().value).toBe('')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(summary().value).toBe('Typed after a restart')
+    // Leave no merge behind for the next test: it was committed outside UAM.
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([], false)) as never })
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+  })
+
+  it('says that a merge stopped by conflicts has later revisions left, until they are merged too', async () => {
+    svnMerge({ conflicts: true, conflictedFiles: ['a.txt'], revisionsLeft: true })
+    const plain = useAppStore.getState().mergeVcsBranch
+    useAppStore.setState({ mergeVcsBranch: (async (...args: Parameters<typeof plain>) => ({ ...await plain(...args), ...('preview' in args[2] ? { conflicts: true, revisionsLeft: true } : {}) })) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => dialogButton('Preview')!.click())
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('SVN stops at these conflicts: once they are resolved and committed, update and merge again for the later revisions.')
+    expect(document.querySelector<HTMLElement>('[role="alertdialog"] [role="status"] > span')!.style.color).toBe('var(--warning-text)')
+    await act(async () => dialogButton('Merge')!.click())
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Merging /trunk stopped at conflicts, before its later revisions.')
+    expect(host.textContent).toContain('This merge stopped before later revisions of /trunk.')
+    await act(async () => button('Commit merge')!.click())
+    await act(async () => dialogButton('Commit to SVN')!.click())
+    expect(host.querySelector('[role="status"]')!.textContent).toContain('Merge committed to SVN as r8. /trunk has later revisions left: update, then merge it again.')
   })
 
   it('offers Update only when SVN refused the merge commit for want of it, and takes it back once updated', async () => {

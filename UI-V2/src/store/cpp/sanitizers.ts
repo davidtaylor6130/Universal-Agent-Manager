@@ -1596,6 +1596,7 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
                 ...(typeof file.commitBlocked === 'string' && file.commitBlocked ? { commitBlocked: file.commitBlocked } : {}),
                 ...(file.folder === true ? { folder: true } : {}),
                 ...(file.wholeFolder === true ? { wholeFolder: true } : {}),
+                ...(file.blocksIncoming === true ? { blocksIncoming: true } : {}),
               }]
             : []
         })

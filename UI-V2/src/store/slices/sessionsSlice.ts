@@ -1792,6 +1792,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           ? data.previewed.flatMap((row) => isRecord(row) && typeof row.path === 'string' ? [{ action: stringOr(row.action), path: row.path }] : [])
           : [],
         skipped: Array.isArray(data.skipped) ? data.skipped.filter((path): path is string => typeof path === 'string' && path.length > 0) : [],
+        revisionsLeft: data.revisionsLeft === true,
       }
     },
 

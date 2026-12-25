@@ -92,11 +92,18 @@ namespace
 		std::string url = "file:///private/repository/lines/main", revision = "2", head = "3", uuid = "same-repository";
 		std::string listing = "<lists><list path=\"file:///private/repository/lines\"><entry kind=\"dir\"><name>main</name></entry><entry kind=\"dir\"><name>feature &amp; fix</name></entry><entry kind=\"file\"><name>readme</name></entry></list></lists>";
 		std::string status;
+		/// Depth of one child folder. svnversion marks anything but infinity with `P`, as it does folders the account cannot read.
 		std::string inventory_depth = "infinity";
-		std::string inventory_xml;
+		/// Replaces svn's recursive depth listing, and svnversion's reply; `svnversion_ok` false is a client without svnversion.
+		std::string inventory, version;
+		bool svnversion_ok = true, inventory_ok = true;
+		std::string info_xml;
 		int inventory_reads = 0, sparse_inventory_read = 0;
+		int switch_timeout = 0;
 		bool externals = false;
 		bool switch_ok = true, verify_switch = true;
+		/// Report URLs after a switch as svn does, with these characters unescaped.
+		bool plain_urls = false;
 		int switches = 0, reads = 0;
 		std::vector<std::string> switch_args;
 		/// Set to make one command fail the way RunSvn reports it: no output, and svn's reason as the failure line.
@@ -109,24 +116,38 @@ namespace
 			status = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><status><target path=\"working-copy\"></target></status>";
 		}
 		~Fixture() { std::error_code ec; std::filesystem::remove_all(directory, ec); }
+		std::string ChildDepth() const { return sparse_inventory_read != 0 && sparse_inventory_read == inventory_reads ? "empty" : inventory_depth; }
 		uam::SvnBranchRunner Runner()
 		{
 			return [this](const std::vector<std::string>& args, int timeout, std::string& output, std::string& failure)
 			{
 				++reads;
-				Check(timeout > 0 && timeout <= 10000, "command timeout is bounded");
+				// Reads that visit every file have their own limit; the switch only ends when it hangs.
+				const bool tree = args[0] == "svnversion" || args[0] == "status" || args[0] == "propget" || std::find(args.begin(), args.end(), "infinity") != args.end();
+				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : tree ? 120000 : 10000), "command timeout is bounded");
 				if (fails && fails(args)) { failure = failure_text; return false; }
+				if (args[0] == "svnversion")
+				{
+					++inventory_reads;
+					if (!svnversion_ok) { failure = "svnversion is missing"; return false; }
+					output = !version.empty() ? version : ChildDepth() == "infinity" ? revision : revision + "P";
+					return true;
+				}
 				if (args[0] == "info")
 				{
 					if (args[2] == "--xml")
 					{
-						++inventory_reads;
-						const auto depth = sparse_inventory_read == inventory_reads ? "empty" : inventory_depth;
-						output = inventory_xml.empty() ? "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(wcroot.empty() ? directory : wcroot) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry><entry kind=\"dir\" path=\"copy/child\"><wc-info><depth>" + depth + "</depth></wc-info></entry></info>" : inventory_xml;
+						Check(std::find(args.begin(), args.end(), "infinity") == args.end(), "the root is read without its contents");
+						output = info_xml.empty() ? "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(wcroot.empty() ? directory : wcroot) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry></info>" : info_xml;
 						return true;
 					}
 					const auto& field = args[3];
-					if (field == "depth") output = "infinity";
+					if (field == "depth" && args[4] == "--depth")
+					{
+						output = !inventory.empty() ? inventory : "infinity   copy\n" + ChildDepth() + "   copy/child\n           copy/child/file";
+						if (!inventory_ok) { failure = "Command output exceeded the 4 MiB safety limit."; return false; }
+					}
+					else if (field == "depth") output = "infinity";
 					else if (field == "url") output = url;
 					else if (field == "repos-root-url") output = "file:///private/repository";
 					else if (field == "repos-uuid") output = uuid;
@@ -142,10 +163,13 @@ namespace
 				if (args[0] == "propget") { output = externals ? "<?xml version=\"1.0\"?><properties><target><property>external</property></target></properties>" : "<?xml version=\"1.0\"?><properties></properties>"; return true; }
 				if (args[0] == "switch")
 				{
-					++switches; switch_args = args;
+					++switches; switch_args = args; switch_timeout = timeout;
 					Check(std::find(args.begin(), args.end(), "--force") == args.end(), "no force");
 					Check(std::find(args.begin(), args.end(), "--ignore-ancestry") == args.end(), "ancestry is required");
 					if (switch_ok && verify_switch) { url = args[args.size() - 2]; url.erase(url.rfind('@')); revision = head; }
+					if (plain_urls)
+						for (const auto& [escaped, plain] : {std::pair{"%2B", "+"}, std::pair{"%40", "@"}, std::pair{"%28", "("}, std::pair{"%29", ")"}})
+							for (auto at = url.find(escaped); at != std::string::npos; at = url.find(escaped)) url.replace(at, 3, plain);
 					return switch_ok;
 				}
 				return false;
@@ -196,14 +220,24 @@ namespace
 			f.inventory_depth = depth;
 			Check(!uam::SwitchSvnBranch(f.scope, found.context, "^/lines/feature & fix", f.Runner()).ok && f.switches == 0, "sparse/excluded descendant refuses without switch or expansion");
 		}
-		for (const auto& xml : {"<?xml version=\"1.0\"?><info></info>", "<?xml version=\"1.0\"?><info><entry kind=\"dir\"><wc-info></wc-info></entry></info>", "<!DOCTYPE info><info></info>", "<?xml version=\"1.0\"?><info><entry><wc-info><depth>infinity</depth></wc-info></info>"})
+		for (const auto& listing : {"\n", "infinity\nunknown    copy/child\n", "unexpected text\n"})
 		{
-			Fixture f; f.inventory_xml = xml;
+			Fixture f; f.svnversion_ok = false; f.inventory = listing;
 			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok && f.switches == 0, "unverified/malformed inventory fails closed");
 		}
+		for (const auto& xml : {"<?xml version=\"1.0\"?><info></info>", "<?xml version=\"1.0\"?><info><entry kind=\"dir\"><wc-info></wc-info></entry></info>"})
 		{
-			Fixture f; f.inventory_xml = std::string(128 * 1024 + 1, 'x');
-			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok && f.switches == 0, "inventory output bound refuses without mutation");
+			Fixture f; f.info_xml = xml;
+			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "an unknown working-copy root fails closed");
+		}
+		{
+			// Folders the account cannot read leave a P behind although everything visible is there in full.
+			Fixture f; f.version = "2P";
+			Check(uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "svnversion's P is settled by the listing");
+			f.version.clear(); f.svnversion_ok = false;
+			Check(uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "a client without svnversion is checked by the listing");
+			f.inventory_depth = "exclude";
+			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "and still refuses excluded folders");
 		}
 		for (int changed_read : {2, 3})
 		{
@@ -214,13 +248,63 @@ namespace
 			if (changed_read == 3) Check(result.error.find("inspect") != std::string::npos, "post-switch sparsity remains uncertain and requires inspection");
 		}
 	}
+	/// Ordinary large working copies are listed and switched; what cannot be checked says that its size is why.
+	void LargeWorkingCopyCases()
+	{
+		std::string many = "infinity   copy\n";
+		for (int file = 0; file < 60000; ++file) many += "           copy/source/file-" + std::to_string(file) + ".txt\n";
+		{
+			Fixture f; f.inventory = many;
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(found.ok, "60,000 files are listed: " + found.error);
+			const auto switched = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(switched.ok && f.switches == 1, "and switched: " + switched.error);
+			f.svnversion_ok = false;
+			Check(uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "also without svnversion");
+		}
+		{
+			Fixture f; f.svnversion_ok = f.inventory_ok = false;
+			const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			Check(!found.ok && found.error == "Could not verify the full SVN working-copy root. This working copy has more files and folders than UAM can check.", "a listing past the limit names the size: " + found.error);
+		}
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.status = std::string(128 * 1024 + 1, 'x');
+			const auto refused = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+			Check(!refused.ok && f.switches == 0 && refused.error.starts_with("Resolve changes, ignored/untracked paths"), "a very long list of changes is a changed working copy: " + refused.error);
+		}
+		std::cout << "PASS: large working copies are checked in full, and a limit names itself\n";
+	}
+	/// A switch that takes minutes is let finish and its result is confirmed, instead of being stopped halfway.
+	void SlowSwitchCases()
+	{
+		Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+		const auto switched = uam::SwitchSvnBranch(f.scope, found.context, found.branches[1].path, f.Runner());
+		Check(switched.ok && f.switch_timeout >= 10 * 60 * 1000, "a switch may take minutes");
+		Check(std::find(f.switch_args.begin(), f.switch_args.end(), "--quiet") != f.switch_args.end(), "a line per changed file cannot reach the output limit and end the switch");
+		std::cout << "PASS: a switch has time to finish\n";
+	}
+	/// svn reports `+`, `(` and `@` unescaped, so the folder in use is recognised and a finished switch is confirmed.
+	void SpecialCharacterCases()
+	{
+		Fixture f;
+		f.url = "file:///private/repository/lines/v1+hot(fix)@2";
+		f.listing = "<lists><list path=\"x\"><entry kind=\"dir\"><name>v1+hot(fix)@2</name></entry><entry kind=\"dir\"><name>c++ @new</name></entry></list></lists>";
+		f.plain_urls = true;
+		auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+		Check(found.ok && found.branches.size() == 2 && found.branches[0].current && !found.branches[1].current, "the current folder is marked");
+		Check(uam::SwitchSvnBranch(f.scope, found.context, "^/lines/v1+hot(fix)@2", f.Runner()).ok && f.switches == 0, "choosing it changes nothing");
+		const auto switched = uam::SwitchSvnBranch(f.scope, found.context, "^/lines/c++ @new", f.Runner());
+		Check(switched.ok && f.switches == 1 && f.url == "file:///private/repository/lines/c++%20@new", "a finished switch is confirmed: " + switched.error);
+		std::cout << "PASS: folder names with +, brackets and @ are recognised\n";
+	}
 	/// svn's own reason reaches the person instead of a bare "could not": the service adds the runner's failure line.
 	void FailureCarryThroughCases()
 	{
 		const std::string credentials = "SVN needs your credentials. Run svn info svn://repository.invalid/lines once in a terminal to save them, then retry.";
 		{
 			Fixture f; f.failure_text = "E155007: '/private/copy' is not a working copy";
-			f.fails = [](const std::vector<std::string>& args) { return args[0] == "info" && args[3] == "depth"; };
+			f.fails = [](const std::vector<std::string>& args) { return args[0] == "info" && args[3] == "depth" && args[4] == "--"; };
 			const auto result = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
 			Check(!result.ok && result.error == "Could not verify the full SVN working-copy root. E155007: '/private/copy' is not a working copy.", "working-copy read failure carries svn's reason: " + result.error);
 		}
@@ -388,6 +472,9 @@ namespace
 		BranchDispatchFailureCases();
 		SourceOwnershipCases();
 		SparseDescendantCases();
+		LargeWorkingCopyCases();
+		SlowSwitchCases();
+		SpecialCharacterCases();
 		WorkspaceRemapLeaseCase();
 		{
 			Fixture f; const auto result = uam::DiscoverSvnBranches(f.scope, "", f.Runner());
@@ -460,7 +547,8 @@ namespace
 		return [=](const std::vector<std::string>& args, int, std::string& output, std::string& failure)
 		{
 			if (switches != nullptr && args[0] == "switch") ++*switches;
-			std::vector<std::string> command{"svn", "--config-dir", config, "--no-auth-cache"};
+			std::vector<std::string> command;
+			if (args[0] != "svnversion") command = {"svn", "--config-dir", config, "--no-auth-cache"};
 			command.insert(command.end(), args.begin(), args.end());
 			std::string line;
 #ifdef _WIN32
@@ -538,6 +626,23 @@ namespace
 		Check(back.ok && back.context.url.ends_with("/trunk"), "real switch back to trunk from the same list: " + back.error);
 		std::cout << "PASS: real SVN branches listed most recent first with trunk, switched to and back\n";
 	}
+	/// Real svn, 5,000 files and branch names svn writes unescaped in its URLs: listed, marked current, switched both ways.
+	void LargeSpecialWorkingCopy(const std::filesystem::path& directory, const std::string& config)
+	{
+		Check(uam::paths::Utf8PathString(directory.filename()) == "large copy" && directory.parent_path().filename().string().starts_with("uam-svn-composer-"), "integration requires the disposable harness working copy");
+		uam::SvnBranchScope scope{directory, directory, {}, true};
+		const uam::SvnBranchRunner run = RealRunner(config, true);
+		for (const std::string& target : {"^/branches/c++ (v1)", "^/branches/fix@2", "^/branches/c++ (v1)"})
+		{
+			const auto found = uam::DiscoverSvnBranches(scope, "^/branches", run);
+			Check(found.ok && found.branches.size() == 2, "a large working copy is listed: " + found.error);
+			const auto switched = uam::SwitchSvnBranch(scope, found.context, target, run);
+			Check(switched.ok, "real switch to " + target + ": " + switched.error);
+			const auto after = uam::DiscoverSvnBranches(scope, "^/branches", run);
+			for (const auto& branch : after.branches) Check(branch.current == (branch.path == target), "only " + target + " is current");
+		}
+		std::cout << "PASS: real SVN working copy with 5,000 files switched between branches named with +, brackets and @\n";
+	}
 	void RealWorkingCopy(const std::filesystem::path& directory, const std::string& config, bool sparse = false)
 	{
 		const auto name = uam::paths::Utf8PathString(directory.filename());
@@ -574,6 +679,7 @@ int main(int argc, char** argv)
 	{
 		if (argc == 4 && std::string(argv[1]) == "--integration") RealWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--recency-integration") SvnDefaultBranchPrefersMostRecent(uam::paths::PathFromUtf8(argv[2]), argv[3]);
+		else if (argc == 4 && std::string(argv[1]) == "--large-integration") LargeSpecialWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--sparse-integration") RealWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3], true);
 		else if (argc == 4 && std::string(argv[1]) == "--locale-off-integration") LocaleOffWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--credentials-integration") CredentialsWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);

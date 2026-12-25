@@ -1113,6 +1113,8 @@ export interface VcsChangedFile {
   folder?: boolean
   /** SVN: a deleted, copied, moved or replaced folder, committed with contents the list does not show. */
   wholeFolder?: boolean
+  /** SVN tree conflict: an update brought in an item where this unversioned one was; left as it is, a commit would delete the repository's. */
+  blocksIncoming?: boolean
 }
 
 export type VcsFollow = VcsType | 'svn-git'
@@ -1317,6 +1319,8 @@ export interface VcsMergeResult {
   previewed?: { action: string; path: string }[]
   /** SVN merge: incoming paths svn left out because something it does not track was in the way; the merge is not complete. */
   skipped?: string[]
+  /** SVN preview and merge: svn stopped at conflicts before the source's later revisions; merging again afterwards brings them in. */
+  revisionsLeft?: boolean
   /** SVN commit: refused because the branch has newer commits. Update works despite the merge, and then the commit can. */
   updateNeeded?: boolean
 }
