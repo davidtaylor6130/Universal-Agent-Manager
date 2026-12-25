@@ -158,7 +158,8 @@ namespace uam::remote
 			for (;;)
 			{
 				const bool final = next_component == components.size();
-				uam::workspace_files::detail::OwnedFile handle = uam::workspace_files::detail::Open(current, true);
+				// Only the entry's kind and name are read, which a folder the account may not list still answers.
+				uam::workspace_files::detail::OwnedFile handle = uam::workspace_files::detail::Open(current, true, FILE_READ_ATTRIBUTES);
 				const DWORD opened_error = handle ? ERROR_SUCCESS : GetLastError();
 				if (!handle)
 				{
@@ -189,11 +190,19 @@ namespace uam::remote
 				current /= components[next_component++];
 			}
 #else
+			// An account can pass through a folder it may not list (mode 711), so parents are opened for search only.
+#if defined(O_PATH)
+			constexpr int kParentFlags = O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#elif defined(O_SEARCH)
+			constexpr int kParentFlags = O_SEARCH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#else
+			constexpr int kParentFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+#endif
 			struct OwnedDirectory
 			{
 				int descriptor = -1;
 				~OwnedDirectory() { if (descriptor >= 0) close(descriptor); }
-			} parent{open(path.root_path().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)};
+			} parent{open(path.root_path().c_str(), kParentFlags)};
 			if (parent.descriptor < 0) return false;
 			const std::filesystem::path relative = path.relative_path();
 			for (std::filesystem::path::const_iterator item = relative.begin(); item != relative.end(); ++item)
@@ -209,7 +218,7 @@ namespace uam::remote
 				regular_file = S_ISREG(info.st_mode);
 				if ((!directory && !regular_file) || (!final && !directory)) return false;
 				if (final) break;
-				const int next = openat(parent.descriptor, item->c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+				const int next = openat(parent.descriptor, item->c_str(), kParentFlags);
 				if (next < 0) return false;
 				struct stat opened{};
 				if (fstat(next, &opened) != 0 || opened.st_dev != info.st_dev || opened.st_ino != info.st_ino)

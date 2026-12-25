@@ -50,6 +50,24 @@ inline std::size_t FindBufferedAcpNewline(const AcpSessionState& session, std::s
 	return session.stdout_buffer.find('\n', std::max(from, session.stdout_searched_bytes));
 }
 
+/// The chat's own setting that a provider option repeats.
+enum class AcpChatSetting
+{
+	None,
+	Model,
+	Mode,
+};
+
+/// A chat already stores its model and mode, so an option for either is never saved or sent as a provider option: the
+/// two would keep replacing each other. Only the first model option is the chat's model.
+inline AcpChatSetting ChatSettingOfConfigOption(const std::vector<AcpConfigOptionState>& options, std::string_view id)
+{
+	const auto model = std::ranges::find_if(options, [](const AcpConfigOptionState& option) { return option.category == "model" || option.id == "model"; });
+	if (model != options.end() ? model->id == id : id == "model") return AcpChatSetting::Model;
+	if (id == "mode" || std::ranges::any_of(options, [&](const AcpConfigOptionState& option) { return option.id == id && option.category == "mode"; })) return AcpChatSetting::Mode;
+	return AcpChatSetting::None;
+}
+
 inline bool AcpSessionIsWaitingForInput(const AcpSessionState& session)
 {
 	return session.waiting_for_permission || session.waiting_for_user_input;

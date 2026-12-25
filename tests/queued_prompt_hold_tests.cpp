@@ -3,6 +3,7 @@
 #include "common/utils/hash_utils.h"
 #include "cef/state_serializer.h"
 #include "common/chat/conversation_handoff.h"
+#include "common/chat/empty_held_queue_recovery.h"
 #include "common/runtime/terminal/terminal_provider_cli.h"
 #include "app/chat_search_service.h"
 
@@ -540,6 +541,62 @@ UAM_TEST(HeldQueueSerializesOnlyNonnegativeReferencedNativeIndices)
 	const nlohmann::json summary = uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"];
 	UAM_ASSERT(summary["queuedPrompts"][0]["existingUserMessageIndex"] == 23);
 	UAM_ASSERT(!summary["queuedPrompts"][1].contains("existingUserMessageIndex"));
+}
+
+// After Cancel on a stuck turn the hold is empty, but the queue file can still list the message that turn was sent from.
+UAM_TEST(EmptyHoldReleasesAfterItsSavedQueueFileListsOnlySentInput)
+{
+	enum Arm { Sent, SentBeforeNativeIdentity, NotInTranscript, NoInputIdentity, NewerThanTranscript };
+	for (const Arm arm : {Sent, SentBeforeNativeIdentity, NotInTranscript, NoInputIdentity, NewerThanTranscript})
+	{
+		TempDir temp("uam-empty-hold-sent-queue");
+		const fs::path root = temp.root / "data";
+		ChatSession chat = ChatDomainService().CreateNewChat({}, "codex-cli", false);
+		chat.id = "stuck-turn-cancelled";
+		chat.workspace_directory = temp.root.string();
+		if (arm != SentBeforeNativeIdentity) chat.native_session_id = "161c6159-2e57-48d0-9295-82ad65081c0c";
+		ChatDomainService().AddMessage(chat, MessageRole::User, "Earlier message.");
+		UAM_ASSERT(ChatRepository::SaveChat(root, chat));
+		uam::AcpQueuedUserPromptState queued;
+		queued.id = "queued-behind-a-turn";
+		queued.text = "Sent from the queue.";
+		if (arm != NoInputIdentity) queued.native_input_id = "7d913497-8f8a-4c03-920c-cb6d6fb92836";
+		chat.acp_queued_prompts.push_back(queued);
+		UAM_ASSERT(ChatRepository::SaveQueuedPromptOutbox(root, chat));
+		// The message leaves the queue for the transcript, its turn is cancelled, and the hold is saved with the chat.
+		chat.acp_queued_prompts.clear();
+		chat.native_session_id = "161c6159-2e57-48d0-9295-82ad65081c0c";
+		if (arm != NotInTranscript)
+		{
+			ChatDomainService().AddMessage(chat, MessageRole::User, queued.text);
+			chat.messages.back().native_input_id = queued.native_input_id;
+		}
+		chat.acp_queue_held = true;
+		UAM_ASSERT(ChatRepository::SaveChat(root, chat));
+		const fs::path journal = root / "queue-outboxes" / (chat.id + ".json");
+		if (arm == NewerThanTranscript)
+		{
+			auto newer = nlohmann::json::parse(ReadFile(journal));
+			newer["revision"] = "input-this-chat-never-saved";
+			UAM_ASSERT(uam::io::WriteTextFile(journal, newer.dump()));
+			chat.acp_queue_storage_revision = "input-this-chat-never-saved";
+		}
+		UAM_ASSERT_EQ(nlohmann::json::parse(ReadFile(journal)).at("acp_queued_prompts").size(), std::size_t{1});
+		const std::string journal_before = ReadFile(journal);
+		const auto proof = uam::queue_recovery::PrepareEmptyHeldQueueAck(root, chat, [] { return true; });
+		if (arm != Sent && arm != SentBeforeNativeIdentity)
+		{
+			UAM_ASSERT(!proof); // Input that no saved message accounts for keeps the hold.
+			UAM_ASSERT_EQ(ReadFile(journal), journal_before);
+			continue;
+		}
+		UAM_ASSERT(proof && uam::queue_recovery::PreparedEmptyHeldQueueAckMatches(*proof, root, chat));
+		const auto receipt = uam::queue_recovery::PublishPreparedEmptyHeldQueueAck(proof, [] { return true; });
+		UAM_ASSERT(uam::queue_recovery::PublishedEmptyHeldQueueAckMatches(*proof, receipt, root, chat));
+		UAM_ASSERT(uam::queue_recovery::AdoptEmptyHeldQueueAckRevision(*proof, receipt, root, chat));
+		const auto loaded = ChatRepository::LoadLocalChat(root, chat.id);
+		UAM_ASSERT(loaded && !loaded->acp_queue_held && loaded->acp_queued_prompts.empty() && loaded->messages == chat.messages);
+	}
 }
 
 #if defined(__APPLE__) && UAM_ENABLE_RUNTIME_CODEX_CLI

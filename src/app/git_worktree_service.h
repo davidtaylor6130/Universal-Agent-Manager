@@ -47,6 +47,9 @@ namespace uam
 	bool DecideRemoteVcs(remote::RunnerClient& client, const ExecutionHost& host, const AppSettings& settings, const std::string& directory,
 	    RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {});
 
+	/// The system followed now for roots DecideRemoteVcs already read, without asking the host again.
+	vcs_choice::Follow FollowedRemoteSystem(const ExecutionHost& host, const AppSettings& settings, const RemoteVcsDecision& decision);
+
 	struct GitWorktreeStatus
 	{
 		bool is_git_repository = false;
@@ -169,6 +172,8 @@ namespace uam
 		std::string files_tree;
 		std::string staged_tree;
 		std::string saved_at;
+		/// Names the worktree it was saved from, in case another one has stood in the same folder.
+		std::string worktree_token;
 		std::vector<std::string> files;
 		std::size_t file_count = 0;
 	};
@@ -177,7 +182,7 @@ namespace uam
 	std::optional<SavedWorktreeChanges> SavedChangesInPlaceOfWorktree(const std::filesystem::path& data_root, const ChatSession& chat);
 	/// Deletes the saved copy and the ref that keeps its commit.
 	bool RemoveSavedWorktreeChanges(const SavedWorktreeChanges& saved);
-	/// Deletes checkouts a save or restore left behind when it was interrupted more than a day ago. Never a finished copy.
+	/// Deletes what a save, a restore or the removal of a copy left behind when it was interrupted more than a day ago. Never a finished copy.
 	void RemoveAbandonedSavedWorktreeWork(const std::filesystem::path& data_root, std::stop_token stop_token = {});
 	inline constexpr std::string_view kWorktreeReducedMessage = "This chat's worktree folder was removed and only its changed files were kept. Choose Restore worktree in the chat to put it back first.";
 

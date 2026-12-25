@@ -3,6 +3,7 @@
 #include "app/vcs_commit_service.h"
 
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -47,6 +48,14 @@ namespace uam::svn_history
 	/// <summary>One "External 'x' could not be updated." line per external svn reported (W205011), in order.</summary>
 	std::vector<std::string> ExternalUpdateWarnings(std::string_view output);
 
+	/// <summary>True for `svn status` output of a working copy a stopped `svn switch` left part way: the folder itself is
+	/// incomplete and paths below it still follow the previous branch. An update would drop that mark and keep the mix, and a
+	/// commit could go to both branches; switching again from the branch picker completes it. A stopped `svn update` beside a
+	/// subfolder the person switched on purpose has the same status, so only then `revisions` is called for the output of
+	/// `kRevisionListing` and SvnUpdateStopped decides.</summary>
+	bool UnfinishedSwitch(std::string_view status_output, const std::function<std::string()>& revisions);
+	inline const std::vector<std::string> kRevisionListing{"info", "--non-interactive", "--show-item", "revision", "--depth", "infinity", "--", "."};
+	inline constexpr std::string_view kUnfinishedSwitch = "A branch switch did not finish, so some files here are still from the previous branch. Choose a branch in the branch picker to finish it first.";
 	/// <summary>True for the row of a file that comes from `svn:externals` (column 5), changed here or not.</summary>
 	bool IsExternalFile(const VcsChangedFile& file);
 	/// <summary>True when a status row is text- (column 1), property- (column 2) or tree- (column 7) conflicted.</summary>
@@ -60,6 +69,9 @@ namespace uam::svn_history
 	/// `blocking` gets the `/` paths of unversioned items an update found in the way of an incoming one (VcsChangedFile::blocks_incoming).</summary>
 	bool ConflictLeftovers(const VcsCommandRunner& svn, const std::vector<VcsChangedFile>& files, std::vector<std::string>& leftovers, std::string& error, std::vector<std::string>* blocking = nullptr);
 
+	/// <summary>The working copy's top folder from one `svn info --xml` reply; empty when it names none. The XML is UTF-8 everywhere,
+	/// while Windows svn writes `--show-item wc-root` in the ANSI code page.</summary>
+	std::string WorkingCopyRoot(std::string_view info_xml);
 	/// <summary>`file` or `dir` for each of `paths` svn knows, keyed with forward slashes. A deleted folder is no longer on disk to
 	/// ask, and `svn status` does not say. A path svn does not know or could not read is left out.</summary>
 	std::map<std::string, std::string> Kinds(const VcsCommandRunner& svn, const std::vector<std::string>& paths);
