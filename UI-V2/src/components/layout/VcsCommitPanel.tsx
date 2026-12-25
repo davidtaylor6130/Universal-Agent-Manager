@@ -1183,8 +1183,8 @@ export function VcsCommitPanel() {
             </span>
           </div>}
           {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
-            Pull from SVN, then rebase onto {mirror.svnPath || 'the repository root'}: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>git rebase {mirror.upstream}</code>
-            {mirror.upstream.includes('%') && ' (Git needs the % codes)'}
+            Pull from SVN, then rebase onto {mirror.svnPath || 'the repository root'}: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>{mirror.rebaseCommand}</code>
+            {mirror.rebaseCommand.includes('%') && ' (Git needs the % codes)'}
           </p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
             {snapshotSvn

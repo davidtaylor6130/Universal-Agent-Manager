@@ -1299,6 +1299,8 @@ export interface SvnMirrorState {
   commits: SvnMirrorCommit[]
   /** The branch must be rebased onto `upstream` before it can be published; `commits` is then empty. */
   rebaseRequired: boolean
+  /** The command that moves only the chat's own commits onto `upstream`; empty when no rebase is needed. */
+  rebaseCommand: string
 }
 
 export interface SvnMirrorPullResult {
