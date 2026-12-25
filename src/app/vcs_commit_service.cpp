@@ -192,7 +192,8 @@ namespace uam
 		                           int timeout_ms = kVcsCommandTimeoutMs, std::stop_token cancellation = {})
 		{
 			ProcessExecutionResult result;
-			m_lost_connection = false;
+			m_lost_connection = m_timed_out = false;
+			if (!cancellation.stop_possible()) cancellation = m_cancellation;
 			if (cancellation.stop_requested() || argv.empty()) return result;
 			if (!Ready(&result.error))
 			{
@@ -299,7 +300,7 @@ namespace uam
 				else if (m_lost_connection) stopped_because = std::string(kRemoteVcsResultUnknown);
 				else if (!following) stopped_because = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
 				else stopped_because = "The remote VCS command timed out.";
-				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = true;
+				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = m_timed_out = true;
 				if (!result.error.empty() && !result.error.ends_with('\n')) result.error += '\n';
 				result.error += stopped_because;
 			}
@@ -345,6 +346,11 @@ namespace uam
 		/// is recorded before Run's cleanup, which reconnects; a runner that merely refused a command was not lost.</summary>
 		bool LastRunLostConnection() const { return m_lost_connection; }
 
+		bool LastRunTimedOut() const { return m_timed_out; }
+
+		/// Stops a Run that has no stop token of its own, until called with an empty one.
+		void CancelWith(std::stop_token stop) { m_cancellation = std::move(stop); }
+
 		std::string NullDevice() const
 		{
 			return m_host != nullptr &&
@@ -358,6 +364,8 @@ namespace uam
 		std::unique_ptr<uam::remote::RunnerClient> m_client;
 		std::string m_error;
 		bool m_lost_connection = false;
+		bool m_timed_out = false;
+		std::stop_token m_cancellation;
 	};
 
 	namespace
@@ -384,16 +392,20 @@ namespace uam
 		bool DecideOrDetectOne(RemoteVcsContext& context, const AppSettings& settings, uam::RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {})
 		{
 			if (context.Decide(settings, decision, error, stop)) return true;
-			if (stop.stop_requested() || !context.Ready()) return false;
+			// A host that did not answer in time would keep each question below waiting just as long.
+			if (stop.stop_requested() || context.LastRunTimedOut() || !context.Ready()) return false;
+			context.CancelWith(stop);
 			RemoteProbeFailure probe_failure = RemoteProbeFailure::None;
 			int detected = 0;
 			for (const VcsProvider* provider : VcsProviders())
 			{
+				if (probe_failure != RemoteProbeFailure::None || stop.stop_requested()) break;
 				std::string root;
 				if (provider->Enabled(settings) && provider->DetectRemote(context, context.WorkspaceDirectory(), root, probe_failure)) ++detected;
 			}
+			context.CancelWith({});
 			if (probe_failure != RemoteProbeFailure::None) error = RemoteProbeFailureMessage(probe_failure);
-			if (detected > 1 || probe_failure != RemoteProbeFailure::None) return false;
+			if (detected > 1 || probe_failure != RemoteProbeFailure::None || stop.stop_requested()) return false;
 			decision = {};
 			error.clear();
 			return true;

@@ -528,6 +528,33 @@ UAM_TEST(RemoteActionsWorkWhereTheHelperCannotInspectAFolder)
 #endif
 }
 
+UAM_TEST(RemoteBaselineCancellationStopsTheQuestionToAHostThatDoesNotAnswer)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	RemoteWorktreeFixture fixture;
+	const fs::path root = fs::canonical(fixture.temp.root);
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_isolation_kind.clear();
+	chat.messages.clear();
+	// A linked .git makes UAM ask Git itself where the repository is, and this Git never answers that.
+	fs::rename(fixture.source / ".git", root / "metadata");
+	fs::create_directory_symlink(root / "metadata", fixture.source / ".git");
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.temp.root / "git", "#!/bin/sh\ncase \"$*\" in *--show-toplevel*) : > '" + (root / "asked").string() + "'; exec sleep 100;; esac\nexit 1\n"));
+	fs::permissions(fixture.temp.root / "git", fs::perms::owner_all);
+	std::string error;
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, chat, &error) == uam::ChatBaselineReadiness::Pending);
+	const std::shared_ptr<uam::ChatBaselinePreparation> task = fixture.app.repository_baseline_preparations.at(chat.id);
+	const auto started = std::chrono::steady_clock::now();
+	while (!fs::exists(root / "asked") && std::chrono::steady_clock::now() - started < std::chrono::seconds(30)) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	UAM_ASSERT(fs::exists(root / "asked"));
+	uam::CancelChatRepositoryBaseline(fixture.app, chat.id);
+	const auto canceled = std::chrono::steady_clock::now();
+	(void)uam::WaitForChatRepositoryBaseline(task, {}, &error);
+	UAM_ASSERT(std::chrono::steady_clock::now() - canceled < std::chrono::seconds(30));
+#endif
+}
+
 UAM_TEST(RemoteWorktreePlainExplicitOverrideAndCorruptGitStillFailClosed)
 {
 #if !defined(_WIN32) && UAM_ENABLE_SSH
