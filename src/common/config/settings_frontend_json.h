@@ -20,6 +20,7 @@
 #include "common/config/settings_normalization.h"
 #include "common/config/settings_store.h"
 #include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/models/app_models.h"
 #include "common/provider/codex/codex_options.h"
@@ -137,6 +138,7 @@ namespace uam::settings_frontend_json
 		settings_json["svnUpdateBeforeChat"] = settings.svn_update_before_chat;
 		settings_json["svnRepositoryLayouts"] = uam::svn_layout::ToJson(settings.svn_repository_layouts);
 		settings_json["svnGitMirrorWorkspaces"] = uam::svn_git_mirror::ToJson(settings.svn_git_mirror_workspaces);
+		settings_json["vcsWorkspaceChoices"] = uam::vcs_choice::ToJson(settings.vcs_workspace_choices);
 		settings_json["voiceInputMode"] = uam::voice_input::NormalizeMode(settings.voice_input_mode);
 		settings_json["voiceInputServerBaseUrl"] = uam::strings::Trim(settings.voice_input_server_base_url);
 		settings_json["voiceInputServerEndpoint"] = uam::strings::Trim(settings.voice_input_server_endpoint);

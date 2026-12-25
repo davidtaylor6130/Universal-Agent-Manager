@@ -909,12 +909,15 @@ export interface VcsStorageSettings {
   svnRepositoryLayouts: SvnRepositoryLayout[]
   /** Local workspace directories whose chats work in Git and cross to SVN only through Pull and Publish. */
   svnGitMirrorWorkspaces: string[]
+  /** The system followed in each SVN working copy that also has Git files; SVN through Git is in `svnGitMirrorWorkspaces` instead. */
+  vcsWorkspaceChoices: VcsWorkspaceChoice[]
   gitPortMethod: 'patch' | 'merge' | 'squash'
   worktreeCleanupEnabled: boolean
   worktreeRetentionDays: number
   backupLogRetentionDays: number
   httpCacheClearIntervalDays: number
 }
+export interface VcsWorkspaceChoice { executionHostId: string; directory: string; vcsType: VcsType }
 export type VcsSettingsRequest = { gitEnabled: boolean; svnEnabled: boolean } & Partial<Omit<VcsStorageSettings, 'backupLogRetentionDays' | 'httpCacheClearIntervalDays'>>
 export type StorageSettingsRequest = Pick<VcsStorageSettings, 'backupLogRetentionDays' | 'httpCacheClearIntervalDays'>
 
@@ -1104,7 +1107,19 @@ export interface VcsChangedFile {
   external?: boolean
 }
 
+export type VcsFollow = VcsType | 'svn-git'
+
+/** Git and SVN files that claim the same folder. `directory` is the SVN working copy, which a choice is saved for. */
+export interface VcsConflict {
+  directory: string
+  gitPath: string
+  svnPath: string
+  /** Empty until a system is chosen; UAM then uses neither. */
+  follow: VcsFollow | ''
+}
+
 export interface VcsCommitStatus {
+  conflict?: VcsConflict
   available: boolean
   vcsTypes: VcsType[]
   activeVcsType: VcsType

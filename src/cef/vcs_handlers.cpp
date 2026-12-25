@@ -316,6 +316,11 @@ namespace
 		}
 	}
 
+	nlohmann::json SerializeVcsConflict(const uam::VcsConflictStatus& conflict)
+	{
+		return {{"directory", conflict.directory}, {"gitPath", conflict.git_path}, {"svnPath", conflict.svn_path}, {"follow", conflict.follow}};
+	}
+
 	nlohmann::json SerializeVcsCommitStatus(const uam::VcsCommitStatus& status)
 	{
 		nlohmann::json types = nlohmann::json::array();
@@ -361,6 +366,7 @@ namespace
 		json["capabilities"] = std::move(capabilities);
 		if (!status.snapshot_source_kind.empty())
 			json["localSnapshot"] = {{"sourceKind", status.snapshot_source_kind}, {"sourceDirectory", status.snapshot_source_directory}, {"sourceCapabilities", status.snapshot_source_capabilities}};
+		if (status.conflict) json["conflict"] = SerializeVcsConflict(*status.conflict);
 		return json;
 	}
 
@@ -1635,27 +1641,34 @@ void UamQueryHandler::HandleGetWorkspaceVcsContext(CefRefPtr<CefBrowser> /*brows
 	const std::string directory = folder->directory;
 	const std::string host = folder->execution_host_id;
 	const std::filesystem::path root = m_app.data_root;
-	const bool git_enabled = m_app.settings.git_enabled;
-	const bool svn_enabled = m_app.settings.svn_enabled;
+	// Only what decides which system is read, not the whole settings.
+	AppSettings settings;
+	settings.git_enabled = m_app.settings.git_enabled;
+	settings.svn_enabled = m_app.settings.svn_enabled;
+	settings.vcs_workspace_choices = m_app.settings.vcs_workspace_choices;
+	settings.svn_git_mirror_workspaces = m_app.settings.svn_git_mirror_workspaces;
 	RunAsyncCefQuery(SlowQueryRunner(directory), m_asyncLifetime, cb,
-	    [directory, git_enabled, svn_enabled, slot = std::move(slot)]() mutable
+	    [directory, settings, slot = std::move(slot)]() mutable
 	    {
 		    const std::shared_ptr<void> active_slot = std::move(slot);
-		    const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(uam::paths::PathFromUtf8(directory), git_enabled, svn_enabled);
+		    const uam::WorkspaceVcsContext context = uam::ReadWorkspaceVcsContext(uam::paths::PathFromUtf8(directory), settings);
 		    if (!context.error.empty()) return AsyncFailure(409, context.error);
 		    nlohmann::json branches = nlohmann::json::array();
 		    for (const uam::WorkspaceGitBranch& branch : context.local_branches)
 			    branches.push_back({{"name", branch.name}, {"commit", branch.commit}});
-		    return AsyncSuccess({{"vcs", context.vcs}, {"currentBranch", context.current_branch},
+		    nlohmann::json reply = {{"vcs", context.vcs}, {"currentBranch", context.current_branch},
 		        {"currentCommit", context.current_commit}, {"detached", context.detached},
-		        {"localBranches", std::move(branches)}, {"checkoutUrl", context.checkout_url}, {"revision", context.revision}});
+		        {"localBranches", std::move(branches)}, {"checkoutUrl", context.checkout_url}, {"revision", context.revision}};
+		    if (context.conflict) reply["conflict"] = SerializeVcsConflict(*context.conflict);
+		    return AsyncSuccess(std::move(reply));
 	    },
-	    [this, folder_id, directory, host, root, git_enabled, svn_enabled](AsyncCefResult& result)
+	    [this, folder_id, directory, host, root, settings](AsyncCefResult& result)
 	    {
 		    const ChatFolder* current = ChatDomainService().FindFolderById(m_app, folder_id);
 		    if (!current || m_app.data_root != root ||
 		        current->directory != directory || current->execution_host_id != host ||
-		        m_app.settings.git_enabled != git_enabled || m_app.settings.svn_enabled != svn_enabled)
+		        m_app.settings.git_enabled != settings.git_enabled || m_app.settings.svn_enabled != settings.svn_enabled ||
+		        m_app.settings.vcs_workspace_choices != settings.vcs_workspace_choices || m_app.settings.svn_git_mirror_workspaces != settings.svn_git_mirror_workspaces)
 			    result = AsyncFailure(409, "The workspace changed while its repository context was loading.");
 	    });
 }

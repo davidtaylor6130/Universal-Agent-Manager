@@ -4,6 +4,7 @@ import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Cir
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
+import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
 import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { CopyTextButton } from '../chat/StatusHelpers'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
@@ -464,6 +465,7 @@ export function VcsCommitPanel() {
     return next
   }, [activeSessionId, getSvnMirrorState])
 
+  const vcsFollowKey = useVcsFollowKey()
   const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
@@ -494,7 +496,7 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => current.filter((file) => detailed.changedFiles.some((changed) => changed.path === file)))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled])
+  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
 
   useEffect(() => {
     void refresh()
@@ -949,8 +951,12 @@ export function VcsCommitPanel() {
             executionHostId={session?.executionHostId}
           />
         ) : <p className="px-3 py-3 text-xs">Select a chat to review recorded edits.</p>
+      ) : status.conflict?.follow === '' ? (
+        /* Neither system is read before the choice, so there is no list and nothing to commit. */
+        <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
+          <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
           {(status.warning || status.error || notice) && (
             /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
             <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>

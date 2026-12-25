@@ -12,6 +12,7 @@
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
 #include "common/config/execution_host_config.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_profile.h"
 #include "common/provider/provider_runtime.h"
@@ -281,6 +282,21 @@ namespace uam
 			return Ready(nullptr) && m_client->RemoveFile(
 			    "vcs-remove-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
 			    std::filesystem::path(path), nullptr);
+		}
+
+		/// Which system this workspace follows, by the rule launch uses; false with `error` when the host could not say.
+		bool Decide(const AppSettings& settings, uam::RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {})
+		{
+			if (!Ready(&error)) return false;
+			if (uam::DecideRemoteVcs(*m_client, *m_host, settings, m_workspace, decision, error, stop)) return true;
+			// The check refuses a path through a link, so it gets the folder's real one. Launch keeps refusing such a path.
+			// ponytail: a Windows host has no short command for it, so a workspace behind a junction there stays refused.
+			if (uam::vcs::IsWindowsHostPlatform(m_host->platform)) return false;
+			const ProcessExecutionResult real = Run(m_workspace, {"pwd", "-P"}, {}, {}, kVcsCommandTimeoutMs, stop);
+			const std::string path = uam::strings::Trim(real.output);
+			if (!real.ok || real.exit_code != 0 || path.empty() || path == m_workspace) return false;
+			error.clear();
+			return uam::DecideRemoteVcs(*m_client, *m_host, settings, path, decision, error, stop);
 		}
 
 		std::string HostId() const { return m_host != nullptr ? m_host->id : std::string("unknown"); }
@@ -1285,11 +1301,62 @@ namespace uam
 			result.message = CommandStdoutOr(commit_result, fallback_message);
 		}
 
+		VcsType FollowedVcsType(const uam::vcs_choice::Follow follow)
+		{
+			return uam::vcs_choice::FollowsSvn(follow) ? VcsType::Svn : VcsType::Git;
+		}
+
+		/// Records a conflict between Git and SVN files on the status. False while nobody has chosen: the status then names
+		/// both files and offers neither system.
+		bool ReportVcsConflict(VcsCommitStatus& status, const uam::vcs_choice::Follow follow, std::string directory, std::string git_path, std::string svn_path)
+		{
+			status.conflict = VcsConflictStatus{std::move(directory), std::move(git_path), std::move(svn_path), std::string(uam::vcs_choice::FollowId(follow))};
+			if (follow != uam::vcs_choice::Follow::Undecided) return true;
+			status.available = false;
+			status.vcs_types.clear();
+			status.warning = uam::vcs_choice::UndecidedMessage(status.conflict->git_path, status.conflict->svn_path);
+			return false;
+		}
+
+		/// Refuses a change through the system this workspace does not follow, or through either before the person chose.
+		std::string NotFollowedError(const AppState& app, const ChatSession& chat, const VcsType type)
+		{
+			// With one system switched off there is nothing an SSH host needs to be asked.
+			if (!uam::paths::IsControllerLocalWorkspace(chat) && (!app.settings.git_enabled || !app.settings.svn_enabled)) return {};
+			std::string undecided;
+			std::string error;
+			uam::vcs_choice::Follow follow = uam::vcs_choice::Follow::NoConflict;
+			if (uam::paths::IsControllerLocalWorkspace(chat))
+			{
+				const uam::vcs_choice::Decision decision = uam::vcs_choice::Decide(app.settings, uam::paths::ResolveWorkspaceRootPath(app, chat));
+				follow = decision.follow;
+				if (follow == uam::vcs_choice::Follow::Undecided) undecided = uam::vcs_choice::UndecidedMessage(*decision.conflict);
+			}
+			else
+			{
+				RemoteVcsContext context(app, chat);
+				uam::RemoteVcsDecision decision;
+				if (!context.Decide(app.settings, decision, error)) return error;
+				follow = decision.follow;
+				if (follow == uam::vcs_choice::Follow::Undecided) undecided = uam::vcs_choice::UndecidedMessage(decision.git_path, decision.svn_path);
+			}
+			if (!undecided.empty()) return uam::vcs_choice::UndecidedRefusal(undecided);
+			if (follow == uam::vcs_choice::Follow::NoConflict || FollowedVcsType(follow) == type) return {};
+			return "This workspace follows " + std::string(VcsProviderFor(FollowedVcsType(follow)).Declaration().display_name) + ". Change what it follows, then try again.";
+		}
+
 		void PopulateAvailableVcsTypes(VcsCommitStatus& status, const std::filesystem::path& workspace, std::map<VcsType, std::filesystem::path>& roots, bool validate, const AppSettings& settings)
 		{
+			using uam::vcs_choice::Follow;
+			const uam::vcs_choice::Decision decision = uam::vcs_choice::Decide(settings, workspace);
+			// One switched-off system leaves nothing to choose, so that is not reported as a conflict.
+			if (decision.conflict && settings.git_enabled && settings.svn_enabled &&
+			    !ReportVcsConflict(status, decision.follow, uam::paths::Utf8PathString(decision.conflict->directory),
+			        uam::paths::Utf8PathString(decision.conflict->git_path), uam::paths::Utf8PathString(decision.conflict->svn_path))) return;
 			for (const VcsProvider* provider : VcsProviders())
 			{
 				std::filesystem::path root = workspace;
+				if (decision.follow != Follow::NoConflict && provider->Type() != FollowedVcsType(decision.follow)) continue;
 				if (!provider->Enabled(settings) || !provider->DetectLocal(workspace, validate, root)) continue;
 				status.vcs_types.push_back(provider->Type());
 				roots[provider->Type()] = std::move(root);
@@ -3251,6 +3318,13 @@ namespace uam
 
 			VcsBranchListing ListBranches(const AppState& snapshot, const ChatSession& chat, const std::string& parent, const std::stop_token stop) const override
 			{
+				if (std::string refusal = NotFollowedError(snapshot, chat, VcsType::Svn); !refusal.empty())
+				{
+					VcsBranchListing refused;
+					refused.type = VcsType::Svn;
+					refused.error = std::move(refusal);
+					return refused;
+				}
 				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), parent, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
 				VcsBranchListing listing;
 				listing.ok = result.ok;
@@ -3268,6 +3342,8 @@ namespace uam
 			VcsBranchOutcome CheckBranchSelection(const AppState& snapshot, const ChatSession& chat, const VcsBranchSelection& selection, const std::stop_token stop) const override
 			{
 				VcsBranchOutcome outcome;
+				outcome.error = NotFollowedError(snapshot, chat, VcsType::Svn);
+				if (!outcome.error.empty()) return outcome;
 				if (selection.create && !ValidSvnBranchCreate(CreateRequest(selection), outcome.error)) return outcome;
 				const SvnBranchResult result = DiscoverSvnBranches(BranchScope(snapshot, chat), selection.create ? std::string{} : selection.context.parent, BranchRunner(snapshot, chat, stop), &snapshot.settings.svn_repository_layouts);
 				outcome.ok = result.ok && result.switch_refusal.empty() && (selection.create ? SameSvnWorkingCopy(result.context, selection.context) : result.context == selection.context);
@@ -3510,6 +3586,36 @@ namespace uam
 				status.warning = "No Git or SVN repository detected for this remote workspace.";
 				return status;
 			}
+			if (roots.contains(VcsType::Git) && settings.svn_enabled)
+			{
+				const bool both = roots.size() > 1;
+				uam::RemoteVcsDecision decision;
+				std::string error;
+				// The files decide, not the clients: a host without an SVN client still has the conflict launch refuses.
+				if (context.Decide(settings, decision, error))
+				{
+					if (decision.follow != uam::vcs_choice::Follow::NoConflict)
+					{
+						if (!ReportVcsConflict(status, decision.follow, decision.svn_root, decision.git_path, decision.svn_path)) return status;
+						const VcsType followed = FollowedVcsType(decision.follow);
+						status.vcs_types = {followed};
+						if (!roots.contains(followed))
+						{
+							status.available = false;
+							status.vcs_types.clear();
+							status.warning = "This workspace follows " + std::string(VcsProviderFor(followed).Declaration().display_name) + ", which could not read it on this computer.";
+							return status;
+						}
+					}
+				}
+				else if (both)
+				{
+					status.available = false;
+					status.vcs_types.clear();
+					status.error = std::move(error);
+					return status;
+				}
+			}
 			SelectActiveVcsType(status, requested_type);
 
 			VcsProviderFor(status.active_vcs_type).PopulateRemoteStatus(context, {app, chat, include_line_stats, comparison_ref, context_only}, roots[status.active_vcs_type], status);
@@ -3552,6 +3658,11 @@ namespace uam
 			{
 				result.error = uam::strings::NonEmptyOrFallback(result.status.error,
 				    result.status.warning);
+				return result;
+			}
+			if (result.status.conflict && !HasVcsType(result.status, type))
+			{
+				result.error = "This workspace follows " + std::string(VcsProviderFor(result.status.active_vcs_type).Declaration().display_name) + ". Change what it follows, then try again.";
 				return result;
 			}
 			if (uam::strings::IsBlank(message))
@@ -3681,7 +3792,10 @@ namespace uam
 		if (uam::paths::IsGitWorktreeIsolated(chat))
 			return DescribeLocalSnapshotSource(app, chat) == LocalSnapshotSourceKind::Svn ? VcsProviderFor(VcsType::Svn) : fallback;
 		if (!uam::strings::TrimmedEquals(chat.workspace_isolation_kind, uam::paths::kPendingGitWorktreeIsolationKind)) return fallback;
-		const uam::paths::NearestVcsRoot nearest = uam::paths::FindNearestVcsRoot(uam::paths::ResolveWorkspaceRootPath(app, chat));
+		const std::filesystem::path source = uam::paths::ResolveWorkspaceRootPath(app, chat);
+		if (const uam::vcs_choice::Follow follow = uam::vcs_choice::Decide(app.settings, source).follow; follow != uam::vcs_choice::Follow::NoConflict)
+			return VcsProviderFor(FollowedVcsType(follow));
+		const uam::paths::NearestVcsRoot nearest = uam::paths::FindNearestVcsRoot(source);
 		return !nearest.root.empty() && !nearest.git ? VcsProviderFor(VcsType::Svn) : fallback;
 	}
 
@@ -3698,7 +3812,8 @@ namespace uam
 		const VcsCommitStatus status = VcsCommitService().Status(snapshot, chat, VcsType::Git, false, {}, true);
 		if (!status.available || !status.error.empty() || status.workspace_directory.empty())
 		{
-			reference.error = "Version control context is unavailable for this chat workspace.";
+			reference.error = status.conflict && status.conflict->follow.empty() ? uam::vcs_choice::UndecidedRefusal(status.warning)
+			    : "Version control context is unavailable for this chat workspace.";
 			return reference;
 		}
 		const VcsProvider& provider = VcsProviderFor(status.active_vcs_type);
@@ -3855,6 +3970,7 @@ namespace uam
 		std::string MergeGateError(const VcsProvider& provider, const AppState& app, const ChatSession& chat)
 		{
 			if (std::string error = HistoryGateError(provider, app.settings, vcs::VcsCapability::Merge); !error.empty()) return error;
+			if (std::string error = NotFollowedError(app, chat, provider.Type()); !error.empty()) return error;
 			// A local snapshot's hidden copy has no branches of the folder it came from to merge.
 			if (uam::paths::IsControllerLocalWorkspace(chat) && FindLocalSnapshotSource(app, chat)) return "Merging is not available in a local snapshot.";
 			return {};
@@ -3909,7 +4025,10 @@ namespace uam
 	{
 		if (chat.imported_read_only) return "This chat's workspace is read-only.";
 		if (VcsChatRuntimeBusy(app, chat.id)) return "Stop the chat's agent before merging.";
-		return MergeGateError(VcsProviderFor(type), app, chat);
+		const VcsProvider& provider = VcsProviderFor(type);
+		// The app's own thread waits for this answer, so an SSH host is only asked by RunMerge on its worker.
+		if (!uam::paths::IsControllerLocalWorkspace(chat)) return HistoryGateError(provider, app.settings, vcs::VcsCapability::Merge);
+		return MergeGateError(provider, app, chat);
 	}
 
 	VcsMergeResult VcsCommitService::RunMerge(const AppState& app, const ChatSession& chat, const VcsType type, const VcsMergeRequest& request, const std::stop_token stop) const
@@ -3986,6 +4105,7 @@ namespace uam
 		const VcsProvider& provider = VcsProviderFor(type);
 		VcsUpdateResult gated;
 		gated.error = HistoryGateError(provider, app.settings, vcs::VcsCapability::Update);
+		if (gated.error.empty()) gated.error = NotFollowedError(app, chat, type);
 		if (!gated.error.empty()) return gated;
 		// An isolated local chat's copy has no SVN metadata; only a snapshot of an SVN working copy has one to update.
 		if (type == VcsType::Svn && uam::paths::IsControllerLocalWorkspace(chat) && uam::paths::IsGitWorktreeIsolated(chat))
@@ -4001,6 +4121,7 @@ namespace uam
 		const VcsProvider& provider = VcsProviderFor(type);
 		VcsResolveResult resolved;
 		resolved.error = HistoryGateError(provider, app.settings, vcs::VcsCapability::Resolve);
+		if (resolved.error.empty()) resolved.error = NotFollowedError(app, chat, type);
 		if (!resolved.error.empty()) return resolved;
 		// As a commit does, a local path must stay inside the workspace once links are followed: svn would otherwise
 		// resolve a conflict in whichever working copy a linked folder leads to.
@@ -4084,6 +4205,8 @@ namespace uam
 	{
 		std::filesystem::path workspace;
 		std::string host_id;
+		/// The remembered Git or SVN choices it was prepared with; a new choice prepares it again.
+		std::vector<VcsWorkspaceChoice> choices;
 		std::shared_ptr<std::stop_source> cancellation = std::make_shared<std::stop_source>();
 		std::mutex mutex;
 		ChatBaselineReadiness result = ChatBaselineReadiness::Pending;
@@ -4174,7 +4297,10 @@ namespace uam
 			if (!host || host->runner_status != "ready" || host->runner_protocol_version < 3) return ChatBaselineReadiness::Unavailable;
 		}
 		const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
-		// A Git repository's baseline covers an SVN checkout inside it; a plain local SVN working copy gets its own (#310).
+		// With both Git and SVN files, only the followed system records a baseline; before the choice there is none.
+		const uam::vcs_choice::Follow follow = uam::paths::IsControllerLocalWorkspace(chat) ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
+		if (follow == uam::vcs_choice::Follow::Undecided) return ChatBaselineReadiness::Unavailable;
+		// A plain local SVN working copy gets its own kind of baseline (#310).
 		if (uam::paths::IsControllerLocalWorkspace(chat) && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
 		    !(app.settings.svn_enabled && uam::paths::FindNearestVcsRoot(workspace).svn))
 			return ChatBaselineReadiness::Unavailable;
@@ -4186,7 +4312,7 @@ namespace uam
 			failed = found->second->result == ChatBaselineReadiness::Failed;
 		}
 		if (found != app.repository_baseline_preparations.end() &&
-		    ((retry_failed && failed) || found->second->workspace != workspace || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
+		    ((retry_failed && failed) || found->second->workspace != workspace || found->second->choices != app.settings.vcs_workspace_choices || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
 		{
 			found->second->cancellation->request_stop();
 			{
@@ -4210,13 +4336,14 @@ namespace uam
 			std::shared_ptr<ChatBaselinePreparation> task = std::make_shared<ChatBaselinePreparation>();
 			task->workspace = workspace;
 			task->host_id = ChatBaselineHostIdentity(app, chat);
+			task->choices = app.settings.vcs_workspace_choices;
 			const std::filesystem::path data_root = app.data_root;
 			const AppSettings settings = app.settings;
 			ChatSession captured_chat = chat;
 			if (uam::paths::IsGitWorktreeIsolated(captured_chat)) captured_chat.workspace_worktree_directory = uam::paths::Utf8PathString(workspace);
 			else captured_chat.workspace_directory = uam::paths::Utf8PathString(workspace);
 			ChatBaselinePreparation* target = task.get();
-			task->worker = std::jthread([target, data_root, settings, chat = std::move(captured_chat), workspace](std::stop_token stopping)
+			task->worker = std::jthread([target, data_root, settings, chat = std::move(captured_chat), workspace, follow](std::stop_token stopping)
 			{
 				std::stop_callback on_shutdown(stopping, [target] { target->cancellation->request_stop(); });
 				AppState snapshot;
@@ -4230,7 +4357,11 @@ namespace uam
 					std::unique_ptr<RemoteVcsContext> remote;
 					if (!uam::paths::IsControllerLocalWorkspace(chat)) remote = std::make_unique<RemoteVcsContext>(snapshot, chat);
 					GitReviewIndex probe(workspace, target->cancellation->get_token(), remote.get());
-					const ProcessExecutionResult repository = probe.Run({"rev-parse", "--show-toplevel"});
+					uam::RemoteVcsDecision remote_decision;
+					// Git on the host is read, and written to, only once it is known to be the followed system.
+					const bool git_followed = remote ? !settings.svn_enabled || (remote->Decide(settings, remote_decision, error, target->cancellation->get_token()) && remote_decision.follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(remote_decision.follow))
+					    : !uam::vcs_choice::FollowsSvn(follow);
+					const ProcessExecutionResult repository = !git_followed ? ProcessExecutionResult{} : probe.Run({"rev-parse", "--show-toplevel"});
 					if (CommandSucceeded(repository))
 					{
 						if (uam::paths::PathExistsNoThrow(ChatBaselinePath(snapshot, chat)))
@@ -4286,12 +4417,27 @@ namespace uam
 		}
 		std::unique_ptr<RemoteVcsContext> remote;
 		if (!uam::paths::IsControllerLocalWorkspace(chat)) remote = std::make_unique<RemoteVcsContext>(app, chat);
-		GitReviewIndex probe(uam::paths::ResolveWorkspaceRootPath(app, chat), cancellation, remote.get());
-		const ProcessExecutionResult repository = probe.Run({"rev-parse", "--show-toplevel"});
+		const std::filesystem::path chat_workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
+		const uam::vcs_choice::Decision decision = remote ? uam::vcs_choice::Decision{} : uam::vcs_choice::Decide(app.settings, chat_workspace);
+		if (decision.follow == uam::vcs_choice::Follow::Undecided)
+		{
+			if (error_out) *error_out = uam::vcs_choice::UndecidedRefusal(uam::vcs_choice::UndecidedMessage(*decision.conflict));
+			return false;
+		}
+		if (remote)
+		{
+			if (const std::string refusal = NotFollowedError(app, chat, VcsType::Git); !refusal.empty())
+			{
+				if (error_out) *error_out = refusal;
+				return false;
+			}
+		}
+		GitReviewIndex probe(chat_workspace, cancellation, remote.get());
+		const ProcessExecutionResult repository = uam::vcs_choice::FollowsSvn(decision.follow) ? ProcessExecutionResult{} : probe.Run({"rev-parse", "--show-toplevel"});
 		const std::string root = uam::strings::Trim(repository.output);
 		if (!CommandSucceeded(repository))
 		{
-			const std::filesystem::path svn_workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
+			const std::filesystem::path& svn_workspace = chat_workspace;
 			if (!remote && app.settings.svn_enabled && SvnAvailable(svn_workspace))
 			{
 				SvnChatBaseline saved;
@@ -4382,7 +4528,7 @@ namespace uam
 		PopulateAvailableVcsTypes(status, workspace, roots, context_only, app.settings);
 		if (!status.available)
 		{
-			status.warning = "No Git or SVN repository detected for this workspace.";
+			if (status.warning.empty()) status.warning = "No Git or SVN repository detected for this workspace.";
 			return status;
 		}
 
@@ -4423,6 +4569,8 @@ namespace uam
 			return RemoteCommit(context, app, chat, type, message, files, app.settings);
 		}
 		VcsCommitResult result;
+		result.error = NotFollowedError(app, chat, type);
+		if (!result.error.empty()) return result;
 		result.status = Status(app, chat, type);
 		if (!result.status.available)
 		{

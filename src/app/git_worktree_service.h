@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/config/vcs_workspace_choices.h"
 #include "common/state/app_state.h"
 
 #include <filesystem>
@@ -33,6 +34,23 @@ namespace uam
 		std::string name;
 		bool current = false;
 	};
+
+	namespace remote { class RunnerClient; }
+
+	/// Which system an SSH folder follows. The roots are the nearest folders holding each system's files, or empty.
+	struct RemoteVcsDecision
+	{
+		vcs_choice::Follow follow = vcs_choice::Follow::NoConflict;
+		std::string git_root;
+		std::string svn_root;
+		std::string git_path;
+		std::string svn_path;
+	};
+
+	/// The one rule for SSH folders, shared by launch, status, changes and baselines. It reads only the folders' markers, so
+	/// it needs no Git or SVN client on the host. `directory` is absolute; false with `error` when the host could not say.
+	bool DecideRemoteVcs(remote::RunnerClient& client, const ExecutionHost& host, const AppSettings& settings, const std::string& directory,
+	    RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {});
 
 	struct GitWorktreeStatus
 	{

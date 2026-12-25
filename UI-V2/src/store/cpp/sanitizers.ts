@@ -78,10 +78,12 @@ import type {
   PullRequestWatch,
   VcsCommitResult,
   VcsCommitStatus,
+  VcsConflict,
   VcsHistoryPage,
   VcsOriginReply,
   SvnRepositoryLayout,
   VcsType,
+  VcsWorkspaceChoice,
 } from './types'
 import type { Attachment, MessageBlock } from '../../types/message'
 import type { GoalStatus } from '../../types/goal'
@@ -1552,9 +1554,22 @@ export function sanitizeVcsType(value: unknown): VcsType {
   return value === 'svn' ? 'svn' : 'git'
 }
 
+export function sanitizeVcsConflict(value: unknown): VcsConflict | undefined {
+  if (!isRecord(value) || !stringOr(value.directory)) return undefined
+  const { follow } = value
+  return {
+    directory: stringOr(value.directory),
+    gitPath: stringOr(value.gitPath),
+    svnPath: stringOr(value.svnPath),
+    follow: follow === 'git' || follow === 'svn' || follow === 'svn-git' ? follow : '',
+  }
+}
+
 export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null {
   if (!isRecord(value)) return null
+  const conflict = sanitizeVcsConflict(value.conflict)
   return {
+    ...(conflict ? { conflict } : {}),
     available: booleanOr(value.available),
     vcsTypes: Array.isArray(value.vcsTypes)
       ? value.vcsTypes.map(sanitizeVcsType).filter((candidate, index, all) => all.indexOf(candidate) === index)
@@ -1675,6 +1690,20 @@ export function sanitizeSvnGitMirrorWorkspaces(value: unknown): string[] | undef
     if (!directories.includes(item)) directories.push(item)
   }
   return directories
+}
+
+/** Remembered Git or SVN choices, one per computer and working copy; an invalid list is rejected whole, as native would. */
+export function sanitizeVcsWorkspaceChoices(value: unknown): VcsWorkspaceChoice[] | undefined {
+  if (!Array.isArray(value) || value.length > 256) return undefined
+  const choices: VcsWorkspaceChoice[] = []
+  for (const item of value) {
+    if (!isRecord(item) || (item.vcsType !== 'git' && item.vcsType !== 'svn')) return undefined
+    const directory = stringOr(item.directory)
+    // eslint-disable-next-line no-control-regex
+    if (!directory.trim() || directory.length > 4096 || /[\u0000-\u001f\u007f]/.test(directory)) return undefined
+    choices.push({ executionHostId: stringOr(item.executionHostId) || 'local', directory, vcsType: item.vcsType })
+  }
+  return choices
 }
 
 function svnRevisionNumber(value: unknown): number {
@@ -2120,6 +2149,8 @@ export function sanitizeVcsStorageSettings(value: unknown): Partial<VcsStorageSe
   if (layouts !== undefined) settings.svnRepositoryLayouts = layouts
   const mirrorWorkspaces = sanitizeSvnGitMirrorWorkspaces(value.svnGitMirrorWorkspaces)
   if (mirrorWorkspaces !== undefined) settings.svnGitMirrorWorkspaces = mirrorWorkspaces
+  const choices = sanitizeVcsWorkspaceChoices(value.vcsWorkspaceChoices)
+  if (choices !== undefined) settings.vcsWorkspaceChoices = choices
   if (value.gitPortMethod === 'patch' || value.gitPortMethod === 'merge' || value.gitPortMethod === 'squash') settings.gitPortMethod = value.gitPortMethod
   for (const key of ['worktreeRetentionDays', 'backupLogRetentionDays', 'httpCacheClearIntervalDays'] as const) {
     const days = value[key]

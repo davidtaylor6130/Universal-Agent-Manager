@@ -1205,6 +1205,17 @@ struct SvnRepositoryLayout
 	bool operator==(const SvnRepositoryLayout&) const = default;
 };
 
+/// <summary>Which system UAM follows for one SVN working copy that also has Git files: `git` or `svn`.</summary>
+struct VcsWorkspaceChoice
+{
+	/// The computer the folder is on: `local` or an SSH host's id.
+	std::string execution_host_id;
+	std::string directory;
+	std::string vcs_type;
+
+	bool operator==(const VcsWorkspaceChoice&) const = default;
+};
+
 struct AppSettings
 {
 	std::string voice_input_mode = "system";
@@ -1248,6 +1259,8 @@ struct AppSettings
 	std::vector<SvnRepositoryLayout> svn_repository_layouts;
 	/// Absolute local workspace directories that use SVN through Git (#521); a chat in one works in a mirror worktree.
 	std::vector<std::string> svn_git_mirror_workspaces;
+	/// Git or SVN for each working copy that has both kinds of files; see vcs_workspace_choices.h.
+	std::vector<VcsWorkspaceChoice> vcs_workspace_choices;
 	bool confirm_delete_chat = true;
 	bool confirm_delete_folder = true;
 	bool remember_last_chat = true;
