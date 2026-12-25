@@ -474,18 +474,22 @@ namespace uam::acp_detail
 		    owner.native_session_id == ResolvedAcpResumeIdForChat(app, chat);
 	}
 
+	/// <summary>Marks the wait as over in memory. The chat then shows what its session really does, and the refused turn's error.</summary>
+	static void EndClaudeQuotaWait(ChatSession& chat, AcpSessionState* session)
+	{
+		chat.claude_quota_continuation.state = "cancelled";
+		if (session == nullptr) return;
+		session->claude_quota_reset_epoch_s = 0;
+		session->claude_quota_evidence_turn_serial = 0;
+		if (session->lifecycle_state == "waiting_quota" || session->lifecycle_state == "quota_held")
+			session->lifecycle_state = session->running && session->session_ready ? kAcpLifecycleReady : kAcpLifecycleStopped;
+	}
+
 	bool CancelClaudeQuotaWait(AppState& app, ChatSession& chat)
 	{
-		ClaudeQuotaContinuation& owner = chat.claude_quota_continuation;
-		if (owner.state == "cancelled")
-			return SaveChatQuietly(app, chat);
+		const ClaudeQuotaContinuation& owner = chat.claude_quota_continuation;
 		if (owner.id.empty() || owner.state == "completed") return true;
-		owner.state = "cancelled";
-		if (AcpSessionState* session = FindAcpSessionForChat(app, chat.id))
-		{
-			session->claude_quota_reset_epoch_s = 0;
-			session->claude_quota_evidence_turn_serial = 0;
-		}
+		EndClaudeQuotaWait(chat, FindAcpSessionForChat(app, chat.id));
 		// Keep the in-memory tombstone on save failure; no wake is allowed while persistence is retried.
 		return SaveChatQuietly(app, chat);
 	}
@@ -508,12 +512,7 @@ namespace uam::acp_detail
 		    !app.claude_quota_dispatch_id.empty()) return CancelClaudeQuotaWait(app, chat);
 		// Local, ordinary v3 and separately goal-owned remote admission stage full input before dispatch.
 		// This tombstone stops the in-memory scheduler; the subsequent full receipt makes it durable.
-		chat.claude_quota_continuation.state = "cancelled";
-		if (session != nullptr)
-		{
-			session->claude_quota_reset_epoch_s = 0;
-			session->claude_quota_evidence_turn_serial = 0;
-		}
+		EndClaudeQuotaWait(chat, session);
 		ScheduleChatSave(app, chat, 0.0);
 		return true;
 	}

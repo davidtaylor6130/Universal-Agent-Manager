@@ -2640,6 +2640,29 @@ UAM_TEST(ClaudeQuotaContinuationThatCannotRunSaysWhy)
 #endif
 }
 
+UAM_TEST(ClaudeQuotaShowsTheWaitHasEndedWhenAnotherAgentIsChosen)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	for (const bool running : {true, false})
+	{
+		ClaudeQuotaFixture fixture;
+		fixture.Wait();
+		fixture.session->running = fixture.session->session_ready = running;
+		const auto shown = [&fixture]() { return uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]; };
+		UAM_ASSERT_EQ(shown()["lifecycleState"], nlohmann::json("waiting_quota"));
+		fixture.app.chats.front().uam_agent_id = "plan";
+		UAM_ASSERT(uam::acp_detail::PollClaudeQuotaContinuations(fixture.app, fixture.now));
+		UAM_ASSERT_EQ(fixture.app.chats.front().claude_quota_continuation.state, std::string("cancelled"));
+		const nlohmann::json ended = shown();
+		UAM_ASSERT_EQ(ended["lifecycleState"], nlohmann::json(running ? "ready" : "stopped"));
+		UAM_ASSERT(ended["processing"] == false && !ended.contains("limitResetsAt"));
+		UAM_ASSERT(ended["lastError"].get<std::string>().find("You've hit your session limit") != std::string::npos);
+		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(fixture.app, fixture.now + 60));
+		UAM_ASSERT(fixture.session->queued_prompt.empty());
+	}
+#endif
+}
+
 UAM_TEST(ClaudeQuotaAutomaticClaimAndSettlementRequireSeparateOwnedFullReceipts)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
