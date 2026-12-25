@@ -1354,7 +1354,9 @@ UAM_TEST(SvnInterruptedSwitchCanBeFinishedOrUndoneFromThePicker)
 	const std::string generic = repository.generic_string();
 	const std::string url = "file://" + std::string(generic.starts_with('/') ? "" : "/") + generic;
 	Svn(root, {"mkdir", url + "/trunk", url + "/branches", "-m", "layout"});
-	Svn(root, {"checkout", url + "/trunk", uam::paths::Utf8PathString(checkout)});
+	// Named as a destination, svn takes "@1" for a revision, and on Windows the checkout then lands in "wc@1".
+	fs::create_directories(checkout);
+	Svn(checkout, {"checkout", url + "/trunk", "."});
 	for (const char* folder : {"a", "m", "z"})
 	{
 		fs::create_directories(checkout / folder);
