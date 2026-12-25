@@ -970,11 +970,11 @@ UAM_TEST(RemoteWorkspacePreparationDeadlineCancelsUnansweredWorker)
 	UAM_ASSERT(!task->lease && !task->remote_host_lease);
 }
 
-UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledFamilyChildren)
+UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledChats)
 {
-	enum class Blocker { None, ActiveRun, QueuedInput, Unrelated, ForeignRoot, MissingRun, PersistedOnly, SavedDelivery, SavedInteraction };
+	enum class Blocker { None, ActiveRun, QueuedInput, Unrelated, ForeignRoot, MissingRun, PersistedOnly, OwnsWorktree, UnlinkedRun, SavedDelivery, SavedInteraction };
 	for (const Blocker blocker : {Blocker::None, Blocker::ActiveRun, Blocker::QueuedInput, Blocker::Unrelated, Blocker::ForeignRoot, Blocker::MissingRun,
-	         Blocker::PersistedOnly, Blocker::SavedDelivery, Blocker::SavedInteraction})
+	         Blocker::PersistedOnly, Blocker::OwnsWorktree, Blocker::UnlinkedRun, Blocker::SavedDelivery, Blocker::SavedInteraction})
 	{
 		WorkspacePromptFixture fixture;
 		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = SeedRemoteWorkspaceTask(fixture);
@@ -1016,6 +1016,9 @@ UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledFamilyChildren)
 		app.agent_runs.push_back(run("run-settled-v1", "private-settled-v1", "completed", parent.id));
 		prepared.references.push_back(child("private-settled-saved", "run-settled-saved"));
 		prepared.reference_runs.push_back(run("run-settled-saved", "private-settled-saved", "cancelled", parent.id));
+		// An idle chat of its own, such as an imported session, only names the folder.
+		app.chats.push_back(child("private-settled-idle", ""));
+		prepared.references.push_back(child("private-settled-idle-saved", ""));
 		std::string expected;
 		switch (blocker)
 		{
@@ -1033,6 +1036,7 @@ UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledFamilyChildren)
 			break;
 		case Blocker::Unrelated:
 			app.chats.push_back(child(expected = "private-unrelated-chat", ""));
+			app.chats.back().acp_queued_prompts.emplace_back().id = "private-unrelated-input";
 			break;
 		case Blocker::ForeignRoot:
 			app.chats.push_back(child(expected = "private-foreign-child", "run-foreign"));
@@ -1043,6 +1047,16 @@ UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledFamilyChildren)
 			break;
 		case Blocker::PersistedOnly:
 			prepared.references.push_back(child(expected = "private-persisted-chat", ""));
+			prepared.references.back().remote_process_exists = true;
+			break;
+		case Blocker::OwnsWorktree:
+			// Another chat that was given this worktree as its own is never just a visitor.
+			app.chats.push_back(child(expected = "private-worktree-owner", ""));
+			app.chats.back().workspace_worktree_directory = app.chats.back().workspace_directory;
+			break;
+		case Blocker::UnlinkedRun:
+			app.chats.push_back(child(expected = "private-unlinked-child", ""));
+			app.agent_runs.push_back(run("run-unlinked", expected, "running", parent.id));
 			break;
 		case Blocker::SavedDelivery:
 		case Blocker::SavedInteraction:
