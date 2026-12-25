@@ -650,6 +650,8 @@ bool QueueGoalInternalPrompt(AppState& app, AcpSessionState& session, ChatSessio
                              const std::string& model_id = {}, bool fresh_session = false, std::function<bool()> continuation_owned = {},
     std::function<void(bool, std::string)> completion = {});
 bool ScheduleTurnCheckpointPreflight(AppState& app, AcpSessionState& session, const ChatSession& chat);
+/// <summary>True while the only worktree operation is the running turn's own checkpoint check. That check delays the turn's save and launch; it does not revoke them.</summary>
+bool OwnTurnCheckpointPreflightRunning(const AppState& app, const AcpSessionState& session);
 void ClearGoalReviewState(AcpSessionState& session);
 /// Present the current last_error as a timeout stop; any later error or a cleared error retires it.
 inline void MarkAcpTimeoutStop(AcpSessionState& session, std::string label, int seconds)
