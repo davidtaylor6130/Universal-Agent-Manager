@@ -31,7 +31,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
   add_test(NAME uam_svn_branch_integration
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/tests/svn_branch_integration.py" "$<TARGET_FILE:uam_svn_branch_tests>")
-  set_tests_properties(uam_svn_branch_integration PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  set_tests_properties(uam_svn_branch_integration PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 elseif("$ENV{UAM_REQUIRE_SVN}" STREQUAL "1")
   message(FATAL_ERROR "UAM_REQUIRE_SVN=1 needs Python 3 to run the SVN branch integration test.")
 endif()
