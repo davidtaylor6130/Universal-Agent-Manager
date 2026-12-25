@@ -2396,6 +2396,11 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		if (error_out != nullptr) *error_out = "Managed agent runs are never relaunched automatically.";
 		return false;
 	}
+	// The helper may still hold a process whose setup the connection drop cut off. Attaching finds it, stops it and
+	// replaces it; a fresh launch would be refused beside it.
+	if (remote && session.remote_setup_unfinished && chat.remote_process_exists && session.managed_agent_run_id.empty() &&
+	    !session.recovering_remote_turn)
+		session.recovering_remote_process = true;
 	// Recovery may reach a helper not yet known ready, but never one this process is installing (#771).
 	if (execution_host == nullptr ||
 	    (remote && !uam::remote::CanAttemptRunnerConnection(*execution_host) &&
@@ -4376,6 +4381,8 @@ static bool SendQueuedPromptIfReadyUnguarded(AppState& app, AcpSessionState& ses
 	}
 
 	if (!provider_availability::IsEnabled(app.settings, chat.provider_id, chat.execution_host_id)) return false;
+	// Until the host answers the reattach, its process may be gone. A message not yet staged then still goes to a new one.
+	if (session.running && session.recovering_remote_process && !session.pending_prompt_delivery && chat.remote_prompt_delivery_id.empty()) return false;
 	if (app.pending_chat_save_at_by_chat_id.contains(chat.id)) return false;
 	if (session.memory_recall_preparation != nullptr &&
 	    (!paths::IsControllerLocalWorkspace(chat) || !session.memory_recall_position.has_value() ||

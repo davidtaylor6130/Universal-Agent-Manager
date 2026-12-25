@@ -828,6 +828,15 @@ namespace uam
 			// A never-sent prompt returns exactly as one returned while staged, with input queued behind it held.
 			ReturnUnwrittenPromptAsUnsent(app, session, chat, message);
 			session.reconnect_attempts = 0; // The next start is the user's own, with the full number of attempts.
+			if (chat.execution_host_id != uam::execution_hosts::kLocalHostId && chat.remote_process_exists &&
+			    session.managed_agent_run_id.empty() && !session.model_discovery_only && (session.recovering_remote_process || session.remote_setup_unfinished))
+			{
+				// The chat is idle again and its process may still be on the host. It keeps looking for it as any idle chat
+				// does, and once it is attached or replaced the returned message can be retried.
+				session.recovering_remote_process = true;
+				session.reconnect_pending = true;
+				session.reconnect_not_before_time_s = now_seconds + RemoteTurnReconnectDelaySeconds(1);
+			}
 			AppendAcpDiagnostic(session, "reconnect", "exhausted", "", "", false, 0, message);
 			BlockActiveGoalForSetupFailure(app, session, chat, message);
 			if (chat.execution_host_id == uam::execution_hosts::kLocalHostId)
@@ -3129,6 +3138,10 @@ For desktop observation and input, use only the provider's built-in controller; 
 				    chat.messages[input.message_index].created_at == input.message_created_at)
 					existing_user_message_index = static_cast<int>(input.message_index);
 			}
+			// A retried last message whose process had to start first: that start cleared the index, and without it the
+			// delivered row stays marked as not sent.
+			if (existing_user_message_index < 0 && appended_message_count == 0 && first.include_prior_context)
+				existing_user_message_index = static_cast<int>(chat.messages.size()) - 1;
 			session.turn_first_user_message_index = appended_message_count > 0
 			    ? static_cast<int>(chat.messages.size())
 			    : existing_user_message_index;
@@ -9177,6 +9190,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 				}
 				if (remote_turn_missing)
 				{
+					// Nothing is left to attach to, so the next message starts a new process.
+					session.recovering_remote_turn = false;
+					session.recovering_remote_process = false;
 					session.reconnect_pending = false;
 					session.reconnect_not_before_time_s = 0.0;
 					session.last_error = "The remote turn no longer exists on the selected runner.";

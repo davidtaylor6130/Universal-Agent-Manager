@@ -10370,6 +10370,27 @@ done
 			for (std::string line; std::getline(lines, line);) count += line.find("session/prompt") != std::string::npos && line.find(text) != std::string::npos;
 			return count;
 		}
+		/// Providers the helper started for this chat after the one the test began with.
+		int Launches() const
+		{
+			const fs::path received = provider.bin.root / "received";
+			const std::string text = fs::exists(received) ? ReadFile(received) : std::string{};
+			int count = 0;
+			for (std::size_t at = 0; (at = text.find(R"("method":"initialize")", at)) != std::string::npos; ++at) ++count;
+			return count;
+		}
+		/// The minute that a message never written is kept waiting is treated as spent, so it comes back unsent.
+		void SpendTheReconnectMinute()
+		{
+			UAM_ASSERT(PollUntil([&]
+			{
+				if (session.reconnect_attempts > 0) session.reconnect_first_failure_time_s = -1.0e6;
+				// The preflight holds delivery, so no relaunched proxy is given the message.
+				session.turn_checkpoint_preflight_pending = session.processing;
+				return !session.processing;
+			}));
+			UAM_ASSERT(chat.messages.back().acp_prompt_not_sent && !session.queue_held);
+		}
 		/// The message reached the provider exactly once, and its own answer follows it.
 		void AssertAnswered(const std::string& text)
 		{
@@ -10391,6 +10412,23 @@ done
 			// A setup request left from a dead process never gets an answer, and Claude Code and Codex refuse every message while one is waiting.
 			UAM_ASSERT(!uam::AcpSessionHasPendingRuntimeRequest(session) && session.pending_request_methods.empty());
 			UAM_ASSERT(std::ranges::none_of(chat.messages, [](const Message& row) { return row.acp_prompt_not_sent; }));
+		}
+		/// The message that came back unsent offers Retry, and that delivers it.
+		void RetryAndAssertAnswered(const std::string& text)
+		{
+			const int index = static_cast<int>(chat.messages.size()) - 1;
+			const Message& row = chat.messages.back();
+			if (row.content != text || !row.acp_prompt_not_sent || !row.interrupted)
+				throw std::runtime_error("Not returned as unsent: " + text + "; last=" + row.content + "; unsent=" + std::to_string(row.acp_prompt_not_sent) + "; interrupted=" + std::to_string(row.interrupted) + "; error=" + session.last_error);
+			// While the host's process may still be there, Retry waits for the chat to be attached to it again.
+			const auto offered = [&] { return uam::RecoverableUnsentAcpMessageIndices(app, chat) == std::vector<int>{index}; };
+			const std::vector<int> known = uam::KnownUnsentAcpMessageIndices(app, chat);
+			if (!PollUntil(offered))
+				throw std::runtime_error("Retry not offered: " + text + "; known=" + std::to_string(known.size()) + "; recovering=" + std::to_string(session.recovering_remote_process) +
+				    std::to_string(session.recovering_remote_turn) + "; pending=" + std::to_string(uam::AcpSessionHasPendingRuntimeRequest(session)) + "; error=" + session.last_error);
+			std::string error;
+			if (!uam::RetryFailedAcpMessage(app, chat.id, index, &error)) throw std::runtime_error("Retry refused: " + text + "; " + error);
+			AssertAnswered(text);
 		}
 		void SendAndAssertAnswered(const std::string& text)
 		{
@@ -10450,10 +10488,21 @@ UAM_TEST(AcpSendRightAfterAnIdleRemoteDropIsDeliveredByItsOwnReattach)
 
 UAM_TEST(AcpRemoteDropDuringProviderSetupStillDeliversTheFirstMessage)
 {
-	// The half-started provider either survives in the helper, or went away with it.
-	for (const bool provider_survives : {true, false})
+	// The half-started provider either survives in the helper, or went away with it. The host returns while the message
+	// still waits, or after the minute that a message never written is kept waiting.
+	struct Case { bool provider_survives; bool returns_in_time; bool recovery_ended = false; };
+	for (const Case& test : {Case{true, true}, Case{false, true}, Case{true, false}, Case{false, false}, Case{true, false, true}})
+	for (const bool new_chat : {true, false})
 	{
+		const auto [provider_survives, returns_in_time, recovery_ended] = test;
 		RemoteDropFixture fixture;
+		if (new_chat)
+		{
+			fixture.session.session_id.clear();
+			fixture.chat.native_session_id.clear();
+			fixture.chat.messages.clear();
+			UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.chat));
+		}
 		fixture.session.initialized = fixture.session.session_ready = false;
 		fixture.session.lifecycle_state = "starting";
 		fixture.session.initialize_request_id = 1;
@@ -10464,8 +10513,24 @@ UAM_TEST(AcpRemoteDropDuringProviderSetupStillDeliversTheFirstMessage)
 		fixture.remote.AwaitSave();
 		UAM_ASSERT(fixture.session.processing && fixture.session.prompt_request_id == 0 && fixture.chat.remote_prompt_delivery_id.empty());
 		if (!provider_survives) fixture.RestartHelper();
+		if (!returns_in_time) fixture.SetHostAway(true);
 		fixture.DropConnection();
-		fixture.AssertAnswered("First message");
+		if (!returns_in_time)
+		{
+			fixture.SpendTheReconnectMinute();
+			fixture.SetHostAway(false);
+		}
+		if (recovery_ended)
+		{
+			// Without a reattach of its own, the next message's start has to find the half-started process.
+			fixture.session.recovering_remote_process = fixture.session.reconnect_pending = false;
+			fixture.chat.messages.pop_back();
+			fixture.SendAndAssertAnswered("Sent after the recovery ended");
+		}
+		else if (returns_in_time) fixture.AssertAnswered("First message");
+		else fixture.RetryAndAssertAnswered("First message");
+		// The process that took the message was set up first; the half-started one never was.
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
 		fixture.SendAndAssertAnswered("Sent as the next message");
 	}
 }
@@ -10483,25 +10548,57 @@ UAM_TEST(AcpRemoteMessageSentWhileTheHostIsAwayLeavesTheChatUsable)
 		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.chat.id, "Sent while the host was away", &error));
 		const int attempts = fixture.session.reconnect_attempts;
 		if (returns_in_time) UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= attempts + 2; }));
-		else
-		{
-			// The minute is treated as spent. The preflight holds delivery, so no relaunched proxy is given the message.
-			UAM_ASSERT(fixture.PollUntil([&]
-			{
-				fixture.session.reconnect_first_failure_time_s = -1.0e6;
-				fixture.session.turn_checkpoint_preflight_pending = fixture.session.processing;
-				return !fixture.session.processing;
-			}));
-			UAM_ASSERT(fixture.chat.messages.back().acp_prompt_not_sent && !fixture.session.queue_held);
-			// Only the row's own state is dropped here, so the checks below read the next messages alone.
-			fixture.chat.messages.pop_back();
-		}
+		else fixture.SpendTheReconnectMinute();
 		UAM_ASSERT_EQ(fixture.TimesReceived("Sent while the host was away"), 0);
 		fixture.SetHostAway(false);
 		if (returns_in_time) fixture.AssertAnswered("Sent while the host was away");
-		else fixture.SendAndAssertAnswered("Sent after the host returned");
+		else fixture.RetryAndAssertAnswered("Sent while the host was away");
 		fixture.SendAndAssertAnswered("Sent as the next message");
 	}
+}
+
+UAM_TEST(AcpRemoteMessageSentWhileTheHostRestartsLeavesTheChatUsable)
+{
+	RemoteDropFixture fixture;
+	fixture.SetHostAway(true);
+	fixture.DropConnection();
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= 1; }));
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.chat.id, "Sent while the host restarted", &error));
+	const int attempts = fixture.session.reconnect_attempts;
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= attempts + 2; }));
+	fixture.RestartHelper();
+	fixture.SetHostAway(false);
+	fixture.AssertAnswered("Sent while the host restarted");
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+	fixture.SendAndAssertAnswered("Sent as the next message");
+	fixture.SendAndAssertAnswered("Sent as the last message");
+}
+
+UAM_TEST(AcpRemoteTurnLostWithItsHostLeavesTheChatUsable)
+{
+	RemoteDropFixture fixture;
+	uam::AcpSessionState& session = fixture.session;
+	fixture.chat.messages.push_back({.role = MessageRole::User, .content = "Message of the lost turn"});
+	session.processing = true;
+	session.lifecycle_state = "processing";
+	session.turn_serial = 1;
+	session.turn_first_user_message_index = session.turn_user_message_index = static_cast<int>(fixture.chat.messages.size()) - 1;
+	session.prompt_request_id = 7;
+	session.next_request_id = 8;
+	session.pending_request_methods[7] = "session/prompt";
+	session.recovering_remote_process = true;
+	fixture.chat.remote_turn_reconnect_pending = true;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.chat));
+	fixture.RestartHelper();
+	fixture.DropConnection();
+	UAM_ASSERT(fixture.PollUntil([&] { return !session.processing; }));
+	UAM_ASSERT_EQ(session.last_error, std::string("The remote turn no longer exists on the selected runner."));
+	// Nothing is left to attach to. The provider had that message, so it is not sent again by itself.
+	UAM_ASSERT(!session.recovering_remote_process && !session.recovering_remote_turn && !session.reconnect_pending);
+	fixture.SendAndAssertAnswered("Sent after the turn was lost");
+	fixture.SendAndAssertAnswered("Sent as the next message");
+	UAM_ASSERT_EQ(fixture.TimesReceived("Message of the lost turn"), 0);
 }
 
 UAM_TEST(AcpRemoteDropAsATurnEndsDoesNotReplayItsAnswerIntoTheNextTurn)
