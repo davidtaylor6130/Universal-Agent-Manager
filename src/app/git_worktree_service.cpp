@@ -3884,6 +3884,22 @@ namespace uam
 		return !uam::paths::IsLinkOrReparsePointNoThrow(tombstone) && remove(tombstone, 0);
 	}
 
+	namespace
+	{
+		/// False when `git`, of a repository without a checkout of its own, holds a hook or another file that somebody added.
+		bool HoldsOnlyWhatGitWrites(const std::filesystem::path& git)
+		{
+			static constexpr std::array<std::string_view, 14> kKnown{"FETCH_HEAD", "HEAD", "ORIG_HEAD", "branches", "config", "description", "gc.log", "hooks", "info", "logs", "objects", "packed-refs", "refs", "worktrees"};
+			std::error_code error;
+			for (std::filesystem::directory_iterator it(git, error), end; !error && it != end; it.increment(error))
+				if (std::ranges::find(kKnown, uam::paths::Utf8PathString(it->path().filename())) == kKnown.end()) return false;
+			if (error) return false;
+			for (std::filesystem::directory_iterator it(git / "hooks", error), end; !error && it != end; it.increment(error))
+				if (it->path().extension() != ".sample") return false;
+			return !error || error == std::errc::no_such_file_or_directory;
+		}
+	}
+
 	bool GitWorktreeService::InspectManagedSnapshotRetentionCandidate(const std::filesystem::path& data_root,
 	    const std::filesystem::path& repository, const std::vector<std::filesystem::path>& protected_paths,
 	    GitWorktreeRetentionCandidate& candidate, std::stop_token stop_token, int retention_days) const
@@ -3941,7 +3957,17 @@ namespace uam
 		const bool svn_chat = !query("rev-list --count HEAD", commits) && !SvnGitMirrorOfChatRepository({data_root}, absolute, read_config).empty();
 		if (!svn_chat && commits != "1") return false;
 		// Where a chat started is recorded only to compare with, and its chat is gone.
-		if (!query("rev-list --count " + uam::shell::EscapeArg("--exclude=refs/uam/chat-baselines/*") + " --all --not " + (svn_chat ? "--remotes" : "HEAD"), commits) || commits != "0") return false;
+		const std::string names = "rev-list --count " + uam::shell::EscapeArg("--exclude=refs/uam/chat-baselines/*") + " --all ";
+		if (!svn_chat && (!query(names + "--not HEAD", commits) || commits != "0")) return false;
+		if (svn_chat)
+		{
+			// In SVN is what the mirror has from SVN now, not what this repository saw there once. A commit that only a reflog
+			// still names was made here and is nowhere else.
+			if (!query("-c " + uam::shell::EscapeArg("core.alternateRefsPrefixes=refs/uam-svn/upstream refs/uam-svn/start") + " " + names + "--reflog --not --alternate-refs", commits) || commits != "0") return false;
+			// Nothing was copied here from the person's folder, so a file beside .git was put here also when an SVN ignore rule hides it.
+			if (!query("status --porcelain --ignored --untracked-files=normal", status) || !status.empty()) return false;
+			if (!HoldsOnlyWhatGitWrites(git)) return false;
+		}
 		// Changed files saved from one of its worktrees need this repository to be put back. A reference whose copy is gone, or
 		// was never finished because UAM stopped, holds nothing.
 		std::string saved_refs;

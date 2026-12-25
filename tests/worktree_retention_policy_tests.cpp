@@ -319,6 +319,99 @@ UAM_TEST(WorktreeRetentionRemovesADeletedSvnChatsRepositoryOnceNothingIsLeftToPu
 	UAM_ASSERT(RunGitForTest(repository, "cat-file -e " + ShellQuoteForTest(branch + ":agent.txt")));
 }
 
+UAM_TEST(WorktreeRetentionKeepsADeletedSvnChatsRepositoryThatStillHoldsSomethingOfItsOwn)
+{
+	if (!GitAvailableForTests() || !RealSvnAvailable()) return;
+	TempDir temp("uam-retention-svn-own-files");
+	const fs::path root = fs::canonical(temp.root), checkout = root / "checkout";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest((root / "repository").string())));
+	UAM_ASSERT(RunTestCommand("svn checkout --non-interactive -q " + ShellQuoteForTest(SvnFileUrlForTest(root / "repository")) + " " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(uam::io::WriteTextFile(checkout / "source.txt", "from svn\n"));
+	UAM_ASSERT(RunTestCommand("svn add --non-interactive -q -- " + ShellQuoteForTest((checkout / "source.txt").string())));
+	UAM_ASSERT(RunTestCommand("svn commit --non-interactive -q -m source -- " + ShellQuoteForTest(checkout.string())));
+	UAM_ASSERT(RunTestCommand("svn update --non-interactive -q -- " + ShellQuoteForTest(checkout.string())));
+	uam::AppState app;
+	app.data_root = root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.svn_git_mirror_workspaces = {checkout.string()};
+	const uam::SvnGitMirrorRunner run = uam::CreateSvnGitMirrorRunner();
+	std::map<std::string, fs::path> worktrees, repositories;
+	const auto commit_work = [&](const std::string& id)
+	{
+		UAM_ASSERT(uam::io::WriteTextFile(worktrees[id] / "agent.txt", id + "\n"));
+		UAM_ASSERT(RunGitForTest(worktrees[id], "add agent.txt"));
+		UAM_ASSERT(RunGitForTest(worktrees[id], "-c user.name=UAM -c user.email=uam@example.test commit -q -m work"));
+	};
+	std::string error;
+	fs::path mirror;
+	for (const std::string id : {"published", "reset", "ignored", "hook", "note", "rewritten"})
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.workspace_directory = checkout.string();
+		const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+		if (!created.ok) uam_test::Fail(created.message.c_str(), __FILE__, __LINE__);
+		if (!uam::VcsCommitService().CaptureChatBaseline(app, chat, &error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
+		worktrees[id] = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+		repositories[id] = uam::SvnGitMirrorChatRepositoryOf(worktrees[id], run);
+		mirror = uam::SvnGitMirrorOfChatRepository({app.data_root}, repositories[id], run);
+		UAM_ASSERT(!mirror.empty());
+		if (id == "published")
+		{
+			// The chats made after it know this revision from SVN.
+			commit_work(id);
+			const uam::SvnGitMirrorScope scope{app.data_root, checkout};
+			const uam::SvnGitMirrorChatState state = uam::ReadSvnGitMirrorChatState(scope, repositories[id], chat.workspace_branch_name, run);
+			UAM_ASSERT_EQ(state.commits.size(), std::size_t{1});
+			uam::SvnGitPublishRequest request;
+			request.approval = {uam::SvnGitMirrorRequester::Person};
+			const uam::SvnGitPublishResult published = uam::PublishSvnGitMirrorChat(scope, repositories[id], id, chat.workspace_branch_name, {state.commits.front().commit}, state.svn_path, request, run);
+			if (!published.ok) uam_test::Fail(published.error.c_str(), __FILE__, __LINE__);
+		}
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+	}
+	commit_work("reset");
+	UAM_ASSERT(RunGitForTest(worktrees["reset"], "reset -q --hard HEAD~1"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["ignored"] / ".git" / "info" / "exclude", "*.log\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["ignored"] / "build.log", "beside .git\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["hook"] / ".git" / "hooks" / "pre-commit", "mine\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repositories["note"] / ".git" / "note.txt", "mine\n"));
+	const auto mirror_output = [&](const std::vector<std::string>& arguments)
+	{
+		std::string output;
+		UAM_ASSERT(run(uam::SvnGitMirrorCommand{true, mirror, arguments}, output));
+		return uam::strings::Trim(output);
+	};
+	const std::string upstream = mirror_output({"for-each-ref", "--format=%(refname)", "refs/uam-svn/upstream"}), tip = mirror_output({"rev-parse", "--verify", upstream});
+	const auto scan = [&]
+	{
+		AgeTree(app.data_root);
+		uam::WorktreeRetentionService service;
+		std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+		RunRetentionPasses(service, app, now);
+		service.Stop();
+	};
+	// Kept by this file until its upstream changed.
+	const fs::path later = repositories["rewritten"] / "later.txt";
+	UAM_ASSERT(uam::io::WriteTextFile(later, "later\n"));
+	// The worktrees go first; that touches their repositories, which then age again before they can go.
+	scan();
+	for (const auto& [id, worktree] : worktrees) if (fs::exists(worktree)) uam_test::Fail(id.c_str(), __FILE__, __LINE__);
+	scan();
+	UAM_ASSERT(app.worktree_cleanup_questions.empty());
+	for (const auto& [id, repository] : repositories) if (fs::exists(repository) != (id != "published")) uam_test::Fail(id.c_str(), __FILE__, __LINE__);
+
+	// What this chat saw in SVN is no longer what the mirror has from there.
+	UAM_ASSERT(fs::remove(later));
+	mirror_output({"update-ref", upstream, tip + "~1"});
+	scan();
+	UAM_ASSERT(fs::exists(repositories["rewritten"]));
+	// With SVN as the chat knew it, nothing in it is its own.
+	mirror_output({"update-ref", upstream, tip});
+	scan();
+	UAM_ASSERT(!fs::exists(repositories["rewritten"]));
+}
+
 #if !defined(_WIN32)
 UAM_TEST(WorktreeRetentionKeepsAWorktreeWithAFolderItCannotRead)
 {
