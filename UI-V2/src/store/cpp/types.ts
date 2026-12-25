@@ -102,6 +102,8 @@ export interface CreateSessionOptions extends Partial<NewChatWorktreeContext> {
   gitBaseBranch?: string
   /** SVN starting branch: the new chat's working copy is switched to `path` (from that listing) right after creation. */
   svnBranch?: { path: string; context: SvnBranchContext }
+  /** The chat exists and its switch to `svnBranch` has started, so it can be stopped. */
+  onSvnSwitch?: (chatId: string) => void
 }
 
 export interface CppChat {

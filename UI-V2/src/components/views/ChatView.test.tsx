@@ -7,6 +7,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
 import { buildUamAgentCycle, buildVisibleWorkSections, ChatView, matchesUamAgentCycleShortcut, projectUnsentPrompts, reviewAssistantLabel } from './ChatView'
+import { startSvnSwitch } from '../../store/svnSwitches'
 import { useAppStore, type VcsCommitStatus } from '../../store/useAppStore'
 import type { Message } from '../../types/message'
 import { acpBindingFromCppChat, reconcileCppMessages } from '../../store/cpp/reconcile'
@@ -8594,6 +8595,32 @@ describe('ChatView', () => {
       // Remote computer use does not apply to branch switching: an idle SSH chat's picker is enabled.
       expect(trigger?.disabled).toBe(false)
     } finally { act(() => root.unmount()); host.remove() }
+  })
+
+  it('keeps the branch control of a chat opened again while its SVN switch runs, so it can be stopped', async () => {
+    const original = window.cefQuery
+    const requests: { action: string; payload?: unknown }[] = []
+    let finish!: () => void
+    // Native refuses every other read of the working copy until the switch ends.
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      requests.push(JSON.parse(request))
+      if (requests.at(-1)!.action === 'switchChatBranch') finish = () => onFailure(499, 'Canceled.')
+      else if (requests.at(-1)!.action === 'cancelVcsRequest') onSuccess('{}')
+      else onFailure(409, 'Wait for the chat worktree operation to finish.')
+    }
+    const switching = startSvnSwitch('chat-1', '42', { branch: '^/trunk' }, 'rid')
+    useAppStore.setState({ branchSwitching: true, getVcsCommitStatus: vi.fn(async () => null) })
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />) })
+      expect(host.querySelector('.uam-composer-workspace-tab button[aria-haspopup="dialog"]')?.textContent).toBe('SVN r42')
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Stop switching SVN folder"]')!.click())
+      expect(requests).toContainEqual(expect.objectContaining({ action: 'cancelVcsRequest', payload: { requestId: 'switch:chat-1' } }))
+      await act(async () => { finish(); await switching })
+      expect(host.querySelector('button[aria-label="Stop switching SVN folder"]')).toBeNull()
+    } finally { act(() => root.unmount()); host.remove(); window.cefQuery = original }
   })
 
   it('greys SVN folder selection when the SVN declaration has no branch switching', async () => {

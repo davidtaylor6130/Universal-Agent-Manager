@@ -241,7 +241,19 @@ describe('NewChatModal', () => {
       act(() => document.body.querySelector<HTMLButtonElement>('[aria-label="Starting branch"]')!.click())
       act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]')).find((option) => option.textContent?.startsWith('newest'))!.click())
       await act(async () => Array.from(document.body.querySelectorAll<HTMLButtonElement>('button')).find((button) => button.textContent?.startsWith('Create chat'))!.click())
-      expect(addSession.mock.calls[0].slice(6)).toEqual(['local', '', 'explicit', { svnBranch: { path: '^/branches/newest', context: { ...context, parent: '^/branches', repositoryRevision: '9' } } }])
+      expect(addSession.mock.calls[0].slice(6)).toEqual(['local', '', 'explicit', { svnBranch: { path: '^/branches/newest', context: { ...context, parent: '^/branches', repositoryRevision: '9' } }, onSvnSwitch: expect.any(Function) }])
+      // Nothing can be stopped until the chat exists; then its long switch can.
+      let created!: (value: boolean) => void
+      addSession.mockImplementationOnce(() => new Promise((resolve) => { created = resolve }))
+      const footer = (label: string) => Array.from(document.body.querySelectorAll<HTMLButtonElement>('footer button')).find((button) => button.textContent === label)
+      act(() => footer('Create chat')!.click())
+      expect(footer('Cancel')!.disabled).toBe(true)
+      act(() => addSession.mock.calls[1][9].onSvnSwitch('new-chat'))
+      const requests: unknown[] = []
+      window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}') }
+      act(() => footer('Stop switching')!.click())
+      expect(requests).toEqual([expect.objectContaining({ action: 'cancelVcsRequest', payload: { requestId: 'switch:new-chat' } })])
+      await act(async () => created(true))
     } finally { act(() => root.unmount()); host.remove(); delete window.cefQuery }
   })
 
