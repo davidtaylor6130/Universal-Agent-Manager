@@ -103,9 +103,10 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
                               stderr=subprocess.STDOUT, text=True, errors='backslashreplace', timeout=600,
                               cwd=workdir, env=environment)
 
-    # Small batches balance slow process/timeout fixtures without one process per tiny assertion. Cases with
+    # Small batches balance slow process/timeout fixtures without one process per tiny assertion, and keep every batch
+    # inside its ten minutes: some cases start hundreds of Git processes and take minutes on GitHub's Intel Macs. Cases with
     # tight wall-clock budgets then run one at a time, each in a fresh process with nothing else running.
-    phases = [([name for name in selected if name not in serial], jobs, 32),
+    phases = [([name for name in selected if name not in serial], jobs, 4),
               ([name for name in selected if name in serial], 1, 1)]
     for phase_names, workers, size in phases:
         batches = [phase_names[index:index + size] for index in range(0, len(phase_names), size)]
