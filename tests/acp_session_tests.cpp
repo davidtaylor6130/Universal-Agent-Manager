@@ -12856,17 +12856,19 @@ namespace
 
 		/// <param name="failure">Shell run for each line the provider reads, or before reading when it starts with "exit".</param>
 		/// <param name="failing_launches">How many launches fail before the stand-in answers normally.</param>
-		StartingProviderFixture(const std::string& failure, int failing_launches)
+		/// <param name="failing_request">Text of the request that fails; the ones before it are answered. Empty fails every one.</param>
+		StartingProviderFixture(const std::string& failure, int failing_launches, const std::string& failing_request = {})
 		{
 			const fs::path shim = temp.root / "gemini";
+			const bool exits_unread = failing_request.empty() && failure.starts_with("exit");
 			UAM_ASSERT(uam::io::WriteTextFile(shim,
 			    "#!/bin/sh\n[ \"$1\" = --version ] && { echo 0.41.0; exit 0; }\n"
 			    "echo launch >> '" + launches.string() + "'\ncount=$(wc -l < '" + launches.string() + "')\n"
 			    "failing=0; [ \"$count\" -le " + std::to_string(failing_launches) + " ] && failing=1\n" +
-			    (failure.starts_with("exit") ? "[ $failing = 1 ] && " + failure + "\n" : std::string{}) +
+			    (exits_unread ? "[ $failing = 1 ] && " + failure + "\n" : std::string{}) +
 			    "while IFS= read -r line; do\n"
 			    "id=$(printf '%s' \"$line\" | sed -n 's/^{\"id\":\\([0-9]*\\),.*/\\1/p')\n" +
-			    (failure.starts_with("exit") ? std::string{} : "if [ $failing = 1 ]; then " + failure + "; continue; fi\n") +
+			    (exits_unread ? std::string{} : "case \"$failing$line\" in 1*'" + failing_request + "'*) " + failure + "; continue;; esac\n") +
 			    "case \"$line\" in\n"
 			    "*'\"method\":\"initialize\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{\"loadSession\":true,\"promptCapabilities\":{\"image\":true}}}}\\n' \"$id\";;\n"
 			    "*'\"method\":\"session/load\"'*) printf '{\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{}}\\n' \"$id\";;\n"
@@ -13061,6 +13063,49 @@ UAM_TEST(AcpMessageReturnedAfterAFailedStartCanBeEditedAndRetried)
 		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received) && ReadFile(fixture.received).ends_with('\n'); }));
 		UAM_ASSERT(ReadFile(fixture.received).find("Describe the drawing.") != std::string::npos);
 		UAM_ASSERT_EQ(fixture.Launches(), test.failing_launches + 1);
+	}
+}
+
+UAM_TEST(AgentRunWhoseProviderFailsDuringSetupFailsAtOnceAndTellsTheParent)
+{
+	// An exit, an invalid line and no answer, to the first request and while the new session is being set up.
+	for (const std::string& failure : {std::string("exit 1"), std::string("echo stray output"), std::string(":")})
+	for (const std::string& failing_request : {std::string{}, std::string("session/set_mode")})
+	for (const bool own_worktree : {false, true})
+	{
+		if (own_worktree && !GitAvailableForTests()) continue;
+		StartingProviderFixture fixture(failing_request.empty() ? failure : "touch \"$0.reached\"; " + failure, 1000, failing_request);
+		uam::AppState& app = fixture.app;
+		app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		if (own_worktree)
+		{
+			const fs::path repository = fixture.temp.root / "repository";
+			UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(repository.string())));
+			UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+			UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+			UAM_ASSERT(uam::io::WriteTextFile(repository / "source.txt", "source\n"));
+			UAM_ASSERT(RunGitForTest(repository, "add source.txt"));
+			UAM_ASSERT(RunGitForTest(repository, "commit -m base"));
+			fixture.Chat().workspace_directory = repository.string();
+		}
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, fixture.Chat()));
+		// The result is only added to a parent whose saved copy matches.
+		fixture.Chat() = ChatRepository::LoadLocalChat(app.data_root, fixture.Chat().id).value();
+		std::string run_id;
+		UAM_ASSERT(uam::AgentRunScheduler::Enqueue(app, fixture.Chat().id, "", "plan", "Describe the workspace.", &run_id, &fixture.error, "gemini-cli"));
+		app.agent_runs.front().deliver_result_to_root_chat = true;
+		if (own_worktree) UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, app.chats.back()).ok);
+		const auto run = [&]() -> const AgentRun& { return *std::ranges::find(app.agent_runs, run_id, &AgentRun::id); };
+		UAM_ASSERT(fixture.PollUntil([&]
+		{
+			(void)uam::AgentRunScheduler::Poll(app);
+			return run().status != "queued" && run().status != "running";
+		}));
+		UAM_ASSERT_EQ(run().status, std::string("failed"));
+		UAM_ASSERT(!run().diagnostic.empty());
+		UAM_ASSERT(failing_request.empty() || fs::exists(fixture.temp.root / "gemini.reached"));
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
+		UAM_ASSERT(fixture.PollUntil([&] { (void)uam::AgentRunScheduler::Poll(app); return run().root_result_delivered; }));
 	}
 }
 

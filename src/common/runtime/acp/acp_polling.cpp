@@ -132,6 +132,8 @@ namespace uam::acp_detail
 			// An undelivered turn waits for the fresh transport as the same turn: its own messages, attachments and,
 			// for a goal review, the same private review.
 			const AcpTurnSnapshot turn = CaptureAcpTurn(session);
+			// A sub-agent is never started again, so its turn ends here.
+			const bool restore_turn = turn.undelivered && session.managed_agent_run_id.empty();
 			const bool model_discovery_only = session.model_discovery_only;
 			std::deque<AcpQueuedUserPromptState> queued_prompts = std::move(session.queued_user_prompts);
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
@@ -144,7 +146,7 @@ namespace uam::acp_detail
 			if (session.restart_marker_save_pending)
 			{
 				session.queued_user_prompts = std::move(queued_prompts);
-				if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
+				if (restore_turn) RestoreAcpTurn(session, chat, turn);
 				session.last_error = message;
 				session.lifecycle_state = kAcpLifecycleError;
 				MarkAcpChatUnseenIfBackground(app, chat);
@@ -164,7 +166,7 @@ namespace uam::acp_detail
 				}
 			}
 			session.queued_user_prompts = std::move(queued_prompts);
-			if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
+			if (restore_turn) RestoreAcpTurn(session, chat, turn);
 			session.last_error = message;
 			session.lifecycle_state = kAcpLifecycleError;
 			if (!hold_for_explicit_recovery && (turn.undelivered || !session.queued_user_prompts.empty()) && session.managed_agent_run_id.empty() &&

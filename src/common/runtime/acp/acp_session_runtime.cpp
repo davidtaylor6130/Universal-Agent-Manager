@@ -1109,7 +1109,7 @@ namespace uam
 			}
 			const bool active_turn = uam::AcpSessionHasActiveTurn(session);
 			const AcpTurnSnapshot turn = CaptureAcpTurn(session);
-			const bool undelivered_prompt = turn.processing && turn.undelivered;
+			const bool restore_turn = turn.processing && turn.undelivered && session.managed_agent_run_id.empty();
 			const bool model_discovery_only = session.model_discovery_only;
 			const std::string message = std::string(RuntimeDisplayName(session)) + " setup timed out after " + std::to_string(app.settings.acp_setup_inactivity_timeout_seconds) + " seconds without runtime activity.";
 			const std::string detail = "pending_requests=" + PendingRequestSummary(session) +
@@ -1119,12 +1119,12 @@ namespace uam
 			session.last_error = message;
 			if (session.restart_marker_save_pending)
 			{
-				if (undelivered_prompt) RestoreAcpTurn(session, chat, turn);
+				if (restore_turn) RestoreAcpTurn(session, chat, turn);
 				return true;
 			}
 			MarkAcpProcessExited(session, &chat, false, 0);
 
-			if (undelivered_prompt) RestoreAcpTurn(session, chat, turn);
+			if (restore_turn) RestoreAcpTurn(session, chat, turn);
 
 			if (model_discovery_only)
 			{
@@ -9211,7 +9211,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 				std::string restart_error;
 				bool restarted = false;
 				if (!remote_startup_rejected && undelivered_prompt && session.crash_restart_attempts < 1 &&
-				    (remote_turn_recovery || session.reconnect_attempts + 1 < kAcpReconnectMaxAttempts))
+				    (remote_turn_recovery || (session.managed_agent_run_id.empty() && session.reconnect_attempts + 1 < kAcpReconnectMaxAttempts)))
 				{
 					// The exit settled the turn; the restarted process takes over the same turn, its attachments and its review.
 					if (!remote_turn_recovery) RestoreAcpTurn(session, chat, turn);
