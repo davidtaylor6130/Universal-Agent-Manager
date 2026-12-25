@@ -1634,8 +1634,12 @@ namespace uam::remote
 				const auto options = request.value("overwrite", false)
 				    ? std::filesystem::copy_options::overwrite_existing
 				    : std::filesystem::copy_options::none;
-				if (!std::filesystem::copy_file(source, target, options, error) || error)
+				// Git compares file times with its index's own time, so a copied index must keep it.
+				const std::filesystem::file_time_type written = std::filesystem::last_write_time(source, error);
+				if (error || !std::filesystem::copy_file(source, target, options, error) || error)
 					return ProcessError(request, "copy_failed", "The file could not be copied.");
+				std::filesystem::last_write_time(target, written, error);
+				if (error) return ProcessError(request, "copy_failed", "The file could not be copied.");
 				return ProcessSuccess(request, {{"path", target_text}});
 			}
 			if (type == "file.remove")

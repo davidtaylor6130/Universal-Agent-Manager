@@ -1185,6 +1185,16 @@ namespace uam
 			return true;
 		}
 
+		/// Git only warns about a folder it cannot open, so a status that lists nothing does not show what such a folder holds.
+		/// A stopped check counts as unreadable: nothing may be removed on its account.
+		bool HasUnreadableFolder(const std::filesystem::path& directory, std::stop_token stop_token = {})
+		{
+			std::error_code error;
+			for (std::filesystem::recursive_directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error))
+				if (stop_token.stop_requested()) return true;
+			return static_cast<bool>(error);
+		}
+
 		bool FilesHaveSameContents(const std::filesystem::path& lhs, const std::filesystem::path& rhs)
 		{
 			std::error_code ec;
@@ -3243,7 +3253,7 @@ namespace uam
 		}
 		// Git removes ignored files with a clean worktree, so include them in the preservation check.
 		std::string status;
-		if (!query(absolute, "status --porcelain --untracked-files=normal --ignored=matching", status) || !status.empty() || stop_token.stop_requested()) return false;
+		if (!query(absolute, "status --porcelain --untracked-files=normal --ignored=matching", status) || !status.empty() || HasUnreadableFolder(absolute, stop_token) || stop_token.stop_requested()) return false;
 		candidate = std::move(inspected);
 		return true;
 	}
@@ -3368,7 +3378,7 @@ namespace uam
 		if (!query("for-each-ref --no-merged=HEAD", unmerged) || !unmerged.empty()) return false;
 		// Ignored files in the snapshot are copies of the source folder's own (dependencies, build output): agents work in the
 		// linked worktree, so only tracked changes and new untracked files count as unsaved work here.
-		if (!query("status --porcelain --untracked-files=normal", status) || !status.empty()) return false;
+		if (!query("status --porcelain --untracked-files=normal", status) || !status.empty() || HasUnreadableFolder(absolute, stop_token)) return false;
 		if (!query("rev-parse HEAD", inspected.head_sha) || !IsGitObjectId(inspected.head_sha) || stop_token.stop_requested()) return false;
 		inspected.directory = absolute;
 		inspected.administrative_directory = git;
@@ -3436,7 +3446,7 @@ namespace uam
 			if (error_out != nullptr) *error_out = "Branch worktree no longer has the expected branch; it was left untouched.";
 			return false;
 		}
-		if (dirty || head != branch.workspace_base_ref)
+		if (dirty || head != branch.workspace_base_ref || HasUnreadableFolder(worktree))
 		{
 			if (error_out != nullptr) *error_out = "Branch worktree contains changes; it was left untouched.";
 			return false;

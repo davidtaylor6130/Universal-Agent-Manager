@@ -328,6 +328,62 @@ describe('open in actions', () => {
     await act(async () => trigger()!.click())
     expect(items()[0].classList.contains('has-reason')).toBe(true)
   })
+
+  it('moves focus from the reading row to the first usable action when the actions arrive', async () => {
+    withStatus(['openIn'])
+    let finish!: (actions: { id: 'browser' | 'reveal'; label: string; url: string; disabledReason: string }[]) => void
+    useAppStore.setState({ getVcsOpenIn: vi.fn(() => new Promise<never>((resolve) => { finish = resolve as never })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    expect(document.activeElement).toBe(items()[0])
+    await act(async () => finish([
+      { id: 'browser', label: 'Open remote in browser', url: '', disabledReason: 'No web page.' },
+      { id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' },
+    ]))
+    expect(document.activeElement).toBe(items()[1])
+    await act(async () => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('leaves focus where the person moved it while the actions were read', async () => {
+    withStatus(['openIn'])
+    let finish!: (actions: never[]) => void
+    useAppStore.setState({ getVcsOpenIn: vi.fn(() => new Promise<never[]>((resolve) => { finish = resolve })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const elsewhere = host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!
+    act(() => elsewhere.focus())
+    await act(async () => finish([{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' } as never]))
+    expect(document.activeElement).toBe(elsewhere)
+  })
+
+  it('closes on a press outside the menu and its button, and stays open on a press inside', async () => {
+    withStatus(['openIn'])
+    useAppStore.setState({ getVcsOpenIn: vi.fn(async () => [{ id: 'reveal' as const, label: 'Reveal folder', url: '', disabledReason: '' }]) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => trigger()!.click())
+    const press = (target: Element) => act(async () => { target.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+    await press(items()[0])
+    await press(trigger()!)
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('true')
+    await press(document.body)
+    expect(trigger()!.getAttribute('aria-expanded')).toBe('false')
+  })
+
+  it('closes a conflict menu on a press outside it', async () => {
+    useAppStore.setState({
+      getVcsCommitStatus: vi.fn(async () => ({
+        available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '3', capabilities: ['resolve'],
+        changedFiles: [{ path: 'a.txt', status: 'C', staged: false, additions: 0, deletions: 0, binary: false }], lineStatsReady: true, warning: '', error: '',
+      })) as never,
+    })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const resolve = host.querySelector<HTMLButtonElement>('[aria-label="Resolve conflict in a.txt"]')!
+    await act(async () => resolve.click())
+    expect(resolve.getAttribute('aria-expanded')).toBe('true')
+    await act(async () => { document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+    expect(resolve.getAttribute('aria-expanded')).toBe('false')
+  })
 })
 
 describe('branch merge', () => {
@@ -382,6 +438,25 @@ describe('branch merge', () => {
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merged feature into main. Nothing was pushed.')
     // The notice keeps the standard gap above the branch row (.uam-rv-alert resets margins).
     expect(host.querySelector<HTMLElement>('[role="status"]')!.style.marginBottom).toBe('var(--sp-3)')
+  })
+
+  it('keeps the current chat on screen when a merge in a chat left meanwhile finishes', async () => {
+    let finish!: (result: object) => void
+    const merge = vi.fn((_id: string, _type: string, request: object) => 'sources' in request ? Promise.resolve(listed) : new Promise((resolve) => { finish = resolve }))
+    const getStatus = vi.fn(async (id: string) => gitStatus([{ path: `${id}.ts`, status: '??' }]))
+    useAppStore.setState({ getVcsCommitStatus: getStatus as never, mergeVcsBranch: merge as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => button('Merge')!.click())
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
+    await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
+    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    expect(host.textContent).toContain('chat-b.ts')
+    getStatus.mockClear()
+    await act(async () => finish({ ok: true, conflicts: false, conflictedFiles: [], revision: 'abc1234', output: '', error: '' }))
+    expect(getStatus).not.toHaveBeenCalled()
+    expect(host.textContent).toContain('chat-b.ts')
+    expect(host.textContent).not.toContain('chat-a.ts')
   })
 
   it('shows why the branches could not be listed', async () => {
@@ -1026,6 +1101,19 @@ describe('SVN through Git', () => {
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
     await act(async () => first(state()))
     expect(host.querySelector('[data-svn-mirror]')).not.toBeNull()
+  })
+
+  it('shows a read that finishes after a visit to another chat', async () => {
+    let finishFirst!: (value: MirrorState) => void
+    const refused = { ...state({ mirror: false }), ok: false, error: 'The SVN mirror state is already being read.' }
+    const getState = vi.fn((id: string) => Promise.resolve(id === 'chat-b' ? state({ mirror: false }) : refused))
+    getState.mockImplementationOnce(() => new Promise<MirrorState>((resolve) => { finishFirst = resolve }))
+    useAppStore.setState({ getSvnMirrorState: getState })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    await act(async () => finishFirst(state()))
+    expect(host.querySelector('[data-svn-mirror]')!.textContent).toContain('trunk · r42')
   })
 
   it('shows a refused Publish in the panel notice', async () => {

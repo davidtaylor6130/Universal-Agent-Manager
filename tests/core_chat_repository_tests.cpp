@@ -2557,6 +2557,19 @@ UAM_TEST(ColdPromptCompletionParsingFailureRespondsOnceBeforeDeferral)
 	UAM_ASSERT_EQ(callback->successes, 1);
 }
 
+UAM_TEST(RepositoryRepliesReplaceBytesThatAreNotUtf8InsteadOfFailing)
+{
+	using namespace uam::query_handler_async;
+	const AsyncCefResult shown = AsyncDisplaySuccess({{"diff", "-caf\xE9\n+caf\xC3\xA9"}});
+	UAM_ASSERT(shown.ok);
+	UAM_ASSERT_EQ(nlohmann::json::parse(shown.body)["diff"].get<std::string>(), std::string("-caf\xEF\xBF\xBD\n+caf\xC3\xA9"));
+	// Text the person can edit and save back is never altered this way.
+	bool refused = false;
+	try { (void)AsyncSuccess({{"content", "caf\xE9"}}); }
+	catch (const nlohmann::json::exception&) { refused = true; }
+	UAM_ASSERT(refused);
+}
+
 UAM_TEST(ColdPromptPreparationStopAndOldCompletionCannotReleaseNewAdmission)
 {
 	TempDir temp("uam-cold-prompt-stop");

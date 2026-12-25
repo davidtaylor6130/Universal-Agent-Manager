@@ -25,10 +25,34 @@ UAM_TEST(VcsCommandHelpersNameTheStreamsTheyReturn)
 	result.output.clear();
 	UAM_ASSERT_EQ(uam::vcs_command::CommandOutputAndErrorOr(result, "fallback"), std::string("hint: pushed nothing"));
 	UAM_ASSERT_EQ(uam::vcs_command::CommandStdoutOr(result, "fallback"), std::string("fallback"));
+	result.diagnostic_tail = "warning: from a local command\n";
+	UAM_ASSERT_EQ(uam::vcs_command::CommandOutputAndError(result), std::string("warning: from a local command\nhint: pushed nothing"));
+	result.diagnostic_tail.clear();
 	result.error.clear();
 	UAM_ASSERT_EQ(uam::vcs_command::CommandOutputAndErrorOr(result, "fallback"), std::string("fallback"));
 	UAM_ASSERT(uam::vcs_command::IsGitObjectId(std::string(40, 'a')) && uam::vcs_command::IsGitObjectId(std::string(64, 'F')));
 	UAM_ASSERT(!uam::vcs_command::IsGitObjectId(std::string(39, 'a')) && !uam::vcs_command::IsGitObjectId(std::string(39, 'a') + "g"));
+}
+
+UAM_TEST(ParsedCommandsKeepStandardErrorOutOfTheirOutput)
+{
+	const ProcessExecutionResult parsed = uam::vcs_command::RunCommand("echo out&& echo problem>&2", 30000);
+	UAM_ASSERT(parsed.ok && parsed.error.empty());
+	UAM_ASSERT_EQ(uam::strings::Trim(parsed.output), std::string("out"));
+	UAM_ASSERT_EQ(uam::strings::Trim(parsed.diagnostic_tail), std::string("problem"));
+	// Text for a person keeps both, as before.
+	const ProcessExecutionResult shown = PlatformServicesFactory::Instance().process_service.ExecuteCommand("echo out&& echo problem>&2", 30000);
+	UAM_ASSERT(shown.output.find("out") != std::string::npos && shown.output.find("problem") != std::string::npos);
+	const ProcessExecutionResult failed = uam::vcs_command::RunCommand("echo reason>&2&& exit 3", 30000);
+	UAM_ASSERT(!uam::vcs_command::CommandSucceeded(failed) && failed.exit_code == 3 && failed.output.empty());
+	UAM_ASSERT_EQ(uam::vcs_command::CommandOutputAndError(failed), std::string("reason"));
+#if !defined(_WIN32)
+	// More standard error than a pipe holds must not stall the command; its end is what is kept.
+	const ProcessExecutionResult flood = uam::vcs_command::RunCommand("i=0; while [ $i -lt 20000 ]; do echo 'warning: the same long line again' >&2; i=$((i+1)); done; echo last >&2; echo done", 60000);
+	UAM_ASSERT(flood.ok);
+	UAM_ASSERT_EQ(flood.output, std::string("done\n"));
+	UAM_ASSERT(flood.diagnostic_tail.size() <= 4096 && flood.diagnostic_tail.ends_with("last\n"));
+#endif
 }
 
 namespace
@@ -364,6 +388,22 @@ UAM_TEST(OpenInGitSshRemoteMapsToHttps)
 		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
 	// SVN addresses are never rewritten: an scp-style string is not an SVN URL.
 	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Svn, "git@github.com:owner/repo.git")), std::string("<none>"));
+}
+
+UAM_TEST(OpenInAzureSshRemoteMapsToItsWebPage)
+{
+	for (const char* address : {"git@ssh.dev.azure.com:v3/org/My%20Project/repo", "ssh://git@ssh.dev.azure.com/v3/org/My%20Project/repo", "ssh://git@SSH.dev.azure.com:22/v3/org/My%20Project/repo/", "org@vs-ssh.visualstudio.com:v3/org/My%20Project/repo"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("https://dev.azure.com/org/My%20Project/_git/repo"));
+	for (const char* address : {"git@ssh.dev.azure.com:org/project/repo", "git@ssh.dev.azure.com:v3/org/repo", "git@ssh.dev.azure.com:v3/org/project/repo/extra"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+}
+
+UAM_TEST(OpenInOffersNoWebPageForAnSshAlias)
+{
+	for (const char* address : {"git@github.com-work:owner/repo.git", "ssh://git@github.com-work/owner/repo.git", "git@10.0.0.5:team/repo.git", "git@example.com.:team/repo.git"})
+		UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, address)), std::string("<none>"));
+	// An http address names the web host itself, so it is kept.
+	UAM_ASSERT_EQ(BrowserUrlOf(OpenInFor(uam::VcsType::Git, "http://10.0.0.5/team/repo.git")), std::string("http://10.0.0.5/team/repo"));
 }
 
 UAM_TEST(OpenInRevealRefusedForSshChat)
@@ -856,6 +896,51 @@ UAM_TEST(RemoteVcsStatusDoesNotFallBackToSvnWhenTheGitProbeLosesItsConnection)
 	UAM_ASSERT(status.vcs_types.empty());
 	UAM_ASSERT(status.changed_files.empty());
 	UAM_ASSERT_EQ(status.error, std::string("Lost the connection to the remote host while reading the repository."));
+}
+
+UAM_TEST(RemoteGitCountsAndChatChangesMatchTheirDiffs)
+{
+	if (!GitAvailableForTests()) return;
+	RemoteVcsHost host;
+	const fs::path repo = host.temp.root / "repo";
+	fs::create_directories(repo);
+	UAM_ASSERT(RunTestCommand("git init -q " + ShellQuoteForTest(repo.string())));
+	for (const char* arguments : {"config user.email uam@example.test", "config user.name UAM", "config core.checkStat minimal", "config core.trustctime false"})
+		UAM_ASSERT(RunGitForTest(repo, arguments));
+	host.chat.workspace_directory = repo.string();
+	const uam::VcsCommitService service;
+	const auto file = [&](const uam::VcsCommitStatus& status, const std::string& path)
+	{
+		if (!status.error.empty()) throw TestFailure(status.error);
+		const auto found = std::ranges::find(status.changed_files, path, &uam::VcsChangedFile::path);
+		UAM_ASSERT(found != status.changed_files.end());
+		return *found;
+	};
+	std::string error;
+
+	// Before the first commit a staged file is compared with nothing.
+	const fs::file_time_type second = fs::file_time_type::clock::now() - std::chrono::hours(1);
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "version.txt", "1.2.3\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "old.txt", "1\n2\n3\n4\n5\n"));
+	fs::last_write_time(repo / "version.txt", second);
+	UAM_ASSERT(RunGitForTest(repo, "add -A"));
+	UAM_ASSERT_EQ(file(service.Status(host.app, host.chat, uam::VcsType::Git), "old.txt").additions, 5);
+	UAM_ASSERT(service.Diff(host.app, host.chat, "version.txt", uam::VcsType::Git, &error).find("+1.2.3") != std::string::npos);
+	UAM_ASSERT(RunGitForTest(repo, "commit -q -m initial"));
+
+	// An edit of the same size in the second the index was written is still seen, through the copied index.
+	UAM_ASSERT(service.CaptureChatBaseline(host.app, host.chat, &error));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "version.txt", "1.2.9\n"));
+	fs::last_write_time(repo / "version.txt", second);
+	fs::last_write_time(repo / ".git" / "index", second);
+	UAM_ASSERT_EQ(file(service.Status(host.app, host.chat, uam::VcsType::Git, true, "chat"), "version.txt").additions, 1);
+	UAM_ASSERT(service.Diff(host.app, host.chat, "version.txt", uam::VcsType::Git, &error, "chat").find("-1.2.3\n+1.2.9") != std::string::npos);
+
+	UAM_ASSERT(RunGitForTest(repo, "mv old.txt new.txt"));
+	const uam::VcsChangedFile renamed = file(service.Status(host.app, host.chat, uam::VcsType::Git), "new.txt");
+	UAM_ASSERT_EQ(renamed.previous_path, std::string("old.txt"));
+	UAM_ASSERT_EQ(renamed.additions, 0);
+	UAM_ASSERT(service.Diff(host.app, host.chat, "new.txt", uam::VcsType::Git, &error).find("rename from old.txt") != std::string::npos);
 }
 
 UAM_TEST(RemoteVcsStatusStillReportsAPlainFolderAsHavingNoRepository)
