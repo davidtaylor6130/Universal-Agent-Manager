@@ -1864,6 +1864,31 @@ UAM_TEST(ClaudeQuotaSnapshotReportsWaitAsBusyWithoutChangingNativeTurnState)
 #endif
 }
 
+UAM_TEST(ClaudeQuotaSnapshotShowsALiveRequestInAChatThatWasNotContinued)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	ClaudeQuotaFixture fixture;
+	const auto summary = [&fixture] { return uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]; };
+	fixture.session->running = fixture.session->session_ready = true;
+	fixture.session->claude_live_background_task_ids.insert("child"); // Its background task keeps UAM from continuing the chat.
+	fixture.Send(fixture.Event());
+	fixture.Send(fixture.Result());
+	UAM_ASSERT_EQ(fixture.app.chats.front().claude_quota_continuation.state, std::string("held"));
+	UAM_ASSERT(!fixture.session->processing);
+	UAM_ASSERT_EQ(summary()["lifecycleState"], nlohmann::json("quota_held"));
+
+	// The task reports back, Claude works on by itself and asks for permission: the chat needs an answer, or Stop.
+	fixture.Send({{"type", "control_request"}, {"request_id", "late-write"},
+	    {"request", {{"subtype", "can_use_tool"}, {"tool_name", "Write"}, {"tool_use_id", "write-1"},
+	        {"input", {{"file_path", (fixture.temp.root / "result.txt").string()}, {"content", "done"}}}}}});
+	UAM_ASSERT(fixture.session->processing);
+	UAM_ASSERT_EQ(fixture.app.chats.front().claude_quota_continuation.state, std::string("held"));
+	const nlohmann::json live = summary();
+	UAM_ASSERT_EQ(live["lifecycleState"], nlohmann::json("waitingPermission"));
+	UAM_ASSERT_EQ(live["processing"], nlohmann::json(true));
+#endif
+}
+
 UAM_TEST(ClaudeQuotaWaitsForCompatibilityWithoutCreatingAnUnownedDeferredPrompt)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
