@@ -475,7 +475,7 @@ if(UAM_ENABLE_RUNTIME_CUSTOM_ACP)
 endif()
 if(UAM_ENABLE_VCS_ADAPTERS)
   # Opt-in external VCS adapters (#522); core tests compile the registry themselves when this is off.
-  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp src/app/vcs_adapter_provider.cpp)
+  list(APPEND UAM_PROVIDER_SOURCES src/app/vcs_adapter_registry.cpp src/app/vcs_adapter_provider.cpp src/common/platform/adapter_process_platform.cpp)
   list(APPEND UAM_FEATURE_APP_SOURCES src/cef/vcs_adapter_handlers.cpp)
 endif()
 
@@ -1805,6 +1805,7 @@ if(UAM_BUILD_TESTS)
     # In the shared objects only when UAM_ENABLE_VCS_ADAPTERS is ON; the REMOVE_ITEM below then drops them here.
     src/app/vcs_adapter_registry.cpp
     src/app/vcs_adapter_provider.cpp
+    src/common/platform/adapter_process_platform.cpp
     src/app/copilot_agent_history_service.cpp
     src/app/opencode_native_activity_service.cpp
     src/common/provider/opencode/cli/opencode_terminal_activity.cpp

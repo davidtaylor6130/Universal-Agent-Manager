@@ -2,6 +2,7 @@
 
 #include "app/vcs_adapter_registry.h"
 #include "app/vcs_commit_service.h"
+#include "common/platform/adapter_process_platform.h"
 #include "common/vcs/vcs_provider_declaration.h"
 
 #include <nlohmann/json.hpp>
@@ -81,19 +82,11 @@ namespace uam::vcs_adapter
 	/// shell folder would run it, so an item that has gone is refused rather than answered by opening its parent.
 	/// Empty on success, otherwise one plain line.</summary>
 	std::string RevealResolvedFile(const ResolvedAction& action, const IPlatformFileDialogService& files);
-#if !defined(_WIN32)
-	/// <summary>A process number and when that process started, so a number reused by a new process is told apart.</summary>
-	struct ProcessIdentity
-	{
-		int pid = 0;
-		std::uint64_t start = 0;
-	};
-	std::optional<ProcessIdentity> ReadProcessIdentity(int pid);
-	/// <summary>Descendants of `root` that left its process group (with setsid), which the platform's group stop misses.</summary>
-	std::vector<ProcessIdentity> EscapedDescendants(int root);
-	/// <summary>Kills each process that still has the same start time; returns how many it killed.</summary>
-	std::size_t KillUnchangedProcesses(const std::vector<ProcessIdentity>& processes);
-#endif
+	using uam::platform::EscapedDescendants;
+	using uam::platform::KillUnchangedProcesses;
+	using uam::platform::MinimalEnvironment;
+	using uam::platform::ProcessIdentity;
+	using uam::platform::ReadProcessIdentity;
 	/// <summary>One plain line of at most 200 characters.</summary>
 	std::string OneLine(std::string_view text);
 
@@ -104,9 +97,6 @@ namespace uam::vcs_adapter
 		std::filesystem::path start_folder;
 		std::vector<std::pair<std::string, std::string>> environment;
 	};
-
-	/// <summary>The minimal environment the protocol allows, taken from this process.</summary>
-	std::vector<std::pair<std::string, std::string>> MinimalEnvironment();
 
 	/// <summary>One adapter for one local workspace. Every call is serialised; each may start the adapter, and each
 	/// failure that stops it counts toward turning it off. Thread-safe.</summary>

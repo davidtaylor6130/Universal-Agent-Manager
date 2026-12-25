@@ -9,8 +9,6 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <fstream>
-#include <sstream>
 #include <array>
 #include <map>
 #include <optional>
@@ -20,14 +18,6 @@
 #include <system_error>
 #include <thread>
 #include <utility>
-
-#if !defined(_WIN32)
-#include <signal.h>
-#include <sys/types.h>
-#if defined(__APPLE__)
-#include <sys/sysctl.h>
-#endif
-#endif
 
 namespace uam::vcs_adapter
 {
@@ -248,115 +238,6 @@ namespace uam::vcs_adapter
 		return "";
 	}
 
-#if !defined(_WIN32)
-	namespace
-	{
-		struct ProcessRow
-		{
-			ProcessIdentity identity;
-			pid_t parent = 0;
-			pid_t group = 0;
-		};
-
-#if defined(__APPLE__)
-		ProcessRow RowFrom(const kinfo_proc& process)
-		{
-			const timeval& start = process.kp_proc.p_starttime;
-			return {{process.kp_proc.p_pid, static_cast<std::uint64_t>(start.tv_sec) * 1000000ULL + static_cast<std::uint64_t>(start.tv_usec)},
-			    process.kp_eproc.e_ppid, process.kp_eproc.e_pgid};
-		}
-#else
-		/// Fields of /proc/<pid>/stat after the command name, which may itself hold spaces or brackets.
-		std::optional<ProcessRow> ReadProcStat(pid_t pid)
-		{
-			std::ifstream stat("/proc/" + std::to_string(pid) + "/stat");
-			std::string text;
-			if (!std::getline(stat, text)) return std::nullopt;
-			const std::size_t close = text.rfind(')');
-			if (close == std::string::npos || close + 2 > text.size()) return std::nullopt;
-			std::istringstream rest(text.substr(close + 2));
-			std::vector<std::string> fields;
-			for (std::string field; rest >> field;) fields.push_back(field);
-			// From field 3 (state): parent is field 4, group field 5, start time field 22.
-			if (fields.size() < 20) return std::nullopt;
-			ProcessRow row;
-			row.identity.pid = pid;
-			row.parent = static_cast<pid_t>(std::stol(fields[1]));
-			row.group = static_cast<pid_t>(std::stol(fields[2]));
-			row.identity.start = std::stoull(fields[19]);
-			return row;
-		}
-#endif
-
-		std::vector<ProcessRow> ProcessTable()
-		{
-			std::vector<ProcessRow> rows;
-#if defined(__APPLE__)
-			int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
-			std::size_t size = 0;
-			if (sysctl(mib, 3, nullptr, &size, nullptr, 0) != 0) return rows;
-			std::vector<kinfo_proc> processes(size / sizeof(kinfo_proc) + 32);
-			size = processes.size() * sizeof(kinfo_proc);
-			if (sysctl(mib, 3, processes.data(), &size, nullptr, 0) != 0) return rows;
-			processes.resize(size / sizeof(kinfo_proc));
-			for (const kinfo_proc& process : processes) rows.push_back(RowFrom(process));
-#else
-			std::error_code error;
-			for (fs::directory_iterator it("/proc", error), end; !error && it != end; it.increment(error))
-			{
-				const std::string name = it->path().filename().string();
-				if (name.empty() || !std::ranges::all_of(name, [](unsigned char c) { return std::isdigit(c) != 0; })) continue;
-				if (const std::optional<ProcessRow> row = ReadProcStat(static_cast<pid_t>(std::stol(name)))) rows.push_back(*row);
-			}
-#endif
-			return rows;
-		}
-	} // namespace
-
-	std::optional<ProcessIdentity> ReadProcessIdentity(int pid)
-	{
-#if defined(__APPLE__)
-		int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-		kinfo_proc process{};
-		std::size_t size = sizeof(process);
-		if (sysctl(mib, 4, &process, &size, nullptr, 0) != 0 || size == 0) return std::nullopt;
-		return RowFrom(process).identity;
-#else
-		const std::optional<ProcessRow> row = ReadProcStat(static_cast<pid_t>(pid));
-		return row ? std::optional<ProcessIdentity>(row->identity) : std::nullopt;
-#endif
-	}
-
-	std::vector<ProcessIdentity> EscapedDescendants(int root)
-	{
-		const std::vector<ProcessRow> rows = ProcessTable();
-		std::vector<pid_t> tree{static_cast<pid_t>(root)};
-		std::vector<ProcessIdentity> escaped;
-		for (std::size_t index = 0; index < tree.size(); ++index)
-			for (const ProcessRow& row : rows)
-				if (row.parent == tree[index] && row.identity.pid > 1 && std::ranges::find(tree, row.identity.pid) == tree.end())
-				{
-					tree.push_back(row.identity.pid);
-					// The group stop already reaches every member of the adapter's group (its id is the adapter's pid).
-					if (row.group != static_cast<pid_t>(root)) escaped.push_back(row.identity);
-				}
-		return escaped;
-	}
-
-	std::size_t KillUnchangedProcesses(const std::vector<ProcessIdentity>& processes)
-	{
-		std::size_t killed = 0;
-		for (const ProcessIdentity& process : processes)
-		{
-			// A number the system has given to a new process since it was read is not the descendant any more.
-			const std::optional<ProcessIdentity> now = ReadProcessIdentity(process.pid);
-			if (!now || now->start != process.start) continue;
-			if (::kill(static_cast<pid_t>(process.pid), SIGKILL) == 0) ++killed;
-		}
-		return killed;
-	}
-#endif
-
 	std::string RevealResolvedFile(const ResolvedAction& action, const IPlatformFileDialogService& files)
 	{
 		if (action.kind != "openFile" || action.file.empty()) return "This action does not show a file.";
@@ -366,21 +247,6 @@ namespace uam::vcs_adapter
 		std::string error;
 		if (files.SelectPathInFileManager(action.file, &error)) return "";
 		return error.empty() ? "The item could not be shown in the file manager." : OneLine(error);
-	}
-
-	std::vector<std::pair<std::string, std::string>> MinimalEnvironment()
-	{
-		std::vector<std::pair<std::string, std::string>> environment;
-#if defined(_WIN32)
-		for (const char* name : {"PATH", "USERPROFILE", "LANG", "LC_ALL", "LC_CTYPE", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"})
-#else
-		for (const char* name : {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"})
-#endif
-			if (const std::optional<std::string> value = uam::env::GetNonEmptyString(name)) environment.emplace_back(name, *value);
-#if defined(_WIN32)
-		environment.emplace_back("NoDefaultCurrentDirectoryInExePath", "1");
-#endif
-		return environment;
 	}
 
 	struct AdapterVcsProvider::Process
@@ -460,10 +326,8 @@ namespace uam::vcs_adapter
 	{
 		if (!m_process) return;
 		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
-#if !defined(_WIN32)
 		// Read while the adapter still lives, before its children could be handed to another parent.
-		const std::vector<ProcessIdentity> escaped = m_process->fields.child_pid > 0 ? EscapedDescendants(m_process->fields.child_pid) : std::vector<ProcessIdentity>{};
-#endif
+		const std::vector<ProcessIdentity> escaped = EscapedDescendants(m_process->fields);
 		if (graceful && m_process->running && !m_aborted)
 		{
 			// shutdown answers null; then closing input lets the adapter exit by itself within 2 s.
@@ -476,9 +340,7 @@ namespace uam::vcs_adapter
 		// The platform stops the adapter's Job Object (Windows) or process group (macOS, Linux); a descendant that left
 		// the group with setsid is stopped by the walk taken above.
 		service.StopStdioProcessTree(m_process->fields, std::chrono::seconds(2));
-#if !defined(_WIN32)
 		(void)KillUnchangedProcesses(escaped);
-#endif
 		if (!reason.empty())
 		{
 			const std::string tail = StderrSummary(m_stderr_tail);
@@ -518,16 +380,16 @@ namespace uam::vcs_adapter
 		else
 		{
 			if (!IsApproved(m_adapter, {m_workspace})) return "Review and allow the " + m_adapter.name + " adapter in Settings first.";
-#if defined(_WIN32)
+			if constexpr (uam::platform::kStartsThroughEnvCommand)
+			{
+				// `env -i` starts the adapter with only the minimal environment, never UAM's provider keys or proxy settings.
+				if (m_adapter.executable.find('=') != std::string::npos) return "The " + m_adapter.name + " adapter's program path cannot contain '='.";
+				launch.argv = {"/usr/bin/env", "-i"};
+				for (const auto& [name, value] : MinimalEnvironment()) launch.argv.push_back(name + "=" + value);
+			}
 			// ponytail: the platform launcher adds to UAM's own environment, so Windows adapters still inherit it; the
 			// minimal environment there needs a launcher option.
-			launch.environment = MinimalEnvironment();
-#else
-			// `env -i` starts the adapter with only the minimal environment, never UAM's provider keys or proxy settings.
-			if (m_adapter.executable.find('=') != std::string::npos) return "The " + m_adapter.name + " adapter's program path cannot contain '='.";
-			launch.argv = {"/usr/bin/env", "-i"};
-			for (const auto& [name, value] : MinimalEnvironment()) launch.argv.push_back(name + "=" + value);
-#endif
+			else launch.environment = MinimalEnvironment();
 			launch.argv.push_back(m_adapter.executable);
 			launch.argv.insert(launch.argv.end(), m_adapter.arguments.begin(), m_adapter.arguments.end());
 		}
