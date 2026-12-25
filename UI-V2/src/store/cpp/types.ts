@@ -766,6 +766,9 @@ export interface CliVersionProviderState {
   message: string
   checkError?: string
   running: boolean
+  /** The CLI's own update command, offered only for a CLI npm does not list; empty when it has none. */
+  ownUpdateCommand?: string
+  /** unknown: not from npm, Homebrew or WinGet, or not identified yet. */
   installMethod?: 'npm' | 'homebrew-formula' | 'homebrew-cask' | 'winget' | 'unknown'
   lastInstallStatus?: 'none' | 'running' | 'awaiting-verification' | 'succeeded' | 'failed'
   /** Counts installs asked for; tells a repeated failure from the same one sent again. */

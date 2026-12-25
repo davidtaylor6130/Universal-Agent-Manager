@@ -1,5 +1,5 @@
 import { ArrowUpCircle, ArrowUpRight, Check, CheckCircle2, CircleAlert, Download, Loader2, RefreshCw, RotateCcw, TriangleAlert, X } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import type { UpdateMonitor } from '../../hooks/useUpdateMonitor'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { CopyTextButton } from '../chat/StatusHelpers'
@@ -7,6 +7,8 @@ import { Button, ConfirmDialog, IconButton, ProgressFill, cx } from '../ui'
 import { reportAppFailure } from '../../utils/appFailure'
 import { Notice } from '../ui/Notice'
 import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
+import { OwnInstallerDialog } from '../shared/OwnInstallerDialog'
+import { cliFromOwnInstaller } from '../../utils/providerMetadata'
 import { useRowLeave } from './useRowLeave'
 import './panels.css'
 
@@ -36,6 +38,10 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   // Failed results with no matching update row: they stay until dismissed.
   const [orphans, setOrphans] = useState<{ key: string; result: UpdateResult }[]>([])
   const [blockedUpdate, setBlockedUpdate] = useState<UpdateItem | null>(null)
+  // The blocked update was confirmed to run the CLI's own update command.
+  const [blockedOwnUpdater, setBlockedOwnUpdater] = useState(false)
+  // CLIs npm does not list wait in turn for the user's answer; nothing runs for them before it.
+  const [ownInstallerUpdates, setOwnInstallerUpdates] = useState<UpdateItem[]>([])
   // A helper update refused by work on its host waits here for Stop and update or Later.
   // Busy-host choices wait in turn, so Update everything asks about each held-back helper.
   const [busyHelpers, setBusyHelpers] = useState<(RemoteHelperBusyChoice & { update: UpdateItem })[]>([])
@@ -83,6 +89,14 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   const checkedTime = checked && !Number.isNaN(checked.getTime()) ? checked.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''
 
   const findState = (update: UpdateItem) => monitor.providerStates.find((state) => state.providerId === update.providerId && (state.executionHostId || '') === (update.executionHostId || ''))
+  const ownInstallerUpdate = ownInstallerUpdates[0]
+  const ownInstallerState = ownInstallerUpdate && findState(ownInstallerUpdate)
+  const ownInstallerChoice = useMemo(() => ownInstallerUpdate ? {
+    name: ownInstallerUpdate.shortName || ownInstallerUpdate.name,
+    version: ownInstallerUpdate.currentVersion,
+    hostName: ownInstallerUpdate.executionHostId ? ownInstallerState?.executionHostName || ownInstallerUpdate.executionHostId : undefined,
+    command: ownInstallerState?.ownUpdateCommand,
+  } : null, [ownInstallerUpdate, ownInstallerState?.executionHostName, ownInstallerState?.ownUpdateCommand])
   const findUpdate = (result: UpdateResult) => monitor.updates.find((update) => update.providerId === result.providerId && (update.executionHostId || '') === (result.executionHostId || ''))
 
   // Row outcome: a failed install tints the row for FAILURE_MS, then the row is normal and retryable again.
@@ -141,16 +155,21 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   // After the effect above, which compares each row with the version it showed before.
   useEffect(() => { rowVersions.current = new Map(monitor.updates.map((update) => [update.id, update.currentVersion])) }, [monitor.updates])
 
-  async function installProvider(update: UpdateItem) {
+  const askOwnInstaller = (asked: UpdateItem[]) => setOwnInstallerUpdates((queued) => [...queued.filter((entry) => !asked.some((update) => update.id === entry.id)), ...asked])
+
+  async function installProvider(update: UpdateItem, useOwnUpdater = false) {
     if (pendingInstalls.current.has(update.id) || batchRunning.current) return
     setInstallError('')
     const providerState = findState(update)
-    if (providerState?.blockingChatIds?.length) { setBlockedUpdate(update); return }
+    if (!useOwnUpdater && cliFromOwnInstaller(providerState)) { askOwnInstaller([update]); return }
+    if (providerState?.blockingChatIds?.length) { setBlockedOwnUpdater(useOwnUpdater); setBlockedUpdate(update); return }
     pendingInstalls.current.add(update.id)
     setPendingInstallIds(new Set(pendingInstalls.current))
     clearOutcome(update.id)
     try {
-      const result = await monitor.requestCliProviderUpdate(update.providerId!, update.latestVersion, ...update.executionHostId ? [update.executionHostId] : [])
+      const result = await (useOwnUpdater
+        ? monitor.requestCliProviderUpdate(update.providerId!, update.latestVersion, update.executionHostId, true)
+        : monitor.requestCliProviderUpdate(update.providerId!, update.latestVersion, ...update.executionHostId ? [update.executionHostId] : []))
       if (!result.ok) failRow(update, result.error?.trim() || 'Check its installation and connection, then retry.', result.error)
     } catch {
       failRow(update, 'Check its installation and connection, then retry.')
@@ -209,13 +228,23 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
           onCancel={() => setBlockedUpdate(null)}
           onConfirm={async () => {
             if (!blockedUpdate) return
-            const result = await monitor.stopSessionsAndUpdate(blockedUpdate.providerId!, blockedUpdate.latestVersion, blockedUpdate.executionHostId)
+            const result = await monitor.stopSessionsAndUpdate(blockedUpdate.providerId!, blockedUpdate.latestVersion, blockedUpdate.executionHostId, ...blockedOwnUpdater ? [true] : [])
             if (result.ok) setBlockedUpdate(null)
             else setInstallError(result.error || 'Could not stop the provider sessions. The update was not installed.')
           }}
         >
           Only this provider's sessions on this machine will stop. Current work will end.
         </ConfirmDialog>
+        <OwnInstallerDialog
+          key={Math.max(ownInstallerUpdates.length, 1)} // Each queued question opens fresh, with focus back on the safe answer.
+          choice={ownInstallerChoice}
+          onLeave={() => setOwnInstallerUpdates((queued) => queued.slice(1))}
+          onUpdate={() => {
+            if (!ownInstallerUpdate) return
+            setOwnInstallerUpdates((queued) => queued.slice(1))
+            void installProvider(ownInstallerUpdate, true)
+          }}
+        />
         {__UAM_FEATURE_SSH__ && (
           <RemoteHelperBusyDialog
             choice={busyHelper}
@@ -384,12 +413,14 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                   setUpdatingAll(true)
                   setInstallError('')
                   try {
-                    const providers = installableUpdates.filter((update): update is typeof update & { providerId: string } => Boolean(update.providerId && !(__UAM_FEATURE_SSH__ && update.remoteHostId)))
+                    const providers = installableUpdates.filter((update): update is typeof update & { providerId: string } => Boolean(update.providerId && !(__UAM_FEATURE_SSH__ && update.remoteHostId) && !cliFromOwnInstaller(findState(update))))
+                    const asked = installableUpdates.filter((update) => update.providerId && cliFromOwnInstaller(findState(update)))
                     const helpers = __UAM_FEATURE_SSH__ ? installableUpdates.filter((update) => update.remoteHostId) : []
                     const results = await Promise.allSettled([
                       ...(providers.length ? [monitor.installProviderUpdates(providers)] : []),
                       ...(__UAM_FEATURE_SSH__ ? helpers.map((update) => monitor.applyRemoteHelperUpdate(update.remoteHostId!)) : []),
                     ])
+                    askOwnInstaller(asked)
                     results.forEach((result, index) => {
                       if (result.status === 'fulfilled' && result.value.ok) return
                       const reason = result.status === 'fulfilled' ? result.value.error?.trim() : ''

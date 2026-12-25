@@ -310,6 +310,9 @@ inline std::vector<std::string> CollectTerminalPathSearchDirs()
 
 	if (const std::optional<std::filesystem::path> home_path = uam::env::GetTrimmedPath("HOME"))
 	{
+		// Where the Claude Code and OpenCode installers put their CLIs; an app opened from the Dock does not get them from the shell profile.
+		AppendUniquePathEntry(candidate_dirs, (*home_path / ".local" / "bin").string());
+		AppendUniquePathEntry(candidate_dirs, (*home_path / ".opencode" / "bin").string());
 		AppendUniquePathEntry(candidate_dirs, (*home_path / ".volta" / "bin").string());
 		AppendUniquePathEntry(candidate_dirs, (*home_path / ".asdf" / "shims").string());
 		AppendUniquePathEntry(candidate_dirs, (*home_path / ".fnm").string());

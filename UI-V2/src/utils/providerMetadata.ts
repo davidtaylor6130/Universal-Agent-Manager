@@ -474,6 +474,16 @@ export function providerNpmPackageName(providerId: string, provider?: Provider):
   return providerMetadataForId(providerId).npmPackage
 }
 
+/** True for a CLI that runs but came from neither npm, Homebrew nor WinGet, so UAM asks before updating it. */
+export function cliFromOwnInstaller(state?: { installMethod?: string; installedVersion: string }): boolean {
+  return state?.installMethod === 'unknown' && Boolean(state.installedVersion)
+}
+
+/** Shown wherever a confirmed-missing CLI stops a chat. */
+export function missingCliMessage(name: string): string {
+  return `${name} is not installed or not on PATH. A desktop app alone is not enough. Check Settings > CLI Version.`
+}
+
 export function buildProviderCliInstallCommand(providerId: string, version: string, provider?: Provider): string {
   const packageName = providerNpmPackageName(providerId, provider)
   return packageName ? `npm install -g ${packageName}@${version}` : ''

@@ -3600,6 +3600,45 @@ describe('SettingsModal memory settings', () => {
     act(() => root.unmount()); host.remove()
   })
 
+  it('asks before updating a CLI that did not come from npm', async () => {
+    const template = useAppStore.getState().cliVersionManager.providers.find(provider => provider.providerId === 'codex-cli')!
+    useAppStore.setState({cliVersionManager:{providers:[{...template,installMethod:'unknown',ownUpdateCommand:'codex update'}]}})
+    const {host,root} = renderModal()
+    openCliVersionSection(host)
+    expect(host.textContent).toContain('Did not come from npm, so UAM asks before updating it.')
+    expect(host.querySelector('[aria-label="Download Codex CLI"]')).toBeNull()
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Update Codex CLI"]')!.click())
+    expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('own installer?')
+    expect(useAppStore.getState().applyCliProviderVersion).not.toHaveBeenCalled()
+    await act(async () => [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find(button => button.textContent === 'Yes, update it')!.click())
+    expect(useAppStore.getState().applyCliProviderVersion).toHaveBeenCalledExactlyOnceWith('codex-cli','latest',undefined,true)
+    act(() => root.unmount()); host.remove()
+  })
+
+  it('explains that a desktop app is not enough and offers the download when no CLI is found', () => {
+    const template = useAppStore.getState().cliVersionManager.providers.find(provider => provider.providerId === 'codex-cli')!
+    useAppStore.setState({cliVersionManager:{providers:[{...template,installedVersion:'',status:'unavailable',checkError:'',message:'Codex CLI is not installed or not on PATH.',installMethod:'npm'}]}})
+    const {host,root} = renderModal()
+    openCliVersionSection(host)
+    expect(host.textContent).toContain('Only have a desktop app?')
+    act(() => [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Download CLI')!.click())
+    expect(host.textContent).toContain('Install Codex 0.124.0 on this computer using npm?')
+    expect(useAppStore.getState().applyCliProviderVersion).not.toHaveBeenCalled()
+    act(() => root.unmount()); host.remove()
+  })
+
+  it('offers no download while a failed check leaves the installation unknown', () => {
+    const template = useAppStore.getState().cliVersionManager.providers.find(provider => provider.providerId === 'codex-cli')!
+    useAppStore.setState({cliVersionManager:{providers:[{...template,installedVersion:'',status:'unavailable',checkError:'Could not check Codex CLI version.',installMethod:'unknown'}]}})
+    const {host,root} = renderModal()
+    openCliVersionSection(host)
+    expect(host.querySelector('[aria-label="Refresh Codex CLI version"]')).toBeTruthy()
+    expect(host.querySelector('[aria-label="Download Codex CLI"]')).toBeNull()
+    expect(host.querySelector('[aria-label="Update Codex CLI"]')).toBeNull()
+    expect(host.textContent).not.toContain('Only have a desktop app?')
+    act(() => root.unmount()); host.remove()
+  })
+
   it('keeps a rejected theme draft open and restores its preview only after discard', async () => {
     useAppStore.setState({saveCustomTheme:vi.fn(async () => null)})
     const {host,root} = renderModal()

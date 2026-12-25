@@ -4,6 +4,21 @@ Updates distinguishes the desktop application, provider CLIs and remote helpers,
 
 Available UAM and managed provider updates show a collapsed release-note excerpt when the checked release supplies one. Excerpts are bounded to 500 characters, presented as plain text and tied to the displayed version and installation method, including a selected remote computer's provider update. Expanding an excerpt does not install or dismiss an update; a different available version starts collapsed. Missing notes add no placeholder or invented summary, and release links and installation actions remain available under their existing rules.
 
+## How a CLI was installed
+
+An update must change the copy that runs, never add a second one. The version check therefore also identifies the installation, on this computer and over SSH, and everything except a first install follows it:
+
+- **Homebrew or WinGet:** the CLI is updated with that package manager.
+- **npm:** only the package in npm's own global folder counts, and it is updated with npm. A yarn or bun package, or a project's `node_modules` folder on PATH, does not count.
+- **Anything else that runs:** npm never runs. Updates and the CLI version settings say which version was found and that it did not come from npm, then ask whether the CLI's own installer was used. **Leave it alone** changes nothing. **Yes, update it** runs the CLI's own update command (`claude update`, `codex update`, `copilot update` or `opencode upgrade`) on this computer. In Updates that keeps the usual running-session choice, and the observed version decides whether the update succeeded; the CLI version settings do not stop sessions, so an update there does not start while they run. Gemini CLI has no such command, and UAM does not run one over SSH; there UAM asks nothing: a notice says the CLI did not come from npm and how to update it, and **Close** is its only button. Install provider updates automatically skips these CLIs. Update everything updates the others first, then asks about each of these in turn.
+- **No CLI found on this computer:** the CLI version settings ask whether there is only a desktop app, explain that UAM needs the CLI, and offer **Download CLI**, which installs it with npm after confirmation. On an SSH computer they say to install it there. New chat and provider switching also say that a desktop app alone is not enough.
+
+A failed or unfinished check leaves the installation unknown, so nothing is offered or installed until a check succeeds. A CLI started through a version manager's wrapper script, such as asdf or Volta, cannot be traced to npm and is treated as not from npm. So is a package that belongs to a different Node installation than the npm UAM finds first, because that npm would add a second copy.
+
+On macOS, UAM also looks where the Claude Code and OpenCode installers put their CLIs (`~/.local/bin` and `~/.opencode/bin`), so opening UAM from the Dock does not make them look missing.
+
+## Automatic updates
+
 Install provider updates automatically installs only releases that have been public for at least 7 days, read from the npm registry's publish time for the provider's package. It takes the newest stable release newer than the installed version that is old enough; an installer that can only move to its current release, such as Homebrew or an npm install pinned to a version, waits until that release is old enough. A deprecated, unpublished or prerelease version, or one whose publish time cannot be read, is never installed automatically, and the update stays available to install manually. Manual updates are unchanged and install the offered version immediately.
 
 The Updates panel reports every failed attempt, including a retry that fails with the same message as before. A version check is not an attempt: it neither repeats an earlier failure nor marks an offered update as done. A finished update leaves the list, and a later version of the same provider or helper is offered as a new entry in the same open panel. Closing the panel does not cancel installations it started: a failed provider or SSH helper update still raises an app alert, as does a failed automatic provider update, and so does a helper update held back by running work, because Later or Stop and update can then only be chosen after opening the panel again.

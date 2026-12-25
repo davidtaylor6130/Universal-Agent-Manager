@@ -122,6 +122,8 @@ struct ProviderCliPolicy
 	std::string_view version_probe_command;
 	std::string_view homebrew_package;
 	std::string_view winget_package;
+	/// The CLI's own update command, run only after the user confirms its own installer was used; empty when it has none.
+	std::string_view self_update_command;
 	bool homebrew_cask = false;
 	const char* preferred_version = nullptr;
 	const char* fallback_version = nullptr;

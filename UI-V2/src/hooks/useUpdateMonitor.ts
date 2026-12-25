@@ -15,7 +15,7 @@ import {
 } from '../services/updateCatalog'
 import { isSshHost } from '../utils/remoteWorkspace'
 import { SSH_ENABLED } from '../config/buildFeatures'
-import { providerDisabledOn } from '../utils/providerMetadata'
+import { cliFromOwnInstaller, providerDisabledOn } from '../utils/providerMetadata'
 import { reportAppFailure, reportAppNotice } from '../utils/appFailure'
 
 function updateCheckErrorIdentity(message: string): string {
@@ -198,7 +198,7 @@ export function useUpdateMonitor() {
       if (!update.providerId || !update.installable || (SSH_ENABLED && update.remoteHostId)) return []
       const state = providerStates.find((entry) => entry.providerId === update.providerId &&
         (entry.executionHostId || 'local') === (update.executionHostId || 'local'))
-      if (!state || state.running || state.lastInstallStatus === 'awaiting-verification' || state.blockingChatIds?.length || state.checkError) return []
+      if (!state || state.running || state.lastInstallStatus === 'awaiting-verification' || state.blockingChatIds?.length || state.checkError || cliFromOwnInstaller(state)) return []
       return [{ update, providerId: update.providerId, state }]
     })
     if (!candidates.length) return
@@ -234,12 +234,12 @@ export function useUpdateMonitor() {
     return () => { cancelled = true }
   }, [automaticProviderUpdates, cefStateHydrated, checking, catalog, updates, providerStates])
 
-  const requestCliProviderUpdate = useCallback(async (providerId: string, version: string, executionHostId?: string) => {
-    return sendToCEF({ action: 'applyCliProviderVersion', payload: { providerId, version, allowInteractiveElevation: true, ...(executionHostId ? { executionHostId } : {}) } })
+  const requestCliProviderUpdate = useCallback(async (providerId: string, version: string, executionHostId?: string, useOwnUpdater = false) => {
+    return sendToCEF({ action: 'applyCliProviderVersion', payload: { providerId, version, allowInteractiveElevation: true, ...(executionHostId ? { executionHostId } : {}), ...(useOwnUpdater ? { useOwnUpdater } : {}) } })
   }, [])
 
-  const stopSessionsAndUpdate = useCallback(async (providerId: string, version: string, executionHostId?: string) => {
-    const response = await sendToCEF({ action: 'applyCliProviderVersion', payload: { providerId, version, executionHostId, stopSessions: true, allowInteractiveElevation: true } })
+  const stopSessionsAndUpdate = useCallback(async (providerId: string, version: string, executionHostId?: string, useOwnUpdater = false) => {
+    const response = await sendToCEF({ action: 'applyCliProviderVersion', payload: { providerId, version, executionHostId, stopSessions: true, allowInteractiveElevation: true, ...(useOwnUpdater ? { useOwnUpdater } : {}) } })
     return response
   }, [])
 

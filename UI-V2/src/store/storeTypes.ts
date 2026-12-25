@@ -356,7 +356,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   applyShellActions: () => Promise<boolean>
   dismissShellActionNotification: () => Promise<void>
   refreshCliProviderVersion: (providerId?: string, executionHostId?: string) => Promise<boolean>
-  applyCliProviderVersion: (providerId: string, version: string, executionHostId?: string) => Promise<boolean>
+  applyCliProviderVersion: (providerId: string, version: string, executionHostId?: string, useOwnUpdater?: boolean) => Promise<boolean>
   browseMarkdownStoreDirectory: (currentValue: string) => Promise<string | null>
   setMarkdownStoreDirectory: (directory: string) => Promise<boolean>
   openMarkdownStore: () => Promise<boolean>
