@@ -13152,7 +13152,8 @@ UAM_TEST(AcpMessageReturnedAfterAFailedStartCanBeEditedAndRetried)
 			UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
 		}
 		const int index = existing_chat ? 2 : 0;
-		if (!test.stopped) fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		const int setup_limit = fixture.app.settings.acp_setup_inactivity_timeout_seconds;
+		if (test.failure == ":" && !test.stopped) fixture.app.settings.acp_setup_inactivity_timeout_seconds = 1;
 		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Describe the photo.", &fixture.error));
 		if (test.stopped)
 		{
@@ -13168,6 +13169,7 @@ UAM_TEST(AcpMessageReturnedAfterAFailedStartCanBeEditedAndRetried)
 		std::uint64_t digest = uam::hashing::kFnv1a64OffsetBasis;
 		for (const Message& message : fixture.Chat().messages) uam::chat_pages::AppendMessageDigest(digest, message);
 		UAM_ASSERT(uam::EditUnsentAcpMessage(fixture.app, fixture.Chat().id, index, uam::chat_pages::FinishMessageDigest(digest, fixture.Chat().messages.size()), "Describe the drawing.", &fixture.error));
+		fixture.app.settings.acp_setup_inactivity_timeout_seconds = setup_limit;
 		UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, index, &fixture.error));
 		UAM_ASSERT(fixture.PollUntil([&] { return fs::exists(fixture.received) && ReadFile(fixture.received).ends_with('\n'); }));
 		UAM_ASSERT(ReadFile(fixture.received).find("Describe the drawing.") != std::string::npos);
@@ -13185,7 +13187,13 @@ UAM_TEST(AgentRunWhoseProviderFailsDuringSetupFailsAtOnceAndTellsTheParent)
 		if (own_worktree && !GitAvailableForTests()) continue;
 		StartingProviderFixture fixture(failing_request.empty() ? failure : "touch \"$0.reached\"; " + failure, 1000, failing_request);
 		uam::AppState& app = fixture.app;
-		app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		// Only the step that never answers gets the short limit, so a slow machine still reaches it.
+		const auto shorten_the_limit = [&]
+		{
+			if (failure == ":" && (failing_request.empty() || fs::exists(fixture.temp.root / "gemini.reached")))
+				app.settings.acp_setup_inactivity_timeout_seconds = 1;
+		};
+		shorten_the_limit();
 		if (own_worktree)
 		{
 			const fs::path repository = fixture.temp.root / "repository";
@@ -13207,6 +13215,7 @@ UAM_TEST(AgentRunWhoseProviderFailsDuringSetupFailsAtOnceAndTellsTheParent)
 		const auto run = [&]() -> const AgentRun& { return *std::ranges::find(app.agent_runs, run_id, &AgentRun::id); };
 		UAM_ASSERT(fixture.PollUntil([&]
 		{
+			shorten_the_limit();
 			(void)uam::AgentRunScheduler::Poll(app);
 			return run().status != "queued" && run().status != "running";
 		}));
