@@ -468,6 +468,38 @@ UAM_TEST(UamControlAgentWaitCyclicAncestryRetiresWithoutOwnerHang)
 	UAM_ASSERT_EQ(fixture.Run(other.id).parent_run_id, child_id);
 }
 
+UAM_TEST(UamControlAgentWaitOnAChildThatWaitsForAPersonHoldsTheCallersDeadlineToo)
+{
+	ControlAgentWaitFixture fixture;
+	auto& app = fixture.app;
+	const std::string caller_id = fixture.Delegate("wait-worker");
+	fixture.Run(caller_id).status = "running";
+	UAM_ASSERT(uam::AgentRunLedger::Save(app.data_root, fixture.Run(caller_id)));
+	std::string child_id, error;
+	UAM_ASSERT(uam::AgentRunScheduler::Enqueue(app, fixture.root_id, caller_id, "plan", "Inspect one descendant.", &child_id, &error));
+	fixture.Run(child_id).status = "running"; // Already started, so no poll here launches a provider.
+	UAM_ASSERT(uam::AgentRunLedger::Save(app.data_root, fixture.Run(child_id)));
+	UAM_ASSERT(fixture.Call("wait-for-child", "agent_wait", {{"runId", child_id}}).value("pendingAgentWait", false));
+	UAM_ASSERT(uam::UamControlService::AwaitedRunId(app, fixture.root_id) == child_id);
+	UAM_ASSERT(uam::UamControlService::AwaitedRunId(app, fixture.Run(child_id).transcript_chat_id).empty());
+	// The waiting turn is the calling run's own.
+	app.uam_control_capabilities.front().session_chat_id = fixture.Run(caller_id).transcript_chat_id;
+	auto& child = *app.acp_sessions.emplace_back(std::make_unique<uam::AcpSessionState>());
+	child.chat_id = fixture.Run(child_id).transcript_chat_id;
+	child.running = true;
+	const auto limit_after = [&](const std::string& run_id, int64_t from, int64_t to)
+	{
+		app.agent_run_last_poll_steady_ms = from;
+		app.agent_run_deadline_steady_ms = {{run_id, 100000}};
+		(void)uam::AgentRunScheduler::PollAtForTests(app, to);
+		return app.agent_run_deadline_steady_ms.at(run_id);
+	};
+	UAM_ASSERT_EQ(limit_after(caller_id, 1000, 2000), std::int64_t{100000});
+	child.pending_permission.request_id_json = "1";
+	UAM_ASSERT_EQ(limit_after(caller_id, 2000, 9000), std::int64_t{107000});
+	UAM_ASSERT_EQ(limit_after(child_id, 9000, 10000), std::int64_t{101000});
+}
+
 UAM_TEST(UamControlAgentWaitPostReplaceFailureNeverRepublishesConsumedReply)
 {
 	ControlAgentWaitFixture fixture;

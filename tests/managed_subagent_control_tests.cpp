@@ -2420,3 +2420,24 @@ UAM_TEST(ManagedSubagentRequestShowsInItsRootChatAndOnlyThatChatCanAnswerIt)
 	child.running = false;
 	UAM_ASSERT(summary("root").at("pendingUserInput").is_null());
 }
+
+UAM_TEST(ManagedSubagentComputerUseIsAnsweredOnlyOnTheComputer)
+{
+	ManagedControlFixture fixture;
+	const std::string child_id = "transcript-" + fixture.Add("root", {}, "running");
+	uam::AcpSessionState& child = uam::acp_detail::EnsureAcpSessionForChat(fixture.app, *std::ranges::find(fixture.app.chats, child_id, &ChatSession::id));
+	child.running = true;
+	child.pending_permission.request_id_json = "7";
+	const auto refused = [&](const char* action, const std::string& chat_id, const std::string& request, nlohmann::json answers = nlohmann::json::object())
+	{ return uam::ManagedSubagentControlService::AnswersComputerUse(fixture.app, action, {{"chatId", chat_id}, {"requestId", request}, {"answers", std::move(answers)}}); };
+	const std::string forwarded = "subagent:" + child_id + ":";
+	UAM_ASSERT(!refused("resolveAcpPermission", "root", forwarded + "7"));
+	child.pending_permission.desktop_only = true;
+	UAM_ASSERT(refused("resolveAcpPermission", "root", forwarded + "7"));
+	UAM_ASSERT(refused("resolveAcpPermission", child_id, "7"));
+	UAM_ASSERT(!refused("cancelAcpTurn", "root", forwarded + "7"));
+	UAM_ASSERT(refused("resolveAcpUserInput", "root", forwarded + "uam-control:cap:req", {{"computerUse", {"Allow"}}}));
+	UAM_ASSERT(refused("resolveAcpUserInput", "root", forwarded + "uam-control:app-access:17"));
+	UAM_ASSERT(refused("resolveAcpUserInput", "root", "uam-control:app-access:17"));
+	UAM_ASSERT(!refused("resolveAcpUserInput", "root", forwarded + "uam-control:cap:req", {{"userQuestion", {"Yes"}}}));
+}

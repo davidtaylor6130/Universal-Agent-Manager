@@ -2067,16 +2067,17 @@ namespace uam
 				cache.subagent_requests.emplace();
 				for (const auto& [root_id, waiting] : ManagedSubagentControlService::WaitingRequests(app))
 				{
-					SubagentRequestSummary summary{waiting.request_id, AcpAttentionKindForFrontend(*waiting.session), nullptr, nullptr};
+					SubagentRequestSummary summary{waiting.request_id, waiting.session == nullptr ? std::string("question") : AcpAttentionKindForFrontend(*waiting.session), nullptr, nullptr};
 					const auto asked = [&waiting](const nlohmann::json& text)
 					{ return "Sub-agent " + waiting.asker + " is asking" + (text.get_ref<const std::string&>().empty() ? "" : ": " + text.get_ref<const std::string&>()); };
-					if (summary.permission = SerializePendingAcpPermission(*waiting.session); !summary.permission.is_null())
+					if (waiting.session != nullptr) summary.permission = SerializePendingAcpPermission(*waiting.session);
+					if (!summary.permission.is_null())
 					{
 						summary.permission["requestId"] = waiting.request_id;
 						summary.permission["toolCallId"] = ""; // Names a tool of the sub-agent's own conversation.
 						summary.permission["title"] = asked(summary.permission["title"]);
 					}
-					else if (summary.user_input = SerializePendingAcpUserInput(waiting.session->pending_user_input); !summary.user_input.is_null())
+					else if (summary.user_input = SerializePendingAcpUserInput(waiting.session != nullptr ? waiting.session->pending_user_input : *waiting.uam_request); !summary.user_input.is_null())
 					{
 						summary.user_input["requestId"] = waiting.request_id;
 						for (nlohmann::json& question : summary.user_input["questions"]) question["header"] = asked(question["header"]);

@@ -3922,6 +3922,12 @@ namespace uam
 		return true;
 	}
 
+	std::string_view UamControlService::AwaitedRunId(const AppState& app, std::string_view chat_id)
+	{
+		const auto waiting = std::ranges::find_if(app.uam_control_capabilities, [chat_id](const UamControlCapability& capability) { return capability.pending_agent_wait != nullptr && capability.session_chat_id == chat_id; });
+		return waiting == app.uam_control_capabilities.end() ? std::string_view{} : std::string_view(waiting->pending_agent_wait->run_id);
+	}
+
 	std::optional<AcpPendingUserInputState> UamControlService::PendingApprovalForChat(
 	    const AppState& app, std::string_view chat_id)
 	{

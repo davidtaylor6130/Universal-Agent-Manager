@@ -51,6 +51,8 @@ namespace uam
 		    const std::function<bool(io::AtomicWriteStage)>& response_write_hook);
 		static std::optional<AcpPendingUserInputState> PendingApprovalForChat(const AppState& app,
 		                                                                 std::string_view chat_id);
+		/// The run whose end this chat's turn is blocked on in agent_wait, or nothing.
+		static std::string_view AwaitedRunId(const AppState& app, std::string_view chat_id);
 		static bool ResolveApproval(AppState& app, std::string_view chat_id,
 		                            std::string_view request_id,
 		                            const std::map<std::string, std::vector<std::string>>& answers,

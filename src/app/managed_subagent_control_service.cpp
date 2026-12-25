@@ -4,6 +4,8 @@
 #include "app/agent_run_scheduler.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "app/transcript_retention_service.h"
+#include "app/uam_control_service.h"
+#include "common/companion/desktop_confirmation.h"
 #include "common/platform/platform_incremental_sha256.h"
 #include "common/platform/published_file_change_witness.h"
 #include "common/chat/chat_ids.h"
@@ -760,13 +762,26 @@ namespace uam
 	std::unordered_map<std::string, WaitingSubagentRequest> ManagedSubagentControlService::WaitingRequests(const AppState& app)
 	{
 		std::unordered_map<std::string, WaitingSubagentRequest> waiting;
+		// Every state push asks, and saved runs are many: only runs whose own chat has something open are looked at.
+		std::unordered_set<std::string_view> asking;
+		for (const auto& session : app.acp_sessions)
+			if (session != nullptr && (!session->pending_permission.request_id_json.empty() || !session->pending_user_input.request_id_json.empty())) asking.insert(session->chat_id);
+		for (const UamControlCapability& capability : app.uam_control_capabilities)
+			if (capability.pending_approval.has_value()) asking.insert(capability.session_chat_id);
+		for (const auto& [chat_id, state] : app.computer_use_by_chat_id)
+			if (!state.application_request_id.empty()) asking.insert(chat_id);
+		if (asking.empty()) return waiting;
 		for (const AgentRun& run : app.agent_runs)
 		{
-			const AcpSessionState* session = waiting.contains(run.root_chat_id) ? nullptr : WaitingSession(app, run);
-			if (session == nullptr) continue;
-			const std::string& request = session->pending_permission.request_id_json.empty() ? session->pending_user_input.request_id_json : session->pending_permission.request_id_json;
+			if (!asking.contains(run.transcript_chat_id) || waiting.contains(run.root_chat_id)) continue;
+			WaitingSubagentRequest request{.session = WaitingSession(app, run)};
+			if (request.session == nullptr) request.uam_request = UamControlService::PendingApprovalForChat(app, run.transcript_chat_id);
+			if (request.session == nullptr && !request.uam_request.has_value()) continue;
+			const std::string& id = request.session == nullptr ? request.uam_request->request_id_json : request.session->pending_permission.request_id_json.empty() ? request.session->pending_user_input.request_id_json : request.session->pending_permission.request_id_json;
+			request.request_id = std::string(kSubagentRequestPrefix) + run.transcript_chat_id + ":" + id;
 			const std::string title = TaskTitle(run);
-			waiting.emplace(run.root_chat_id, WaitingSubagentRequest{session, std::string(kSubagentRequestPrefix) + run.transcript_chat_id + ":" + request, title.empty() ? run.agent_id : title});
+			request.asker = title.empty() ? run.agent_id : title;
+			waiting.emplace(run.root_chat_id, std::move(request));
 		}
 		return waiting;
 	}
@@ -788,8 +803,28 @@ namespace uam
 	std::string_view ManagedSubagentControlService::WaitingFor(const AppState& app, const AgentRun& run)
 	{
 		if (const AcpSessionState* session = WaitingSession(app, run)) return session->pending_permission.request_id_json.empty() ? "answer" : "approval";
-		return std::ranges::any_of(app.uam_control_capabilities, [&run](const UamControlCapability& capability)
-		{ return capability.pending_approval.has_value() && capability.session_chat_id == run.transcript_chat_id; }) ? "approval" : "";
+		for (const UamControlCapability& capability : app.uam_control_capabilities)
+		{
+			// UAM's AI reviewer still judging a request is not a person being waited for.
+			if (!capability.pending_approval.has_value() || capability.pending_approval->review != nullptr || capability.session_chat_id != run.transcript_chat_id) continue;
+			return capability.pending_approval->method == "user_question" && !capability.pending_approval->rule_hold ? "answer" : "approval";
+		}
+		return UamControlService::PendingApprovalForChat(app, run.transcript_chat_id).has_value() ? "approval" : ""; // An application's Computer Use card.
+	}
+
+	bool ManagedSubagentControlService::AnswersComputerUse(const AppState& app, std::string_view action, nlohmann::json payload)
+	{
+		if (!payload.is_object()) return false;
+		const auto text = [&payload](const char* key) { const auto found = payload.find(key); return found != payload.end() && found->is_string() ? found->get<std::string>() : std::string{}; };
+		std::string chat_id = text("chatId"), request_id = text("requestId");
+		if (chat_id.empty()) return companion::AnswersComputerUse(action, payload);
+		if (!ResolveRequestOwner(app, chat_id, request_id)) return false; // Nobody's request: the handler refuses it.
+		if (payload.contains("requestId") && payload["requestId"].is_string()) payload["requestId"] = request_id;
+		if (companion::AnswersComputerUse(action, payload)) return true;
+		const AcpSessionState* session = FindAcpSessionForChat(app, chat_id);
+		return session != nullptr && companion::AnswersDesktopOnlyRequest(action, payload,
+		        session->pending_permission.desktop_only ? std::string_view(session->pending_permission.request_id_json) : std::string_view{},
+		        session->pending_user_input.desktop_only ? std::string_view(session->pending_user_input.request_id_json) : std::string_view{});
 	}
 
 	bool ManagedSubagentControlService::CaptureRestartTranscript(const AppState& app, std::string_view root_id, std::string_view transcript_id, ManagedAgentTranscriptReadIdentity& identity)

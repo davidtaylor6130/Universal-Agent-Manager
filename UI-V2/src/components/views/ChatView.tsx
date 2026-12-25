@@ -3709,7 +3709,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 const sectionActive = Boolean(acp?.processing && section.firstIndex === activeWorkSectionFirstIndex)
                 const containsSearchTarget = searchNavigation && workSections.get(searchNavigation.messageIndex - historyStartIndex)?.firstIndex === section.firstIndex
                 const sectionControl = sectionActive || containsSearchTarget || !collapsibleWorkSections ? ALWAYS_OPEN_WORK_SECTION : sectionControls(section.id)
-                const sectionCollapsed = !sectionActive && !sectionControl.expanded
+                // A sub-agent can ask here after the turn has ended; its card shows only in this section's timeline.
+                const asksPermission = Boolean(pendingPermission && section.firstIndex === activeWorkSectionFirstIndex)
+                const sectionCollapsed = !sectionActive && !asksPermission && !sectionControl.expanded
                 const hideCollapsedMessage = sectionCollapsed && (
                   (message.role === 'user' && message.continuesTurn) ||
                   (message.role === 'assistant' && index !== section.lastAssistantIndex)
