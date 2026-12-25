@@ -20,6 +20,12 @@ namespace uam
 	bool SettleGitWorktreeCleanupRequest(AppState& app, const std::string& chat_id,
 	    const std::shared_ptr<AppState::GitPortRequest>& request);
 
+	/// SVN's ignore rules tell `build` from `Build`. Git does not on a disk that ignores case, the usual one on macOS and Windows,
+	/// so in UAM's copy of an SVN working copy it would leave out a new `Build` without a word. Records what only Git ignores as
+	/// exceptions to the copy's rules, for UAM and for the agent's own Git; does nothing for any other folder. Call it before
+	/// new files are looked for. False, with the reason, when they could not be checked.
+	bool ShowNewFilesOnlyGitIgnores(const std::filesystem::path& worktree, std::string* error_out, std::stop_token stop = {});
+
 	enum class GitWorktreeCleanupStage { BeforeWorktreeRemoval, AfterWorktreeRemoval, AfterBranchRemoval, AfterMetadataPublication };
 
 	struct GitChatBranch

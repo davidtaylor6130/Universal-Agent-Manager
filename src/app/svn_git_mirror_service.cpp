@@ -722,7 +722,12 @@ namespace uam
 		class Mirror
 		{
 		  public:
-			Mirror(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run) : m_scope(scope), m_run(run) {}
+			Mirror(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run) : m_scope(scope), m_run([&run](SvnGitMirrorCommand command, std::string& output)
+			{
+				// The mirror asks this about SVN's rules, which tell upper and lower case apart on every disk.
+				if (command.git && std::ranges::find(command.args, "check-ignore") != command.args.end()) command.args.insert(command.args.begin(), {"-c", "core.ignorecase=false"});
+				return run(command, output);
+			}) {}
 
 			Checkout Identify()
 			{
@@ -2343,7 +2348,7 @@ namespace uam
 
 		  private:
 			const SvnGitMirrorScope& m_scope;
-			const SvnGitMirrorRunner& m_run;
+			const SvnGitMirrorRunner m_run;
 			Checkout m_checkout;
 			fs::path m_home, m_git_dir;
 			std::map<std::string, std::string> m_auto_props;
@@ -2528,7 +2533,12 @@ namespace uam
 			if (!ReadFileBytes(mirror_git_dir / "info" / "exclude", text)) return;
 			std::error_code error;
 			fs::create_directories(repository / ".git" / "info", error);
-			ReplaceFile(repository / ".git" / "info" / "exclude", text);
+			const fs::path exclude = repository / ".git" / "info" / "exclude";
+			text = WithSvnExceptionList(std::move(text));
+			// What a person or agent added below the list stays when a Pull or Publish brings SVN's current rules.
+			if (std::string before; ReadFileBytes(exclude, before))
+				if (const std::size_t end = before.find(std::string(kSvnExceptionsEnd) + "\n"); end != std::string::npos) text += before.substr(end + kSvnExceptionsEnd.size() + 1);
+			ReplaceFile(exclude, text);
 		}
 
 		/// Removes the locks a Pull's own fetch left in the chat repository when it was killed; Git refuses that ref for good
