@@ -1250,6 +1250,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Composer floats over the transcript; its measured height pads the transcript end.
   const composerDockRef = useRef<HTMLDivElement>(null)
   const isNearBottomRef = useRef(true)
+  // Where the transcript was last put or seen; only a move above it means the reader scrolled up.
+  const lastScrollTopRef = useRef(0)
   const scrollFrameRef = useRef<number | null>(null)
   const showScrollToBottomRef = useRef(false)
   const [showScrollToBottom, setShowScrollToBottom] = useState(false)
@@ -1342,7 +1344,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const saved = restoredViewport
     if (region && saved) {
       region.scrollTop = saved.top
+      lastScrollTopRef.current = region.scrollTop
       isNearBottomRef.current = saved.nearBottom
+      // The end may have moved since, for example while the chat was with another provider.
+      if (saved.nearBottom) showTranscriptEnd()
     }
     return () => {
       if (!region || !navigationKey) return
@@ -1490,10 +1495,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     [earliestRenderedMessageIndex, messages]
   )
 
+  const showTranscriptEnd = useCallback(() => {
+    bottomRef.current?.scrollIntoView?.({ block: 'end' })
+    if (scrollRef.current) lastScrollTopRef.current = scrollRef.current.scrollTop
+  }, [])
+
   useEffect(() => {
-    if (isNearBottomRef.current && !searchNavigation) {
-      bottomRef.current?.scrollIntoView?.({ block: 'end' })
-    }
+    if (isNearBottomRef.current && !searchNavigation) showTranscriptEnd()
   }, [
     searchNavigation,
     messages.length,
@@ -1523,11 +1531,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         dock?.parentElement?.style.setProperty('--composer-dock-h', `${height}px`)
       }
       const el = scrollRef.current
-      if (el && isNearBottomRef.current && !searchNavigationRef.current) el.scrollTop = el.scrollHeight
+      if (el && isNearBottomRef.current && !searchNavigationRef.current) {
+        el.scrollTop = el.scrollHeight
+        lastScrollTopRef.current = el.scrollTop
+      }
     })
     if (dock) observer.observe(dock)
     // Content and viewport changes also move the end, even when the dock height is unchanged.
-    if (transcriptContentRef.current) observer.observe(transcriptContentRef.current)
+    // The border box includes the space reserved for the composer, which can arrive a frame after its height is set.
+    if (transcriptContentRef.current) observer.observe(transcriptContentRef.current, { box: 'border-box' })
     if (scrollRef.current) observer.observe(scrollRef.current)
     return () => observer.disconnect()
   }, [showComposer])
@@ -1535,8 +1547,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const handleScroll = useCallback(() => {
     const el = scrollRef.current
     if (!el) return
-    // Pause following immediately so a resize in this frame cannot override an upward scroll.
-    isNearBottomRef.current = el.scrollHeight - el.scrollTop - el.clientHeight < SCROLL_NEAR_BOTTOM_THRESHOLD
+    const movedUp = el.scrollTop < lastScrollTopRef.current
+    lastScrollTopRef.current = el.scrollTop
+    // Pause following immediately so a resize in this frame cannot override an upward scroll. Content that grew before
+    // this event also leaves the end far away, but nobody scrolled, so following continues. A jump to a message has
+    // already paused following, so there the distance alone decides.
+    if (el.scrollHeight - el.scrollTop - el.clientHeight < SCROLL_NEAR_BOTTOM_THRESHOLD) isNearBottomRef.current = true
+    else if (movedUp || searchNavigationRef.current) isNearBottomRef.current = false
 	if (scrollFrameRef.current !== null) return
 	scrollFrameRef.current = window.requestAnimationFrame(() => {
 	  scrollFrameRef.current = null
@@ -2375,7 +2392,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const liveDividerOpen = Boolean(acp?.compacting) || isWaitingOnSubagents(acp) || waitingForLimit || Boolean(stoppedStatusLabel) || timeoutStopShown
   useEffect(() => {
     // Live dividers sit at the end of the transcript; bring them into view as a new message would.
-    if (liveDividerOpen && isNearBottomRef.current) bottomRef.current?.scrollIntoView?.({ block: 'end' })
+    if (liveDividerOpen && isNearBottomRef.current) showTranscriptEnd()
   }, [liveDividerOpen])
   const slashNoticeTone: ComposerNoticeTone = slashNotice?.tone ?? 'success'
   useEffect(() => {
