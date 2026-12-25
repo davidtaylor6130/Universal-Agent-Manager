@@ -46,7 +46,7 @@ export const StorageCleanupSettingsSection = forwardRef<StorageCleanupSettingsSe
   const number = (label: string, value: string, minimum: number, change: (value: string) => void) => <fieldset disabled={saving} className="m-0 min-w-0 border-0 p-0"><NumberField label={label} value={Number(value)} min={minimum} max={3650} unit="days" onCommit={(next) => change(String(next))} /></fieldset>
   return <div className="grid gap-0">
     <SettingsSection title="Logs and cache" actions={<>
-        <Button size="sm" disabled={saving || !dirty} onClick={() => reset(saved)}>Discard backup and cache changes</Button>
+        <Button size="sm" disabled={saving || !dirty} aria-label="Discard backup and cache changes" onClick={() => reset(saved)}>Discard</Button>
         <SaveButton saving={saving} disabled={saving || !dirty || !valid} onClick={() => void save()}>Save backup and cache policy</SaveButton>
       </>}>
       <SettingRow title="Backup log retention" description="Current logs are kept. 0 keeps all backups." control={number('Backup log retention', draft.logs, 0, (value) => edit({ logs: value }))} />

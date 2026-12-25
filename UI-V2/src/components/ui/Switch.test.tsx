@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it } from 'vitest'
+import { Dialog, SettingsScopeContext } from '.'
 import { Switch } from './Switch'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -49,6 +50,16 @@ describe('Switch', () => {
     expect(on.displayed).toEqual(['block', 'block'])
     expect(on.shown).toEqual(['1', '0'])
     on.cleanup()
+  })
+
+  it('gives every dialog opened from a Settings page the settings scope, and no other dialog', () => {
+    const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+    const layer = () => document.querySelector('.uam-overlay')!.classList.contains('uam-settings-scope')
+    act(() => root.render(<SettingsScopeContext.Provider value={true}><Dialog title="New schedule" onClose={() => {}} /></SettingsScopeContext.Provider>))
+    expect(layer()).toBe(true)
+    act(() => root.render(<Dialog title="New chat" onClose={() => {}} />))
+    expect(layer()).toBe(false)
+    act(() => root.unmount()); host.remove()
   })
 
   // Settings rules never change the composer or other non-settings switches (David, 2026-11-02).

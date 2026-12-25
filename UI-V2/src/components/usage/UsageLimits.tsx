@@ -13,6 +13,9 @@ import { ProviderLogo } from '../shared/ProviderLogo'
 import { formatCreditBalance } from '../../utils/providerAllowanceFormatting'
 import './usage.css'
 
+/** Error text from a provider or another machine may lack its full stop. */
+export const asSentence = (text: string) => /[.!?…]$/.test(text) || !text ? text : `${text}.`
+
 /**
  * Bar tone: error once a window is nearly or fully used, warning when its pace runs out before the reset. Without a
  * known window length there is no pace, so the documented 80% threshold stands in for it.
@@ -298,7 +301,7 @@ export function UsageLimits({ executionHostId, usage }: { executionHostId: strin
       {showTotal && <p className="uam-limits-lede__aside"><strong>{formatUsageCount(periodTotal!)}</strong>tokens {usage ? PERIOD_PHRASE[usage.days] : ''}{where}</p>}
     </Card>
     <div className="uam-limits-group">
-      <h2 className="uam-usage-label">Allowances · read on this computer</h2>
+      <h2 className="uam-label uam-usage-label">Allowances · read on this computer</h2>
       {!remote && <>
         <Reveal as="span" open={account.coolingDown}><span className="uam-limits-updated">Updated moments ago; refresh available shortly.</span></Reveal>
         {newest > 0 && !account.coolingDown && <span className="uam-limits-updated">Updated {relativeAgo(newest, now)}</span>}
@@ -308,7 +311,7 @@ export function UsageLimits({ executionHostId, usage }: { executionHostId: strin
     {entries.some(entry => entry.rows.some(row => row.pace)) && <ul className="uam-limits-key" aria-hidden>
       <li><b />Used</li><li><i />Time passed in the window</li><li><u />Run-out at this pace</li>
     </ul>}
-    <Reveal open={!!account.error}><Notice tone="warning" title={account.error} dismissLabel="Dismiss allowance error" dismissible={false}>{account.data ? 'Showing the last snapshot.' : null}</Notice></Reveal>
+    <Reveal open={!!account.error}><Notice tone="warning" title="Allowances did not refresh" dismissLabel="Dismiss allowance error" dismissible={false}>{asSentence(account.error)}{account.data ? ' Showing the last snapshot.' : null}</Notice></Reveal>
     <div className="uam-limits-cards">
       {live.map(card)}
       {/* Unreadable providers sit last, two to a row once there are two of them. */}

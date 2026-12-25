@@ -73,11 +73,11 @@ export function NativeImportFilters({ onDirtyChange }: { onDirtyChange?: (dirty:
         disabled={saving} rows={3} spellCheck={false} placeholder={'C:\\Users\\you\\scratch\n/home/you/experiments'} className="uam-field uam-field--area w-full font-mono" />
     </SettingsField>
     <SettingsField label="Leave out of startup import after" htmlFor="native-import-startup-age" hint={<span id="native-import-startup-age-hint">Older sessions stay in Discover histories. 0 = no limit.</span>}>
-      <div className="flex items-center gap-2">
+      <div className="relative flex w-40 items-center">
         <input id="native-import-startup-age" name="startupMaxAgeDays" type="number" min={0} max={3650} step={1} value={days} aria-invalid={!daysValid || undefined}
           aria-describedby={daysValid ? 'native-import-startup-age-hint' : 'native-import-startup-age-hint native-import-startup-age-error'}
-          onChange={(event) => setDays(event.currentTarget.value)} disabled={saving} className="uam-field w-24 tabular-nums" />
-        <span className="text-xs" style={{ color: 'var(--text-3)' }}>days</span>
+          onChange={(event) => setDays(event.currentTarget.value)} disabled={saving} className="uam-field w-full tabular-nums" style={{ paddingRight: 64 }} />
+        <span aria-hidden className="pointer-events-none absolute right-3 text-xs" style={{ color: 'var(--text-3)' }}>days</span>
       </div>
     </SettingsField>
     <Reveal open={!daysValid}><FieldError id="native-import-startup-age-error">Enter a whole number of days from 0 to 3650.</FieldError></Reveal>
@@ -169,7 +169,7 @@ export function NativeHistorySettings({ onFiltersDirtyChange }: { onFiltersDirty
     {/* Only the scan row is the progress track; the disclosures below are their own card items. */}
     <ProgressFill label="Native history scan" indeterminate active={active}>
     <SettingRow title="Scan this computer"
-      status={<span role="status">{summary}</span>}
+      description={<span role="status">{summary}</span>}
       control={<div className="flex flex-wrap gap-2">
         {reviewPresence.mounted && <Button className="uam-presence" data-state={reviewPresence.closing ? 'closed' : 'open'} size="sm" variant="secondary" disabled={requesting} onClick={() => useAppStore.getState().openStartupNativeImportReview()}>Review histories</Button>}
         <Button size="sm" variant="secondary" data-native-history-discovery disabled={requesting || active} leadingIcon={<Search size={14} />} aria-busy={requesting || status.phase === 'scanning' || undefined} onClick={() => void discover()}>Discover histories</Button>

@@ -81,6 +81,6 @@ export const CustomAcpAgentPicker = /* @__PURE__ */ function CustomAcpAgentPicke
         disabled={disabled || started || sending}
       />
     </div>
-    {lockedReason && <p id={reasonId} className="px-2 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }}>{lockedReason}</p>}
+    {lockedReason && <p id={reasonId} className="px-2 pb-1 text-xs" style={{ color: 'var(--text-3)' }}>{lockedReason}</p>}
   </>
 }

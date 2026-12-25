@@ -37,11 +37,6 @@
 .uam-queue-row__grip[data-disabled] { opacity: 0.3; }
 .uam-queue-row__label {
   flex-shrink: 0;
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-3);
 }
 .uam-queue-row__text {
   flex: 1;
@@ -68,7 +63,7 @@
   height: 22px;
   padding: 0 8px;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-up);
   color: var(--text-2);
   font-size: var(--fs-xs);

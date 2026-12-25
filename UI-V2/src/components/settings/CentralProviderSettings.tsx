@@ -261,7 +261,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   />}</Presence>
   return <div className="grid gap-0" style={{ color: 'var(--text)' }}>
     {leaveDialog}
-    <ConfirmDialog open={pendingDelete !== null} title={`Delete ${pendingDelete ? agentAccessibleName({ ...blankAgent(), id: pendingDelete }) : 'agent'}?`} confirmLabel="Delete" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => { if (pendingDelete) void deleteAgent(pendingDelete) }}>This removes the agent from the UAM agent store.</ConfirmDialog>
+    <ConfirmDialog open={pendingDelete !== null} title={`Delete ${pendingDelete ? agentAccessibleName({ ...blankAgent(), id: pendingDelete }) : 'agent'}?`} confirmLabel="Delete agent" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => { if (pendingDelete) void deleteAgent(pendingDelete) }}>This removes the agent from the UAM agent store.</ConfirmDialog>
     <SettingsSection title="Shared instructions"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => void addInstructionFile()}>Choose file…</Button>}>
       <Reveal open={instructionFiles.length === 0}><p className="uam-prov-sub">No instruction files. Choose an AGENTS.md file to share.</p></Reveal>
@@ -276,7 +276,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
           <Reveal open={!shownEditor.loading} className="grid gap-3"><>
             <Reveal open={!!(shownEditor.error)}><Notice key={shownEditor.error} tone="error" dismissLabel="Dismiss">{shownEditor.error}</Notice></Reveal>
             <Reveal open={!shownEditor.readFailed}><SettingsField label={fileName(path)}>
-              <textarea ref={instructionTextarea} aria-label="Instruction file contents" className={field} rows={12} spellCheck={false} disabled={busy} style={{ minHeight: 180, resize: 'vertical', fontFamily: 'var(--font-mono)' }} value={shownEditor.content} onChange={event => setInstructionEditor({ ...shownEditor, content: event.currentTarget.value })} />
+              <textarea ref={instructionTextarea} aria-label="Instruction file contents" className={`${field} uam-field--area`} rows={12} spellCheck={false} disabled={busy} style={{ minHeight: 180, fontFamily: 'var(--font-mono)' }} value={shownEditor.content} onChange={event => setInstructionEditor({ ...shownEditor, content: event.currentTarget.value })} />
             </SettingsField></Reveal>
             <div className="flex justify-end gap-2">
               <Button size="sm" disabled={busy} onClick={() => setInstructionEditor(null)}>{instructionDirty ? 'Discard file changes' : 'Close file'}</Button>
@@ -355,7 +355,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
           const builtIn = draft.builtIn || draft.scope === 'workspace'
           const set = (change: Partial<Agent>) => setEditing(current => current && { ...current, draft: { ...current.draft, ...change } })
           const instructions = <SettingsField label="Instructions">
-            <textarea aria-label="Instructions" className={field} rows={10} style={{ minHeight: 160, height: "auto", resize: "vertical", fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
+            <textarea aria-label="Instructions" className={`${field} uam-field--area`} rows={10} style={{ minHeight: 160, fontFamily: "var(--font-mono)", fontSize: "var(--fs-sm)" }} value={draft.instructions} disabled={busy || builtIn} onChange={event => set({ instructions: event.currentTarget.value })} />
           </SettingsField>
           return <Dialog size="lg" zIndex={60} busy={busy} label={isNew ? 'New agent' : `${builtIn ? 'View' : 'Edit'} ${agentAccessibleName(draft)}`}
             title={isNew ? 'New agent' : builtIn ? draft.id : `Edit ${draft.id}`} closeLabel="Close agent editor" onClose={closeEditor}
@@ -386,7 +386,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
             </>}>
               {(!guided || guideStep === 0) && <>
                 <SettingsField label="Name" hint="Lowercase letters, numbers, - or _. Cannot be changed after saving.">
-                  <input className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
+                  <input autoFocus={isNew} className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
                 </SettingsField>
                 <SettingsField label="Description">
                   <input className={field} aria-label="Agent description" value={draft.description} placeholder="Reviews diffs for bugs" disabled={busy || builtIn} onChange={event => set({ description: event.currentTarget.value })} />

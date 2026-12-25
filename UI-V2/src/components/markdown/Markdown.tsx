@@ -296,7 +296,7 @@ export const MarkdownContent = memo(function MarkdownContent({ content: source, 
     const code = match[2].replace(/\r?\n$/, '')
     parts.push(
       <pre key={`code-${match.index}`}>
-        <div className="mb-2 flex items-center justify-between gap-2 text-[10px]" style={{ color: 'var(--text-3)' }}>
+        <div className="mb-2 flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-3)' }}>
           <span className="uppercase">{language}</span>
           <CopyTextButton text={skills.length > 0 ? unmarked(code) : code} label="Copy code block" title="Copy code block" />
         </div>

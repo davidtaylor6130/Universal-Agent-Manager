@@ -43,6 +43,41 @@ afterEach(() => {
   host.remove()
 })
 
+describe('workspace warning', () => {
+  it('waits for the first answer, then stays in place while the panel refreshes', async () => {
+    type Status = Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['getVcsCommitStatus']>>
+    const answers: Array<(value: Status) => void> = []
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(() => new Promise<Status>((resolve) => { answers.push(resolve) })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(host.textContent).toContain('Loading changes…')
+    expect(host.textContent).not.toContain('No Git or SVN repository')
+    const warning = 'SVN could not read its conflict details.'
+    await act(async () => answers.forEach((answer) => answer({ available: true, vcsTypes: ['git'], activeVcsType: 'git', workspaceDirectory: '/tmp/a', branchOrRevision: 'main', changedFiles: [], lineStatsReady: true, warning, error: '' } as Status)))
+    expect(host.textContent).toContain(warning)
+    const asked = answers.length
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label^="Refresh"]')!.click())
+    expect(answers.length).toBeGreaterThan(asked)
+    expect(host.textContent).toContain(warning)
+  })
+})
+
+describe('failed workspace read', () => {
+  it('says the changes did not load, keeps that beside an action result, and reads again on Retry', async () => {
+    const good = await useAppStore.getState().getVcsCommitStatus('chat-a')
+    const read = vi.fn(async () => ({ ...good!, available: false, changedFiles: [], error: 'The remote helper is not ready.' }))
+    useAppStore.setState({ getVcsCommitStatus: read })
+    await act(async () => root.render(<VcsCommitPanel />))
+    expect(read).toHaveBeenCalledWith('chat-a', 'git', expect.objectContaining({ reportFailure: true }))
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('The remote helper is not ready.')
+    expect(host.textContent).not.toContain('No Git or SVN repository')
+    expect(host.textContent).not.toContain('No changed files.')
+    read.mockResolvedValue(good!)
+    await act(async () => [...host.querySelectorAll('button')].find((button) => button.textContent === 'Retry')!.click())
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+    expect(host.textContent).toContain('owned-by-a.ts')
+  })
+})
+
 describe('commit diff ownership', () => {
   it.each(['chat', 'workspace', 'worktree', 'host'] as const)('closes the old diff before requesting it from a changed %s', async (change) => {
     await act(async () => root.render(<VcsCommitPanel />))
@@ -195,6 +230,20 @@ describe('commit panel layout', () => {
     for (let i = 1; i < order.length; i += 1) expect(order[i - 1].compareDocumentPosition(order[i]) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
 
+  it('gives the file list the spare height and keeps the commit form whole at the bottom', async () => {
+    await act(async () => root.render(<VcsCommitPanel />))
+    const form = commitButton().parentElement!
+    const list = host.querySelector('.uam-rv-file')!.parentElement!
+    const panel = form.parentElement!
+    expect(panel.lastElementChild).toBe(form)
+    expect(list.parentElement).toBe(panel)
+    // Only the list grows; the panel itself scrolls once the list is down to its smallest height.
+    expect([...panel.children].filter((child) => child.classList.contains('flex-1'))).toEqual([list])
+    expect(form.classList.contains('shrink-0')).toBe(true)
+    expect(list.className).toMatch(/min-h-32.*overflow-y-auto/)
+    expect(panel.classList.contains('overflow-y-auto')).toBe(true)
+  })
+
   it('keeps command output collapsed after a commit', async () => {
     const original = useAppStore.getState().commitVcsChanges
     useAppStore.setState({ commitVcsChanges: vi.fn(async () => ({ ok: true, message: '[main abc123] Summary' })) })
@@ -203,9 +252,8 @@ describe('commit panel layout', () => {
       await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Select owned-by-a.ts"]')!.click())
       typeSummary('Summary')
       await act(async () => commitButton().click())
-      const output = host.querySelector('details')!
-      expect(output.querySelector('summary')!.textContent).toBe('Command output')
-      expect(output.open).toBe(false)
+      const output = [...host.querySelectorAll('.uam-disclosure')].find((item) => item.querySelector('button')!.textContent === 'Command output')!
+      expect(output.querySelector('button')!.getAttribute('aria-expanded')).toBe('false')
       expect(output.querySelector('pre')!.textContent).toBe('[main abc123] Summary')
     } finally { act(() => useAppStore.setState({ commitVcsChanges: original })) }
   })
@@ -413,7 +461,7 @@ describe('branch merge', () => {
     await act(async () => button('Merge')!.click())
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     expect(host.querySelector('[role="status"]')?.textContent).toContain('main is already up to date with feature. Nothing was merged.')
   })
 
@@ -427,17 +475,15 @@ describe('branch merge', () => {
     expect(bridge.send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'listChatBranches' }))
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('Merge a branch into main?')
     // Nothing is merged until a branch is chosen.
-    expect(dialogButton('Merge')!.disabled).toBe(true)
+    expect(dialogButton('Merge branch')!.disabled).toBe(true)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     const options = [...document.querySelectorAll<HTMLElement>('[role="option"]')].map((option) => option.textContent)
     expect(options).toEqual(['feature'])
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'git', { branch: 'feature' })
     expect(document.querySelector('[role="alertdialog"]')).toBeNull()
     expect(host.querySelector('[role="status"]')?.textContent).toContain('Merged feature into main. Nothing was pushed.')
-    // The notice keeps the standard gap above the branch row (.uam-rv-alert resets margins).
-    expect(host.querySelector<HTMLElement>('[role="status"]')!.style.marginBottom).toBe('var(--sp-3)')
   })
 
   it('keeps the current chat on screen when a merge in a chat left meanwhile finishes', async () => {
@@ -449,7 +495,7 @@ describe('branch merge', () => {
     await act(async () => button('Merge')!.click())
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
     expect(host.textContent).toContain('chat-b.ts')
     getStatus.mockClear()
@@ -465,7 +511,7 @@ describe('branch merge', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain('The remote host is unavailable.')
-    expect(dialogButton('Merge')!.disabled).toBe(true)
+    expect(dialogButton('Merge branch')!.disabled).toBe(true)
   })
 
   it('names the files Git kept changed after an abort instead of claiming a full restore', async () => {
@@ -526,7 +572,7 @@ describe('branch merge', () => {
     await act(async () => button('Merge')!.click())
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     await act(async () => document.querySelector<HTMLElement>('[role="option"]')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     const notice = host.querySelector('[role="status"]')!.textContent
     expect(notice).toContain('Merging feature stopped with conflicts. Resolve them and commit, or abort the merge.')
     expect(notice).toContain('shared.txt')
@@ -639,7 +685,7 @@ describe('SVN merge', () => {
     const picker = document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!
     expect(document.querySelector(`label[for="${picker.id}"]`)?.textContent).toBe('Merge from')
     // The one source that can merge is chosen, but Merge waits for its Preview.
-    expect(dialogButton('Merge')!.disabled).toBe(true)
+    expect(dialogButton('Merge branch')!.disabled).toBe(true)
     await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="Merge from"]')!.click())
     const blocked = [...document.querySelectorAll<HTMLElement>('[role="option"]')].find((option) => option.textContent?.includes('/branches/other'))!
     expect((blocked as HTMLButtonElement).disabled).toBe(true)
@@ -651,7 +697,7 @@ describe('SVN merge', () => {
     // svn's property column survives (` U`), and the root row says it is the merge tracking.
     const rootRow = [...document.querySelectorAll<HTMLElement>('[role="alertdialog"] .whitespace-pre')].map((cell) => cell.parentElement!.textContent)
     expect(rootRow).toContain(' U . (svn:mergeinfo)')
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     expect(merge).toHaveBeenCalledWith('chat-a', 'svn', { branch: '/trunk', revision: '42' })
     expect(host.querySelector('[role="status"]')?.textContent).toContain('nothing has reached the server yet')
     // The merge commit's message is offered, and committing it is confirmed as a commit to the server.
@@ -683,7 +729,7 @@ describe('SVN merge', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => button('Merge')!.click())
     await act(async () => dialogButton('Preview')!.click())
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
   }
 
   it('says what an abort loses and keeps, and names the kept files that are unversioned afterwards', async () => {
@@ -795,7 +841,7 @@ describe('SVN merge', () => {
     await act(async () => dialogButton('Preview')!.click())
     expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('SVN stops at these conflicts: once they are resolved and committed, update and merge again for the later revisions.')
     expect(document.querySelector<HTMLElement>('[role="alertdialog"] [role="status"] > span')!.style.color).toBe('var(--warning-text)')
-    await act(async () => dialogButton('Merge')!.click())
+    await act(async () => dialogButton('Merge branch')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('Merging /trunk stopped at conflicts, before its later revisions.')
     expect(host.textContent).toContain('This merge stopped before later revisions of /trunk.')
     await act(async () => button('Commit merge')!.click())
@@ -1175,15 +1221,15 @@ describe('SVN through Git', () => {
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has no newer revisions.')
     // Nothing happened, so the outcome is information rather than a success.
-    expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--info-dim)')
+    expect(host.querySelector('[role="status"]')!.textContent).toMatch(/^Notice/)
     // Something Git cannot hold was left out: the outcome stays, with the reason below it as a warning.
     pull.mockResolvedValueOnce({ ok: true, error: '', imported: [8], revision: 8, warning: 'Left out of the Git mirror: trunk/lib/.git (SVN r8).' })
     await act(async () => buttonByText('Pull from SVN')!.click())
     expect(host.querySelector('[role="status"]')!.textContent).toContain('Pulled r8.Left out of the Git mirror: trunk/lib/.git (SVN r8).')
-    expect((host.querySelector('[role="status"]') as HTMLElement).style.background).toBe('var(--warning-dim)')
+    expect(host.querySelector('[role="status"]')!.textContent).toMatch(/^Warning/)
     pull.mockResolvedValueOnce({ ok: false, error: 'SVN could not be reached.', imported: [], revision: 0, warning: '' })
     await act(async () => buttonByText('Pull from SVN')!.click())
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN could not be reached.')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('SVN could not be reached.')
   })
 
   it('lists every file of a long commit in full inside the scrolling dialog body', async () => {
@@ -1255,7 +1301,7 @@ describe('SVN through Git', () => {
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()!.textContent).toContain('The branch changed; review the commits again.')
     expect(buttonByText('Publish 1 commit', dialog()!)).toBeDefined()
-    expect(host.querySelector('.uam-rv-alert')).toBeNull()
+    expect(host.querySelector('[role="alert"].uam-notice')).toBeNull()
   })
 
   it('names the SVN branch when the changed branch needs a rebase', async () => {
@@ -1266,7 +1312,7 @@ describe('SVN through Git', () => {
     getState.mockImplementation(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] }))
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()).toBeNull()
-    expect(host.querySelector('.uam-rv-alert')!.textContent).toBe('The branch changed. Pull from SVN, then rebase onto branches/rel-1.0.')
+    expect(host.querySelector('[role="status"].uam-notice')!.textContent).toBe('Warning The branch changed. Pull from SVN, then rebase onto branches/rel-1.0.')
     expect(host.querySelector('[data-svn-mirror-rebase] code')!.textContent).toBe('git rebase svn/branches/rel-1%2E0')
   })
 
@@ -1284,7 +1330,7 @@ describe('SVN through Git', () => {
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => buttonByText('Publish to SVN')!.click())
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
-    const notice = host.querySelector('[role="status"]')!.textContent
+    const notice = host.querySelector('[role="alert"]')!.textContent
     expect(notice).toContain('SVN refused the commit.')
     expect(notice).toContain('Already in SVN: 2 of the commits (r12\u2060\u2013\u2060r14).')
   })
@@ -1355,7 +1401,7 @@ describe('SVN through Git', () => {
     await act(async () => buttonByText('Publish to SVN')!.click())
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()).toBeNull()
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('SVN has newer revisions. Pull first.')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('SVN has newer revisions. Pull first.')
   })
 })
 

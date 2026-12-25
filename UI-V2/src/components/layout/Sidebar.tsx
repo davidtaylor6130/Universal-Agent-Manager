@@ -133,7 +133,7 @@ export function Sidebar() {
         </Notice>
       )}
       {deepSearchHits.length > 0 && <div role="group" aria-label="Message matches" className="uam-sb-hits max-h-40 overflow-y-auto px-3 pb-2">
-        <div className="uam-sb-hits__label">Message matches</div>
+        <div className="uam-label uam-sb-hits__label">Message matches</div>
         {deepSearchHits.filter((hit) => sessions.some((session) => session.id === hit.chatId)).map((hit) => {
           const session = sessions.find((candidate) => candidate.id === hit.chatId)!
           const source = hit.field === 'thoughts' ? 'Thoughts' : hit.field === 'planSummary' ? 'Plan' : 'Message'

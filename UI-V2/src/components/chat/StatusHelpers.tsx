@@ -107,7 +107,7 @@ export function ReplyAnnouncement({ working, turnSerial = 0, waitingFor, failed,
   return null
 }
 
-const clockTime = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+const clockTime = (at: number) => new Date(at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
 
 /**
  * One centred status divider above the composer, styled like the compacted-context line in the transcript:

@@ -30,10 +30,6 @@
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: var(--fs-xs);
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-3);
 }
 
 
@@ -58,8 +54,8 @@
 .uam-usage-status.is-attention { color: var(--warning); }
 
 /* About these figures: the info control's panel. It grows from the control (ViewportMenu) and lists every note. */
-.uam-usage-info { display: grid; gap: var(--sp-2); width: min(26rem, calc(100vw - 16px)); padding: var(--sp-3) var(--sp-4); border: 1px solid var(--border-bright); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--elev-2); }
-.uam-usage-info h2 { margin: 0; font-weight: 400; }
+.uam-usage-info { display: grid; gap: var(--sp-2); width: min(26rem, calc(100vw - 16px)); padding: var(--sp-3) var(--sp-4); }
+.uam-usage-info h2 { margin: 0; }
 .uam-usage-info ul { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; }
 .uam-usage-info .uam-usage-reason { display: flex; color: var(--text-2); }
 
@@ -258,7 +254,7 @@
 
 .uam-usage-skeleton {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: var(--sp-3);
   animation: uam-usage-fade var(--dur-base) var(--ease-out-soft) 250ms both; /* stays hidden for quick answers */
 }
@@ -334,7 +330,7 @@
 .uam-limits-lede__aside strong { display: block; font-size: var(--fs-lg); font-weight: 600; font-variant-numeric: tabular-nums; color: var(--text); }
 
 .uam-limits-group { display: flex; align-items: center; gap: var(--sp-3); }
-.uam-limits-group > h2 { flex: 1; margin: 0; font-weight: 400; }
+.uam-limits-group > h2 { flex: 1; margin: 0; }
 .uam-limits-updated { font-size: var(--fs-xs); color: var(--text-3); }
 /* The key reads as part of the section label above it. */
 .uam-limits-key { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-4); margin: calc(var(--sp-3) * -1) 0 0; padding: 0; list-style: none; font-size: var(--fs-xs); color: var(--text-3); }

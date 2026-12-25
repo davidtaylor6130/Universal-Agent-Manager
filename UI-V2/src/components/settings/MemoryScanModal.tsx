@@ -34,7 +34,7 @@ export function MemoryScanModal() {
   }
 
   return (
-    <Dialog size="lg" zIndex={60} panelRef={dialogRef} busy={memoryScanRunning} title="Scan current chats" closeLabel="Close scan modal" onClose={closeMemoryScanModal}
+    <Dialog overlayClassName="uam-settings-scope" size="lg" zIndex={60} panelRef={dialogRef} busy={memoryScanRunning} title="Scan current chats" closeLabel="Close scan modal" onClose={closeMemoryScanModal}
       actions={<>
         <Button variant="secondary" size="sm" onClick={closeMemoryScanModal} disabled={memoryScanRunning}>Cancel</Button>
         <Button
@@ -52,7 +52,7 @@ export function MemoryScanModal() {
             <SettingsLoading label="Loading eligible chats" rows={3} />
           ) : memoryScanLoadError ? (
             <Notice tone="error" dismissible={false} title="Eligible chats could not be loaded"
-              actions={<Button size="sm" onClick={() => { dialogRef.current?.focus(); void openMemoryScanModal() }}>Try again</Button>}>{memoryScanLoadError}</Notice>
+              actions={<Button size="sm" onClick={() => { dialogRef.current?.focus(); void openMemoryScanModal() }}>Retry</Button>}>{memoryScanLoadError}</Notice>
           ) : (
             <SettingsSection
               title="Chats"

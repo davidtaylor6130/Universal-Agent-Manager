@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { Check, ChevronDown, ChevronRight, Folder as FolderIcon } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Folder as FolderIcon, Search } from 'lucide-react'
 import type { Folder } from '../../types/session'
 import type { ResourceCollection } from '../../types/resourceCollection'
 import type { CustomIcon as Icon } from '../../types/customIcon'
@@ -141,32 +141,32 @@ export function WorkspacePicker({ folders, collections, executionHostId, value, 
   }
 
   return <>
-    {/* ui: raw button kept — combobox trigger with its own focus and border handlers, not a menu row */}<button ref={triggerRef} type="button" role="combobox" aria-label={label} aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? listId : undefined} disabled={disabled}
-      className="flex w-full items-center justify-between gap-2 rounded-md border border-[var(--border)] px-3 py-2 text-left text-sm outline-none"
-      style={{ background: 'var(--surface-up)', color: 'var(--text)' }}
-      onFocus={(event) => { event.currentTarget.style.borderColor = 'var(--accent)' }}
-      onBlur={(event) => { event.currentTarget.style.borderColor = 'var(--border)' }}
+    {/* ui: raw button kept — combobox trigger with its own keyboard handling, not a menu row */}<button ref={triggerRef} type="button" role="combobox" aria-label={label} aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? listId : undefined} disabled={disabled}
+      className="uam-menu-select__trigger flex w-full items-center justify-between gap-2 text-left"
       onClick={() => open ? close() : show()} onKeyDown={(event) => {
         if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); event.stopPropagation(); show() }
       }}>
       <span className="flex min-w-0 items-center gap-2">{selected && <CustomIcon icon={selected.icon} fallback={<FolderIcon size={14} aria-hidden />} />}<span className="truncate">{selected?.label ?? 'Choose workspace'}</span></span><ChevronDown size={14} aria-hidden />
     </button>
     {open && <ViewportMenu ref={menuRef} anchorRef={triggerRef} manageFocus={false} onRequestClose={() => close()} onKeyDown={onKeyDown}
-      className="p-1" style={{ minWidth: Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 260), maxHeight: 320, background: 'var(--surface-up)', color: 'var(--text)', border: '1px solid var(--border-bright)' }}>
-      <input ref={searchRef} type="search" aria-label="Search workspaces" aria-controls={listId} aria-activedescendant={visible.length ? `${listId}-option-${activeIndex}` : undefined} value={query}
-        onChange={(event) => { setQuery(event.target.value); setActiveKey('') }} className="w-full bg-transparent px-2 py-1.5 text-sm outline-none border-b border-[var(--border)]" style={{ color: 'var(--text)' }} placeholder="Search workspaces" />
+      style={{ minWidth: Math.max(triggerRef.current?.getBoundingClientRect().width ?? 0, 260), maxHeight: 320 }}>
+      <div className="relative p-1">
+        <Search size={14} aria-hidden className="pointer-events-none absolute" style={{ left: 13, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-3)' }} />
+        <input ref={searchRef} type="search" aria-label="Search workspaces" aria-controls={listId} aria-activedescendant={visible.length ? `${listId}-option-${activeIndex}` : undefined} value={query}
+        onChange={(event) => { setQuery(event.target.value); setActiveKey('') }} className="uam-field w-full" style={{ paddingLeft: 30 }} placeholder="Search workspaces" />
+      </div>
       <div id={listId} role="listbox" aria-label={label}>
         {filtered.map((row, index) => {
           const optionIndex = optionIndexByKey.get(row.key) ?? -1
           const groupCollapsed = collapsed(row.groupId)
           return <div key={row.key}>
             {/* ui: raw button kept — group disclosure header styled as an uppercase label, not a menu row */}{row.group && (index === 0 || filtered[index - 1].groupId !== row.groupId) && <button type="button" data-workspace-group={row.groupId} aria-expanded={!groupCollapsed}
-              className="flex w-full items-center gap-1 px-2 pt-2 pb-1 text-left font-medium uppercase" style={{ color: 'var(--text-3)', fontSize: 'var(--fs-xs)', letterSpacing: '0.08em' }} disabled={tokens.length > 0}
+              className="uam-label flex w-full items-center gap-1 px-2 pt-2 pb-1 text-left" disabled={tokens.length > 0}
               onMouseDown={(event) => event.preventDefault()} onClick={() => setDisclosureOverrides((current) => new Map(current).set(row.groupId, !groupCollapsed))}>
               {groupCollapsed ? <ChevronRight size={12} aria-hidden /> : <ChevronDown size={12} aria-hidden />}{row.group}
             </button>}
             {/* ui: raw button kept — listbox option (role=option); MenuItem renders menuitem */}{!groupCollapsed && <button type="button" role="option" id={`${listId}-option-${optionIndex}`} data-workspace-option-index={optionIndex} aria-selected={row.folderId === value} tabIndex={-1}
-              className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left" style={{ color: optionIndex === activeIndex ? 'var(--text)' : 'var(--text-2)', background: optionIndex === activeIndex ? 'var(--accent-dim)' : 'transparent' }}
+              className="flex w-full items-center gap-2 rounded-sm px-2 py-1.5 text-left" style={{ color: optionIndex === activeIndex ? 'var(--text)' : 'var(--text-2)', background: optionIndex === activeIndex ? 'var(--accent-dim)' : 'transparent' }}
               onMouseEnter={() => setActiveKey(row.key)} onMouseDown={(event) => event.preventDefault()} onClick={() => choose(row)}>
               <CustomIcon icon={row.icon} fallback={<FolderIcon size={14} aria-hidden />} />
               <span className="min-w-0 flex-1"><span className="block truncate text-sm">{highlightMatches(row.label, tokens)}</span>{row.path && <span className="block truncate font-mono text-xs" style={{ color: 'var(--text-3)' }} title={row.path}>{highlightMatches(row.path, tokens)}</span>}</span>

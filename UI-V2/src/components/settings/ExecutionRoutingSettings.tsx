@@ -194,8 +194,8 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
     const footer = variant === 'dialog'
       ? <div className="uam-rt-foot">
           {errorText}
-          <Button variant="ghost" size="md" disabled={busy} onClick={onClose}>Cancel</Button>
-          <SaveButton size="md" saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(() => onClose?.())}>Save routing</SaveButton>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={onClose}>Cancel</Button>
+          <SaveButton saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(() => onClose?.())}>Save routing</SaveButton>
         </div>
       : <div className="flex items-center justify-end gap-2 pt-1">
           {errorText}
@@ -329,9 +329,9 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
             <p className="m-0 text-sm" style={{ color: 'var(--text-2)' }}>Your changes have not been saved.</p>
             <Reveal open={!!(validationError)} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
             <div className="uam-rt-foot">
-              <Button variant="ghost" size="md" disabled={busy} onClick={() => setExit(null)}>Keep editing</Button>
-              <Button variant="secondary" size="md" disabled={busy} onClick={() => { const next = exit; setDraft(structuredClone(saved)); setBaseline(saved); setExit(null); next() }}>Discard</Button>
-              <SaveButton size="md" saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(exit)}>Save and leave</SaveButton>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setExit(null)}>Keep editing</Button>
+              <Button variant="secondary" size="sm" disabled={busy} onClick={() => { const next = exit; setDraft(structuredClone(saved)); setBaseline(saved); setExit(null); next() }}>Discard</Button>
+              <SaveButton saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(exit)}>Save and leave</SaveButton>
             </div>
           </div>}
       </Reveal>

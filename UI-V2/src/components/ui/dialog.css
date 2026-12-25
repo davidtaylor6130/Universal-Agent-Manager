@@ -76,7 +76,7 @@
   flex: 0 0 32px;
   width: 32px;
   height: 32px;
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--error-dim);
   color: var(--error);
 }

@@ -60,6 +60,10 @@ function goalMenuItem(): HTMLInputElement | null {
   return Array.from(document.body.querySelectorAll<HTMLInputElement>('input[role="menuitemcheckbox"]')).find((input) => input.getAttribute('aria-label')?.startsWith('Goal')) ?? null
 }
 
+function openChangesCard(host: HTMLElement) {
+  act(() => host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded="false"]')!.click())
+}
+
 function openComposerGoals(host: HTMLElement) {
   const trigger = host.querySelector<HTMLButtonElement>('button[aria-label="Goals"]')
   if (trigger?.getAttribute('aria-expanded') === 'false') act(() => trigger.click())
@@ -761,7 +765,7 @@ describe('ChatView', () => {
     try {
       setLifecycle('waiting_quota')
       act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
-      const clock = new Date(limitResetsAt * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+      const clock = new Date(limitResetsAt * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
       expect(strip()).toContain(`Waiting for Claude's five-hour limit to resetcontinues at ${clock}`)
       expect(host.textContent).not.toContain('You have hit your limit') // A wait is not reported as an error too.
       act(() => setLifecycle('processing'))
@@ -1070,7 +1074,7 @@ describe('ChatView', () => {
 
   it('attributes historical messages from recorded provider, model and time', () => {
     const historical = { ...useAppStore.getState().messages['chat-1'][1], providerId: 'codex-cli', modelId: 'historical-model' }
-    const time = historical.createdAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    const time = historical.createdAt.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
     expect(reviewAssistantLabel('Codex', historical)).toBe(`Codex · historical-model · ${time}`)
     expect(reviewAssistantLabel('Codex', { ...historical, modelId: '', createdAt: new Date(NaN) })).toBe('Codex')
     const prompt = useAppStore.getState().messages['chat-1'][0]
@@ -1767,7 +1771,9 @@ describe('ChatView', () => {
     expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat' }))
     const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
     expect(summary.textContent).toContain('Changes from this chat')
-    expect(summary.textContent).toContain('2 changed files · +1 / -0')
+    expect(summary.textContent).toContain('2 changed files+1-0')
+    expect(summary.querySelector('[role="tree"]')).toBeNull()
+    openChangesCard(host)
     expect(summary.querySelector('[aria-label="Review changes to scripts/run.sh"]')).not.toBeNull()
     await act(async () => { (host.querySelector('[aria-label="Review changes to src/chat.ts"]') as HTMLButtonElement).click(); await Promise.resolve() })
     expect(getVcsFileDiff).toHaveBeenCalledWith('chat-1', 'src/chat.ts', 'git', 'chat')
@@ -1809,6 +1815,7 @@ describe('ChatView', () => {
         // SVN chats record a baseline too (#310), so their summary is scoped to the chat like Git's.
         expect(summary.textContent).toContain('Changes from this chat')
         expect(summary.textContent).not.toContain('Working copy changes')
+        openChangesCard(host)
         // A folder too large to record at chat start is named rather than silently left out.
         expect(summary.querySelector('[role="status"]')?.textContent).toContain('Changes inside build are not listed')
         await act(async () => { (summary.querySelector('[aria-label="Review changes to src/wc.ts"]') as HTMLElement).click(); await Promise.resolve() })
@@ -1853,13 +1860,14 @@ describe('ChatView', () => {
       expect(getVcsCommitStatus).toHaveBeenCalledWith('chat-1', 'git', expect.objectContaining({ comparisonRef: 'chat', reportFailure: true }))
       const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary).not.toBeNull()
-      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Could not read changes')
+      expect(summary.querySelector('[role="alert"] .font-semibold')?.textContent).toBe('Changes did not load')
       expect(summary.querySelector('[role="alert"]')?.textContent).toContain('The remote runner request failed.')
       const retry = [...summary.querySelectorAll('button')].find((button) => button.textContent === 'Retry') as HTMLButtonElement
       await act(async () => { retry.click(); await Promise.resolve() })
       expect(summaryReads).toBe(2)
       const refreshed = host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(refreshed.querySelector('[role="alert"]')).toBeNull()
+      openChangesCard(host)
       expect(refreshed.textContent).toContain('after.ts')
       expect(refreshed.textContent).toContain('1 changed file')
     } finally {
@@ -1896,6 +1904,7 @@ describe('ChatView', () => {
       expect(recovers.reads()).toBe(2)
       const summary = recovers.host.querySelector('[aria-label="Review changes"]') as HTMLElement
       expect(summary.querySelector('[role="alert"]')).toBeNull()
+      openChangesCard(recovers.host)
       expect(summary.textContent).toContain('after.ts')
     } finally {
       recovers.cleanup()
@@ -1910,6 +1919,110 @@ describe('ChatView', () => {
       expect(useAppStore.getState().repositoryReviewBySessionId['chat-1']).toBeUndefined()
     } finally {
       staysStale.cleanup()
+    }
+  })
+
+  it('starts the changes card as one row and remembers per chat whether it was opened', async () => {
+    const status = { available: true, vcsTypes: ['git' as const], activeVcsType: 'git' as const, workspaceDirectory: '/tmp/project', branchOrRevision: 'main', changedFiles: [{ path: 'src/after.ts', status: 'M', staged: false, additions: 3, deletions: 2, binary: false }], lineStatsReady: true, warning: '', error: '' }
+    useAppStore.setState((state) => ({
+      repositoryReviewBySessionId: {},
+      getVcsCommitStatus: vi.fn(() => Promise.resolve(status)),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceDirectory: '/tmp/project', workspaceIsolationKind: undefined })),
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null, processingStartedAtMs: null, turnSerial: 2 } },
+    }))
+    const show = async (navigationKey: string) => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} navigationKey={navigationKey} />); await Promise.resolve() })
+      const toggle = () => host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded]')!
+      return { host, toggle, close: () => { act(() => root.unmount()); host.remove() } }
+    }
+    const first = await show('changes-card-pane')
+    try {
+      expect(first.toggle().getAttribute('aria-expanded')).toBe('false')
+      expect(first.toggle().textContent).toBe('Changes from this chat1 changed file+3-2')
+      expect(first.toggle().parentElement!.textContent).toContain('Open commit panel')
+      expect(first.toggle().contains(first.host.querySelector('[aria-label="Open commit panel"]'))).toBe(false)
+      expect(first.host.querySelector('[role="tree"]')).toBeNull()
+      act(() => first.toggle().click())
+      expect(first.toggle().getAttribute('aria-expanded')).toBe('true')
+      const panel = first.host.querySelector(`[id="${first.toggle().getAttribute('aria-controls')}"]`)!
+      expect(panel.querySelector('[role="tree"]')).not.toBeNull()
+    } finally { first.close() }
+    const again = await show('changes-card-pane')
+    try {
+      expect(again.toggle().getAttribute('aria-expanded')).toBe('true')
+      act(() => again.toggle().click())
+      expect(again.host.querySelector('[role="tree"]')).toBeNull()
+    } finally { again.close() }
+    const closed = await show('changes-card-pane')
+    try { expect(closed.toggle().getAttribute('aria-expanded')).toBe('false') } finally { closed.close() }
+  })
+
+  it('starts a worktree checkpoint closed before its changes are read, and never closes it by itself', async () => {
+    const status = { available: true, vcsTypes: ['git' as const], activeVcsType: 'git' as const, workspaceDirectory: '/tmp/project', branchOrRevision: 'main', changedFiles: [{ path: 'src/after.ts', status: 'M', staged: false, additions: 3, deletions: 2, binary: false }], lineStatsReady: true, warning: '', error: '' }
+    let finishRead!: (value: typeof status) => void
+    const read = new Promise<typeof status>((resolve) => { finishRead = resolve })
+    useAppStore.setState((state) => ({
+      repositoryReviewBySessionId: {},
+      getVcsCommitStatus: vi.fn(() => read),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null, processingStartedAtMs: null, turnSerial: 2 } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
+      const toggle = () => host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded]')!
+      const rollback = () => Array.from(host.querySelectorAll<HTMLButtonElement>('[aria-label="Review changes"] button')).find((button) => button.textContent === 'Roll back turn')
+      expect(toggle().getAttribute('aria-expanded')).toBe('false')
+      expect(toggle().textContent).toBe('Changes from this chat')
+      expect(rollback()).toBeUndefined()
+      openChangesCard(host)
+      const focused = rollback()!
+      act(() => focused.focus())
+      await act(async () => { finishRead(status); await read })
+      expect(toggle().getAttribute('aria-expanded')).toBe('true')
+      expect(toggle().textContent).toContain('1 changed file')
+      expect(host.querySelector('[aria-label="Review changes"] [role="tree"]')).not.toBeNull()
+      expect(document.activeElement).toBe(focused)
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
+  it('keeps focus on a worktree checkpoint heading when its first read fails', async () => {
+    const failed = { available: false, vcsTypes: [], activeVcsType: 'git' as const, workspaceDirectory: '', branchOrRevision: '', changedFiles: [], lineStatsReady: true, warning: '', error: 'The remote runner request failed.' }
+    let finishRead!: (value: typeof failed) => void
+    const read = new Promise<typeof failed>((resolve) => { finishRead = resolve })
+    useAppStore.setState((state) => ({
+      repositoryReviewBySessionId: {},
+      getVcsCommitStatus: vi.fn(() => read),
+      sessions: state.sessions.map((session) => ({ ...session, workspaceDirectory: '/tmp/project', workspaceIsolationKind: 'gitWorktree' })),
+      messages: { ...state.messages, 'chat-1': state.messages['chat-1'].map((message) => message.role === 'assistant' ? { ...message, checkpointSha: 'a'.repeat(40) } : message) },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', pendingPermission: null, pendingUserInput: null, processingStartedAtMs: null, turnSerial: 2 } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<ChatView session={useAppStore.getState().sessions[0]} />); await Promise.resolve() })
+      const toggle = host.querySelector<HTMLButtonElement>('[aria-label="Review changes"] button[aria-expanded]')!
+      act(() => toggle.focus())
+      await act(async () => { finishRead(failed); await read })
+      expect(host.querySelector('[aria-label="Review changes"] [role="alert"]')?.textContent).toContain('Changes did not load')
+      expect(document.activeElement).toBe(toggle)
+      // A failed read is always shown, so the heading cannot close it.
+      expect(toggle.getAttribute('aria-disabled')).toBe('true')
+      act(() => toggle.click())
+      expect(toggle.getAttribute('aria-expanded')).toBe('true')
+    } finally {
+      act(() => root.unmount())
+      host.remove()
     }
   })
 
@@ -2051,6 +2164,8 @@ describe('ChatView', () => {
     await act(async () => useAppStore.setState({ goalsByChatId: { 'chat-1': [{ ...providerGoal, status: 'complete' }] } }))
     const summary = host.querySelector('[aria-label="Review changes"]') as HTMLElement
     expect(summary.textContent).toContain('Changes from this chat')
+    expect(summary.textContent).not.toContain('isolated Git checkpoint')
+    openChangesCard(host)
     expect(summary.querySelector('[aria-label="Review changes to src/exact.ts"]')?.textContent).toContain('exact.ts')
     expect(summary.textContent).toContain('isolated Git checkpoint')
     expect(host.querySelector('[aria-label="Turn checkpoint"]')).toBeNull()
@@ -7016,7 +7131,7 @@ describe('ChatView', () => {
 
     const trigger = host.querySelector('button[aria-label="Select provider and model"]') as HTMLButtonElement
     expect(trigger.getAttribute('aria-haspopup')).toBe('menu')
-    expect(trigger.style.borderRadius).toBe('6px')
+    expect(trigger.style.borderRadius).toBe('var(--r-sm)')
     act(() => trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })))
 
     const menu = document.body.querySelector('[role="menu"][aria-label="Provider and model"]') as HTMLDivElement
@@ -9352,7 +9467,7 @@ describe('ChatView', () => {
     const form = host.querySelector('form')
       expect(form?.textContent).toContain('Universal Agent Manager · Gemini ACP error')
       expect(form?.textContent?.split('Gemini ACP').length).toBe(2)
-      expect(form?.textContent).not.toContain('OpenCode ACP:')
+      expect(form?.textContent).not.toContain('OpenCode ACP')
       expect(form?.textContent).toContain('Internal ACP failure')
       expect(form?.textContent).not.toContain('Diagnostics')
       expect(form?.textContent).not.toContain('Exit code: 137')
@@ -10730,6 +10845,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    openChangesCard(host)
 
     const rollback = Array.from(document.body.querySelectorAll<HTMLButtonElement>('button'))
       .find((button) => button.textContent === 'Roll back turn')
@@ -10778,6 +10894,7 @@ describe('ChatView', () => {
     document.body.appendChild(host)
     const root = createRoot(host)
     act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    openChangesCard(host)
     await act(async () => { Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Roll back turn')?.click(); await Promise.resolve(); await Promise.resolve() })
 
     const dialog = document.body.querySelector('[role="alertdialog"]')!

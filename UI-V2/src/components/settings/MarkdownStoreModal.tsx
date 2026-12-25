@@ -8,7 +8,7 @@ import { ProviderLogo } from '../shared/ProviderLogo'
 import { SelectionGrid } from '../shared/SelectionGrid'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { fromViewportMenu } from '../../utils/modalFocus'
-import { SaveButton, SettingRow, SettingsField, SettingsLoading } from './SettingsPrimitives'
+import { SaveButton, SettingRow, SettingsField, SettingsLoadingRows } from './SettingsPrimitives'
 import { normalizeCliProviderIdAlias, providerMetadataForId, SUPPORTED_TEXT_WORKER_PROVIDER_IDS } from '../../utils/providerMetadata'
 import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate, MarkdownStoreImportResult } from '../../types/markdownStore'
 import { ArrowLeft, ChevronRight, Download, ExternalLink, FileInput, FileText, Folder, FolderInput, FolderOpen, Paperclip, Pencil, Pin, Plus, RefreshCw, Search, X } from 'lucide-react'
@@ -50,6 +50,7 @@ const EMPTY_DRAFT: MarkdownStoreDraft = { title: '', maker: '', review: '', body
 const PROVIDER_OPTIONS = SUPPORTED_TEXT_WORKER_PROVIDER_IDS.map((id) => ({
   id, label: providerMetadataForId(id).name, icon: <ProviderLogo providerId={id} size={24} />,
 }))
+const LOAD_FAILED = 'Skills did not load.'
 const FOLDER_ACTIONS: MenuSelectOption[] = [{ value: 'choose', label: 'Choose folder…' }, { value: 'enter', label: 'Enter path…' }]
 
 /** Lets Settings (and the standalone close button) ask before an unsaved skill draft is left behind. */
@@ -133,11 +134,14 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   const openAddChoices = () => { editorTriggerRef.current = addTriggerRef.current; resetError(); setAddView('choose') }
   const previousChildOpenRef = useRef(false)
   const visibleError = error || operationError
-  useEffect(() => { if (visibleError) reportAppFailure('Skills action failed', visibleError) }, [visibleError])
+  /** What failed when it was an action rather than reading the library. */
+  const [failedAction, setFailedAction] = useState('')
+  useEffect(() => { if (visibleError) reportAppFailure('Skills action failed.', visibleError) }, [visibleError])
 
   function resetError() {
     clearError()
     setOperationError('')
+    setFailedAction('')
   }
 
   /** Keep native error details; rejected promises also leave a visible failure. */
@@ -145,10 +149,11 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
     resetError()
     try {
       const ok = await action()
-      if (!ok) setOperationError(fallback)
+      if (!ok) { setOperationError(fallback); setFailedAction(fallback) }
       return ok
     } catch (failure) {
       setOperationError(failure instanceof Error ? failure.message : fallback)
+      setFailedAction(fallback)
       return false
     }
   }
@@ -331,17 +336,21 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   }
 
   async function chooseDirectory() {
+    let changed = false
     await runAction(async () => {
       const chosen = await browseDirectory(markdownStoreDirectory)
-      return chosen ? await setDirectory(chosen) && await refresh() : true
+      return chosen ? changed = await setDirectory(chosen) : true
     }, 'Could not set the Skills folder.')
+    if (changed) await runAction(refresh, LOAD_FAILED)
   }
 
   /** The typed path stays in its field until the store accepts it. */
   async function usePath() {
     const next = pathDraft.trim()
-    const ok = await runAction(async () => await setDirectory(next) && await refresh(), 'Could not set the Skills folder.')
-    if (ok) setPathOpen(false)
+    const ok = await runAction(() => setDirectory(next), 'Could not set the Skills folder.')
+    if (!ok) return
+    setPathOpen(false)
+    await runAction(refresh, LOAD_FAILED)
   }
 
   function changeFolder(action: string) {
@@ -436,10 +445,10 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
       <div data-step-scroll className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-4 py-4">{editing ? <>
       <fieldset disabled={submitting || Boolean(confirmation)} className="grid min-w-0 gap-3" style={{ border: 0, padding: 0, margin: 0 }}>
         <div className="flex justify-end"><SegmentedControl aria-label="Entry view" options={[{ value: 'edit', label: 'Edit' }, { value: 'preview', label: 'Preview' }]} value={showEditorPreview ? 'preview' : 'edit'} onChange={(value) => setShowEditorPreview(value === 'preview')} /></div>
-        <input aria-label="Entry title" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} placeholder="Title" className="uam-field text-sm" />
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3"><input aria-label="Entry maker" value={draft.maker} onChange={(event) => setDraft({ ...draft, maker: event.target.value })} placeholder="Maker" className="uam-field text-sm" /><input aria-label="Entry group" value={draft.group} onChange={(event) => setDraft({ ...draft, group: event.target.value })} placeholder="Group" className="uam-field text-sm" /></div>
-        <input aria-label="Entry summary" value={draft.review} onChange={(event) => setDraft({ ...draft, review: event.target.value })} placeholder="Summary" className="uam-field text-sm" />
-        <Swap swapKey={showEditorPreview ? 'preview' : 'edit'}>{showEditorPreview ? <div className="min-h-48 rounded-md p-3" style={{ border: '1px solid var(--border)', background: 'var(--surface)', color: 'var(--text)' }}><div className="uam-store-markdown"><MarkdownContent content={draft.body || '_Nothing to preview._'} /></div></div> : <textarea aria-label="Entry Markdown body" value={draft.body} onChange={(event) => setDraft({ ...draft, body: event.target.value })} placeholder="Markdown body" rows={10} className="uam-field text-sm resize-vertical font-mono" />}</Swap>
+        <SettingsField label="Title" htmlFor="skill-draft-title"><input id="skill-draft-title" aria-label="Entry title" value={draft.title} onChange={(event) => setDraft({ ...draft, title: event.target.value })} className="uam-field w-full" /></SettingsField>
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2"><SettingsField label="Maker" htmlFor="skill-draft-maker"><input id="skill-draft-maker" aria-label="Entry maker" value={draft.maker} onChange={(event) => setDraft({ ...draft, maker: event.target.value })} className="uam-field w-full" /></SettingsField><SettingsField label="Group" htmlFor="skill-draft-group"><input id="skill-draft-group" aria-label="Entry group" value={draft.group} onChange={(event) => setDraft({ ...draft, group: event.target.value })} className="uam-field w-full" /></SettingsField></div>
+        <SettingsField label="Summary" htmlFor="skill-draft-summary"><input id="skill-draft-summary" aria-label="Entry summary" value={draft.review} onChange={(event) => setDraft({ ...draft, review: event.target.value })} className="uam-field w-full" /></SettingsField>
+        <Swap swapKey={showEditorPreview ? 'preview' : 'edit'}>{showEditorPreview ? <div className="min-h-48 rounded-md p-3" style={{ border: '1px solid var(--border)', background: 'var(--surface)', color: 'var(--text)' }}><div className="uam-store-markdown"><MarkdownContent content={draft.body || '_Nothing to preview._'} /></div></div> : <SettingsField label="Skill text" htmlFor="skill-draft-body" hint="Markdown."><textarea id="skill-draft-body" aria-label="Entry Markdown body" value={draft.body} onChange={(event) => setDraft({ ...draft, body: event.target.value })} rows={10} className="uam-field uam-field--area w-full font-mono" /></SettingsField>}</Swap>
       </fieldset>
       {confirmPresence.mounted && <div ref={confirmationRef} role="group" aria-label={lastConfirmation.current === 'discard' ? 'Unsaved skill changes' : 'Overwrite skill'} tabIndex={-1} data-state={confirmPresence.closing ? 'closed' : 'open'} className="uam-presence">
         <Notice tone="warning" dismissible={false} dismissLabel="Dismiss" title={lastConfirmation.current === 'discard' ? 'Discard your changes?' : `Overwrite ${editingEntryRef.current?.title}?`}
@@ -450,7 +459,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
           {lastConfirmation.current === 'overwrite' && 'This replaces the saved entry.'}
         </Notice>
       </div>}
-      {idleActionsPresence.mounted && <div className="flex items-center justify-end gap-2 uam-presence" data-state={idleActionsPresence.closing ? 'closed' : 'open'}><Button variant="secondary" size="sm" disabled={submitting} onClick={requestEditorClose}>Cancel</Button><SaveButton saving={submitting} pendingLabel="Saving..." disabled={submitting || !draftDirty || !draft.title.trim() || !draft.body.trim()} onClick={() => void saveDraft()}>Save</SaveButton></div>}
+      {idleActionsPresence.mounted && <div className="flex items-center justify-end gap-2 uam-presence" data-state={idleActionsPresence.closing ? 'closed' : 'open'}><Button variant="secondary" size="sm" disabled={submitting} onClick={requestEditorClose}>Cancel</Button><SaveButton saving={submitting} pendingLabel="Saving..." disabled={submitting || !draftDirty || !draft.title.trim() || !draft.body.trim()} onClick={() => void saveDraft()}>Save skill</SaveButton></div>}
     </> : imports.length ? <>
       <div data-import-candidates className="grid min-h-0 gap-2">{imports.map((candidate) => <Reveal key={candidate.id} open><div title={candidate.sourcePath} className="flex flex-wrap items-start gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
         <div className="flex min-w-0 flex-1 flex-col gap-1">
@@ -467,19 +476,21 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
           { label: 'Import from provider', hint: 'Copy skills from a CLI provider', icon: <Download size={14} />, action: () => { ++importPreviewRequestRef.current; setPreviewing(false); resetError(); setAddView('provider') } },
           { label: 'Import file', hint: 'Add one skill file from disk', icon: <FileInput size={14} />, action: () => void chooseImport('file') },
           { label: 'Import folder', hint: 'Add every skill in a folder', icon: <FolderInput size={14} />, action: () => void chooseImport('folder') },
-        ].map((choice) => <RowButton key={choice.label} className="uam-skill-choice" aria-label={choice.label} disabled={previewing} onClick={choice.action}>
-          <span className="uam-skill-choice__icon" aria-hidden>{choice.icon}</span>
-          <span className="uam-skill-choice__label">{choice.label}</span>
-          <span className="uam-skill-choice__hint">{choice.hint}</span>
+        ].map((choice) => <RowButton key={choice.label} className="uam-step-choice" aria-label={choice.label} disabled={previewing} onClick={choice.action}>
+          <span className="uam-step-choice__icon" aria-hidden>{choice.icon}</span>
+          <span className="uam-step-choice__label">{choice.label}</span>
+          <span className="uam-step-choice__hint">{choice.hint}</span>
           <ChevronRight size={14} aria-hidden />
         </RowButton>)}
         </ProgressFill>
       </div> : <>
         <SelectionGrid label="Provider" options={PROVIDER_OPTIONS} value={importProvider} onChange={(id) => { ++importPreviewRequestRef.current; setPreviewing(false); resetError(); setImportProvider(id) }} />
-        <ProgressFill label="Reading skills" indeterminate active={previewing} className="flex items-center justify-end gap-2"><Button variant="primary" disabled={!importProvider || previewing} onClick={() => void loadImports({ includeProviders: true }, importProvider)}>Review imports</Button></ProgressFill>
+        <ProgressFill label="Reading skills" indeterminate active={previewing} className="flex items-center justify-end gap-2"><Button size="sm" variant="primary" disabled={!importProvider || previewing} onClick={() => void loadImports({ includeProviders: true }, importProvider)}>Review imports</Button></ProgressFill>
       </>}</div></div></Swap>
   </div>
 
+  const reload = async () => { setRefreshing(true); await runAction(refresh, LOAD_FAILED); setRefreshing(false) }
+  const readingFirstTime = loading || (refreshing && entries.length === 0)
   const listView = <>
     <div className="uam-store-toolbar">
       <label className="uam-field uam-store-field flex min-w-0 flex-1 items-center gap-2 px-2.5">
@@ -489,13 +500,13 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
       <div className="shrink-0" style={{ width: 'max-content' }}>
         <MenuSelect label="Filter skills" value={filter} onChange={setFilter} options={filterOptions} />
       </div>
-      <IconButton icon={<RefreshCw size={15} />} label="Refresh skills" disabled={loading || refreshing} onClick={async () => { setRefreshing(true); await runAction(refresh, 'Could not refresh Skills.'); setRefreshing(false) }} />
+      <IconButton icon={<RefreshCw size={15} />} label="Refresh skills" disabled={loading || refreshing} onClick={() => void reload()} />
       <Button ref={addTriggerRef} variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>
     </div>
-    <Swap swapKey={loading ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{loading ? <SettingsLoading label="Loading skills" rows={5} /> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
+    <Swap swapKey={readingFirstTime ? 'loading' : listed.length === 0 ? 'empty' : 'list'} className="flex min-h-0 flex-1 flex-col">{readingFirstTime ? <div className="p-4"><SettingsLoadingRows label="Loading skills" rows={5} /></div> : listed.length === 0 ? (search.trim() || filter !== 'all' || folderKey
       ? <StoreEmpty>No skills match this view.</StoreEmpty>
-      : visibleError ? <div className="flex-1" />
-      : <StoreEmpty action={<Button size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>}>No skills yet.</StoreEmpty>)
+      : visibleError ? <div className="p-4"><Notice tone="error" title={(failedAction || LOAD_FAILED).replace(/\.$/, '')} dismissible={false} actions={<Button size="sm" disabled={refreshing} onClick={() => { searchRef.current?.focus(); void reload() }}>Retry</Button>}>{visibleError}</Notice></div>
+      : <StoreEmpty action={<Button variant="primary" size="sm" leadingIcon={<Plus size={14} aria-hidden />} disabled={!markdownStoreDirectory} onClick={openAddChoices}>New skill</Button>}>No skills yet.</StoreEmpty>)
       : <SkillRows entries={listed} onOpen={setOpenPath} onPin={(entry) => void runAction(() => setFavorite(entry, !entry.favorite), 'Could not update the pinned skill.')} />}</Swap>
   </>
 
@@ -531,7 +542,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   // The folder nav stays visible beside every step; only the pane's content changes.
   const library = <div ref={libraryRef} className="flex min-h-0 flex-1">
     <nav aria-label="Skill folders" className="uam-store-nav flex shrink-0 flex-col" {...(childOpen ? { inert: '' } : {})}>
-      <RowButton className="uam-store-nav__item" selected={folderKey === ''} onClick={() => setFolderKey('')}>
+      <RowButton className={`uam-store-nav__item${folderKey === '' ? ' uam-selected-item' : ''}`} selected={folderKey === ''} onClick={() => setFolderKey('')}>
         <span className="uam-store-truncate flex-1">All skills</span>
         <span className="uam-store-nav__count">{entries.length}</span>
       </RowButton>
@@ -548,7 +559,7 @@ export const MarkdownStoreModal = forwardRef<MarkdownStoreHandle, { embedded?: b
   </div>
 
   // Overlay has no attribute passthrough, so the dialog role stays on the panel.
-  const panel = <div role={embedded ? 'region' : 'dialog'} aria-modal={embedded ? undefined : true} aria-label="Skills" tabIndex={-1} className={embedded ? 'h-full min-h-0 w-full flex flex-1 flex-col overflow-hidden' : 'uam-skills-dialog w-full max-w-6xl h-[min(780px,90vh)] flex flex-col overflow-hidden rounded-xl'} style={{ background: 'var(--surface)', color: 'var(--text)' }}>
+  const panel = <div role={embedded ? 'region' : 'dialog'} aria-modal={embedded ? undefined : true} aria-label="Skills" tabIndex={-1} className={embedded ? 'h-full min-h-0 w-full flex flex-1 flex-col overflow-hidden' : 'uam-skills-dialog w-full max-w-6xl h-[min(780px,90vh)] flex flex-col overflow-hidden rounded-lg'} style={{ background: 'var(--surface)', color: 'var(--text)' }}>
       {!embedded && <div className="shrink-0 flex items-center justify-between px-5 py-4" style={{ borderBottom: '1px solid var(--border)' }}><h2 className="text-base font-semibold">Skills</h2><IconButton icon={<X size={16} />} label="Close skills" disabled={submitting} onClick={() => requestLeave(close)} /></div>}
       <div className={`flex min-h-0 flex-1 flex-col${embedded ? '' : ' p-5'}`}>
         <div className="uam-set-card uam-set-card--flush uam-store-card flex min-h-0 flex-1 flex-col">
@@ -647,8 +658,8 @@ function FolderTree({ nodes, depth, selectedKey, collapsed, onSelect, onToggle }
             ? <IconButton size="sm" icon={<ChevronRight size={13} aria-hidden className={open ? 'uam-store-chevron is-open' : 'uam-store-chevron'} />} label={`${open ? 'Collapse' : 'Expand'} ${node.name}`} aria-expanded={open} onClick={() => onToggle(node.key)} />
             : <span className="uam-store-nav__spacer" aria-hidden />}
           <Tooltip label={node.key.split('/').join(' / ')}>
-            <RowButton className="uam-store-nav__item" selected={selectedKey === node.key} onClick={() => onSelect(node.key)}>
-              <Folder size={14} aria-hidden className="shrink-0" />
+            <RowButton className={`uam-store-nav__item${selectedKey === node.key ? ' uam-selected-item' : ''}`} selected={selectedKey === node.key} onClick={() => onSelect(node.key)}>
+              <FolderOpen size={14} aria-hidden className="shrink-0" />
               <span className="uam-store-truncate flex-1">{node.name}</span>
               <span className="uam-store-nav__count">{node.count}</span>
             </RowButton>

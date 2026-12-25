@@ -152,15 +152,18 @@ function TransientAlertItem({ alert, visible, collapsed, hovered, onHover, onAct
       onMouseEnter={() => onHover(alert.id, true)} onMouseLeave={() => onHover(alert.id, false)}
       onFocus={(event) => setFocused(event.target.matches(':focus-visible'))} onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setFocused(false) }}
       onKeyDown={(event) => { if (!event.metaKey && !event.ctrlKey) setFocused(true); if (event.key === 'Escape') { event.stopPropagation(); finish(() => onDismiss(alert.id)) } }}
-      className="uam-transient-alert relative flex items-center gap-2 rounded-md py-1 pl-3 pr-1 text-xs"
+      className="uam-transient-alert relative flex flex-wrap items-center justify-end gap-x-2 rounded-md py-1 pl-3 pr-1 text-xs"
       style={{ background: 'var(--surface-up)', color: 'var(--text)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}>
-      <span tabIndex={0} role="region" aria-label="Notification message" className="min-w-0 flex-1" style={{ outlineOffset: 'var(--focus-inset)', overflowWrap: 'anywhere', whiteSpace: 'pre-line', userSelect: 'text', WebkitUserSelect: 'text', overflowY: 'auto', maxHeight: messageMaxHeight, color: alert.tone === 'error' ? 'var(--error)' : 'var(--text)' }}>
+      {alert.tone === 'error' ? <CircleAlert size={14} aria-hidden className="shrink-0" style={{ color: 'var(--error)' }} /> : alert.tone === 'warning' ? <AlertTriangle size={14} aria-hidden className="shrink-0" style={{ color: 'var(--warning)' }} /> : null}
+      <span tabIndex={0} role="region" aria-label="Notification message" className="min-w-0 flex-1 py-1" style={{ flexBasis: '55%', outlineOffset: 'var(--focus-inset)', overflowWrap: 'anywhere', whiteSpace: 'pre-line', userSelect: 'text', WebkitUserSelect: 'text', overflowY: 'auto', maxHeight: messageMaxHeight }}>
         {alert.message}
         {alert.count > 1 && <span data-testid="transient-alert-count" className="ml-1.5 tabular-nums" style={{ color: 'var(--text-muted)' }} aria-label={`repeated ${alert.count} times`}>×{alert.count}</span>}
       </span>
-      {(alert.tone === 'error' || alert.tone === 'warning' || alert.detail) && <CopyTextButton text={copyText} label="Copy message" title="Copy message" />}
-      <Button className="shrink-0" variant="ghost" size="sm" onClick={() => finish(() => { onAction(alert.action); onDismiss(alert.id) })}>{alert.actionLabel}</Button>
-      <IconButton className="shrink-0" icon={<X size={13} />} size="sm" label="Dismiss alert" onClick={() => finish(() => onDismiss(alert.id))} />
+      <div className="flex shrink-0 items-center gap-1">
+        {(alert.tone === 'error' || alert.tone === 'warning' || alert.detail) && <CopyTextButton text={copyText} label="Copy message" title="Copy message" />}
+        <Button className="shrink-0" variant="ghost" size="sm" onClick={() => finish(() => { onAction(alert.action); onDismiss(alert.id) })}>{alert.actionLabel}</Button>
+        <IconButton className="shrink-0" icon={<X size={13} />} size="sm" label="Dismiss alert" onClick={() => finish(() => onDismiss(alert.id))} />
+      </div>
       {!alert.leaving && <span key={`${alert.id}:${alert.count}`} aria-hidden className="uam-transient-alert__countdown" style={{ animationDuration: `${ALERT_EXPIRY_MS}ms`, animationPlayState: held ? 'paused' : 'running' }} />}
     </div>
   </div>
@@ -197,7 +200,7 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
   const [placement, setPlacement] = useState<{ right: number; width: number; height: number; fits: boolean } | null>(null)
   const [announcement, setAnnouncement] = useState<{ id: string; message: string } | null>(null)
   // Anchored bottom-right of the chat area, left of the right rail, with the same gap on both edges.
-  // David explicitly permits covering Send; composer growth and first-send FLIP do not lift it.
+  // This is the preferred place: on top of the message box, which may cover Send and never lifts it. Menus open over it.
   useLayoutEffect(() => {
     if (!mounted || !surfaceRef.current) {
       setPlacement(null)
@@ -300,12 +303,12 @@ function TransientAlertSurface({ alerts, notice, onAction, onDismiss, fallbackId
     <div ref={surfaceRef} data-testid="transient-alert" data-state={alerts.every((alert) => alert.leaving) ? 'closed' : 'open'}
       aria-hidden={!placement?.fits || undefined}
       className="uam-transient-alert-stack fixed flex flex-col items-stretch"
-      style={{ zIndex: VIEWPORT_MENU_Z_INDEX + 1, right: placement?.right ?? ALERT_GAP_PX, bottom: ALERT_GAP_PX, width: placement?.width ?? 360, maxHeight: budget, visibility: placement?.fits ? 'visible' : 'hidden' }}>
+      style={{ zIndex: VIEWPORT_MENU_Z_INDEX - 1, right: placement?.right ?? ALERT_GAP_PX, bottom: ALERT_GAP_PX, width: placement?.width ?? 360, maxHeight: budget, visibility: placement?.fits ? 'visible' : 'hidden' }}>
       {overflowing && <Button className="self-end shrink-0" variant="secondary" size="sm" aria-expanded={expanded} onClick={() => setExpanded((open) => !open)}>
         {expanded ? 'Show fewer' : `Show ${hidden} more`}
       </Button>}
       <div className="uam-transient-alert-list flex min-h-0 flex-col" style={{ overflowY: expanded ? 'auto' : 'visible' }}>
-        {alerts.map((alert, index) => <TransientAlertItem key={`${alert.id}:${alert.count}`} alert={alert} visible={Boolean(placement?.fits)} collapsed={index < hidden} hovered={hoveredId === alert.id} onHover={onHover} onAction={onAction} onDismiss={onDismiss} messageMaxHeight={Math.max(0, budget - 10)} />)}
+        {alerts.map((alert, index) => <TransientAlertItem key={`${alert.id}:${alert.count}`} alert={alert} visible={Boolean(placement?.fits)} collapsed={index < hidden} hovered={hoveredId === alert.id} onHover={onHover} onAction={onAction} onDismiss={onDismiss} messageMaxHeight={Math.max(26, budget - 36)} />)}
       </div>
     </div>
   </>
@@ -651,7 +654,7 @@ function NotificationsPanel({
         <div ref={headingRef} tabIndex={-1} data-notifications-heading className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold outline-none" style={{ color: 'var(--text)' }}>
           <Bell size={16} aria-hidden /> Notifications
           {notifications.length > 0 && (
-            <span className="rounded-full px-1.5 text-[11px] font-medium leading-[18px] tabular-nums" style={{ background: 'var(--surface-high)', color: 'var(--text-2)' }}>{notifications.length}</span>
+            <span className="rounded-full px-1.5 text-xs font-medium leading-[18px] tabular-nums" style={{ background: 'var(--surface-high)', color: 'var(--text-2)' }}>{notifications.length}</span>
           )}
         </div>
         {notifications.length > 0 && (
@@ -697,7 +700,7 @@ function NotificationsPanel({
               {confirmingFolder ? <>Remove “{confirmingFolder.name}” from Universal Agent Manager and delete {confirmingChats}? The directory on disk will not be deleted.</> : null}
             </ConfirmDialog>
             {groups.flatMap((group) => [
-                <div key={`group-${group.label}`} className="uam-np-group">{group.label}</div>,
+                <div key={`group-${group.label}`} className="uam-label uam-np-group">{group.label}</div>,
                 ...group.items.map((notification) => {
                   const tone = notification.failure ? 'error' : notification.warning ? 'warning' : notification.notice === 'success' ? 'success' : 'info'
                   const ToneIcon = tone === 'error' ? CircleAlert : tone === 'warning' ? AlertTriangle : tone === 'success' ? CheckCircle2 : Info
@@ -837,7 +840,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
           onClick={onToggleAlerts}
         />
         {alertCount > 0 && (
-          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-[10px] font-bold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
+          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-xs font-semibold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
             {alertCount}
           </span>
         )}
@@ -851,7 +854,7 @@ function RightActivityRail({ alertCount, alertsOpen, monitor, updatesOpen, onTog
           onClick={onToggleUpdates}
         />
         {runtimeUpdateCount > 0 && (
-          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-[10px] font-bold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
+          <span className="absolute -right-1.5 -top-1.5 pointer-events-none min-w-4 rounded-full px-1 text-center text-xs font-semibold leading-4" style={{ background: 'var(--accent)', color: 'var(--on-accent)' }} aria-hidden>
             {runtimeUpdateCount}
           </span>
         )}
@@ -1224,7 +1227,7 @@ export function AppShell() {
 
   return (
     <div
-      className="h-screen w-screen overflow-hidden flex uam-app"
+      className="h-screen w-screen flex uam-app"
       data-right-panel-open={commitPanelOpen || alertsOpen || updatesOpen ? 'true' : 'false'}
       data-window-platform={windowChrome.state?.platform}
       data-window-fullscreen={windowChrome.state?.fullscreen ? 'true' : undefined}

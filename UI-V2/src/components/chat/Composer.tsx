@@ -440,7 +440,7 @@ export function ComposerToolbar({
   }, [optionsOpen])
   const chipStyle = {
     height: 26,
-    borderRadius: 6,
+    borderRadius: 'var(--r-sm)',
     border: '1px solid transparent',
     background: 'color-mix(in srgb, var(--surface-up) 72%, transparent)',
     color: 'var(--text-2)',
@@ -503,7 +503,7 @@ export function ComposerToolbar({
               <ChevronRight size={14} aria-hidden className="uam-cmenu__trail" />
             </button>
             <div className="uam-cmenu__divider" />
-            <div className="uam-cmenu__section">Modes</div>
+            <div className="uam-label uam-cmenu__section">Modes</div>
             <ComposerToggleRow
               id={goalToggleId}
               icon={<Target size={15} aria-hidden className="uam-cmenu__icon" style={{ color: goalActive || goalArmed ? 'var(--purple)' : undefined }} />}
@@ -556,7 +556,7 @@ export function ComposerToolbar({
               </div>
             </>}
             <div className="uam-cmenu__divider" />
-            <div className="uam-cmenu__section">Chat settings</div>
+            <div className="uam-label uam-cmenu__section">Chat settings</div>
             {hasReasoningEffort && (
               <div className="uam-cmenu__setting">
                 <span>Reasoning</span>
@@ -605,7 +605,7 @@ export function ComposerToolbar({
                 <span>Mode</span>
                 <span>{providerModes[0].name}</span>
               </div>
-              <p className="px-2 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }}>This agent has no Plan mode.</p>
+              <p className="px-2 pb-1 text-xs" style={{ color: 'var(--text-3)' }}>This agent has no Plan mode.</p>
             </> : (
               <div className="uam-cmenu__setting">
                 <span>Mode</span>
@@ -666,7 +666,7 @@ export function ComposerToolbar({
           onClick={onToggleDictation}
           disabled={!dictationAvailable || dictationState === 'starting' || dictationState === 'stopping'}
           className="uam-composer-action uam-dictation-button flex h-[26px] min-w-0 flex-1 items-center justify-center gap-3 px-3 text-xs font-semibold animate-fade-in"
-          style={{ borderRadius: 6, opacity: !dictationAvailable || dictationState === 'starting' || dictationState === 'stopping' ? 0.55 : 1 }}
+          style={{ borderRadius: 'var(--r-sm)', opacity: !dictationAvailable || dictationState === 'starting' || dictationState === 'stopping' ? 0.55 : 1 }}
         >
           {dictationState === 'listening' ? (
             <span className="uam-dictation-listening-indicator uam-dictation-wave uam-dictation-wave--wide" aria-hidden>
@@ -736,7 +736,7 @@ export function ComposerToolbar({
             className="uam-provider-model-trigger uam-composer-action inline-flex min-w-0 max-w-[150px] items-center gap-1.5 px-2"
             style={{
               ...chipStyle,
-              borderRadius: 6,
+              borderRadius: 'var(--r-sm)',
               color: modelOpen ? 'var(--text)' : 'var(--text-2)',
               background: modelOpen ? 'var(--surface-high)' : chipStyle.background,
               opacity: selectorDisabled ? 0.55 : 1,
@@ -756,11 +756,7 @@ export function ComposerToolbar({
               className="uam-composer-model-popover"
               style={{
                 width: 360,
-                border: '1px solid var(--border-bright)',
-                borderRadius: 8,
-                background: 'var(--surface)',
-                boxShadow: 'var(--elev-3)',
-                padding: 0,
+                padding: 0
               }}
             >
               <ModelPickerContent
@@ -794,7 +790,7 @@ export function ComposerToolbar({
           disabled={!dictationAvailable}
           disabledReason={dictationAvailable ? undefined : 'Dictation requires the desktop app'}
           className="uam-composer-action uam-composer-secondary-control uam-dictation-button h-[26px] w-[26px] text-xs font-semibold inline-flex items-center justify-center p-0"
-          style={{ borderRadius: 6, opacity: dictationAvailable ? 1 : 0.55 }}
+          style={{ borderRadius: 'var(--r-sm)', opacity: dictationAvailable ? 1 : 0.55 }}
         />
       </div>
       </>}
@@ -811,10 +807,10 @@ export function ComposerToolbar({
           data-state={alternateSendAvailable ? 'open' : 'closed'}
           onClick={onSendAlternate}
           className="uam-composer-action uam-composer-secondary-control uam-composer-alternate-send h-[26px] w-[26px] shrink-0 inline-flex items-center justify-center p-0"
-          style={{ borderRadius: 6 }}
+          style={{ borderRadius: 'var(--r-sm)' }}
         />}
         {running && !editing && (holdSend || !canSend) && (
-          <IconButton icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
+          <IconButton icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 'var(--r-md)', border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
         )}
         {(holdSend || editing || !running || canSend) && <ComposerSendButton canSend={canSend} running={running} editing={editing} steer={steerByDefault} label={sendLabel ?? (steerByDefault ? steerLabel : undefined)} title={sendTitle ?? (steerByDefault ? `${steerLabel}: ${steerDetail}` : undefined)} />}
     </div>
@@ -836,7 +832,7 @@ export function ComposerSendButton({ canSend, running = false, editing = false, 
       style={{
         width: 32,
         height: 32,
-        borderRadius: 8,
+        borderRadius: 'var(--r-md)',
         border: '1px solid color-mix(in srgb, var(--accent) 64%, var(--border-bright))',
         background: canSend ? 'var(--accent)' : 'var(--surface-up)',
         color: canSend ? 'var(--on-accent)' : 'var(--text-3)',

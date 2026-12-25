@@ -275,7 +275,7 @@ export function VcsHistory({ chatId, vcsType, compareOrigin = false }: { chatId:
             <Search size={14} aria-hidden className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2" style={{ color: 'var(--text-3)' }} />
             <input
               type="search"
-              className="uam-rv-field w-full"
+              className="uam-field w-full"
               style={{ paddingLeft: 28 }}
               placeholder="Search author, message or path"
               aria-label="Search history"

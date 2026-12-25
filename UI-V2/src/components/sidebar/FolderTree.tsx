@@ -7,7 +7,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import { automationStartPending, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
-import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, X, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
+import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, MoreHorizontal, MessageSquarePlus, Pencil, SmilePlus, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import type { AppState } from '../../store/storeTypes'
@@ -154,7 +154,7 @@ function SidebarSectionHeader({ label, listId, expanded, onToggle, trailing, act
         style={{ flexShrink: 0, transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
         aria-hidden
       />
-      <span className="text-xs font-medium tracking-wider uppercase" style={{ letterSpacing: '0.08em', fontSize: 10 }}>
+      <span className="uam-label">
         {label}
       </span>
       {trailing}
@@ -343,7 +343,22 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   useEffect(() => {
     if (addingFolder || addingCollection) {
-      addControlsRef.current?.scrollIntoView?.({ block: 'nearest' })
+      const controls = addControlsRef.current
+      const reveal = () => controls?.scrollIntoView?.({ block: 'nearest' })
+      reveal()
+      // Sub-agent rows load once they come near the view, so this scroll can make the list grow and push the buttons
+      // out again. Follow the list while it settles, and leave it alone as soon as the person scrolls.
+      const list = controls?.parentElement
+      if (!list || typeof ResizeObserver === 'undefined') return
+      const observer = new ResizeObserver(reveal)
+      const stop = () => observer.disconnect()
+      observer.observe(list)
+      const stopOnKey = (event: KeyboardEvent) => { if (/^(Page|Arrow|Home|End|Tab)/.test(event.key)) stop() }
+      const gestures = ['wheel', 'pointerdown', 'touchmove'] as const
+      gestures.forEach((name) => window.addEventListener(name, stop, { passive: true }))
+      window.addEventListener('keydown', stopOnKey)
+      const timer = window.setTimeout(stop, 1000)
+      return () => { stop(); window.clearTimeout(timer); gestures.forEach((name) => window.removeEventListener(name, stop)); window.removeEventListener('keydown', stopOnKey) }
     }
   }, [addingCollection, addingFolder])
 
@@ -1176,7 +1191,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               <button
                 type="button"
                 aria-label="Clear all active chats"
-                className="uam-sb-target rounded px-1.5 text-[10px] hover:bg-[var(--sidebar-item-hover)]"
+                className="uam-sb-target rounded-sm px-1.5 text-xs hover:bg-[var(--sidebar-item-hover)]"
                 style={{ background: 'var(--surface)', border: 'none', color: 'var(--text-2)', cursor: 'pointer' }}
                 onClick={() => {
                   const { setChatSettled } = useAppStore.getState()
@@ -1190,7 +1205,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               </button>
             )}
             trailing={activeStatusSummary && (
-              <span aria-label="Active chat status counts" className="ml-auto text-[10px]" title={activeStatusSummary}>
+              <span aria-label="Active chat status counts" className="ml-auto text-xs" title={activeStatusSummary}>
                 {activeStatusSummary}
               </span>
             )}
@@ -1211,7 +1226,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
             <RowButton
               type="button"
               data-testid="active-attention-strip"
-              className="uam-sb-attention-strip mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded-md px-2 py-1 text-left text-[11px]"
+              className="uam-sb-attention-strip mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded-md px-2 py-1 text-left text-xs"
                             onClick={() => setActiveCollapsed(false)}
             >
               <TriangleAlert size={12} aria-hidden />
@@ -1226,7 +1241,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       {searchModel.snoozedSessionIds.length > 0 && (
         <div className="mb-0.5" data-testid="snoozed-chats">
           <SidebarSectionHeader label="Snoozed" listId="snoozed-chat-list" expanded={snoozedExpanded} onToggle={() => setSnoozedCollapsed((value) => !value)}
-            trailing={<span className="ml-auto text-[10px]">{searchModel.snoozedSessionIds.length}</span>} />
+            trailing={<span className="ml-auto text-xs">{searchModel.snoozedSessionIds.length}</span>} />
           <div id="snoozed-chat-list" className="uam-sb-collapse" data-state={snoozedList.closing ? 'closed' : 'open'} hidden={!snoozedList.mounted} aria-hidden={!snoozedExpanded} {...(!snoozedExpanded ? { inert: '' } : {})}>
             <div className="uam-sb-collapse__inner">
               {snoozedList.mounted && searchModel.snoozedSessionIds.map((id) => (
@@ -1244,7 +1259,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
             listId="pinned-chat-list"
             expanded={pinnedExpanded}
             onToggle={() => setPinnedCollapsed((collapsed) => !collapsed)}
-            trailing={<span className="ml-auto text-[10px]">{searchModel.pinnedSessionIds.length}</span>}
+            trailing={<span className="ml-auto text-xs">{searchModel.pinnedSessionIds.length}</span>}
           />
           <div
             id="pinned-chat-list"
@@ -1327,8 +1342,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               {unsortedExpanded
                 ? <FolderOpenIcon size={14} style={{ flexShrink: 0, color: 'var(--text-3)', opacity: 0.85 }} aria-hidden />
                 : <FolderIcon size={14} style={{ flexShrink: 0, color: 'var(--text-3)', opacity: 0.85 }} aria-hidden />}
-              <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">Unsorted</span>
-              <span className="rounded px-1 text-[10px]" style={{ background: 'var(--surface-high)', color: 'var(--text-3)' }}>
+              <span className="min-w-0 flex-1 truncate text-base font-semibold">Unsorted</span>
+              <span className="rounded-sm px-1 text-xs" style={{ background: 'var(--surface-high)', color: 'var(--text-3)' }}>
                 {searchModel.unfolderedSessionIds.length}
               </span>
             </RowButton>
@@ -1360,8 +1375,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               role="menu"
               aria-label="Unsorted actions"
               align="end"
-              className="rounded-md py-1 animate-fade-in"
-              style={{ minWidth: 220, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}
+              
+              style={{ minWidth: 220 }}
             >
               
               <MenuItem
@@ -1400,7 +1415,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         <div className="mx-3 my-6 flex flex-col items-center gap-1 text-center animate-fade-in" style={{ color: 'var(--text-3)' }}>
           <SearchX size={22} strokeWidth={1.5} aria-hidden />
           <div className="text-xs font-medium" style={{ color: 'var(--text-2)' }}>No chats match this search</div>
-          <div className="text-[11px]">Try another term or clear the filters.</div>
+          <div className="text-xs">Try another term or clear the filters.</div>
         </div>
       )}
 
@@ -1543,28 +1558,13 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               />
             </div>
             {newFolderIsRemote && (
-              <p className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+              <p className="text-xs" style={{ color: 'var(--text-3)' }}>
                 The path is interpreted only by {newFolderExecutionHost?.label}. Browse is read-only and requires a ready helper.
               </p>
             )}
             <div className="uam-inline-form__actions">
-              <span className="uam-inline-form__hint">↵ create · esc cancel</span>
-              <IconButton
-                icon={<X size={14} />}
-                label="Cancel new workspace"
-                variant="danger"
-                size="sm"
-                style={{ color: 'var(--error)' }}
-                onClick={cancelAddFolder}
-              />
-              <IconButton
-                icon={<Check size={14} />}
-                label="Create workspace"
-                size="sm"
-                style={{ background: 'var(--accent)', borderColor: 'var(--accent)', color: 'var(--on-accent)' }}
-                disabled={!newFolderName.trim() || !newFolderDirectory.trim()}
-                onClick={commitAddFolder}
-              />
+              <Button variant="secondary" size="sm" aria-label="Cancel new workspace" onClick={cancelAddFolder}>Cancel</Button>
+              <Button variant="primary" size="sm" aria-label="Create workspace" disabled={!newFolderName.trim() || !newFolderDirectory.trim()} onClick={commitAddFolder}>Create</Button>
             </div>
           </div>
         ) : addingCollection ? (
@@ -1583,7 +1583,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               className="uam-field w-full"
             />
             <div className="uam-inline-form__actions">
-              <Button variant="ghost" size="sm" aria-label="Cancel new collection" onClick={() => { setNewCollectionName(''); setAddingCollection(false) }}>Cancel</Button>
+              <Button variant="secondary" size="sm" aria-label="Cancel new collection" onClick={() => { setNewCollectionName(''); setAddingCollection(false) }}>Cancel</Button>
               <Button variant="primary" size="sm" aria-label="Create collection" disabled={!newCollectionName.trim()} onClick={commitAddCollection}>Create</Button>
             </div>
           </div>
@@ -1622,7 +1622,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       >
         <p className="mt-2">{singleWorkspaceDelete ? 'The folder on disk is kept.' : 'Workspace directories stay on disk.'}</p>
         {singleWorkspaceDelete?.directory && <p className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>{singleWorkspaceDelete.directory}</p>}
-        {workspaceDeleteChatCount > 0 && <p className="mt-2 text-xs" style={{ color: 'var(--error)' }}>Deleted chats cannot be restored from this app.</p>}
         {deletingFolder && <DeletionProgressBar label={workspaceDeleteCount === 1 ? 'Deleting workspace' : 'Deleting workspaces'} className="mt-2" />}
       </DeleteConfirmDialog>
       {/* The sidebar's one polite live region: reorder results and Active chat status changes. */}
@@ -1683,7 +1682,7 @@ function CollectionDeleteDialog({ collection, open, onClose }: { collection: Res
   if (!offerMoveUp) {
     return (
       <DeleteConfirmDialog open={open} kind="collection" count={1} name={collection.name} onCancel={onClose} onConfirm={() => removeCollection(false)}>
-        <p className="mt-2">Workspaces remain, but this collection cannot be restored.{hasOtherLinks(collection) ? ' Its other links are removed.' : ''}</p>
+        <p className="mt-2">Its workspaces are kept.{hasOtherLinks(collection) ? ' Its other links are removed.' : ''}</p>
       </DeleteConfirmDialog>
     )
   }
@@ -1854,27 +1853,27 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
               if (event.key === 'Enter') commitName()
               if (event.key === 'Escape') { setName(collection.name); setEditing(false) }
             }}
-            className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+            className="min-w-0 flex-1 bg-transparent text-base outline-none"
             style={{ color: 'var(--text)', borderBottom: '1px solid var(--accent)' }}
           />
         ) : (
           <Tooltip label={collection.name}>
-            <RowButton type="button" aria-expanded={!collection.collapsed} aria-controls={`collection-children-${collection.id}`} aria-label={`${collection.name}${selected ? ', selected for bulk actions' : ''}`} className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold" onClick={onHeaderClick} style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer' }}>
+            <RowButton type="button" aria-expanded={!collection.collapsed} aria-controls={`collection-children-${collection.id}`} aria-label={`${collection.name}${selected ? ', selected for bulk actions' : ''}`} className="min-w-0 flex-1 truncate text-left text-base font-semibold" onClick={onHeaderClick} style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer' }}>
               {collection.name}
             </RowButton>
           </Tooltip>
         )}
-        <span data-testid={`collection-count-${collection.id}`} className="text-[10px]" style={{ color: 'var(--text-3)' }}>{folderCount + childCount}</span>
+        <span data-testid={`collection-count-${collection.id}`} className="text-xs" style={{ color: 'var(--text-3)' }}>{folderCount + childCount}</span>
         <IconButton ref={menuTriggerRef} size="sm" label={`Actions for ${collection.name}`} tooltip="Collection actions" icon={<MoreHorizontal size={14} aria-hidden />}
           aria-haspopup="menu" aria-expanded={menuOpen} className="uam-sb-iconbtn uam-sb-iconbtn--inline" style={sidebarIconPaint(14)}
           onClick={() => { setMenuPoint(null); setMenuOpen((open) => !open) }} />
       </div>
       </Tooltip>
       {menuOpen && (
-        <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()} className="fixed z-50 rounded-md py-1 animate-fade-in" style={{ minWidth: 168, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}>
+        <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()}  style={{ minWidth: 168 }}>
           {selectionTargets ? <>
             <SingleOnlyMenuItem noun="collection" icon={<Pencil size={14} aria-hidden />} label="Rename" />
-            <FolderMenuItem icon={<Library size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
+            <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
             <SingleOnlyMenuItem noun="collection" icon={<Plus size={14} aria-hidden />} label="New collection inside" />
             <SingleOnlyMenuItem noun="collection" icon={<Library size={14} aria-hidden />} label="Move to collection" />
             <SingleOnlyMenuItem noun="collection" icon={<Library size={14} aria-hidden />} label="Move to top level" />
@@ -1882,7 +1881,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} collections…`} danger onClick={() => { setMenuOpen(false); onDeleteSelected() }} />
           </> : <>
           <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); beginRename() }} />
-          <FolderMenuItem icon={<Library size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
+          <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
           {canNestInside && <FolderMenuItem icon={<Plus size={14} aria-hidden />} label="New collection inside" onClick={startChild} />}
           {moveTargets.length > 0 && (
             <RowSubmenu label="Move to collection" ariaLabel={`Move ${collection.name} to collection`} icon={<Library size={14} aria-hidden />}>
@@ -1930,7 +1929,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
                   className="uam-field w-full"
                 />
                 <div className="uam-inline-form__actions">
-                  <Button variant="ghost" size="sm" aria-label="Cancel new collection" onClick={cancelChild}>Cancel</Button>
+                  <Button variant="secondary" size="sm" aria-label="Cancel new collection" onClick={cancelChild}>Cancel</Button>
                   <Button variant="primary" size="sm" aria-label="Create collection" disabled={!childName.trim()} onClick={commitChild}>Create</Button>
                 </div>
               </div>
@@ -2056,7 +2055,7 @@ function WorkspaceFolderRecoveryModal({
                           <strong className="truncate" style={{ color: 'var(--text)' }}>{group.title}</strong>
                           <span className="shrink-0" style={{ color: 'var(--text-3)' }}>{group.existingFolderId ? 'Use existing' : 'Create'} · {group.chatIds.length}</span>
                         </div>
-						<div className="mt-1 truncate text-[11px]" title={group.directory} style={{ color: 'var(--text-3)' }}>
+						<div className="mt-1 truncate text-xs" title={group.directory} style={{ color: 'var(--text-3)' }}>
 						  {group.directory} · {executionHosts.find((host) => host.id === (group.executionHostId || 'local'))?.label || group.executionHostId || 'This computer'}
 						</div>
                       </div>
@@ -2076,7 +2075,7 @@ function WorkspaceFolderRecoveryModal({
                       <div key={section.title} className="rounded-md px-3 py-2" style={{ background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
                         <div className="text-xs font-medium" style={{ color: 'var(--text-2)' }}>{section.title} · {section.chats.length}</div>
                         {section.chats.map((chat) => (
-                          <div key={chat.id} className="mt-1 min-w-0 text-[11px]" style={{ color: 'var(--text-3)' }}>
+                          <div key={chat.id} className="mt-1 min-w-0 text-xs" style={{ color: 'var(--text-3)' }}>
                             <span style={{ color: 'var(--text-2)' }}>{chat.title}</span>
                             {chat.directory && <span className="block truncate" title={chat.directory}>{chat.directory}</span>}
                             <span className="block">{chat.reason}</span>
@@ -2262,11 +2261,11 @@ const FolderRow = memo(function FolderRow({
         ) : (
           <PaneColorIcon Icon={FolderIcon} colors={hiddenPaneColors} testId={`folder-icon-${folder.id}`} />
         )} />}
-        <span className="font-semibold truncate flex-1" style={{ fontSize: 13 }}>
+        <span className="flex-1 truncate text-base font-semibold">
           {folder.name}
         </span>
         <Tooltip label={machineLabel}>
-          <span data-testid={`workspace-machine-${folder.id}`} role="img" aria-label={machineLabel} className="inline-flex shrink-0 items-center justify-center" style={{ width: 16, height: 16, color: 'var(--text-3)', fontSize: 13 }}>
+          <span data-testid={`workspace-machine-${folder.id}`} role="img" aria-label={machineLabel} className="inline-flex shrink-0 items-center justify-center" style={{ width: 16, height: 16, color: 'var(--text-3)' }}>
             {machineKind === 'remote'
               ? <Server size={13} aria-hidden />
               : <Monitor size={13} aria-hidden />}
@@ -2285,8 +2284,8 @@ const FolderRow = memo(function FolderRow({
         )}
         {/* Count */}
         <span
-          className="text-xs flex-shrink-0 rounded px-1 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 transition-opacity duration-100"
-          style={{ fontSize: 10, background: 'var(--surface-high)', color: 'var(--text-3)' }}
+          className="text-xs flex-shrink-0 rounded-sm px-1 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 transition-opacity duration-100"
+          style={{ background: 'var(--surface-high)', color: 'var(--text-3)' }}
         >
           {sessionIds.length}
         </span>
@@ -2325,13 +2324,9 @@ const FolderRow = memo(function FolderRow({
           role="menu"
           aria-label={`${folder.name} actions`}
           onRequestClose={() => setMenuPos(null)}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
           style={{
             minWidth: 168,
-            maxWidth: 280,
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border-bright)',
-            boxShadow: 'var(--elev-2)',
+            maxWidth: 280
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -2339,59 +2334,41 @@ const FolderRow = memo(function FolderRow({
             <SingleOnlyMenuItem noun="workspace" icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" />
             <CollectionMenuItems target={folder.id} label={folder.name} targets={selectionTargets} onAdded={() => setMenuPos(null)} />
             <SingleOnlyMenuItem noun="workspace" icon={<RefreshCw size={14} aria-hidden />} label="Review chats" />
-            <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} workspaces`} onClick={() => { setMenuPos(null); iconPicker.open('workspace', selectionTargets, `${selectionTargets.length} workspaces`) }} />
+            <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} workspaces`} onClick={() => { setMenuPos(null); iconPicker.open('workspace', selectionTargets, `${selectionTargets.length} workspaces`) }} />
             <SingleOnlyMenuItem noun="workspace" icon={<Monitor size={14} aria-hidden />} label="Change host icon" />
-            <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename folder" />
+            <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename" />
+            <MenuDivider />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} workspaces…`} danger onClick={() => { setMenuPos(null); onDelete() }} />
           </> : <>
           <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label={`New chat in ${folder.name}`} onClick={() => { setMenuPos(null); onCreateChat() }} />
           {(folder.executionHostId || 'local') === 'local' && <FolderMenuItem icon={<SlidersHorizontal size={14} aria-hidden />} label="New chat with options…" onClick={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, folder.id) }} />}
           <CollectionMenuItems target={folder.id} label={folder.name} onAdded={() => setMenuPos(null)} />
           <FolderMenuItem icon={<RefreshCw size={14} aria-hidden />} label="Review chats" onClick={() => { setMenuPos(null); onRescan() }} />
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Change workspace icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
+          <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
           <FolderMenuItem icon={<Monitor size={14} aria-hidden />} label="Change host icon" onClick={() => { setMenuPos(null); iconPicker.open('host', host?.id || 'local', host?.label || 'This computer') }} />
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename folder" onClick={() => { setMenuPos(null); onStartRename() }} />
-          <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={selected ? 'Delete selected workspace' : 'Delete folder'} danger onClick={() => { setMenuPos(null); onDelete() }} />
+          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuPos(null); onStartRename() }} />
+          <MenuDivider />
+          <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label="Delete" danger onClick={() => { setMenuPos(null); onDelete() }} />
           </>}
         </ViewportMenu>
       )}
 
       {isEditing && (
         <div
-          className="mx-3 mb-2 rounded-md p-2 space-y-2"
-          style={{
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border)',
-          }}
+          className="uam-inline-form uam-reveal mx-3 mb-2"
         >
-          <label className="grid gap-1 text-[11px] font-medium" style={{ color: 'var(--text-2)' }}>
+          <div className="uam-inline-form__title">Edit workspace</div>
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
             Runs on
             <input
               aria-label="Workspace computer"
               value={machineLabel.replace(/^Runs on /, '')}
               readOnly
-              className="w-full rounded px-2 py-1 text-xs outline-none"
-              style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', fontFamily: 'inherit' }}
+              className="uam-field w-full"
             />
           </label>
-          <label className="grid gap-1 text-[11px] font-medium" style={{ color: 'var(--text-2)' }}>
-            Name
-            <input
-              autoFocus
-              aria-label="Workspace name"
-              value={editFolderName}
-              onChange={(e) => onEditNameChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') onCommitRename()
-                if (e.key === 'Escape') onCancelEdit()
-              }}
-              placeholder="Folder name"
-              className="w-full rounded px-2 py-1 text-xs outline-none"
-              style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', fontFamily: 'inherit' }}
-            />
-          </label>
-          <label className="grid gap-1 text-[11px] font-medium" style={{ color: 'var(--text-2)' }}>
-            Directory
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
+            Folder
           <div className="flex items-center gap-2">
             <input
               aria-label="Workspace directory"
@@ -2403,22 +2380,31 @@ const FolderRow = memo(function FolderRow({
                 if (e.key === 'Escape') onCancelEdit()
               }}
               placeholder="Workspace directory"
-              className="w-full flex-1 rounded px-2 py-1 text-xs outline-none"
-              style={{
-                background: 'var(--surface)',
-                border: '1px solid var(--border)',
-                color: 'var(--text)',
-                fontFamily: 'inherit',
-              }}
+              className="uam-field min-w-0 flex-1"
             />
 			{machineKind === 'local' && <Button variant="secondary" size="sm" onClick={onChooseDirectory}>
 			  Browse
 			</Button>}
           </div>
           </label>
-          <div className="flex items-center justify-end gap-2">
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
+            Name
+            <input
+              autoFocus
+              aria-label="Workspace name"
+              value={editFolderName}
+              onChange={(e) => onEditNameChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onCommitRename()
+                if (e.key === 'Escape') onCancelEdit()
+              }}
+              placeholder="Folder name"
+              className="uam-field w-full"
+            />
+          </label>
+          <div className="uam-inline-form__actions">
             <Button
-              variant="ghost"
+              variant="secondary"
               size="sm"
               onClick={onCancelEdit}
             >
@@ -2447,7 +2433,7 @@ const FolderRow = memo(function FolderRow({
           {shouldShowSessions && (
             <div className="uam-folder-expand-glide pl-3.5">
               {sessionIds.length === 0 ? (
-                <div className="px-4 py-0.5 text-xs" style={{ color: 'var(--text-3)', opacity: 0.5, fontSize: 11 }}>
+                <div className="px-4 py-0.5 text-xs" style={{ color: 'var(--text-3)' }}>
                   Empty
                 </div>
               ) : (

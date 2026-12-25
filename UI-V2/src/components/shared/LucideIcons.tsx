@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { Search } from 'lucide-react'
 import { DynamicIcon, iconNames } from 'lucide-react/dynamic'
 import { SUGGESTED_LUCIDE_ICONS, readRecentLucideIcons } from '../../utils/lucideIconLibrary'
 import { Tooltip } from '../ui'
@@ -30,7 +31,7 @@ function IconCells({ label, names, selected, onSelect }: { label: string; names:
     cells.current[target]?.focus()
   }
   return (
-    <div role="group" aria-label={label} className="grid gap-1" style={{ gridTemplateColumns: `repeat(${COLUMNS}, 32px)` }}>
+    <div role="group" aria-label={label} className="grid gap-1" style={{ gridTemplateColumns: `repeat(${COLUMNS}, 32px)`, justifyContent: 'space-between' }}>
       {names.map((name, index) => (
         // ui: raw button kept — IconButton hover chrome would override the uam-icon-cell hover; ref and roving tabindex are kept here
         <Tooltip key={name} label={name}><button
@@ -59,7 +60,7 @@ function IconCells({ label, names, selected, onSelect }: { label: string; names:
 function Section({ title, children }: { title: string; children: ReactNode }) {
   return (
     <section className="flex flex-col gap-1.5">
-      <h3 className="font-medium uppercase" style={{ color: 'var(--text-3)', fontSize: 'var(--fs-xs)', letterSpacing: '.08em' }}>{title}</h3>
+      <h3 className="uam-label">{title}</h3>
       {children}
     </section>
   )
@@ -82,19 +83,22 @@ export function LucideIconLibrary({ selected, onSelect }: { selected: string | n
 
   return (
     <div className="flex flex-col gap-3">
-      <input
-        type="search"
-        aria-label="Search icons"
-        placeholder="Search icons, e.g. folder"
-        value={query}
-        onChange={(event) => setQuery(event.target.value)}
-        onKeyDown={(event) => {
-          if (event.key === 'ArrowDown') { event.preventDefault(); focusGrid() }
-          if (event.key === 'Enter' && results[0]) { event.preventDefault(); onSelect(results[0]) }
-        }}
-        className="w-full rounded-lg px-3 py-2 text-sm outline-none"
-        style={{ background: 'var(--bg)', color: 'var(--text)', border: '1px solid var(--border)' }}
-      />
+      <div className="relative">
+        <Search size={14} aria-hidden className="pointer-events-none absolute" style={{ left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--text-3)' }} />
+        <input
+          type="search"
+          aria-label="Search icons"
+          placeholder="Search icons, e.g. folder"
+          value={query}
+          onChange={(event) => setQuery(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'ArrowDown') { event.preventDefault(); focusGrid() }
+            if (event.key === 'Enter' && results[0]) { event.preventDefault(); onSelect(results[0]) }
+          }}
+          className="uam-field w-full"
+          style={{ paddingLeft: 30 }}
+        />
+      </div>
       <div ref={gridsRef} className="flex max-h-[232px] flex-col gap-3 overflow-y-auto pr-1">
         {normalized ? (
           results.length > 0 ? (

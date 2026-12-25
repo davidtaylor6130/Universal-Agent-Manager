@@ -15,8 +15,8 @@
   align-items: center;
   gap: var(--sp-3);
   flex-shrink: 0;
-  min-height: 48px;
-  padding: 6px var(--sp-4);
+  min-height: var(--pane-header-h);
+  padding: 4px var(--sp-4);
   border-bottom: 1px solid var(--border);
   background: var(--surface);
 }
@@ -34,17 +34,6 @@
   color: var(--text-3);
 }
 
-.uam-rv-field {
-  min-width: 0;
-  padding: 6px var(--sp-2);
-  background: var(--bg);
-  color: var(--text);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-base);
-}
-
-.uam-rv-field:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-inset); }
 .uam-rv-segmented button:focus-visible,
 .uam-rv-tab:focus-visible,
 .uam-rv-file:focus-within {
@@ -72,7 +61,7 @@
   padding: 0 var(--sp-2);
   background: transparent;
   border: 0;
-  border-radius: 4px;
+  border-radius: var(--r-sm);
   color: var(--text-2);
   font-size: var(--fs-sm);
   cursor: pointer;
@@ -196,7 +185,7 @@
   height: 6px;
   overflow: hidden;
   background: var(--surface-up);
-  border-radius: 3px;
+  border-radius: var(--r-sm);
 }
 
 .uam-rv-bar__fill {
@@ -483,7 +472,7 @@
   height: 13px;
   background: var(--surface-up);
   border: 1px solid var(--text-3);
-  border-radius: 3px;
+  border-radius: calc(var(--r-sm) - 2px);
 }
 
 .uam-rv-selectbar {
@@ -530,22 +519,6 @@
 }
 
 .uam-rv-actions__spacer { flex: 1; }
-
-.uam-rv-alert {
-  margin: 0;
-  padding: 6px var(--sp-3);
-  border-radius: var(--r-sm);
-  font-size: var(--fs-sm);
-}
-
-/* Plain floating panel for small modals (routing settings). */
-.uam-rv-panel {
-  background: var(--surface);
-  color: var(--text);
-  border: 1px solid var(--border-bright);
-  border-radius: var(--r-lg);
-  box-shadow: var(--elev-3);
-}
 
 /* Per-chat import state: the chat row is the progress track (ProgressFill). Failed rows tint the whole row. */
 .uam-rv-row--failed { background: var(--error-dim); }
@@ -628,7 +601,7 @@
   border-radius: var(--r-sm);
   background: var(--surface-up);
   color: var(--text-2);
-  font-size: 10px;
+  font-size: var(--fs-xs);
   font-weight: 600;
   line-height: 16px;
 }
@@ -660,7 +633,7 @@ button.uam-vh-path__open:focus-visible { outline: var(--focus-ring); outline-off
 .uam-rv-section {
   flex: none;
   align-items: center;
-  margin: var(--sp-3) 0 0;
+  margin: 0;
   padding: var(--sp-2) var(--sp-3);
   border-top: 1px solid var(--border);
   border-bottom: 1px solid var(--border);

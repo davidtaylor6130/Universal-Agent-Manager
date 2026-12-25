@@ -311,7 +311,7 @@ describe('startup native history chooser', () => {
     const trigger = document.createElement('button'); document.body.appendChild(trigger); trigger.focus()
     mount(); await answer(0, { ...page(), totalCount: 150, nextOffset: 100 })
     const parent = vi.fn(); document.addEventListener('keydown', parent)
-    act(() => { button('Next').focus(); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
+    act(() => { button('Cancel').focus(); window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true })) })
     expect(document.activeElement).toBe(button('Close import chats'))
     act(() => document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
     expect(parent).not.toHaveBeenCalled(); expect(document.activeElement).toBe(trigger)
@@ -330,7 +330,7 @@ describe('startup native history chooser', () => {
     try {
       mount(); await answer(0, page())
       trigger.disabled = false
-      await click('Close import chats')
+      await click('Cancel')
       expect(document.activeElement).toBe(trigger)
     } finally { trigger.remove() }
   })

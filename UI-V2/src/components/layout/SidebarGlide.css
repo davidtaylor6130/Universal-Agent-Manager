@@ -29,10 +29,5 @@
 .uam-sidebar-glide .uam-sb-hit:disabled { opacity: .5; cursor: default; }
 .uam-sidebar-glide .uam-sb-hit__excerpt { color: var(--text-2); margin-top: 1px; }
 .uam-sidebar-glide .uam-sb-hits__label {
-  font-size: var(--fs-xs);
-  font-weight: 600;
-  letter-spacing: .08em;
-  text-transform: uppercase;
-  color: var(--text-3);
   padding: var(--sp-1) var(--sp-2) 2px;
 }

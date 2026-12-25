@@ -189,7 +189,7 @@ function QuestionRequest({ input, onResolve, sessionId: _sessionId, autoOpen = t
 
     if (variant === 'composer') return <section ref={panelRef} className="qr-panel" data-variant="composer" aria-label="Answer questions" data-testid="user-input-card" onKeyDown={onKeyDown}>
         <div className="qr-meta">
-            <span className="qr-kicker">{question?.header || 'Question'}</span>
+            <span className="uam-label qr-kicker">{question?.header || 'Question'}</span>
             {svnPath}
             <span className="qr-status" role="status">{status}</span>
             {steps && <span className="qr-actions">{steps}</span>}

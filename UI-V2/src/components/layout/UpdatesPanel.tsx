@@ -207,7 +207,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
         <div className="flex min-w-0 flex-1 items-center gap-2 text-sm font-semibold" style={{ color: 'var(--text)' }}>
           <ArrowUpCircle size={16} aria-hidden />
           <span>Updates</span>
-          {checkedTime && <span className="text-[11px] font-normal" style={{ color: 'var(--text-3)' }}>{checkedTime}</span>}
+          {checkedTime && <span className="text-xs font-normal" style={{ color: 'var(--text-3)' }}>{checkedTime}</span>}
         </div>
         <IconButton
           size="sm"
@@ -348,12 +348,13 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                 <>
                   {succeeded ? <Check size={14} aria-hidden className="shrink-0" style={{ color: 'var(--success)' }} />
                     : update.providerId ? <ProviderLogo providerId={update.providerId} size={14} className="shrink-0" /> : <ArrowUpCircle size={14} aria-hidden className="shrink-0" style={{ color: 'var(--text-3)' }} />}
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium" style={{ color: 'var(--text)' }}>{update.name}</span>
-                  {!succeeded && <span className="shrink-0 font-mono text-xs" style={{ color: 'var(--text-3)' }}>
+                  <span className="flex-1 truncate text-sm font-medium" style={{ minWidth: '5.5rem', color: 'var(--text)' }}>{update.name}</span>
+                  {!succeeded && <span className="min-w-0 truncate font-mono text-xs" title={`${update.currentVersion} → ${update.latestDisplay ?? update.latestVersion}`} style={{ color: 'var(--text-3)' }}>
                     {update.currentVersion} <span aria-hidden>→</span> <span data-kind="next" style={{ color: 'var(--accent)' }}>{update.latestDisplay ?? update.latestVersion}</span>
                   </span>}
                   {update.url && !succeeded && (
                     <IconButton
+                      className="shrink-0"
                       size="sm"
                       icon={<ArrowUpRight size={14} />}
                       label={`Release notes for ${update.name} ${update.latestVersion}`}
@@ -365,6 +366,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                     <Loader2 size={14} aria-hidden className="shrink-0 animate-spin" style={{ color: 'var(--accent)' }} />
                   ) : !succeeded && (helper || providerInstallable) && (
                     <IconButton
+                      className="shrink-0"
                       size="sm"
                       icon={<Download size={14} />}
                       label={`Update ${update.name} to ${update.latestVersion}`}
@@ -373,7 +375,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                       onClick={install}
                     />
                   )}
-                  {!succeeded && <IconButton size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />}
+                  {!succeeded && <IconButton className="shrink-0" size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />}
                 </>
               )
               return (

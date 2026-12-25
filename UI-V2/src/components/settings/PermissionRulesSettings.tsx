@@ -81,7 +81,7 @@ export function PermissionRulesSettings() {
   useEffect(() => {
     if (!editorOpen) return
     const opener = document.activeElement as HTMLElement | null
-    dialogRef.current?.querySelector<HTMLElement>('button, input')?.focus()
+    dialogRef.current?.querySelector<HTMLElement>('.uam-set-field button, .uam-set-field input')?.focus()
     return () => opener?.focus()
   }, [editorOpen])
 
@@ -178,7 +178,7 @@ export function PermissionRulesSettings() {
   const testError = testResult && 'error' in testResult ? testResult.error : ''
 
   return <div className="grid gap-0">
-    <ConfirmDialog open={pendingDelete !== null} title="Delete permission rule?" confirmLabel="Delete" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deleteRule()}>
+    <ConfirmDialog open={pendingDelete !== null} title="Delete permission rule?" confirmLabel="Delete rule" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deleteRule()}>
       Requests this rule matched go back to the normal permission flow.
     </ConfirmDialog>
 

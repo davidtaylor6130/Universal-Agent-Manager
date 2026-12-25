@@ -32,7 +32,7 @@ export function CustomIcon({ icon, secondary, fallback }: { icon?: Icon; seconda
 
 function IconLibrarySkeleton() {
   return (
-    <div role="status" className="grid gap-1" style={{ gridTemplateColumns: 'repeat(8, 32px)' }}>
+    <div role="status" className="grid gap-1" style={{ gridTemplateColumns: 'repeat(8, 32px)', justifyContent: 'space-between' }}>
       <span className="sr-only">Loading icons</span>
       {Array.from({ length: 24 }, (_, index) => <span key={index} aria-hidden className="uam-skeleton uam-icon-skeleton block h-8 w-8" />)}
     </div>

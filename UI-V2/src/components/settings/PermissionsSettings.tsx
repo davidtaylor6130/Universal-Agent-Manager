@@ -1,9 +1,10 @@
 import { useEffect, useState } from 'react'
+import { RefreshCw } from 'lucide-react'
 import { COMPUTER_USE_ENABLED, MOBILE_COMPANION_ENABLED } from '../../config/buildFeatures'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
-import { Button, type StatusTone, Reveal } from '../ui'
-import { SettingRow, SettingsSection, StatusMark } from './SettingsPrimitives'
+import { Button, IconButton, type StatusTone, Reveal } from '../ui'
+import { LoadFailure, SettingRow, SettingsSection, StatusMark } from './SettingsPrimitives'
 import './provider-settings.css'
 
 interface PermissionState {
@@ -29,19 +30,27 @@ export function PermissionsSettings() {
   const [permissions, setPermissions] = useState<PermissionState | null>(null)
   const [computer, setComputer] = useState<ComputerPermissions | null>(null)
   const [busy, setBusy] = useState(false)
+  const [loadError, setLoadError] = useState<{ title: string; detail: string } | null>(null)
   const refresh = async () => {
     setBusy(true)
+    let title = 'Permissions were not checked'
     try {
       const response = await sendToCEF<PermissionState>({ action: 'getAppPermissions' })
       if (!response.ok || !response.data) throw new Error(response.error || 'Permission checks require the desktop app.')
       setPermissions(response.data)
       if (COMPUTER_USE_ENABLED) {
+        title = 'Computer Use permissions were not checked'
         const result = await sendToCEF<ComputerPermissions>({ action: 'checkComputerUsePermissions' })
         if (!result.ok || !result.data) throw new Error(result.error || 'Could not check Computer Use permissions.')
         setComputer(result.data)
         if (result.data.error) reportAppFailure('Could not check permissions.', result.data.error)
       }
-    } catch (error) { reportAppFailure('Could not check permissions.', error instanceof Error ? error.message : 'Permission checks failed.') }
+      setLoadError(null)
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : 'Permission checks failed.'
+      setLoadError({ title, detail })
+      reportAppFailure('Could not check permissions.', detail)
+    }
     finally { setBusy(false) }
   }
   useEffect(() => { void refresh() }, [])
@@ -69,12 +78,13 @@ export function PermissionsSettings() {
   const toneFor = (status?: string): StatusTone => status === 'allowed' ? 'success' : status === 'denied' || status === 'restricted' ? 'error' : status === 'system_managed' ? 'warning' : 'neutral'
   return <div className="grid gap-0">
     <SettingsSection title="App permissions"
-      actions={<Button size="sm" variant="secondary" disabled={busy} onClick={() => void refresh()}>Refresh</Button>}>
+      actions={<IconButton size="sm" icon={<RefreshCw size={14} />} label="Refresh" disabled={busy} onClick={() => void refresh()} />}>
+      {loadError && <LoadFailure {...loadError} onRetry={refresh} />}
       {rows.map((row) => <SettingRow key={row.id} title={row.label} description={row.purpose}
         status={<span className="uam-prov-status" data-tone={toneFor(row.status)}><StatusMark tone={toneFor(row.status)} label={row.status ? labels[row.status] ?? 'Not checked' : busy ? 'Checking…' : 'Not checked'} /></span>}
         control={<>
-          <Reveal open={row.status !== 'allowed'}><Button size="sm" variant="secondary" disabled={busy || permissions?.platform !== 'macos' || row.status === 'restricted' || row.status === 'unsupported'} onClick={() => void act(row.id, row.helper, true)}>Request</Button></Reveal>
           <Button size="sm" variant="ghost" disabled={busy || permissions?.platform !== 'macos'} onClick={() => void act(row.id, row.helper, false)}>System settings</Button>
+          <Reveal open={row.status !== 'allowed'}><Button size="sm" variant="secondary" disabled={busy || permissions?.platform !== 'macos' || row.status === 'restricted' || row.status === 'unsupported'} onClick={() => void act(row.id, row.helper, true)}>Request</Button></Reveal>
         </>} />)}
       {MOBILE_COMPANION_ENABLED && <SettingRow title="Local network decision" description="Check the saved choice in System Settings." />}
     </SettingsSection>

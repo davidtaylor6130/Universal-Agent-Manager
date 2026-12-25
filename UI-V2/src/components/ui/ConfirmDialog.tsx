@@ -65,7 +65,8 @@ export function ConfirmDialog({ open, title, children, confirmLabel, onConfirm, 
         <Button size="sm" variant={tone === 'neutral' ? 'secondary' : tone} loading={busy} disabled={confirmDisabled} onClick={onConfirm}>{confirmLabel}</Button>
       </>}
     >
-      {error ? <FieldError>{error}</FieldError> : null}
+      {/* Lines up with the title and message, which sit after the icon tile. */}
+      {error ? <div style={tone === 'danger' ? { paddingLeft: 'calc(32px + var(--sp-3))' } : undefined}><FieldError>{error}</FieldError></div> : null}
     </Dialog>
   )
 }

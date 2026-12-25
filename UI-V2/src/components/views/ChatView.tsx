@@ -61,7 +61,7 @@ import { ChatBranchPicker } from '../chat/ChatBranchPicker'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
 import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, History, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pause, Pencil, Play, Shield, Square, Target, X } from 'lucide-react'
 import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
-import { Button, ConfirmDialog, Dialog, IconButton, Reveal, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, Reveal, RowButton, Tooltip, motionAllowed, scaledMs, usePresence } from '../ui'
 import { messageMotionPhase, type MessageMotionPhase } from '../chat/messageMotion'
 import '../chat/SubagentDisclosure.css'
 import { isCefContext, sendToCEF, createRequestId } from '../../ipc/cefBridge'
@@ -434,7 +434,7 @@ function ProviderHandoffDialog({
         {uncertainDelivery && <Notice tone="warning" role="alert" title="Delivery unconfirmed" dismissible={false}>UAM cannot confirm whether the provider received this chat's latest message. If it did, switching may run that prompt twice.{override.startsWith('stranded') && ' A held message has not been sent and will not be sent; its text stays in this chat.'}{override.endsWith('disconnected') && ' The previous provider keeps running until the host can be reached. UAM then stops it, and new messages wait for that.'}{activeGoal && ' The active goal will be blocked.'} Cancel to leave this chat unchanged.</Notice>}
         <p>UAM keeps the recorded conversation, but provider-native state cannot move between providers.</p>
         <div>
-          <div className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--green)' }}>Kept</div>
+          <div className="uam-label mb-1" style={{ color: 'var(--green)' }}>Kept</div>
           <ul className="list-disc space-y-1 pl-5">
             <li>Chat messages and recorded tool results</li>
             <li>Chat title and workspace</li>
@@ -443,7 +443,7 @@ function ProviderHandoffDialog({
           </ul>
         </div>
         <div>
-          <div className="mb-1 text-xs font-semibold uppercase tracking-wide" style={{ color: 'var(--yellow)' }}>Reset for {targetName}</div>
+          <div className="uam-label mb-1" style={{ color: 'var(--warning-text)' }}>Reset for {targetName}</div>
           <ul className="list-disc space-y-1 pl-5">
             <li>Native session and provider-specific live tool state</li>
             <li>Model, reviewer model, reasoning, speed and small model mode, from {targetName}'s defaults</li>
@@ -465,6 +465,7 @@ type ParentViewportDetails = {
   workDisclosures?: Map<string, WorkTraceDisclosureState>
   liveDisclosure?: { serial: number; state: WorkTraceDisclosureState }
   sectionChoices?: { sessionId: string; expanded: Record<string, boolean> }
+  changesOpenFor?: string
 }
 const parentViewportVisits = new Map<string, ParentViewportDetails & { top: number; nearBottom: boolean; renderedCount: number }>()
 
@@ -1405,7 +1406,10 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const expandWorkTraces = useAppStore((state) => state.expandWorkTraces)
   const collapsibleWorkSections = useAppStore((state) => state.collapsibleWorkSections)
   const [sectionChoices, setSectionChoices] = useState<{ sessionId: string; expanded: Record<string, boolean> }>(() => restoredViewport?.sectionChoices ?? { sessionId: session.id, expanded: {} })
-  viewportDetails.current = { subagentDisclosures, workDisclosures: savedWorkDisclosures, liveDisclosure: { serial: turnSerial, state: liveWorkDisclosure }, sectionChoices }
+  // The chat whose changes card is open; every other chat's card starts as its header row.
+  const [changesOpenFor, setChangesOpenFor] = useState(() => restoredViewport?.changesOpenFor ?? '')
+  const changesPanelId = useId()
+  viewportDetails.current = { subagentDisclosures, workDisclosures: savedWorkDisclosures, liveDisclosure: { serial: turnSerial, state: liveWorkDisclosure }, sectionChoices, changesOpenFor }
   const earliestRenderedMessageIndex = Math.max(0, messages.length - renderedMessageCount)
   const workSections = useMemo(
     () => buildVisibleWorkSections(messages, earliestRenderedMessageIndex),
@@ -4017,11 +4021,11 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           <div ref={scrollRef} className="uam-chat-transcript relative z-0 h-full overflow-auto" data-copy-surface="chat" onScroll={handleScroll}>
             <div ref={transcriptContentRef} className="uam-chat-content w-full py-4" style={{ paddingBottom: 'calc(var(--composer-dock-h, 0px) + 16px)' }}>
               {chatHistoryError && (
-                <div className="mb-2 flex justify-end px-4">
+                <Notice tone="error" role="status" dismissible={false} title={historyRefreshFailed ? 'Chat history did not refresh' : 'Chat history did not load'} actions={
                   <Button size="sm" variant="secondary" loading={chatHistoryRetryingIds.has(session.id)} onClick={() => void retryChatHistory(session.id)}>
                     {historyRefreshFailed ? 'Reload history' : 'Retry'}
                   </Button>
-                </div>
+                } />
               )}
               <InlineSubagentProvider key={session.id} sourceChatId={session.id} onOpenManagedRun={runId => {
                 const parent = useAppStore.getState().sessions.find(candidate => candidate.id === session.id)
@@ -4153,61 +4157,75 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   </WorkSectionContext.Provider>
                 </MessageFrame>
               )}
-              {!chatWorking && !historyIncomplete && (repositoryChanges || (isGitWorktree && latestAssistantMessage?.checkpointSha)) && (
+              {!chatWorking && !historyIncomplete && (repositoryChanges || (isGitWorktree && latestAssistantMessage?.checkpointSha)) && (() => {
+                const files = repositoryChanges && !repositoryChanges.error ? repositoryChanges.changedFiles : []
+                const totals = changedLineTotals(files)
+                // Only a failed read is always open. Before the first read a worktree chat has its checkpoint to show already.
+                const collapsible = files.length > 0 || !repositoryChanges
+                const open = !collapsible || changesOpenFor === session.id
+                // The checkpoint shows the toggle before the first read, so it stays, with its focus, when that read fails.
+                const hasToggle = collapsible || Boolean(isGitWorktree && latestAssistantMessage?.checkpointSha)
+                const heading = (
+                  <span className="flex min-w-0 flex-wrap items-baseline gap-x-2">
+                    <span>Changes from this chat</span>
+                    {repositoryChanges && !repositoryChanges.error && <>
+                      <span className="font-normal" style={{ color: 'var(--text-3)' }}>{files.length} changed file{files.length === 1 ? '' : 's'}</span>
+                      <span className="flex gap-2 font-mono font-normal">
+                        <span style={{ color: 'var(--success)' }}>+{totals.additions}</span>
+                        <span style={{ color: 'var(--error)' }}>-{totals.deletions}</span>
+                      </span>
+                    </>}
+                  </span>
+                )
+                return (
                 <section
                   aria-label="Review changes"
-                  className="uam-changes-card mx-4 overflow-hidden rounded-md text-xs"
+                  className="uam-changes-card overflow-hidden rounded-md text-xs"
                   style={{ border: '1px solid var(--border)', background: 'var(--surface)' }}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 font-medium" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text)' }}>
-                    <div className="flex min-w-0 items-baseline gap-2">
-                      <span>Changes from this chat</span>
-                      {repositoryChanges && !repositoryChanges.error && (
-                        <span className="font-normal" style={{ color: 'var(--text-3)' }}>
-                          {repositoryChanges.changedFiles.length} changed file{repositoryChanges.changedFiles.length === 1 ? '' : 's'} · +{repositoryChanges.changedFiles.reduce((total, file) => total + file.additions, 0)} / -{repositoryChanges.changedFiles.reduce((total, file) => total + file.deletions, 0)}
-                        </span>
-                      )}
-                      {repositoryChanges && !repositoryChanges.error && (() => {
-                        const totals = changedLineTotals(repositoryChanges.changedFiles)
-                        return (
-                          <span className="flex gap-2 font-mono font-normal">
-                            <span style={{ color: 'var(--success)' }}>+{totals.additions}</span>
-                            <span style={{ color: 'var(--error)' }}>-{totals.deletions}</span>
-                          </span>
-                        )
-                      })()}
-                    </div>
+                  <div className="uam-changes-card__header">
+                    {hasToggle ? (
+                      <RowButton className="uam-changes-card__toggle" aria-expanded={open} aria-disabled={!collapsible || undefined} aria-controls={changesPanelId} onClick={() => { if (collapsible) setChangesOpenFor(open ? '' : session.id) }}>
+                        {collapsible && <ChevronRight className="uam-tree-chevron" data-open={open} size={14} aria-hidden style={{ color: 'var(--text-3)' }} />}
+                        {heading}
+                      </RowButton>
+                    ) : <div className="uam-changes-card__toggle">{heading}</div>}
                     <Button type="button" size="sm" variant="secondary" aria-label="Open commit panel" onClick={() => setCommitPanelOpen(true)}>
                       Open commit panel
                     </Button>
                   </div>
-                  {repositoryChanges?.error && (repositoryBaselineMissing ? (
-                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
-                  ) : (
-                    <div className="px-3 pt-2"><Notice tone="error" title="Could not read changes" dismissible={false}
-                      actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
-                  ))}
-                  {repositoryChanges?.warning && !repositoryChanges.error && (
-                    <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
-                  )}
-                  {repositoryChanges && (
-                    <ChangedFilesTree
-                      files={repositoryChanges.changedFiles}
-                      selectedPath={selectedRepositoryFile?.path}
-                      onOpenFile={setSelectedRepositoryFile}
-                      mergeTrackingPath={isSvnMergeTrackingRow(repositoryChanges, '.') ? '.' : undefined}
-                    />
-                  )}
-                  {isGitWorktree && latestAssistantMessage?.checkpointSha && (
-                    <div className="flex flex-wrap items-center justify-between gap-3 px-3 py-2" style={{ borderTop: repositoryChanges ? '1px solid var(--border)' : undefined, color: 'var(--text-2)' }}>
-                      <span>This completed turn has an isolated Git checkpoint.</span>
-                      <Button type="button" size="sm" variant="secondary" disabled={workspaceActionsDisabled} loading={workspaceActionBusy} onClick={() => void rollbackLatestTurn()}>
-                        Roll back turn
-                      </Button>
-                    </div>
-                  )}
+                  <div id={changesPanelId} className="uam-changes-card__panel" data-open={open || undefined}>
+                    <Reveal open={open} className="uam-changes-card__body">
+                      {repositoryChanges?.error && (repositoryBaselineMissing ? (
+                        <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>Unavailable for this chat. {repositoryChanges.error}</p>
+                      ) : (
+                        <div className="px-3 pt-2"><Notice tone="error" title="Changes did not load" dismissible={false}
+                          actions={<Button type="button" size="sm" variant="secondary" onClick={() => setRepositoryReviewRetry((count) => count + 1)}>Retry</Button>}>{repositoryChanges.error}</Notice></div>
+                      ))}
+                      {repositoryChanges?.warning && !repositoryChanges.error && (
+                        <p role="status" className="px-3 py-2" style={{ color: 'var(--text-2)' }}>{repositoryChanges.warning}</p>
+                      )}
+                      {repositoryChanges && collapsible && (
+                        <ChangedFilesTree
+                          files={files}
+                          selectedPath={selectedRepositoryFile?.path}
+                          onOpenFile={setSelectedRepositoryFile}
+                          mergeTrackingPath={isSvnMergeTrackingRow(repositoryChanges, '.') ? '.' : undefined}
+                        />
+                      )}
+                      {isGitWorktree && latestAssistantMessage?.checkpointSha && (
+                        <div className="uam-changes-card__footer" style={{ color: 'var(--text-2)' }}>
+                          <span>This completed turn has an isolated Git checkpoint.</span>
+                          <Button type="button" size="sm" variant="secondary" disabled={workspaceActionsDisabled} loading={workspaceActionBusy} onClick={() => void rollbackLatestTurn()}>
+                            Roll back turn
+                          </Button>
+                        </div>
+                      )}
+                    </Reveal>
+                  </div>
                 </section>
-              )}
+                )
+              })()}
               <ChatStatusStrip open={historyRefreshShown && historyRefreshing} tone="info" scene={<RefreshingScene />} title="Refreshing history" />
               <ChatStatusStrip open={Boolean(acp?.compacting)} tone="info" scene={<CompactingScene />} title="Compacting context" />
               {CLAUDE_ENABLED && <ChatStatusStrip open={waitingForLimit} tone="info" scene={<SleepingScene />} title="Waiting for Claude's five-hour limit to reset" continuesAt={acp?.limitResetsAt} />}
@@ -4447,15 +4465,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                       role="menu"
                       aria-label="Workspace actions"
                       onRequestClose={() => setWorkspaceMenuOpen(false)}
-                      className="animate-fade-in"
-                      style={{ width: 240, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}
+                      style={{ width: 240 }}
                     >
-                      <div className="truncate px-2 py-1 text-[11px]" style={{ color: 'var(--text-3)' }} title={workspaceDirectory}>
+                      <div className="truncate px-2 py-1 text-xs" style={{ color: 'var(--text-3)' }} title={workspaceDirectory}>
                         {workspaceDirectory}
                       </div>
                       {isGitWorktree && (
                         <Tooltip label={workspaceDirectory} side="right">
-                          <div className="flex items-center gap-2 px-2 py-1 text-[11px]" style={{ color: 'var(--green)' }}>
+                          <div className="flex items-center gap-2 px-2 py-1 text-xs" style={{ color: 'var(--green)' }}>
                             <ComposerIcon name="git-tree" size={14} />
                             <span className="truncate">{session.workspaceBranchName || 'Git worktree'}</span>
                           </div>
@@ -4509,7 +4526,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   )}
                 </div>
                 <span className="inline-flex min-w-0 items-center gap-1 truncate text-xs" title={workspaceDirectory}>
-                  <span className="max-w-[12rem] shrink-0 truncate">{workspaceName}</span>
+                  <span className="uam-composer-workspace-name min-w-0 max-w-[12rem] truncate">{workspaceName}</span>
                   {(composerBranch || composerChosenBase) && (!composerChosenBase
                     ? <ChatBranchPicker key={`${composerBranchScope}:${composerVcsType}`} chatId={session.id} branch={composerBranch} vcsType={composerVcsType} disabled={!canSwitchComposerBranch || branchSwitchDisabled} displayOnly={!canSwitchComposerBranch} pendingBranch={session.pendingGitBranch} disabledReason={composerBranchSwitchReason || branchSwitchDisabledReason} onSwitched={handleBranchSwitched} />
                     : <Tooltip label={`Starts from ${composerChosenBase}.${composerBranch ? ` Local copy is on ${composerBranch}.` : ''}`}>
@@ -4648,12 +4665,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                   anchorRef={composerInputRef}
                   side="top"
                   id={slashListboxId}
-                  className="overflow-hidden rounded-lg animate-fade-in"
-                  style={{ width: composerInputRef.current?.getBoundingClientRect().width ?? 320, border: '1px solid var(--border-bright)', background: 'var(--surface)', boxShadow: 'var(--elev-3)' }}
+                  className="overflow-hidden"
+                  style={{ width: composerInputRef.current?.getBoundingClientRect().width ?? 320, padding: 0 }}
                   role="listbox"
                   aria-label={permissionModeQuery !== undefined ? 'Permission modes' : codexOptionKind === 'reasoning' ? 'Reasoning options' : codexOptionKind === 'speed' ? 'Speed options' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context references' : 'Slash commands'}
                 >
-                  <div className="flex items-center gap-1.5 px-3 py-1.5 text-[11px] font-medium uppercase tracking-wide" style={{ color: 'var(--text-3)', borderBottom: '1px solid var(--border)' }}>
+                  <div className="flex items-center gap-1.5 px-3 py-1.5 uam-label" style={{ borderBottom: '1px solid var(--border)' }}>
                     {permissionModeQuery !== undefined ? <Shield size={12} aria-hidden /> : codexOptionKind !== undefined || variantQuery !== undefined ? <Cpu size={12} aria-hidden /> : mentionQuery !== undefined ? <AtSign size={12} aria-hidden /> : <BookOpen size={12} aria-hidden />}
                     {permissionModeQuery !== undefined ? 'Permission mode' : codexOptionKind === 'reasoning' ? 'Reasoning' : codexOptionKind === 'speed' ? 'Speed' : OPENCODE_ENABLED && variantQuery !== undefined ? 'OpenCode variants' : mentionQuery !== undefined ? 'Context' : 'Commands'}
                   </div>
@@ -4679,13 +4696,13 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                           if (command.id !== `md-group:${slashGroup}`) setSlashGroup('')
                         }}
                         onMouseDown={(e) => { e.preventDefault(); runSlashCommand(command) }}
-                        className={`uam-menu-select__option flex w-full items-start gap-2.5 px-3 py-2 text-left${active ? ' is-selected' : ''}`}
+                        className={`uam-slash-option uam-menu-select__option flex w-full items-start gap-2.5 px-3 py-2 text-left${active ? ' is-selected' : ''}`}
                         style={{ color: command.disabled ? 'var(--text-3)' : active ? 'var(--text)' : 'var(--text-2)', cursor: command.disabled ? 'not-allowed' : undefined }}
                       >
                         <span aria-hidden className="mt-0.5 shrink-0" style={{ color: command.disabled ? 'var(--text-3)' : active ? 'var(--accent)' : 'var(--text-2)' }}>{command.icon}</span>
                         <span className="min-w-0 flex-1">
                           <span className={permissionModeQuery === undefined && codexOptionKind === undefined && variantQuery === undefined ? 'block font-mono text-sm' : 'block text-sm'} style={{ color: command.disabled ? 'var(--text-3)' : active ? 'var(--accent)' : 'var(--text)' }}>{command.label}{command.groupEntries && <span ref={(element) => { slashGroupButtonRefs.current[command.id.slice('md-group:'.length)] = element }} data-slash-group-anchor=""><ChevronRight className="ml-1 inline" size={14} aria-hidden /></span>}</span>
-                          <span className="block truncate text-xs" style={{ color: 'var(--text-3)' }}>{command.hint}</span>
+                          <span className="block truncate text-xs" style={{ color: command.disabled ? 'var(--text-2)' : 'var(--text-3)' }}>{command.hint}</span>
                         </span>
                       </button>
                     )
@@ -4697,12 +4714,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               const path = group.id.slice('md-group:'.length)
               const anchor = { current: slashGroupButtonRefs.current[path] }
               if (!group.groupEntries || !anchor.current) return null
-              return <ViewportMenu key={group.id} id={`${slashListboxId}-group-${groupIndex}`} anchorRef={anchor} side="right" role="menu" manageFocus={false} aria-label={`${path} skills`} className="animate-fade-in" style={{ width: 280, border: '1px solid var(--border-bright)', borderRadius: 8, background: 'var(--surface)', boxShadow: 'var(--elev-3)', padding: 6 }}>
-                <div className="px-2 py-1 text-[11px]" style={{ color: 'var(--text-3)' }}>{path}</div>
+              return <ViewportMenu key={group.id} id={`${slashListboxId}-group-${groupIndex}`} anchorRef={anchor} side="right" role="menu" manageFocus={false} aria-label={`${path} skills`} style={{ width: 280 }}>
+                <div className="px-2 py-1 text-xs" style={{ color: 'var(--text-3)' }}>{path}</div>
                 {group.groupEntries.map((command, index) => {
                   const childPath = command.id.startsWith('md-group:') ? command.id.slice('md-group:'.length) : path
                   const active = group === activeSlashGroup && index === Math.min(slashGroupIndex, group.groupEntries!.length - 1)
-                  return <MenuItem key={command.id} id={`${slashListboxId}-group-${groupIndex}-option-${index}`} aria-haspopup={command.groupEntries ? 'menu' : undefined} aria-expanded={command.groupEntries ? slashGroup === childPath : undefined} onMouseEnter={() => { setSlashGroupIndex(command.groupEntries ? 0 : index); setSlashGroup(childPath) }} onMouseDown={(event) => { event.preventDefault(); runSlashCommand(command) }} className={`uam-menu-select__option w-full${active ? ' is-selected' : ''}`} style={{ borderRadius: 6, color: active ? 'var(--text)' : 'var(--text-2)' }} icon={command.groupEntries ? <BookOpen size={15} aria-hidden /> : <FileText size={15} aria-hidden />} detailLayout="stacked" label={<span className="font-mono text-sm" style={{ color: active ? 'var(--accent)' : 'var(--text)' }}>{command.label}{command.groupEntries && <span ref={(element) => { slashGroupButtonRefs.current[childPath] = element }}><ChevronRight className="ml-1 inline" size={14} aria-hidden /></span>}</span>} detail={command.hint} />
+                  return <MenuItem key={command.id} id={`${slashListboxId}-group-${groupIndex}-option-${index}`} aria-haspopup={command.groupEntries ? 'menu' : undefined} aria-expanded={command.groupEntries ? slashGroup === childPath : undefined} onMouseEnter={() => { setSlashGroupIndex(command.groupEntries ? 0 : index); setSlashGroup(childPath) }} onMouseDown={(event) => { event.preventDefault(); runSlashCommand(command) }} className={`uam-menu-select__option w-full${active ? ' is-selected' : ''}`} style={{ borderRadius: 'var(--r-sm)', color: active ? 'var(--text)' : 'var(--text-2)' }} icon={command.groupEntries ? <BookOpen size={15} aria-hidden /> : <FileText size={15} aria-hidden />} detailLayout="stacked" label={<span className="font-mono text-sm" style={{ color: active ? 'var(--accent)' : 'var(--text)' }}>{command.label}{command.groupEntries && <span ref={(element) => { slashGroupButtonRefs.current[childPath] = element }}><ChevronRight className="ml-1 inline" size={14} aria-hidden /></span>}</span>} detail={command.hint} />
                 })}
               </ViewportMenu>
             })}
@@ -4712,7 +4729,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 role={dictationError ? 'alert' : 'status'}
                 aria-live={dictationError ? 'assertive' : 'polite'}
                 data-dictation-state={dictationError ? 'error' : dictationState}
-                className="flex items-center gap-2 px-3 pt-2 text-[11px]"
+                className="flex items-center gap-2 px-3 pt-2 text-xs"
                 style={{ color: dictationError ? 'var(--red)' : 'var(--accent)' }}
               >
                 {dictationError && <CircleAlert size={13} aria-hidden className="shrink-0" />}

@@ -214,7 +214,7 @@ export function MessageNavigationRail({ userMessageIndices, startIndex, messages
       })}
       <span aria-hidden data-rail-target={index} className="pointer-events-none motion-reduce:transition-none" style={{ position: 'absolute', top: markTop(index), left: 6, width: 48, height: 4.5, background: 'var(--rail-target, var(--accent))', transformOrigin: 'left', transition: 'transform var(--dur-fast) var(--ease)', transform: `scaleX(${previewIndex === null ? 22 / 48 : 1})` }} />
       {previewIndex !== null && <div className="conversation-rail-preview" aria-hidden style={{ top: markTop(index) }}>
-        <div className="conversation-rail-preview__label">{label}</div>
+        <div className="uam-label conversation-rail-preview__label">{label}</div>
         {preview !== null
           ? <div className="conversation-rail-preview__text">{preview}</div>
           : <>

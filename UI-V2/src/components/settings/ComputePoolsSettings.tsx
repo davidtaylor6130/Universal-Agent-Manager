@@ -24,7 +24,7 @@ function validLimit(limit: number) {
   return Number.isInteger(limit) && limit >= MIN_LIMIT && limit <= MAX_LIMIT
 }
 
-type LimitField = { key: keyof HostAdmissionSettings; label: string; min: number; max: number; hint?: string }
+type LimitField = { key: keyof HostAdmissionSettings; label: string; unit?: string; min: number; max: number; hint?: string }
 
 const HOST_LIMIT_FIELDS: LimitField[] = [
   { key: 'localSlotLimit', label: 'This computer', min: 0, max: 256, hint: 'User turns and agents at once. 0 uses processors minus two.' },
@@ -33,11 +33,11 @@ const HOST_LIMIT_FIELDS: LimitField[] = [
 ]
 
 const LOAD_FIELDS: LimitField[] = [
-  { key: 'softCpuPercent', label: 'Pause background above CPU %', min: 10, max: 100 },
-  { key: 'softFreeMemoryPercent', label: 'Pause background below free memory %', min: 1, max: 90 },
-  { key: 'hardCpuPercent', label: 'Hold new work above CPU %', min: 10, max: 100 },
-  { key: 'hardCpuSeconds', label: 'For at least (seconds)', min: 1, max: 300 },
-  { key: 'hardFreeMemoryPercent', label: 'Hold new work below free memory %', min: 1, max: 90 },
+  { key: 'softCpuPercent', label: 'Pause background above CPU %', unit: '%', min: 10, max: 100 },
+  { key: 'softFreeMemoryPercent', label: 'Pause background below free memory %', unit: '%', min: 1, max: 90 },
+  { key: 'hardCpuPercent', label: 'Hold new work above CPU %', unit: '%', min: 10, max: 100 },
+  { key: 'hardCpuSeconds', label: 'For at least (seconds)', unit: 'seconds', min: 1, max: 300 },
+  { key: 'hardFreeMemoryPercent', label: 'Hold new work below free memory %', unit: '%', min: 1, max: 90 },
 ]
 
 function hostLimitsError(draft: HostAdmissionSettings) {
@@ -62,8 +62,8 @@ const HostLimitsSettings = forwardRef<SettingsDraftHandle>(function HostLimitsSe
   const dirty = (Object.keys(edits) as (keyof HostAdmissionSettings)[]).some((key) => edits[key] !== saved[key])
   const [exit, setExit] = useLeaveGuard(ref, dirty, busy)
   const error = hostLimitsError(draft)
-  const field = (spec: LimitField) => <SettingsField key={spec.key} label={spec.label} hint={spec.hint}>
-    <input className="uam-field w-full" aria-label={spec.label} type="number" min={spec.min} max={spec.max} step={1} disabled={busy}
+  const field = (spec: LimitField) => <SettingRow key={spec.key} title={spec.unit ? spec.label.replace(/ (%|\(seconds\))$/, '') : spec.label} description={spec.hint} control={<span className="relative flex items-center">
+    <input className="uam-field tabular-nums" style={{ width: 128, minWidth: 0, paddingRight: spec.unit === 'seconds' ? 64 : spec.unit ? 32 : undefined }} aria-label={spec.label} type="number" min={spec.min} max={spec.max} step={1} disabled={busy}
       value={Number.isNaN(draft[spec.key]) ? '' : draft[spec.key]} onChange={(event) => { const value = event.currentTarget.valueAsNumber; setSaveError(''); setEdits((current) => ({ ...current, [spec.key]: value })) }}
       onKeyDown={(event) => {
         // Escape restores a changed field; an unchanged one leaves it to the page.
@@ -72,7 +72,8 @@ const HostLimitsSettings = forwardRef<SettingsDraftHandle>(function HostLimitsSe
         setSaveError('')
         setEdits((current) => ({ ...current, [spec.key]: saved[spec.key] }))
       }} />
-  </SettingsField>
+    {spec.unit && <span aria-hidden className="pointer-events-none absolute right-3 text-xs" style={{ color: 'var(--text-3)' }}>{spec.unit}</span>}
+  </span>} />
   const persist = async (next?: () => void) => {
     if (!dirty || error) return
     setBusy(true)
@@ -86,15 +87,14 @@ const HostLimitsSettings = forwardRef<SettingsDraftHandle>(function HostLimitsSe
   }
   const hosts = Object.entries(usage)
   return <>
-    <SettingsSection title="Host limits">
-      <div className="uam-set-fields">{HOST_LIMIT_FIELDS.map(field)}</div>
-      <div className="uam-set-fields">{LOAD_FIELDS.map(field)}</div>
-      <p className="uam-prov-sub">Load limits apply once live load readings are available; until then only the slot counts apply.</p>
-      <div className="uam-set-actions flex items-center justify-end gap-2">
-        <FieldError className="mr-auto">{error || saveError}</FieldError>
+    <SettingsSection title="Host limits" actions={<>
         <Button size="sm" disabled={busy || !dirty} onClick={() => { setEdits({}); setSaveError('') }}>Discard</Button>
         <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || Boolean(error)} onClick={() => void persist()}>Save limits</SaveButton>
-      </div>
+      </>}>
+      {HOST_LIMIT_FIELDS.map(field)}
+      {LOAD_FIELDS.map(field)}
+      <p className="uam-prov-sub">Load limits apply once live load readings are available; until then only the slot counts apply.</p>
+      <Reveal open={Boolean(error || saveError)}><FieldError className="pb-3">{error || saveError}</FieldError></Reveal>
     </SettingsSection>
     {hosts.length > 0 && <SettingsSection title="Computers">
       {hosts.map(([id, host]) => <SettingRow key={id} icon={<Server size={15} aria-hidden />} title={host.label}
@@ -169,7 +169,7 @@ export const ComputePoolsSettings = forwardRef<SettingsDraftHandle>(function Com
 
   return <div className="grid gap-0">
     <HostLimitsSettings ref={limitsRef} />
-    <ConfirmDialog open={pendingDelete !== null} title="Delete compute pool?" confirmLabel="Delete" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deletePool()}>Chats using this pool stop waiting for its slots.</ConfirmDialog>
+    <ConfirmDialog open={pendingDelete !== null} title="Delete compute pool?" confirmLabel="Delete pool" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deletePool()}>Chats using this pool stop waiting for its slots.</ConfirmDialog>
     <SettingsSection title="Pools"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing(newPool(defaultProviderId), true)}>Add pool</Button>}>
       <Reveal open={pools.length === 0}><p className="uam-prov-sub">No pools yet. Without one, chats run with no limit.</p></Reveal>

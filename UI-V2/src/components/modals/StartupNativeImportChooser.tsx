@@ -323,6 +323,7 @@ function ImportReview({ generation, folderId, onClose }: { generation: string; f
             <Button type="button" size="sm" variant="ghost" disabled={busy || importing || page.nextOffset >= page.totalCount} onClick={() => void load(page.nextOffset)}>Next</Button>
           </>}
           <span className="uam-rv-actions__spacer" />
+          <Button type="button" size="sm" disabled={busy || importing} onClick={onClose}>Cancel</Button>
           <Button type="button" size="sm" variant="primary" leadingIcon={<Download size={14} />} disabled={busy || importing || selected.length === 0 || needsAssignment > 0} onClick={() => void decide(true)}>{selected.length > 0 ? `Import ${selected.length}` : 'Import'}</Button>
         </div>
   </Dialog>

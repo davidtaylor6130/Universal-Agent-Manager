@@ -485,7 +485,7 @@ describe('SessionItem status icons', () => {
     // The row's one interactive element holds no other control; its action buttons are siblings.
     expect(open?.querySelector('button, [role="button"], input')).toBeNull()
     expect(actions?.parentElement).toBe(row)
-    expect(Array.from(row?.querySelectorAll('span') ?? []).find((span) => span.textContent === 'Chat 1')?.className).toContain('text-[13px]')
+    expect(Array.from(row?.querySelectorAll('span') ?? []).find((span) => span.textContent === 'Chat 1')?.className).toContain('text-base')
     expect(actions?.className).toContain('absolute')
     expect(actions?.className).toContain('opacity-0')
     expect(actions?.className).toContain('group-hover:opacity-100')
@@ -1150,13 +1150,13 @@ describe('SessionItem status icons', () => {
         'RenameF2',
         'Regenerate title',
         'Pin chat',
-        'Icon…',
+        'Change icon',
         '---',
         'Copy',
         'Snooze',
         'Move to collection',
         '---',
-        'Delete…Del',
+        'DeleteDel',
       ])
     } finally { act(() => root.unmount()); host.remove() }
   })

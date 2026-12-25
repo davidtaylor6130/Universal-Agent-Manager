@@ -24,7 +24,7 @@ import { CentralProviderSettings, type CentralAgentHighlight, type CentralProvid
 import { AGENT_SCOPE_LABEL, agentKey, listAgentDefinitions, type AgentDefinition } from './agentDefinitions'
 import { McpServerSetup } from './McpServerSetup'
 import { ComputerUseSettingRow } from './ComputerUseSettingRow'
-import { ExecutionRoutingSettings, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
+import { ExecutionRoutingSettings, RUNNER_STATUS, type ExecutionRoutingSettingsHandle } from './ExecutionRoutingSettings'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 import { NumberField } from './NumberField'
 import { useLeaveGuard, type SettingsDraftHandle } from './useLeaveGuard'
@@ -70,7 +70,7 @@ import type { VoiceInputSettingsRequest } from '../../store/cpp/types'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { useShallow } from 'zustand/react/shallow'
 import { Cpu, Search, ShieldCheck, ArrowDown, ArrowLeft, ArrowUp, BookOpen, Brain, Check, ChevronRight, ClipboardList, Copy, Download, GripVertical, Upload, FolderOpen, Info, MemoryStick, MessageSquare, Mic, Minus, MousePointerClick, Palette, Pencil, Plus, RefreshCw, Route, Save, Server, Smartphone, Target, TerminalSquare, Trash2, TriangleAlert, Workflow, X, type LucideIcon } from 'lucide-react'
-import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
+import { Button, Card, ConfirmDialog, Dialog, Disclosure, EXIT_MS, IconButton, MenuItem, MenuSelect, Notice, Presence, ProgressFill, RowButton, SegmentedControl, SettingsScopeContext, StatusDot, Swap, Switch, ViewportMenu, cx, motionAllowed, scaledMs, Reveal, FieldError } from '../ui'
 import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { ShellActionsSettings, type ShellActionsHandle } from './ShellActionsSettings'
 import { ComputePoolsSettings } from './ComputePoolsSettings'
@@ -208,7 +208,7 @@ const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputCo
         <Button size="sm" disabled={saving || !dirty} onClick={() => edit(saved)}>Discard</Button>
         <SaveButton saving={saving} disabled={saving || !dirty || !supported || Boolean(validationError)} onClick={() => void save()}>Save voice settings</SaveButton>
       </>}>
-      <SettingRow title="Transcription service" status={draft.mode === 'server' ? (supported ? 'Recording is sent to your server.' : capabilities?.server?.reason || 'Server support has not been reported.') : 'Start dictation with the microphone button in the message box.'} control={
+      <SettingRow title="Transcription service" description={draft.mode === 'server' ? undefined : 'Start dictation with the microphone button in the message box.'} status={draft.mode === 'server' ? (supported ? 'Recording is sent to your server.' : capabilities?.server?.reason || 'Server support has not been reported.') : undefined} control={
         <div className="grid justify-items-end gap-1">
           <SegmentedControl aria-label="Transcription service" value={draft.mode} disabled={saving}
             options={voiceModes.map((option) => ({ value: option.id, label: option.label, disabled: capabilities?.[option.id]?.supported !== true }))}
@@ -217,13 +217,13 @@ const VoiceInputControls = forwardRef<SettingsDraftHandle>(function VoiceInputCo
           <Reveal open={unavailableVoiceReasons.length > 0}>{unavailableVoiceReasons.map((reason, index) => <p key={index} className="text-xs" style={{ color: 'var(--text-3)' }}>{reason}</p>)}</Reveal>
         </div>
       } />
-      <Reveal open={draft.mode === 'server'} className="grid gap-3 p-3">
+      <Reveal open={draft.mode === 'server'} className="grid gap-3 py-3">
         {([{ key: 'serverBaseUrl', label: 'Server URL' }, { key: 'serverEndpoint', label: 'Endpoint' }, { key: 'serverModel', label: 'Model' }, { key: 'apiKeyEnv', label: 'API key environment variable' }] as const).map((field) =>
           <SettingsField key={field.key} label={field.label} htmlFor={`voice-${field.key}`}>
             <input id={`voice-${field.key}`} aria-label={field.label} className="uam-field w-full" value={draft[field.key] ?? ''} disabled={saving} autoComplete="off" spellCheck={false} onChange={(event) => edit({ ...draft, [field.key]: event.currentTarget.value })} />
           </SettingsField>)}
       </Reveal>
-      <Reveal open={Boolean(validationError)} className="px-3"><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{validationError}</Notice></Reveal>
+      <Reveal open={Boolean(validationError)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{validationError}</Notice></Reveal>
     </SettingsSection>
     <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved voice settings" busy={saving} error={validationError} onStay={() => setExit(null)}
       onDiscard={() => { const next = exit; edit(saved); setExit(null); next() }} onSave={supported && !validationError ? () => void save(exit) : undefined} />}</Presence>
@@ -327,7 +327,6 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
     onDirtyChange(dirty)
     return () => onDirtyChange(false)
   }, [dirty, onDirtyChange])
-  const saveReason = textError || instructionError ? 'Fix the errors above first.' : dirty ? undefined : 'No changes to save.'
   // Switch = saved preference; status = applied state on the host. Without runnerStartupApplied, keep the legacy line.
   const applied = host.runnerStartupApplied
   const appliedOn = applied === 'enabled'
@@ -352,6 +351,10 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
       event.preventDefault()
       if (!busy && dirty && !instructionError && !textError) onSave({ instructionFile, instructionText: textDirty ? inlineText : undefined, startupEnabled, cliUpdatesAsAdmin })
     }}>
+      <SettingsSection title="Host options" actions={<>
+        <Button size="sm" variant="secondary" type="button" disabled={busy || !instructionFile.trim() || Boolean(instructionError)} onClick={() => onCheck(instructionFile)}>Check file</Button>
+        <Button size="sm" variant="primary" type="submit" disabled={busy || !dirty || Boolean(instructionError) || Boolean(textError)} aria-describedby={textError || instructionError ? `remote-host-save-reason-${host.id}` : undefined}>Save host options</Button>
+      </>}>
       <SettingRow
         title="Start helper at login"
         status={startupStatus}
@@ -365,7 +368,7 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
         />
       </Reveal>
       <SettingsField label="Host instructions" htmlFor={`remote-host-instructions-${host.id}`} hint={textHint}>
-        <textarea id={`remote-host-instructions-${host.id}`} name="instructionText" aria-label={`Host instructions on ${host.label}`} aria-invalid={Boolean(textError) || undefined} value={inlineText ?? ''} onChange={(event) => changeText(event.currentTarget.value)} disabled={busy} rows={5} spellCheck={false} placeholder="Describe how agents should work on this host." className="uam-field w-full" style={{ minHeight: 96, height: 'auto', resize: 'vertical' }} />
+        <textarea id={`remote-host-instructions-${host.id}`} name="instructionText" aria-label={`Host instructions on ${host.label}`} aria-invalid={Boolean(textError) || undefined} value={inlineText ?? ''} onChange={(event) => changeText(event.currentTarget.value)} disabled={busy} rows={5} spellCheck={false} placeholder="Describe how agents should work on this host." className="uam-field uam-field--area w-full" style={{ minHeight: 96 }} />
         <Reveal open={Boolean(textError)}><FieldError className="uam-set-field__hint">{textError}</FieldError></Reveal>
         <Reveal open={inlineText !== null}><div><Button size="sm" variant="ghost" type="button" disabled={busy} onClick={() => setInlineText(null)}>Use instruction file instead</Button></div></Reveal>
       </SettingsField>
@@ -373,11 +376,8 @@ function RemoteHostOptionsForm({ host, busy, onDirtyChange, onSave, onCheck }: {
         <input id={`remote-host-instruction-${host.id}`} name="instructionFile" aria-label={`Instruction file on ${host.label}`} aria-invalid={Boolean(instructionError) || undefined} value={instructionFile} onChange={(event) => setInstructionFile(event.currentTarget.value)} disabled={busy} placeholder={host.platform === 'windows' ? 'C:\\Users\\you\\AGENTS.md' : '/home/you/AGENTS.md'} maxLength={4096} spellCheck={false} className="uam-field w-full font-mono" />
         <Reveal open={Boolean(instructionError)}><FieldError className="uam-set-field__hint">{instructionError}</FieldError></Reveal>
       </SettingsField>
-      <div className="uam-set-actions pt-3">
-        <Reveal as="span" open={Boolean(textError || instructionError)} className="mr-auto"><span id={`remote-host-save-reason-${host.id}`} className="text-xs" style={{ color: 'var(--text-3)' }}>{saveReason}</span></Reveal>
-        <Button size="sm" variant="secondary" type="button" disabled={busy || !instructionFile.trim() || Boolean(instructionError)} onClick={() => onCheck(instructionFile)}>Check file</Button>
-        <Button size="sm" variant="primary" type="submit" disabled={busy || !dirty || Boolean(instructionError) || Boolean(textError)} aria-describedby={textError || instructionError ? `remote-host-save-reason-${host.id}` : undefined}>Save host options</Button>
-      </div>
+      <Reveal open={Boolean(textError || instructionError)}><p id={`remote-host-save-reason-${host.id}`} className="uam-set-field__hint">Fix the errors above first.</p></Reveal>
+      </SettingsSection>
     </form>
   )
 }
@@ -761,7 +761,7 @@ const BUILT_IN_THEME_SWATCHES: Record<BuiltInTheme, ThemeSwatch> = {
   dark: { background: '#0f1117', surface: '#12141b', accent: '#ff6a00', text: '#eef1f7' },
   light: { background: '#f7f8fa', surface: '#ffffff', accent: '#ff6a00', text: '#141820' },
   // Follows the OS: split preview of the light and dark palettes.
-  system: { background: 'linear-gradient(135deg, #f7f8fa 50%, #0f1117 50%)', surface: 'linear-gradient(135deg, #ffffff 50%, #12141b 50%)', accent: '#ff6a00', text: 'linear-gradient(135deg, #141820 50%, #eef1f7 50%)' },
+  system: { background: 'linear-gradient(135deg, #f7f8fa 50%, #0f1117 50%) border-box', surface: 'linear-gradient(135deg, #ffffff 50%, #12141b 50%)', accent: '#ff6a00', text: 'linear-gradient(135deg, #141820 50%, #eef1f7 50%)' },
   midnight: { background: '#0b1020', surface: '#11182b', accent: '#60a5fa', text: '#e6eefc' },
   paper: { background: '#f8f7f1', surface: '#fffef9', accent: '#0f766e', text: '#26302a' },
   dusk: { background: '#211c2d', surface: '#292239', accent: '#c4a7ff', text: '#f1eafd' },
@@ -1704,22 +1704,21 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     <Card elevation={0} className="grid gap-4 p-3">
       <Swap swapKey={String(themeStep)}>
       {themeStep === 0 && <div className="grid gap-3 sm:grid-cols-2">
-        <label className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-          <span>Name</span>
+        <SettingsField label="Name" htmlFor="theme-name">
           <input
+            id="theme-name"
             aria-label="Theme name"
             value={themeDraft.name}
             maxLength={64}
             onChange={(event) => setThemeDraft({ ...themeDraft, name: event.target.value })}
             className="uam-field w-full"
           />
-        </label>
-        <fieldset className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-          <legend>Base</legend>
+        </SettingsField>
+        <SettingsField label="Base">
           <SegmentedControl aria-label="Theme base" value={themeDraft.base} disabled={themeSaving}
             options={[{ value: 'dark', label: 'Dark' }, { value: 'light', label: 'Light' }]}
             onChange={(base) => setThemeDraft({ ...themeDraft, base })} />
-        </fieldset>
+        </SettingsField>
       </div>}
       {themeStep === 1 && <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {/* CEF native popup controls crash on macOS 26; keep theme editing in-app. */}
@@ -1754,13 +1753,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       </Reveal>
       {themeStep === 2 && <div className="grid gap-3">
         <div className="text-sm">{themeDraft.name} · {themeDraft.base}</div>
-        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{THEME_COLOR_FIELDS.map(({key,label}) => <div key={key} className="flex items-center gap-2 text-xs"><span aria-hidden className="w-4 h-4 border" style={{background:themeDraft.colors[key]}}/>{label}</div>)}</div>
+        <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">{THEME_COLOR_FIELDS.map(({key,label}) => <div key={key} className="flex items-center gap-2 text-xs"><span aria-hidden className="h-5 w-5 rounded-full" style={{ background: themeDraft.colors[key], border: '1px solid var(--border)' }}/>{label}</div>)}</div>
       </div>}
       </Swap>
-      <div className="flex gap-2">
+      <div className="flex justify-end gap-2">
+        <Button size="sm" disabled={themeSaving} onClick={() => requestThemeExit(() => setThemeDraft(null))}>Cancel</Button>
         <Reveal open={themeStep > 0}><Button size="sm" disabled={themeSaving} onClick={() => setThemeStep(themeStep - 1)}>Back</Button></Reveal>
         <Swap swapKey={themeStep < 2 ? 'next' : 'save'}>{themeStep < 2 ? <Button size="sm" variant="primary" disabled={themeStep === 0 ? !themeDraft.name.trim() : !themeDraftValid} onClick={() => setThemeStep(themeStep + 1)}>Next</Button> : <SaveButton saving={themeSaving} disabled={!themeDirty || !themeDraftValid || themeSaving} onClick={() => void saveThemeDraft()}>Save theme</SaveButton>}</Swap>
-        <Button size="sm" disabled={themeSaving} onClick={() => requestThemeExit(() => setThemeDraft(null))}>Cancel</Button>
       </div>
     </Card>
   ) : null
@@ -1785,7 +1784,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     }
     if (response.data?.granted) {
       setComputerUseBusy(false)
-      reportAppNotice(`${permission === 'screenRecording' ? 'Screen Recording' : 'Accessibility'} permission is already granted.`, 'success')
+      reportAppNotice(`${permission === 'screenRecording' ? 'Screen recording' : 'Accessibility'} permission is already granted.`, 'success')
       return
     }
     const settingsResponse = await sendToCEF<{ opened?: boolean; error?: string }>({ action: 'openComputerUseSystemSettings', payload: { permission } })
@@ -1918,7 +1917,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
     try { configuredHost = new URL(address).hostname } catch { /* No configured address. */ }
     const repairAddresses = configuredHost && configuredHost !== '127.0.0.1' && /^\d+\.\d+\.\d+\.\d+$/.test(configuredHost) && !currentAddresses.includes(configuredHost) ? currentAddresses : []
     // Load failures persist until a retry succeeds; action results are reported as app events.
-    const phoneFeedback = <Reveal open={Boolean(companionLoadError)}><Notice tone="error" dismissible={false} dismissLabel="Dismiss">{companionLoadError}</Notice></Reveal>
+    const phoneFeedback = <Reveal open={Boolean(companionLoadError)}><Notice tone="error" title="Phone access did not load" dismissible={false}>{companionLoadError}</Notice></Reveal>
     return <div className="grid gap-0">
       <div className="uam-set-card">
         <SettingRow
@@ -1939,7 +1938,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <Reveal open={repairAddresses.length > 0}>{repairAddresses.length > 0 && <SettingRow title="Network address changed" description={`${configuredHost} is no longer on this computer.`}
           control={<div className="flex flex-wrap gap-2">{repairAddresses.map(localAddress => <Button key={localAddress} size="sm" variant="secondary" disabled={companionBusy} onClick={() => void changeCompanion('repairCompanionLanAddress', { address: localAddress })}>{companionBusyAction === `repairCompanionLanAddress:${localAddress}` ? 'Repairing…' : `Use ${localAddress}`}</Button>)}</div>} />}</Reveal>
         <Reveal open={Boolean(address)}><SettingRow title={ready ? 'Phone address' : 'Configured phone address'} description={!ready ? 'Available when phone access is ready.' : undefined}
-          control={<Button size="sm" variant="ghost" leadingIcon={copyIcon('url')} aria-label="Copy phone URL" disabled={!ready || companionBusy} onClick={() => void copyCompanion('url')}>{copyLabel('url', 'Copy URL')}</Button>}>
+          control={<Button size="sm" variant="secondary" leadingIcon={copyIcon('url')} aria-label="Copy phone URL" disabled={!ready || companionBusy} onClick={() => void copyCompanion('url')}>{copyLabel('url', 'Copy URL')}</Button>}>
           <code className="block truncate font-mono text-xs" title={address} style={{ color: 'var(--text-2)' }}>{ready ? companionSettings?.effectiveUrl : address}</code>
         </SettingRow></Reveal>
         <Reveal open={typeof companionSettings?.allowKeychainPrompts === 'boolean'}><SettingRow
@@ -1970,7 +1969,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       ),
     )
     const statusRows = [
-      ['Screen Recording', 'screenRecording', computerUseStatus?.screenRecording],
+      ['Screen recording', 'screenRecording', computerUseStatus?.screenRecording],
       ['Accessibility', 'accessibility', computerUseStatus?.accessibility],
     ] as const
     return <div className="grid gap-0">
@@ -2041,14 +2040,14 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             {state ? (state.available ? <StatusMark tone="success" label="Available" /> : <><StatusMark tone="error" label="Not available" />{state.error}</>) : <StatusMark tone="neutral" label="Not checked" />}
           </span>}
           control={<div className="flex flex-wrap justify-end gap-1">
-            <Button size="sm" variant="ghost" disabled={computerUseBusy} onClick={() => void openComputerUseSystemSettings(permission)}>Open settings</Button>
-            <Button size="sm" variant="secondary" disabled={computerUseBusy} onClick={() => void requestComputerUsePermission(permission)}>{state?.available ? 'Re-request' : 'Request'} {label}</Button>
+            <Button size="sm" variant="ghost" disabled={computerUseBusy} onClick={() => void openComputerUseSystemSettings(permission)}>System settings</Button>
+            <Button size="sm" variant="secondary" aria-label={`${state?.available ? 'Re-request' : 'Request'} ${label}`} disabled={computerUseBusy} onClick={() => void requestComputerUsePermission(permission)}>{state?.available ? 'Re-request' : 'Request'}</Button>
           </div>}
         />)}
       </SettingsSection>
       <SettingsSection
         title="Allowed targets"
-        actions={<Button size="sm" variant="secondary" onClick={() => void loadComputerUseApplications()}>Refresh applications</Button>}
+        actions={<IconButton size="sm" icon={<RefreshCw size={14} />} label="Refresh applications" onClick={() => void loadComputerUseApplications()} />}
       >
         <SettingRow
           title="Only listed apps"
@@ -2175,8 +2174,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   <IconButton icon={<Copy size={15}/>} label="Copy theme" onClick={() => requestSectionExit(cloneCurrentTheme)}/>
                   <IconButton icon={<Pencil size={15}/>} label={selectedCustomTheme ? 'Edit theme' : 'Clone built-in theme to edit'} onClick={() => requestSectionExit(() => { if (selectedCustomTheme) { setThemeDraft({...selectedCustomTheme,colors:{...selectedCustomTheme.colors}}); setThemeStep(0) } else cloneCurrentTheme() })}/>
                   <IconButton icon={<Trash2 size={15}/>} label="Delete theme" variant="danger" disabled={!selectedCustomTheme} onClick={() => selectedCustomTheme && setPendingDelete({kind:'theme',id:selectedCustomTheme.id,name:selectedCustomTheme.name})}/>
-                  <IconButton icon={<Upload size={15}/>} label="Import theme" onClick={() => themeImportRef.current?.click()}/>
-                  <IconButton icon={<Download size={15}/>} label="Export theme" disabled={!selectedCustomTheme} onClick={exportSelectedTheme}/>
+                  <IconButton icon={<Download size={15}/>} label="Import theme" onClick={() => themeImportRef.current?.click()}/>
+                  <IconButton icon={<Upload size={15}/>} label="Export theme" disabled={!selectedCustomTheme} onClick={exportSelectedTheme}/>
                   <input
                     ref={themeImportRef}
                     type="file"
@@ -2662,7 +2661,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                       <span className="mr-2 text-xs" style={{ color: 'var(--text-3)' }}>{index + 1}</span>
                       <IconButton icon={<ArrowUp size={14} />} label={`Move ${agentId} up`} disabled={index === 0} onClick={() => moveFavorite(index, -1)} />
                       <IconButton icon={<ArrowDown size={14} />} label={`Move ${agentId} down`} disabled={index === favoriteUamAgentIds.length - 1} onClick={() => moveFavorite(index, 1)} />
-                      <IconButton icon={<X size={14} />} label={`Remove ${agentId}`} variant="danger" onClick={() => updatePreferences(favoriteUamAgentIds.filter((id) => id !== agentId))} />
+                      <IconButton icon={<X size={14} />} label={`Remove ${agentId}`} onClick={() => updatePreferences(favoriteUamAgentIds.filter((id) => id !== agentId))} />
                     </div>
                   }
                 />
@@ -2699,7 +2698,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   : `${agentImportDiscovery.candidates.length} found`)}
               htmlFor="agent-import-candidate"
               control={
-                <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
+                <div className="flex justify-end gap-2" style={{ width: 440, maxWidth: '100%' }}>
                   {agentImportDiscovery && agentImportDiscovery.candidates.length > 0 && <div className="min-w-0 flex-1">
                     <MenuSelect
                       id="agent-import-candidate"
@@ -2727,7 +2726,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
             </Reveal>
             <div className="grid gap-0">
               <SettingRow title="Or a file path" htmlFor="agent-import-path" control={
-                <div className="flex gap-2" style={{ width: 440, maxWidth: '100%' }}>
+                <div className="flex items-center gap-2" style={{ width: 440, maxWidth: '100%' }}>
                   <input
                     id="agent-import-path"
                     aria-label="Native agent Markdown file"
@@ -2834,7 +2833,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               <Reveal open={importNeedsChat}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Open a workspace chat to import into this workspace, or choose All workspaces.</Notice></Reveal>
             </div>
           </SettingsSection>}
-          <ConfirmDialog open={confirmAgentReplace} title={`Replace ${importTargetId}?`} label={`Replace agent ${importTargetId}`} confirmLabel="Replace" busy={agentImportBusy} settingsOwned
+          <ConfirmDialog open={confirmAgentReplace} title={`Replace ${importTargetId}?`} label={`Replace agent ${importTargetId}`} confirmLabel="Replace agent" busy={agentImportBusy} settingsOwned
             onCancel={() => setConfirmAgentReplace(false)} onConfirm={() => void runImport(true)}>
             <p>{`This overwrites the saved ${importTargetId} agent ${importTargetWhere}. Running chats keep their current copy.`}</p>
             {replaceChanges.map((change) => <p key={change} className="mt-1">{change}</p>)}
@@ -2847,7 +2846,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       const managers = (effectiveProviderSettingsHostId === 'local' ? cliVersionManager.providers : (cliVersionManager.remoteProviders ?? []).filter(manager => manager.executionHostId === effectiveProviderSettingsHostId)).filter(manager => !scopedProviderId || manager.providerId === scopedProviderId)
       return (
         <div ref={cliVersionMenuRef} className="grid gap-0">
-          <Reveal open={Boolean(scopedProviderId && hasSshHosts && scopeValue === SETTINGS_ALL_ENVIRONMENTS)}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Choose a computer above to manage its CLI version.</Notice></Reveal>
+          <Reveal open={Boolean(scopedProviderId && hasSshHosts && scopeValue === SETTINGS_ALL_ENVIRONMENTS)}><div className="pb-4"><Notice tone="info" dismissible={false} dismissLabel="Dismiss">Choose a computer above to manage its CLI version.</Notice></div></Reveal>
           <Reveal open={managers.length === 0}><Notice tone="info" dismissible={false} dismissLabel="Dismiss">No CLI installation information is available. Check the provider on this host.</Notice></Reveal>
           {managers.map((manager) => {
             const cliVersionProvider = providers.find((provider) => provider.id === manager.providerId)
@@ -2934,7 +2933,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     }}/>
                     <Reveal open={ownInstaller}><IconButton icon={<Download size={15}/>} label={`Update ${providerName} CLI`} disabled={manager.running} onClick={() => setOwnInstallerCli({ providerId: manager.providerId, name: providerName, version: manager.installedVersion, hostName: remote ? installHostName : undefined, command: manager.ownUpdateCommand })}/></Reveal>
                     <Reveal open={downloadable}><IconButton ref={element => { if (element) popupAnchorsRef.current.set(`${manager.providerId}:download`,element) }} icon={<Download size={15}/>} label={`Download ${providerName} CLI`} aria-haspopup="menu" aria-expanded={openCliVersionMenu === `${manager.providerId}:download`} disabled={manager.running} onClick={() => setOpenCliVersionMenu(current => current === `${manager.providerId}:download` ? null : `${manager.providerId}:download`)}/></Reveal>
-                    {openCliVersionMenu === `${manager.providerId}:download` && <ViewportMenu anchorRef={{current:popupAnchorsRef.current.get(`${manager.providerId}:download`) ?? null}} role="menu" aria-label={`${providerName} download choices`} className="uam-settings-scope grid gap-1 p-2" style={{background:'var(--surface)',border:'1px solid var(--border)',borderRadius:'var(--r-md)'}}>
+                    {openCliVersionMenu === `${manager.providerId}:download` && <ViewportMenu anchorRef={{current:popupAnchorsRef.current.get(`${manager.providerId}:download`) ?? null}} role="menu" align="end" aria-label={`${providerName} download choices`} className="uam-settings-scope grid gap-1 p-2" >
                       <MenuItem label={`Download recommended${manager.preferredVersion ? ` ${manager.preferredVersion}` : ''}`} disabled={!manager.preferredVersion} onSelect={() => requestInstall(manager.preferredVersion)} />
                       <MenuItem label="Download latest" onSelect={() => requestInstall('latest')} />
                     </ViewportMenu>}
@@ -2963,15 +2962,16 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
       const remoteHosts = executionHosts.filter((host) => host.id !== 'local')
       const remoteHostStatus = (host: ExecutionHost) => (
         <span className="inline-flex flex-wrap items-center gap-1.5">
-          <StatusMark tone={host.runnerStatus === 'ready' ? 'success' : host.runnerStatus === 'error' ? 'error' : 'neutral'} label={host.runnerStatus === 'ready' ? 'Ready' : host.runnerStatus === 'error' ? 'Error' : host.runnerStatus} />
-          <Reveal as="span" open={Boolean(host.runnerVersion || host.platform)}><span style={{ color: 'var(--text-3)' }}>· {[host.runnerVersion ? `helper ${host.runnerBuildLabel || host.runnerVersion}` : '', host.platform ? `${host.platform} ${host.architecture}` : ''].filter(Boolean).join(' · ')}</span></Reveal>
+          <StatusMark tone={RUNNER_STATUS[host.runnerStatus]?.tone ?? 'neutral'} label={RUNNER_STATUS[host.runnerStatus]?.label ?? host.runnerStatus} />
+          <Reveal as="span" open={Boolean(host.runnerVersion || host.platform)}><span style={{ color: 'var(--text-3)' }}>{!['success', 'error'].includes(RUNNER_STATUS[host.runnerStatus]?.tone ?? '') && '· '}{[host.runnerVersion ? `helper ${host.runnerBuildLabel || host.runnerVersion}` : '', host.platform ? `${host.platform} ${host.architecture}` : ''].filter(Boolean).join(' · ')}</span></Reveal>
           {/* Only a recorded label can differ (older records and release installs have none), and only a different helper binary matters. */}
           {host.runnerBuildLabel && host.runnerBuildLabel !== appBuildLabel && host.runnerSha256 !== host.bundledRunnerSha256 && <StatusMark tone="warning" label={`App is ${appBuildLabel}`} />}
         </span>
       )
-      const remoteHostActions = (host: ExecutionHost) => <>
+      const remoteHostActions = (host: ExecutionHost, open?: ReactNode) => <>
         <IconButton icon={<RefreshCw size={14} />} label={`Reinstall helper on ${host.label}`} disabled={isRemoteHostBusy(host.id)} onClick={() => void previewRemoteHost(host)} />
-        <IconButton icon={<Trash2 size={14} />} label={`Remove ${host.label}`} variant="danger" disabled={isRemoteHostBusy(host.id)} onClick={() => setPendingHostRemoval(host)} />
+        {open}
+        <IconButton icon={<X size={14} />} label={`Remove ${host.label}`} disabled={isRemoteHostBusy(host.id)} onClick={() => setPendingHostRemoval(host)} />
       </>
       // Per-host sub-page, like provider pages: the list stays scannable and each host's options get a full page.
       if (openRemoteHost) return (
@@ -2990,16 +2990,14 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               </ProgressFill>
             </div>
           </SettingsSection>
-          <SettingsSection title="Host options">
-            <RemoteHostOptionsForm
-              key={openRemoteHost.id}
-              host={openRemoteHost}
-              busy={isRemoteHostBusy(openRemoteHost.id)}
-              onDirtyChange={setRemoteHostOptionsDirty}
-              onSave={(draft) => void saveRemoteHostOptions(openRemoteHost, draft)}
-              onCheck={(instructionFile) => checkRemoteHostInstruction(openRemoteHost, instructionFile)}
-            />
-          </SettingsSection>
+          <RemoteHostOptionsForm
+            key={openRemoteHost.id}
+            host={openRemoteHost}
+            busy={isRemoteHostBusy(openRemoteHost.id)}
+            onDirtyChange={setRemoteHostOptionsDirty}
+            onSave={(draft) => void saveRemoteHostOptions(openRemoteHost, draft)}
+            onCheck={(instructionFile) => checkRemoteHostInstruction(openRemoteHost, instructionFile)}
+          />
         </div>
       )
       const addHostSection = (
@@ -3044,7 +3042,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <div className="grid gap-0">
           {addHostSection}
           <SettingsSection title="Configured hosts">
-            <Reveal open={remoteHosts.length === 0}><SettingRow title="No remote hosts yet" /></Reveal>
+            <Reveal open={remoteHosts.length === 0}><p className="uam-prov-sub">No remote hosts yet.</p></Reveal>
             <AnimatedRows items={remoteHosts} keyOf={(host) => host.id} render={(host) => (
               // A row holding controls cannot be a progressbar, so it takes the fill class as a busy group.
               <div className={isRemoteHostBusy(host.id) ? 'uam-progress-fill' : undefined} data-indeterminate={isRemoteHostBusy(host.id) || undefined} role={isRemoteHostBusy(host.id) ? 'group' : undefined} aria-busy={isRemoteHostBusy(host.id) || undefined} aria-label={isRemoteHostBusy(host.id) ? `Remote host task running on ${host.label}` : undefined}>
@@ -3055,8 +3053,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                   status={remoteHostStatus(host)}
                   control={(
                     <div className="flex items-center gap-1">
-                      {remoteHostActions(host)}
-                      <IconButton ref={installFocusRef(host.id)} data-host-open={host.id} icon={<ChevronRight size={14} />} label={`Open ${host.label}`} onClick={() => setOpenRemoteHostId(host.id)} />
+                      {remoteHostActions(host, <IconButton ref={installFocusRef(host.id)} data-host-open={host.id} icon={<ChevronRight size={14} />} label={`Open ${host.label}`} onClick={() => setOpenRemoteHostId(host.id)} />)}
                     </div>
                   )}
                 />
@@ -3214,13 +3211,13 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                     description={<span className="font-mono">{extensionsText(association) || 'No extensions set'}</span>}
                     control={<div className="flex items-center gap-2">
                       <span className="text-xs" style={{ color: 'var(--text-3)' }}>Opens in {editorPresetLabel(association.editorPresetId)}</span>
-                      <IconButton icon={<Trash2 size={14}/>} label={`Delete ${groupName} editor group`} variant="danger" size="sm" disabled={editorSaving || editorAssociationsDraft.length <= 1} onClick={() => setPendingDelete({kind:'editor',id:association.id,name:groupName})}/>
+                      <IconButton icon={<X size={14}/>} label={`Delete ${groupName} editor group`} size="sm" disabled={editorSaving || editorAssociationsDraft.length <= 1} onClick={() => setPendingDelete({kind:'editor',id:association.id,name:groupName})}/>
                     </div>}
                   >
                     <Reveal open={expanded} id={panelId} className="grid grid-cols-3 gap-2">
-                      <label className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-                        Name
+                      <SettingsField label="Name" htmlFor={`${panelId}-name`}>
                         <input
+                          id={`${panelId}-name`}
                           className="uam-field"
                           aria-label={`${groupName} group name`}
                           placeholder="Group name"
@@ -3231,10 +3228,10 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                           onBlur={() => commitEditorField(association.id,'name')}
                           onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
                         />
-                      </label>
-                      <label className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-                        Extensions
+                      </SettingsField>
+                      <SettingsField label="Extensions" htmlFor={`${panelId}-extensions`}>
                         <input
+                          id={`${panelId}-extensions`}
                           className="uam-field font-mono"
                           aria-label={`${groupName} file extensions`}
                           placeholder=".ts .tsx"
@@ -3245,9 +3242,8 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                           onBlur={() => commitEditorField(association.id,'extensions')}
                           onKeyDown={event => { if (event.key === 'Enter') event.currentTarget.blur() }}
                         />
-                      </label>
-                      <div className="grid gap-1 text-xs" style={{ color: 'var(--text-2)' }}>
-                        Editor
+                      </SettingsField>
+                      <SettingsField label="Editor">
                         {renderEditorPresetMenu(
                           association.editorPresetId,
                           `${groupName} editor`,
@@ -3258,7 +3254,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                             saveEditorSettings(nextAssociations)
                           }
                         )}
-                      </div>
+                      </SettingsField>
                     </Reveal>
                   </SettingRow>
                 )
@@ -3273,7 +3269,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               description={customExplorer ? 'A custom application opens folders.' : 'Your system file manager opens folders.'}
               control={<MenuSelect label="File explorer" disabled={editorSaving} value={customExplorer ? 'custom' : 'system'} options={[{ value: 'system', label: 'System default' }, { value: 'custom', label: 'Custom application' }]} onChange={(value) => { setCustomExplorer(value === 'custom'); if (value === 'system') void saveExplorer('') }} />}
             >
-              <Reveal open={customExplorer}><div className="flex gap-2">
+              <Reveal open={customExplorer}><div className="flex items-center gap-2">
                 <input aria-label="File explorer application path" value={explorerDraft} onChange={(event) => setExplorerDraft(event.target.value)} className="uam-field min-w-0 flex-1 font-mono" placeholder="/Applications/Path Finder.app" />
                 <Button size="sm" onClick={async () => { const response = await sendToCEF<{ selectedPath: string }>({ action: 'browseFolderDirectory', payload: { currentValue: explorerDraft, application: true } }); if (!response.ok) reportAppFailure('Application picker could not be opened.', failureDetail(response.error, 'Try again.')); else if (response.data?.selectedPath) setExplorerDraft(response.data.selectedPath) }}>Browse</Button>
                 <Button size="sm" variant="primary" disabled={!explorerDraft.trim() || explorerDraft.trim() === fileExplorerApplication || editorSaving} onClick={() => void saveExplorer(explorerDraft.trim())}>Save</Button>
@@ -3310,7 +3306,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               control={
                 <Button
                   size="sm"
-                  leadingIcon={<Download size={14} />}
+                  leadingIcon={<Upload size={14} />}
                   aria-busy={chatDataBusy === 'export' || undefined}
                   disabled={chatDataBusy !== null}
                   onClick={() => void runChatDataAction('export')}
@@ -3326,7 +3322,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
                 <Button
                   size="sm"
                   variant="secondary"
-                  leadingIcon={<FolderOpen size={14} />}
+                  leadingIcon={<Download size={14} />}
                   aria-busy={chatDataBusy === 'import' || undefined}
                   disabled={chatDataBusy !== null}
                   onClick={() => void runChatDataAction('import')}
@@ -3363,6 +3359,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   }
 
   return (
+    <SettingsScopeContext.Provider value={true}>
     <div className="uam-settings-motion uam-settings-scope flex h-full min-h-0 min-w-0" style={{background:'var(--bg)',color:'var(--text)'}}>
       <div ref={dialogRef} role="region" aria-label="Settings" tabIndex={-1} className="w-full h-full min-h-0 flex flex-col overflow-hidden">
         <div className="grid flex-1 min-h-0" style={{gridTemplateColumns:'200px minmax(0,1fr)'}}>
@@ -3378,7 +3375,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
               {navIndicator && <span aria-hidden className="uam-settings-nav__indicator uam-selected-item" style={{ transform: `translateY(${navIndicator.top}px)`, height: navIndicator.height }} />}
               <Reveal open={visibleSettingsGroups.length === 0}><p role="status" className="px-2 text-xs" style={{color:'var(--text-3)'}}>No settings found.</p></Reveal>
               {visibleSettingsGroups.map(group => <div key={group.label} className="mb-5 last:mb-0">
-                <h2 className="px-2 mb-1 text-[length:var(--fs-xs)] font-semibold uppercase tracking-[0.08em]" style={{color:'var(--text-3)'}}>{group.label}</h2>
+                <h2 className="uam-label px-2 mb-1">{group.label}</h2>
                 {group.sections.map(id => {
                   const section = SETTINGS_SECTIONS.find(item => item.id === id)!
                   const active = selectedSection === section.id
@@ -3417,7 +3414,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
           </div>
         </div>
       </div>
-      <ConfirmDialog open={Boolean(editorExit)} tone="primary" title="Save editor changes?" label="Unsaved editor changes" confirmLabel="Save" cancelLabel="Stay" busy={editorSaving}
+      <ConfirmDialog open={Boolean(editorExit)} tone="primary" title="Save editor changes?" label="Unsaved editor changes" confirmLabel="Save" cancelLabel="Keep editing" busy={editorSaving}
         secondaryAction={{ label: 'Discard', onClick: () => { const next = editorExit; setEditorExit(null); next?.() } }}
         onCancel={() => setEditorExit(null)}
         onConfirm={async () => {
@@ -3429,7 +3426,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         {editorExitMcp && <p>MCP server changes have not been saved either. Discard drops both; Save keeps Settings open.</p>}
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(themeExit)} tone="primary" title="Save theme changes?" label="Unsaved theme changes" settingsOwned
-        confirmLabel="Save theme" cancelLabel="Stay" busy={themeSaving} confirmDisabled={!themeDirty || !themeDraftValid}
+        confirmLabel="Save theme" cancelLabel="Keep editing" busy={themeSaving} confirmDisabled={!themeDirty || !themeDraftValid}
         secondaryAction={{ label: 'Discard', onClick: () => { const next = themeExit; setThemeDraft(null); setThemeExit(null); next?.() } }}
         onCancel={() => setThemeExit(null)}
         onConfirm={async () => { if (await saveThemeDraft()) { const next = themeExit; setThemeExit(null); next?.() } }}>
@@ -3460,7 +3457,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
   				  <Reveal open={!remoteDirectoryValidation}><span className="block break-all font-mono text-[length:var(--fs-xs)]" style={{ color: 'var(--accent)' }}>Linux: ~/{remoteDirectory.trim()}/{appVersion.replace(/^v/i, '')}<br />Windows: %USERPROFILE%\{remoteDirectory.trim().replace(/\//g, '\\')}\{appVersion.replace(/^v/i, '')}</span></Reveal>
   				</Reveal>
   			  </fieldset>
-  			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
+  			  <pre className="max-h-32 overflow-auto whitespace-pre-wrap rounded-sm p-2 text-[length:var(--fs-xs)]" style={{ background: 'var(--bg)', color: 'var(--text-3)', border: '1px solid var(--border)' }}>{remotePreview.preview.split('\n').filter((line) => !line.startsWith('Install UAM runner')).join('\n')}</pre>
         </Dialog>}
       </Presence>}
       {SSH_ENABLED && <RemoteHelperBusyDialog
@@ -3483,7 +3480,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <p>{selectedSection === 'chat-data' ? 'The import filters have unsaved changes.' : SSH_ENABLED && selectedSection === 'remote-hosts' ? 'The host options have unsaved changes.' : 'The MCP server configuration has unsaved changes.'}</p>
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(pendingDelete)} title={`Delete ${pendingDelete?.kind === 'theme' ? 'theme' : 'editor group'}?`} label={pendingDelete ? `Delete ${pendingDelete.name}` : undefined}
-        confirmLabel="Delete permanently" busy={themeSaving || editorSaving}
+        confirmLabel={pendingDelete?.kind === 'theme' ? 'Delete theme' : 'Delete group'} busy={themeSaving || editorSaving}
         onCancel={() => setPendingDelete(null)}
         onConfirm={async () => {
           if (!pendingDelete) return
@@ -3493,7 +3490,7 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         <p>“{pendingDelete?.name}” will be permanently deleted. This cannot be undone or restored.</p>
       </ConfirmDialog>
       <ConfirmDialog open={Boolean(pendingThemeImport)} title={`Replace “${pendingThemeImport?.existing.name ?? ''}”?`} label="Imported theme already exists"
-        confirmLabel="Replace" busy={themeSaving} secondaryAction={{ label: 'Keep both', onClick: () => void resolveThemeImport(true) }}
+        confirmLabel="Replace theme" busy={themeSaving} secondaryAction={{ label: 'Keep both', onClick: () => void resolveThemeImport(true) }}
         onCancel={() => setPendingThemeImport(null)} onConfirm={() => void resolveThemeImport(false)}>
         <p>Importing “{pendingThemeImport?.theme.name}” would overwrite your saved theme.</p>
       </ConfirmDialog>
@@ -3506,5 +3503,6 @@ export const SettingsModal = forwardRef<SettingsHandle>(function SettingsModal(_
         This removes the saved host configuration. Any helper files on that machine are left untouched.
       </ConfirmDialog>}
     </div>
+    </SettingsScopeContext.Provider>
   )
 })

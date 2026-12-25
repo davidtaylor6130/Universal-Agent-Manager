@@ -70,7 +70,7 @@ export function ProviderMcpWarning() {
   if (session?.viewMode === 'cli' || !notice || notice.key !== key || isDismissed) return null
   const showResult = result?.key === key && !(result.success && notice.connection.status === 'failed')
   const paused = notice.connection.toolsPaused === true
-  return <div role="alert" className="uam-prov-warning shrink-0 px-4 py-3 text-sm">
+  return <div role="alert" className="shrink-0 px-4 pt-3 text-sm">
     <Notice tone="warning" title={paused ? 'UAM tools are paused in this chat' : 'UAM tools are unavailable in this chat'} dismissLabel="Dismiss" dismissible={false}>
     <p className="uam-prov-sub flex items-center gap-1.5">{showResult && result?.success && <Check size={14} aria-hidden style={{ color: 'var(--success)' }} />}{showResult ? result?.text : notice.connection.detail}</p>
     <div className="mt-2 flex flex-wrap gap-2">

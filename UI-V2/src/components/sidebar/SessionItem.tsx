@@ -100,15 +100,15 @@ function useActivityBranch(session: Session | null | undefined, row: RefObject<H
 
 type ActivityStatus = { label: string; color: string; Icon: typeof CircleCheck }
 
-const AUTOMATION_HELD_STATUS: ActivityStatus = { label: 'Waiting for approval', color: 'var(--warning)', Icon: ShieldQuestion }
+const AUTOMATION_HELD_STATUS: ActivityStatus = { label: 'Waiting for approval', color: 'var(--warning-text)', Icon: ShieldQuestion }
 /** Shown between wakes while a pull request watch keeps the chat in Active Chats. */
 const WATCHING_STATUS: ActivityStatus = { label: 'Watching PR', color: 'var(--info)', Icon: Eye }
 
 /** T3-style at-a-glance label for a card that is not running. */
 export function activityStatusLabel(status: DisplayedChatStatus): ActivityStatus | null {
   if (status?.type === 'attention') {
-    if (status.kind === 'error') return { label: 'Failed', color: 'var(--error)', Icon: CircleAlert }
-    if (status.kind === 'permission' || status.kind === 'command' || status.kind === 'file') return { label: 'Approval', color: 'var(--warning)', Icon: ShieldQuestion }
+    if (status.kind === 'error') return { label: 'Failed', color: 'var(--error-text)', Icon: CircleAlert }
+    if (status.kind === 'permission' || status.kind === 'command' || status.kind === 'file') return { label: 'Approval', color: 'var(--warning-text)', Icon: ShieldQuestion }
     return { label: 'Input', color: 'var(--accent)', Icon: MessageCircleQuestion }
   }
   if (status?.type === 'done') return { label: 'Done', color: 'var(--success)', Icon: CircleCheck }
@@ -133,7 +133,7 @@ function formatSidebarTime(date: Date | null): string {
   const now = new Date()
   const isSameDay = date.toDateString() === now.toDateString()
   if (isSameDay) {
-    return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
+    return date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })
   }
 
   const yesterday = new Date(now)
@@ -157,7 +157,7 @@ function formatSidebarTimeTitle(date: Date | null): string {
     month: 'short',
     day: 'numeric',
     year: 'numeric',
-    hour: '2-digit',
+    hour: 'numeric',
     minute: '2-digit',
   })}`
 }
@@ -749,24 +749,24 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           <div {...openProps} className="uam-sb-row__open uam-sb-activity flex min-w-0 flex-1 flex-col gap-0.5">
             <div className="flex min-w-0 items-center gap-2 [&>img]:h-4">
               <CustomIcon icon={sessionSummary.customIcon} fallback={null} />
-              <span className="block min-w-0 flex-1 truncate text-[13px] leading-5" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
+              <span className="block min-w-0 flex-1 truncate text-base leading-5" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
               {lifecycleStatus?.type === 'processing' ? (
-                <span className="inline-flex shrink-0 items-center gap-1 text-[11px] font-medium tabular-nums" style={{ color: 'var(--info)' }}>
+                <span className="inline-flex shrink-0 items-center gap-1 text-xs font-medium tabular-nums" style={{ color: 'var(--info)' }}>
                   <CircleDashed size={12} className="uam-working-ring shrink-0" aria-hidden />
                   <span>Working</span>
                   {workingStartedAtMs !== null && <span aria-hidden><WorkingDuration startedAtMs={workingStartedAtMs} /></span>}
                 </span>
               ) : activityStatus ? (
                 // Done and Snooze (siblings below) overlay the status/time on hover so the row never reflows.
-                <span className={`inline-flex shrink-0 items-center gap-1 text-[11px] font-medium transition-opacity duration-100${sessionSummary.automationHeld ? '' : ' group-hover:opacity-0 group-focus-within:opacity-0'}`} style={{ color: activityStatus.color }}>
+                <span className={`inline-flex shrink-0 items-center gap-1 text-xs font-medium transition-opacity duration-100${sessionSummary.automationHeld ? '' : ' group-hover:opacity-0 group-focus-within:opacity-0'}`} style={{ color: activityStatus.color }}>
                   <activityStatus.Icon size={12} className="shrink-0" aria-hidden />
                   <span>{activityStatus.label}</span>
                 </span>
               ) : (
-                <span className="shrink-0 text-[11px] tabular-nums transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0" style={{ color: 'var(--text-3)' }} title={`Updated ${activityDate?.toLocaleString() ?? ''}`}>{formatActivityAge(activityDate)}</span>
+                <span className="shrink-0 text-xs tabular-nums transition-opacity duration-100 group-hover:opacity-0 group-focus-within:opacity-0" style={{ color: 'var(--text-3)' }} title={`Updated ${activityDate?.toLocaleString() ?? ''}`}>{formatActivityAge(activityDate)}</span>
               )}
             </div>
-            <div className="flex min-w-0 items-center gap-1.5 text-[11px] leading-4" style={{ color: 'var(--text-3)' }}>
+            <div className="flex min-w-0 items-center gap-1.5 text-xs leading-4" style={{ color: 'var(--text-3)' }}>
               <span className="flex min-w-0 flex-1 items-center gap-1" title={activityWorktree || undefined}>
                 <CustomIcon icon={activityFolderIcon} fallback={<FolderIcon size={12} aria-hidden />} />
                 <span className="truncate">{activityWorktree ? sourceWorkspaceName : activityFolderName || 'Unsorted'}</span>
@@ -790,7 +790,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
               <button
                 type="button"
                 aria-label={multiSelected ? 'Mark selected chats done' : `Mark ${sessionName} done`}
-                className="uam-sb-target inline-flex shrink-0 items-center gap-1 rounded px-1 hover:bg-[var(--sidebar-item-hover)]"
+                className="uam-sb-target inline-flex shrink-0 items-center gap-1 rounded-sm px-1 hover:bg-[var(--sidebar-item-hover)]"
                 style={{ color: 'var(--text-2)', background: 'transparent', border: 'none', cursor: 'pointer', fontSize: 'var(--fs-xs)', lineHeight: 1.4 }}
                 onClick={(e) => {
                   e.stopPropagation()
@@ -885,7 +885,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
                 setEditing(false)
               }
             }}
-            className="flex-1 bg-transparent text-xs outline-none min-w-0"
+            className="min-w-0 flex-1 bg-transparent text-base outline-none"
             style={{
               color: 'var(--text)',
               borderBottom: '1px solid var(--accent)',
@@ -895,9 +895,9 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           />
         ) : (
           <div className="min-w-0 flex-1">
-            <span className="block truncate text-[13px]" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
+            <span className="block truncate text-base" style={{ color: isActive || selected ? 'var(--text)' : 'var(--text-2)' }}>{sessionName}</span>
             {!activityLayout && showWorktreePath && sessionSummary.worktreeDirectory && (
-              <span className="flex min-w-0 items-center gap-1 text-[10px]" title={sessionSummary.worktreeDirectory} style={{ color: 'var(--text-3)' }}>
+              <span className="flex min-w-0 items-center gap-1 text-xs" title={sessionSummary.worktreeDirectory} style={{ color: 'var(--text-3)' }}>
                 <span className="truncate">{sourceWorkspaceName}</span>
                 <GitBranch size={11} className="shrink-0" aria-hidden />
                 <span className="truncate">{worktreeName}</span>
@@ -909,7 +909,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
         {!editing && (
           <>
             {!activityLayout && isSnoozed && (
-              <span className={`inline-flex shrink-0 items-center gap-1 text-[10px] tabular-nums ${restingFade}`} style={{ color: 'var(--text-3)' }} title={`Wakes ${new Date(snoozedUntilMs).toLocaleString()}`}>
+              <span className={`inline-flex shrink-0 items-center gap-1 text-xs tabular-nums ${restingFade}`} style={{ color: 'var(--text-3)' }} title={`Wakes ${new Date(snoozedUntilMs).toLocaleString()}`}>
                 <Clock size={11} aria-hidden />
                 until {formatWakeTime(snoozedUntilMs)}
               </span>
@@ -917,7 +917,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             {!activityLayout && <div className={`ml-auto flex items-center gap-1 ${restingFade}`}>
               {lastOpenedLabel && (
                 <span
-                  className={`max-w-[58px] ${HOVER_FADE} truncate text-[10px] tabular-nums`}
+                  className={`max-w-[58px] ${HOVER_FADE} truncate text-xs tabular-nums`}
                   title={lastOpenedTitle}
                   style={{
                     color: isActive ? 'var(--text-2)' : 'var(--text-3)',
@@ -1014,8 +1014,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           point={snoozePos}
           role="menu"
           aria-label={snoozeTargets.length > 1 ? `Snooze ${snoozeTargets.length} chats` : `Snooze ${sessionName}`}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
-          style={{ minWidth: 170, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}
+          style={{ minWidth: 170 }}
         >
           <SnoozeMenu chatId={sessionId} familyIds={familySessionIds} untilMs={snoozedUntilMs} targets={snoozeTargets} />
         </ViewportMenu>
@@ -1028,13 +1027,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           point={menuPos}
           role="menu"
           aria-label={menuSelectionIds.length > 0 ? `Actions for ${menuSelectionIds.length} selected chats` : `Actions for ${sessionName}`}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
-          style={{
-            minWidth: 170,
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border-bright)',
-            boxShadow: 'var(--elev-2)',
-          }}
+          style={{ minWidth: 170 }}
         >
           {menuSelectionIds.length > 0 ? (
             <ChatSelectionMenuItems
@@ -1063,7 +1056,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
             label={cancellingTitle ? 'Cancelling…' : 'Cancel title generation'} onSelect={() => { void cancelTitle() }} />}
           <MenuItem className="uam-sb-menu-item" icon={<Pin size={13} fill={isPinned ? 'currentColor' : 'none'} aria-hidden />} label={isPinned ? 'Unpin chat' : 'Pin chat'}
             onSelect={() => { setMenuPos(null); void useAppStore.getState().setSessionPinned(sessionId, !isPinned) }} />
-          <MenuItem className="uam-sb-menu-item" icon={<SmilePlus size={13} aria-hidden />} label="Icon…"
+          <MenuItem className="uam-sb-menu-item" icon={<SmilePlus size={13} aria-hidden />} label="Change icon"
             onSelect={() => { setMenuPos(null); iconPicker.open('chat', sessionId, sessionName) }} />
           {canBrowseGeminiChildren && <MenuItem className="uam-sb-menu-item" icon={<Bot size={13} aria-hidden />} label="Subagent conversations…"
             onSelect={() => { setMenuPos(null); setChildBrowserOpen(true) }} />}
@@ -1076,7 +1069,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           </RowSubmenu>}
           <CollectionMenuItems showDivider={false} type="chat" target={sessionId} label={sessionName} onAdded={() => setMenuPos(null)} />
           <MenuDivider />
-          <MenuItem className="uam-sb-menu-item uam-sb-menu-item--danger" icon={<Trash2 size={13} aria-hidden />} label="Delete…" shortcut="Del"
+          <MenuItem className="uam-sb-menu-item uam-sb-menu-item--danger" icon={<Trash2 size={13} aria-hidden />} label="Delete" shortcut="Del"
             onSelect={() => { setMenuPos(null); setDeleteError(''); setConfirmDelete(true) }} />
           </>}
         </ViewportMenu>

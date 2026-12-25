@@ -534,7 +534,7 @@ These questions remain open and await David's decision before the next slices:
 
 ## Shared dialog migration
 
-**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). The larger New chat, Memory library, Markdown store and remote directory windows keep their own panels on Overlay; they move to Dialog in follow-up work. Alert boxes and inline error text use Notice and [FieldError](ui/primitives.md) ([#680](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/680)); the remaining hand-styled alerts are the interface recovery screen (it must render without the themed components), the composer dictation line, chat transcript delivery rows, lines that switch between status and alert, and the excluded Automation and Custom ACP agent settings.
+**Known gap ([#678](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/678)).** Modal popups now use the shared [Dialog](ui/primitives.md). New chat and the remote directory window use the same header, title and footer classes on Overlay, and the larger Memory library and Markdown store windows keep their own panels; they move to Dialog in follow-up work. Alert boxes and inline error text use Notice and [FieldError](ui/primitives.md) ([#680](https://github.com/davidtaylor6130/Universal-Agent-Manager/issues/680)); the remaining hand-styled alerts are the interface recovery screen (it must render without the themed components), the composer dictation line, chat transcript delivery rows, lines that switch between status and alert, and the excluded Automation and Custom ACP agent settings.
 
 ## VCS isolation behind the interface
 

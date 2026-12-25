@@ -252,11 +252,11 @@ export function ModelPickerContent({ providers, providerId, currentModelId, acti
     <div className="min-w-0 flex-1 p-1">
       <div className="uam-np-search">
         <Search size={13} aria-hidden />
-        <input ref={searchRef} type="search" aria-label="Search models" placeholder="Search models…" value={query}
+        <input ref={searchRef} className="uam-field" type="search" aria-label="Search models" placeholder="Search models…" value={query}
           onChange={(event) => { setQuery(event.target.value); setHighlight(0); setScrollTop(0); if (listRef.current) listRef.current.scrollTop = 0 }} />
       </div>
       {!grouped && <div className="flex items-center justify-between gap-2">
-        <div className="uam-np-group">{providerLabel(selectedProvider)}{providerIsBestEffort(selectedProvider) && <span className="uam-np-group__note"> · Best effort</span>}</div>
+        <div className="uam-label uam-np-group">{providerLabel(selectedProvider)}{providerIsBestEffort(selectedProvider) && <span className="uam-np-group__note"> · Best effort</span>}</div>
         {(selectedProvider !== providerId || onRefreshActive) && <Button type="button" variant="ghost" size="sm"
           leadingIcon={<RefreshCw size={13} aria-hidden />} loading={loading} disabled={modelDisabled}
           aria-label={`${error ? 'Retry' : 'Refresh'} models for ${providerLabel(selectedProvider)}`}
@@ -285,7 +285,7 @@ export function ModelPickerContent({ providers, providerId, currentModelId, acti
           const capacityDescription = [context && `Context window: ${context.exact}.`, output && `Maximum output: ${output.exact}.`].filter(Boolean).join(' ')
           const fullDescription = `${option.label}${option.id && option.id !== option.label ? ` (${option.id})` : ''}. ${option.detail}.${capacityDescription ? ` ${capacityDescription}` : ''}`
           return <Fragment key={JSON.stringify([option.providerId, option.id])}>
-            {sectionStart && <div className="uam-np-group" role="presentation">{providerLabel(option.providerId)}</div>}
+            {sectionStart && <div className="uam-label uam-np-group" role="presentation">{providerLabel(option.providerId)}</div>}
             <div className="uam-np-model" data-selected={selected} data-highlight={highlighted} style={{ height: ROW_HEIGHT }}>
               <Tooltip label={optionDisabled ? undefined : <><span className="block">{option.label}{option.id && option.id !== option.label ? ` (${option.id})` : ''}</span><span className="block">{option.detail}</span>{capacityDescription && <span className="block" aria-hidden="true">{capacityDescription}</span>}</>}>
               {/* ui: raw button kept — uam-np-model__button row look and multi-part layout inside a Tooltip; MenuItem would restyle it */}

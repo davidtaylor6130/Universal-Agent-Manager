@@ -1,11 +1,11 @@
 import { sessionById } from '../../utils/sessionIndex'
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, Ban, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, Ban, CheckCircle2, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, RefreshCw, Sparkles, Undo2, Download, X } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
 import { VcsFollowChoice, useVcsFollowKey } from '../shared/VcsFollowChoice'
-import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
+import { Button, ConfirmDialog, Dialog, Disclosure, IconButton, MenuItem, MenuSelect, Notice, Presence, RowButton, SectionHeader, Tab, Tabs, Tooltip, ViewportMenu, usePresence } from '../ui'
 import { CopyTextButton } from '../chat/StatusHelpers'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
@@ -24,6 +24,8 @@ function ChangeBar({ additions, deletions, max }: { additions: number; deletions
   </span>
 }
 
+const NO_REPOSITORY_WARNING = 'No Git or SVN repository detected for this workspace.'
+
 function emptyStatus(workspaceDirectory = ''): VcsCommitStatus {
   return {
     available: false,
@@ -33,7 +35,7 @@ function emptyStatus(workspaceDirectory = ''): VcsCommitStatus {
     branchOrRevision: '',
     changedFiles: [],
     lineStatsReady: true,
-    warning: 'No Git or SVN repository detected for this workspace.',
+    warning: NO_REPOSITORY_WARNING,
     error: '',
   }
 }
@@ -311,8 +313,7 @@ function ConflictActions({ file, kind, disabledReason, onChoose }: { file: VcsCh
         data-state={presence.closing ? 'closed' : 'open'}
         onRequestClose={() => setOpen(false)}
         // The same raised surface as the other menus, so its items never draw over the rows below.
-        className="rounded-md p-1"
-        style={{ minWidth: 240, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+        style={{ minWidth: 240 }}
       >
         {choices.map((choice) => (
           <MenuItem
@@ -430,8 +431,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
         aria-busy={actions === null || undefined}
         data-state={presence.closing ? 'closed' : 'open'}
         onRequestClose={() => setOpen(false)}
-        className="rounded-md p-1"
-        style={{ minWidth: Math.min(220, maxWidth), maxWidth, background: 'var(--surface)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-3)' }}
+        style={{ minWidth: Math.min(220, maxWidth), maxWidth }}
       >
         {actions === null
           ? <MenuItem icon={<LoaderCircle size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />} label="Reading the repository…" disabled />
@@ -607,10 +607,14 @@ export function VcsCommitPanel() {
     const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
     latestStatusRequestRef.current = requestKey
     setLoading(true)
-    const next = await getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey })
+    const read = () => getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey, reportFailure: true })
+    let next = await read()
+    // The workspace or host changed under the read, so its answer is stale rather than a failure: read once more.
+    if (next?.contextChanged && latestStatusRequestRef.current === requestKey) next = await read()
     if (latestStatusRequestRef.current !== requestKey) return
     setLoading(false)
-    const effective = next ?? emptyStatus(session?.workspaceDirectory ?? '')
+    const folder = session?.workspaceDirectory ?? ''
+    const effective = next ? { ...next, workspaceDirectory: next.workspaceDirectory || folder } : emptyStatus(folder)
     setStatus(effective)
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
@@ -1058,13 +1062,15 @@ export function VcsCommitPanel() {
     await refresh(selectedVcsType, true)
   }
 
-  const shownTone = notice ? noticeTone : status.error ? 'error' : 'warning'
+  // Nothing is known about the workspace until its first answer arrives.
+  const unread = loading && status.warning === NO_REPOSITORY_WARNING
+  const readFailed = Boolean(status.error) && !status.available
 
   return (
     <aside aria-label="Commit" className="uam-rv-panel flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderLeft: '1px solid var(--border)' }}>
       <div className="uam-rv-panel__header">
         <div className="min-w-0 flex-1">
-          <div className="uam-rv-title">Commit</div>
+          <div className="flex items-center gap-1.5 text-sm font-semibold"><GitCommitHorizontal size={16} aria-hidden />Commit</div>
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>
         </div>
         {openInAvailable && activeSessionId && <OpenInActions
@@ -1074,13 +1080,13 @@ export function VcsCommitPanel() {
           onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
         />}
         <IconButton
-          icon={<RotateCw size={16} />}
+          icon={<RefreshCw size={16} />}
           label="Refresh VCS status"
           disabled={loading || updating || committing}
           onClick={() => { void refresh(selectedVcsType, true) }}
         />
         <IconButton
-          icon={<PanelRightClose size={16} aria-hidden />}
+          icon={<X size={16} aria-hidden />}
           label="Close commit panel"
           tooltip="Hide panel"
           tooltipSide="bottom"
@@ -1120,23 +1126,17 @@ export function VcsCommitPanel() {
       ) : <div className="flex min-h-0 flex-1 flex-col overflow-y-auto">
         <div className="shrink-0 px-3 pt-3">
           <VcsFollowChoice key={activeSessionId} conflict={status.conflict} executionHostId={session?.executionHostId} inPanel />
-          {(status.warning || status.error || notice) && (
-            /* .uam-rv-alert resets margins, so the gap to the branch row is set here. */
-            <div role="status" className="uam-rv-alert flex items-start gap-2" style={{ marginBottom: 'var(--sp-3)', background: `var(--${shownTone}-dim)`, border: '1px solid var(--border)', color: 'var(--text)' }}>
-              {shownTone === 'success'
-                ? <CheckCircle2 size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--success)' }} />
-                : shownTone === 'info' ? <Info size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: 'var(--info)' }} />
-                : <TriangleAlert size={14} aria-hidden className="mt-0.5 shrink-0" style={{ color: `var(--${shownTone})` }} />}
-              <span>
-                {notice || status.error || status.warning}
-                {notice && noticeLines.map((line, index) => <span key={index} className="block">{line}</span>)}
-              </span>
-            </div>
-          )}
-          {commitOutput && <details className="mb-3 text-xs"><summary className="cursor-pointer" style={{ color: 'var(--text-3)' }}>Command output</summary><pre className="mt-2 max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]" style={{ color: 'var(--text-2)' }}>{commitOutput}</pre></details>}
-          <div className="mb-2 flex items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
+          {status.error && <Notice tone="error" title="Changes did not load" dismissible={false}
+            actions={<Button size="sm" disabled={loading} onClick={() => { void refresh(selectedVcsType, true) }}>Retry</Button>}>{status.error}</Notice>}
+          {notice ? <Notice tone={noticeTone} dismissible={false}>
+            {notice}
+            {noticeLines.map((line, index) => <span key={index} className="block">{line}</span>)}
+          </Notice> : status.warning && !status.error && !unread && <Notice tone="warning" dismissible={false}>{status.warning}</Notice>}
+          {commitOutput && <Disclosure className="mb-3" summary="Command output"><pre className="max-h-32 overflow-auto whitespace-pre-wrap break-words font-mono text-xs" style={{ color: 'var(--text-2)' }}>{commitOutput}</pre></Disclosure>}
+          {!readFailed && <div className="mb-2 flex min-h-[26px] items-center gap-2 text-xs" style={{ color: 'var(--text-2)' }}>
+            {unread ? <span aria-hidden className="uam-skeleton h-3 w-40" /> : <>
             {snapshot ? (
-              <span className="rounded px-1.5 py-0.5 text-[10px] font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
+              <span className="rounded-sm px-1.5 py-0.5 text-xs font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
             ) : status.vcsTypes.length > 1 ? (
               <MenuSelect
                 label="VCS"
@@ -1145,7 +1145,7 @@ export function VcsCommitPanel() {
                 onChange={(type) => { void refresh(type as VcsType) }}
               />
             ) : (
-              <span className="rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
+              <span className="rounded-sm px-1.5 py-0.5 font-mono text-xs font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
             )}
             <GitBranch size={13} aria-hidden style={{ color: 'var(--text-3)' }} />
             <Tooltip label={mixedRevision ? `This working copy holds items from ${shownRevision.split(':').join(' to r')}. Update brings them all to the newest revision.` : undefined}>
@@ -1158,12 +1158,13 @@ export function VcsCommitPanel() {
             {mergeAvailable && (mergeInProgress
               ? <Button size="sm" variant="secondary" disabled={chatWorking || committing || updating || Boolean(merge)} disabledReason={chatWorking ? "Stop the chat's agent before aborting the merge." : undefined} leadingIcon={<Undo2 size={14} />} onClick={() => openMerge('abort')}>Abort merge</Button>
               : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
-          </div>
+            </>}
+          </div>}
           {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
             {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
                 after a slash (a single overlong folder name breaks where it must). */}
             <span className="flex min-w-0 flex-[1_1_auto] items-center gap-2" data-svn-mirror-path>
-              <span className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
+              <span className="shrink-0 rounded-sm px-1.5 py-0.5 font-mono text-xs font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>SVN</span>
               <span className="min-w-0 break-words font-mono" title={mirror.svnPath} style={{ color: 'var(--text)' }}>
                 {(mirror.svnPath || '-').split('/').map((segment, index, segments) => <Fragment key={index}>{segment}{index < segments.length - 1 && <>/<wbr /></>}</Fragment>)}
                 {mirror.revision > 0 && <span className="whitespace-nowrap">{` · r${mirror.revision}`}</span>}
@@ -1192,7 +1193,7 @@ export function VcsCommitPanel() {
           </p>}
         </div>
 
-        <div className="mx-3 flex items-center gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
+        <div className="mx-3 flex shrink-0 items-center gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
           {/* A merge commit takes every tracked change, so there is nothing to select while a merge is in progress. */}
           {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
           <button
@@ -1206,14 +1207,15 @@ export function VcsCommitPanel() {
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
           </button>}
-          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${countLabel(counted, 'changed ')}${externalCount > 0 ? ` · ${externalCount} external` : ''}`}</span>
+          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : readFailed ? 'Changes not read' : `${countLabel(counted, 'changed ')}${externalCount > 0 ? ` · ${externalCount} external` : ''}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
           {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
-        {/* Sized to its rows (scrolling once full) so the form stays attached directly below; the bottom padding keeps the last row's focus ring inside this clip. */}
-        <div className="mx-3 min-h-16 flex-initial overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
+        {/* Takes the height the form leaves and scrolls on its own; in a short window it keeps a few rows and the whole panel
+            scrolls instead. The bottom padding keeps the last row's focus ring inside this clip. */}
+        <div className="mx-3 min-h-32 flex-1 overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>No changed files.</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : status.error ? '' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
@@ -1242,11 +1244,11 @@ export function VcsCommitPanel() {
                   </span>
                   <span className="uam-rv-file__stat">
                     {mergeTracking ? (
-                      <span className="text-[11px]" style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_STAT}</span>
+                      <span className="text-xs" style={{ color: 'var(--text-3)' }}>{MERGE_TRACKING_STAT}</span>
                     ) : !lineStatsReady ? (
-                      <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>...</span>
+                      <span className="font-mono text-xs" style={{ color: 'var(--text-3)' }}>...</span>
                     ) : file.binary ? (
-                      <span className="font-mono text-[11px]" style={{ color: 'var(--text-3)' }}>BIN</span>
+                      <span className="font-mono text-xs" style={{ color: 'var(--text-3)' }}>BIN</span>
                     ) : (
                       <span className="uam-rv-stat">
                         <ChangeBar additions={file.additions} deletions={file.deletions} max={maxChange} />
@@ -1290,10 +1292,10 @@ export function VcsCommitPanel() {
 
         {/* The one heading in the panel: it is what separates the form from the list of files above it. */}
         <SectionHeader className="uam-rv-section" icon={<GitCommitHorizontal size={14} aria-hidden />} title={mergeInProgress ? 'Commit merge' : 'Commit'} description={mergeInProgress ? (status.activeVcsType === 'svn' ? 'The merge commit sends the whole working copy to the SVN server' : 'The merge commit includes every tracked change in the workspace') : snapshot ? 'Commits only the selected files to the snapshot copy' : 'Publishes only the selected files'} />
-        <div className="flex flex-1 flex-col p-3">
+        <div className="shrink-0 p-3">
           <div className="mb-2 flex items-center gap-2">
             <input
-              className="uam-rv-field min-w-0 flex-1"
+              className="uam-field min-w-0 flex-1"
               placeholder="Summary"
               aria-label="Commit summary"
               value={title}
@@ -1307,7 +1309,8 @@ export function VcsCommitPanel() {
             />
           </div>
           <textarea
-            className="uam-rv-field mb-2 min-h-16 max-h-40 w-full flex-1 resize-none"
+            className="uam-field uam-field--area mb-2 block min-h-24 w-full"
+            style={{ resize: 'none' }}
             placeholder="Description"
             aria-label="Commit description"
             value={description}
@@ -1369,7 +1372,7 @@ export function VcsCommitPanel() {
       <ConfirmDialog
         open={Boolean(merge && merge.chatId === activeSessionId && !merge.refused)}
         title={merge?.mode === 'abort' ? 'Abort the merge?' : merge?.mode === 'commit' ? 'Commit the merge to SVN?' : merge?.vcsType === 'svn' ? `Merge into ${merge.target || 'this working copy'}?` : `Merge a branch into ${currentBranch}?`}
-        confirmLabel={merge?.mode === 'abort' ? 'Abort merge' : merge?.mode === 'commit' ? 'Commit to SVN' : 'Merge'}
+        confirmLabel={merge?.mode === 'abort' ? 'Abort merge' : merge?.mode === 'commit' ? 'Commit to SVN' : 'Merge branch'}
         tone={merge?.mode === 'abort' ? 'danger' : 'primary'}
         busy={merge?.busy}
         error={merge?.error || undefined}

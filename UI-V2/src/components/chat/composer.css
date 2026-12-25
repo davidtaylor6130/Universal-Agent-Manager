@@ -2,7 +2,7 @@
 .uam-composer-surface {
   /* Theme-linked edge so the composer never blends into the chat background. */
   border: 1px solid var(--composer-border, color-mix(in srgb, var(--text) 16%, transparent));
-  border-radius: 10px;
+  border-radius: var(--r-md);
   background: var(--surface);
   box-shadow: var(--elev-1);
   overflow: visible;
@@ -87,7 +87,8 @@
 }
 
 .uam-composer-agent {
-  color: hsl(var(--agent-hue) 70% 72%);
+  /* Mixed toward the text colour so the name reads on light and dark surfaces alike. */
+  color: color-mix(in srgb, hsl(var(--agent-hue) 70% 60%) 60%, var(--text));
   display: flex;
   align-items: center;
   gap: 8px;
@@ -121,7 +122,7 @@
   width: 3px;
   height: 3px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--text-3);
 }
 
 .uam-composer-choice {
@@ -132,7 +133,7 @@
   height: 26px;
   padding: 0 8px;
   border: 1px solid transparent;
-  border-radius: 6px;
+  border-radius: var(--r-sm);
   background: color-mix(in srgb, var(--surface-up) 72%, transparent);
   color: var(--text-2);
   font-size: var(--fs-sm);
@@ -174,7 +175,7 @@
 .uam-model-picker-rail-button:disabled { cursor: default; }
 .uam-model-picker-favorite { opacity: 0.85; }
 .uam-model-picker-favorite:hover { opacity: 1; }
-.uam-model-picker .uam-menu-select__option { border-radius: 6px; }
+.uam-model-picker .uam-menu-select__option { border-radius: var(--r-sm); }
 
 /* Options menu: on/off rows use the shared Switch; label and icon are the click target. */
 .uam-cmenu__toggle { cursor: default; }

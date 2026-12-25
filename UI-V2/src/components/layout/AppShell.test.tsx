@@ -27,6 +27,7 @@ vi.mock('./MainPanel', () => ({
 import { AppShell, pushStackedAlert, updateNoticeText } from './AppShell'
 import { moveResourceToCollection } from '../sidebar/CollectionMenuItems'
 import { FILE_MANAGER_NAME } from '../../utils/shortcuts'
+import { VIEWPORT_MENU_Z_INDEX } from '../ui/ViewportMenu'
 import { APP_FAILURE_EVENT, reportAppFailure, reportAppNotice, resolveAppNotice } from '../../utils/appFailure'
 import { retainUnconfirmedFolderChoice, retainUnconfirmedFolderRestart } from '../settings/dataFolderSettings'
 import { setInputValue } from '../../test/composerInput'
@@ -2204,8 +2205,7 @@ describe('AppShell', () => {
       .toBe('Update available: Homelab SSH helper 5.0.0-alpha-13')
   })
 
-  // David explicitly superseded composer-clearance on 2026-10-21: bottom edge, allow covering Send.
-  // Prior R3 collision/R4 clearance receipts and the original test preimage remain immutable evidence.
+  // The bottom right corner is the preferred place, on top of the message box: see docs/ui/notifications.md.
   it('stays at the GUI bottom edge as composers grow and permits covering Send while keeping the rail alignment', async () => {
     vi.useFakeTimers()
     Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
@@ -2223,13 +2223,15 @@ describe('AppShell', () => {
     try {
       act(() => reportAppFailure('A private layout failure', 'Retained detail'))
       const surface = alertSurface()!
-      const send = new DOMRect(1068, 750, 32, 32) // Prior collision is now intentionally permitted.
+      const send = new DOMRect(1068, 750, 32, 32)
       const rect = surface.getBoundingClientRect()
       expect(surface.getAttribute('aria-hidden')).toBeNull()
       expect(surface.style.bottom).toBe('16px')
       expect(rect.bottom).toBe(784)
       expect(rect.right).toBe(1220)
       expect(rect.width).toBe(360)
+      // The model picker and other menus open over a notice, never under it.
+      expect(Number(surface.style.zIndex)).toBeLessThan(VIEWPORT_MENU_Z_INDEX)
       expect(Math.min(rect.right, send.right) - Math.max(rect.left, send.left)).toBeGreaterThan(0)
       expect(Math.min(rect.bottom, send.bottom) - Math.max(rect.top, send.top)).toBeGreaterThan(0)
       expect(fixture.observed.has(dock)).toBe(false)
@@ -2306,7 +2308,7 @@ describe('AppShell', () => {
       expect(surface.getBoundingClientRect().bottom).toBe(284)
       expect(surface.getBoundingClientRect().top).toBeGreaterThanOrEqual(96)
       // The stack (and so one long notice) is capped at 30% of the 300px window, less padding.
-      expect(Number.parseFloat(text.style.maxHeight)).toBe(80)
+      expect(Number.parseFloat(text.style.maxHeight)).toBe(54)
       expect(text.style.overflowY).toBe('auto')
       expect(text.tabIndex).toBe(0)
       expect(text.textContent).toBe(message.trim())

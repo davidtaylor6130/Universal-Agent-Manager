@@ -7,7 +7,7 @@ import { reportAppFailure } from '../../utils/appFailure'
 import { copyTextToClipboard } from '../../utils/copySelection'
 import { WEBHOOKS_ENABLED } from '../../config/buildFeatures'
 import { Button, Chip, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
-import { SettingRow, SettingsField, SettingsLoading, SettingsSection } from './SettingsPrimitives'
+import { LoadFailure, SettingRow, SettingsField, SettingsLoadingRows, SettingsSection } from './SettingsPrimitives'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
 
 export type ScheduleTrigger = { kind: 'interval'; minutes: number } | { kind: 'weekly'; days: number[]; time: string } | { kind: 'webhook'; allowUnsigned: boolean }
@@ -100,7 +100,7 @@ export function describeTrigger(trigger: ScheduleTrigger): string {
   return `${days.map(day => DAY_NAMES[day]).join(', ')} at ${trigger.time}`
 }
 
-const formatWhen = (ms: number) => new Date(ms).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })
+const formatWhen = (ms: number) => new Date(ms).toLocaleString(undefined, { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' })
 
 function describeLastRun(schedule: AutomationSchedule): string {
   const missed = schedule.lastSkipped > 0 ? ` · Skipped ${schedule.lastSkipped} missed ${schedule.lastSkipped === 1 ? 'run' : 'runs'}` : ''
@@ -236,7 +236,7 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
       setSchedules(Array.isArray(response.data.schedules) ? response.data.schedules : [])
       setLoadError('')
     } else {
-      setSchedules(current => current ?? [])
+      if (reportFailure) setSchedules(current => current ?? [])
       // Only the first load decides that schedules are unavailable; a failed background refresh keeps the shown list.
       if (reportFailure) setLoadError(response.error || 'Could not load automation schedules.')
       if (reportFailure) reportAppFailure(`Could not load automation schedules. ${response.error || 'Try again.'}`, '')
@@ -339,9 +339,9 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
 
   return <>
     <SettingsSection title="Schedules" actions={<Button size="sm" variant="secondary" leadingIcon={<Plus size={14} aria-hidden />} disabled={loadError !== ''} onClick={() => open('new')}>New schedule</Button>}>
-      {schedules === null && <SettingsLoading label="Loading automation schedules" rows={2} />}
-      {schedules !== null && loadError !== '' && schedules.length === 0 && <SettingRow title="Schedules unavailable" status={loadError} />}
-      {schedules !== null && loadError === '' && schedules.length === 0 && <SettingRow title={<span style={{ color: 'var(--text-3)' }}>No schedules; they run while UAM is open, even with Phone access off.</span>} />}
+      {schedules === null && <SettingsLoadingRows label="Loading automation schedules" rows={2} />}
+      {schedules !== null && loadError !== '' && schedules.length === 0 && <LoadFailure title="Automation schedules did not load" detail={loadError} onRetry={() => load(true)} />}
+      {schedules !== null && loadError === '' && schedules.length === 0 && <p className="uam-prov-sub">No schedules. They run while UAM is open, even with Phone access off.</p>}
       {schedules?.map(schedule => <SettingRow key={schedule.id} title={schedule.name}
         description={schedule.unavailableReason ? `Not available in this build · ${describeTarget(schedule)}` : `${describeTrigger(schedule.trigger)} · ${describeTarget(schedule)}`}
         status={schedule.unavailableReason || describeStatus(schedule) || undefined}
@@ -359,11 +359,11 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
         actions={WEBHOOKS_ENABLED && revealed ? <>
           {revealed.url && <Button size="sm" variant="secondary" onClick={() => void copy('address', revealed.url)}>{copied === 'address' ? 'Copied' : 'Copy address'}</Button>}
           <Button size="sm" variant="secondary" onClick={() => void copy('secret', revealed.secret)}>{copied === 'secret' ? 'Copied' : 'Copy secret'}</Button>
-          <Button size="sm" onClick={close}>Done</Button>
+          <Button size="sm" variant="primary" onClick={close}>Done</Button>
         </> : <>
           {missingText && <span id="schedule-save-reason" className="mr-auto text-xs" style={{ color: 'var(--text-3)' }}>{missingText}</span>}
-          <Button size="sm" variant="ghost" disabled={busy} onClick={requestClose}>Cancel</Button>
-          <Button size="sm" disabled={busy || !valid || unchanged} aria-describedby={missingText ? 'schedule-save-reason' : undefined} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
+          <Button size="sm" variant="secondary" disabled={busy} onClick={requestClose}>Cancel</Button>
+          <Button size="sm" variant="primary" disabled={busy || !valid || unchanged} aria-describedby={missingText ? 'schedule-save-reason' : undefined} onClick={() => void save()}>{busy ? 'Saving…' : 'Save schedule'}</Button>
         </>}>
         {WEBHOOKS_ENABLED && revealed ? <>
           <Notice tone="warning" dismissible={false} dismissLabel="Dismiss">This secret is shown once. UAM keeps it in this computer's keychain.</Notice>

@@ -4,6 +4,8 @@ Conversation content distinguishes authored text, assistant Markdown/code, reaso
 
 An eligible saved image reserves the thumbnail's height while its preview loads, with the file entry still available. An unavailable preview retains its file entry and any existing recovery action.
 
+Bulleted and numbered lists are set in from the text around them, bullets and numbers included.
+
 Inline LaTeX that only names symbols, such as `$\rightarrow$`, renders as the symbol; other math, money amounts and code keep their source text.
 
 A numbered list keeps the numbers it was written with when sub-bullets or a code block separate its steps, so step 2 is not shown as another 1. In a table cell `\|` is a literal pipe and every other backslash is kept, so Windows paths and patterns read as written.

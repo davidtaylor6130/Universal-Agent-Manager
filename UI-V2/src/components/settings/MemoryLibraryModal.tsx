@@ -1,5 +1,5 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { SaveButton, SettingsField, SettingsLoading } from './SettingsPrimitives'
+import { SaveButton, SettingsField, SettingsLoading, SettingsLoadingRows } from './SettingsPrimitives'
 import './stores.css'
 import './settings-shell.css'
 import { ArrowLeft, ExternalLink, FolderOpen, Globe, Plus, RefreshCw, Search, Trash2, X, type LucideIcon } from 'lucide-react'
@@ -413,7 +413,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     if (!embedded) return null
     return memoryLibraryError
       ? <Notice tone="error" dismissible={false} dismissLabel="Dismiss" title="The memory library did not open"
-          actions={<Button size="sm" onClick={() => void openAllMemoryLibrary()}>Try again</Button>}>{memoryLibraryError}</Notice>
+          actions={<Button size="sm" onClick={() => void openAllMemoryLibrary()}>Retry</Button>}>{memoryLibraryError}</Notice>
       : <SettingsLoading label="Loading memory library" rows={3} />
   }
 
@@ -627,7 +627,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
         </Disclosure>
 
         <div className="flex items-center justify-end gap-2">
-          <Button variant="ghost" size="sm" disabled={submitting} onClick={requestClose}>Cancel</Button>
+          <Button variant="secondary" size="sm" disabled={submitting} onClick={requestClose}>Cancel</Button>
           <SaveButton
             saving={submitting}
             pendingLabel="Saving..."
@@ -677,7 +677,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
       {selectedLocation.categories.map(({ label, entries }) => (
         <section key={`${selectedLocation.key}:${label}`}>
           <div className="mb-1 flex items-baseline justify-between gap-2 px-3">
-            <div className="uam-set-section__title">{label}</div>
+            <div className="uam-label uam-set-section__title">{label}</div>
             <span className="text-xs tabular-nums" style={{ color: 'var(--text-3)' }}>{entries.length}</span>
           </div>
           <div className="grid">
@@ -690,7 +690,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                 <span className="uam-memory-row__meta" title={entry.lastObserved || undefined}>{entry.lastObserved ? formatObserved(entry.lastObserved) : ''}</span>
                 <div className="uam-memory-row__actions">
                   <IconButton size="sm" icon={<ExternalLink size={14} />} label={`Reveal ${entry.title} file`} onClick={() => void revealMemoryEntry(entry.id)} />
-                  <IconButton size="sm" icon={<Trash2 size={14} />} label={`Delete ${entry.title}`} variant="danger" onClick={() => setPendingDeleteEntryId(entry.id)} />
+                  <IconButton size="sm" icon={<X size={14} />} label={`Delete ${entry.title}`} onClick={() => setPendingDeleteEntryId(entry.id)} />
                 </div>
               </div>
             ))}
@@ -714,7 +714,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
     if (isAdding) return addForm
     if (viewingEntry) return detailView
     // A refresh keeps the shown list in place; the skeleton is only for a list not read yet.
-    if (loadingView && !hasEntries) return <SettingsLoading label="Loading memory library" rows={4} />
+    if (loadingView && !hasEntries) return <SettingsLoadingRows label="Loading memory library" rows={4} />
     if (!hasEntries && selectedFailure) return unreadableView
     if (!hasEntries) return memoryLibraryError ? null : emptyView
     return listView
@@ -769,7 +769,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
         aria-modal={embedded ? undefined : true}
         aria-label={memoryTitle}
         tabIndex={-1}
-        className={embedded ? "uam-set-card uam-set-card--flush flex flex-col min-h-0 h-full" : "flex w-full max-w-6xl flex-col overflow-hidden rounded-xl border border-[var(--border-bright)] bg-[var(--surface)] shadow-[var(--elev-3)] h-[min(780px,calc(100vh-2rem))]"}
+        className={embedded ? "uam-set-card uam-set-card--flush flex flex-col min-h-0 h-full" : "flex w-full max-w-6xl flex-col overflow-hidden rounded-lg border border-[var(--border-bright)] bg-[var(--surface)] shadow-[var(--elev-3)] h-[min(780px,calc(100vh-2rem))]"}
         style={embedded ? { minHeight: 0 } : undefined}
       >
         {!embedded && <div
@@ -806,7 +806,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                   return (
                     <Reveal key={collection.id} open={locations.length > 0}>
                       <div className="mt-3">
-                        <div className="uam-set-section__title uam-store-truncate px-2 py-1" title={collection.name}>{collection.name}</div>
+                        <div className="uam-label uam-set-section__title uam-store-truncate px-2 py-1" title={collection.name}>{collection.name}</div>
                         <div className="grid gap-0.5">
                           {locations.map((location) => listNavItem(location, FolderOpen))}
                         </div>
@@ -816,7 +816,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
                 })}
                 <Reveal open={unassignedLocations.length > 0}>
                   <div className="mt-3">
-                    <div className="uam-set-section__title px-2 py-1">Workspaces</div>
+                    <div className="uam-label uam-set-section__title px-2 py-1">Workspaces</div>
                     {unassignedLocations.map((location) => listNavItem(location, FolderOpen))}
                   </div>
                 </Reveal>
@@ -825,17 +825,17 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
           </aside>
 
           <div className="flex min-h-0 min-w-0 flex-col">
-            <div className="shrink-0 px-4" style={{ height: 'var(--pane-header-h)' }}>
-              <Swap swapKey={toolbarKey} className="h-full">
+            <div className="uam-store-toolbar">
+              <Swap swapKey={toolbarKey} className="h-full min-w-0 flex-1">
                 <div className="flex h-full items-center gap-2">{toolbar}</div>
               </Swap>
             </div>
 
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto px-4 pb-4">
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto p-4">
               {errorPresence.mounted && (
                 <div data-state={errorPresence.closing ? 'closed' : 'open'} className="uam-presence mb-4">
                   <Notice tone="error" dismissLabel="Dismiss memory error" onDismiss={() => useAppStore.setState({ memoryLibraryError: '' })}
-                    actions={<Button size="sm" variant="ghost" disabled={memoryLibraryLoading} onClick={() => void refreshMemoryLibrary()}>Try again</Button>}>
+                    actions={<Button size="sm" disabled={memoryLibraryLoading} onClick={() => void refreshMemoryLibrary()}>Retry</Button>}>
                     {lastError.current}
                   </Notice>
                 </div>

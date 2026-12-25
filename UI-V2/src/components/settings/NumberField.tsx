@@ -33,7 +33,7 @@ export function NumberField({ label, value, min, max, step = 1, unit, onCommit }
           // Focus stays here: a blur would still see the typed text and commit it. An unchanged field leaves Escape to the page.
           if (event.key === 'Escape' && draft !== String(value)) { event.preventDefault(); setDraft(String(value)) }
         }}
-        className="uam-field w-full tabular-nums" style={{ height: 34, paddingRight: unit ? 64 : undefined, ...(invalid ? { borderColor: 'var(--error)' } : {}) }} />
+        className="uam-field w-full tabular-nums" style={{ paddingRight: unit ? 64 : undefined, ...(invalid ? { borderColor: 'var(--error)' } : {}) }} />
     </Tooltip>
     {unit && <span aria-hidden className="pointer-events-none absolute right-3 text-xs" style={{ color: 'var(--text-3)' }}>{unit}</span>}
     <span id={rangeId} className="sr-only">{range}</span>

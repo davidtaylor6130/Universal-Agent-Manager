@@ -49,10 +49,24 @@ Import from `components/settings/SettingsPrimitives`:
 - `SettingRow`: title and concise consequence on the left, control on the right; observed state uses its status line and expanded details appear below. The row links its description and status to the control (or its radio/button group) with `aria-describedby`.
 - `SaveButton`: the settings save action; while `saving` it shows the pending label, sets `aria-busy` and announces the label in a polite live region.
 - `SettingsField`: label above a wide input for paths, multiline text or multi-field forms.
-- `SettingsLoading`: the shared loading skeleton with a visible, accessible loading label, including when motion is disabled.
-- Text inputs use the themed `uam-field` class (theme-token background, text and border), which dims and shows a not-allowed cursor while disabled. A box for longer text adds `uam-field--area`, and `uam-field--grow` when it should start at four lines and grow with its text.
+- `SettingsLoading`: the shared loading skeleton with a visible, accessible loading label, including when motion is disabled. `SettingsLoadingRows` draws the same rows inside a section whose heading and card are already on screen, so a card never sits inside a card.
+- Text inputs everywhere, not only in Settings, use the themed `uam-field` class: 32px high, 12px text, `--r-md` radius and a `--border-bright` edge, the same height, radius and edge as a MenuSelect trigger so mixed form rows line up. Multiline inputs add `uam-field--area`. It dims and shows a not-allowed cursor while disabled. A box for longer text adds `uam-field--area`, and `uam-field--grow` when it should start at four lines and grow with its text.
 - Legacy `SectionCard` already uses the shared language; prefer the row and field primitives when extending it.
+
+An empty list in Settings is one muted sentence in its card (`uam-prov-sub`), such as "No remote hosts yet."; the add action stays in the section header. A full-page library shows the sentence centred with its primary add button.
 
 [Settings layout](settings.md) owns how these are assembled. [Source](../../UI-V2/src/components/settings/SettingsPrimitives.tsx).
 
 Close, dismiss and remove controls use the lucide `X` icon directly inside the button. They are neutral at rest and turn red (`--error-dim` background, error-tinted icon) on hover and keyboard focus; one shared rule in `index.css` applies this to every such button, so features never colour close buttons themselves.
+
+A step inside a card or panel (a new skill, a new memory, adding an MCP server) starts with an icon-only back arrow beside the step's title; leaving a whole page uses a quiet text button that names where it goes, such as Back to hosts. A list of ways to start is divided one-line rows with a small icon, a label, a muted hint and a chevron.
+
+A read that fails where its content would be shows the error Notice there with a secondary Retry button, as Usage, Memory store, Skills, automation tokens and schedules, permissions, the commit panel and chat history do. In a settings card that is LoadFailure. Its title names what is missing ("Usage did not load") and the reason follows as the body. While a list has not been read yet it shows its loading state, never its empty message.
+
+The same action keeps the same icon everywhere: importing is Download, exporting is Upload, refreshing is RefreshCw, closing is X and changing an icon is SmilePlus. Row actions end with the X that removes the row. The commit, updates and notifications panels share one header: `--pane-header-h` tall, a leading icon, a small semibold title, then Refresh and X.
+
+A row or chip that removes or deletes its own item uses that same `X`. The bin icon belongs to a menu item labelled Delete, or to a single Delete icon that acts on the item currently open or selected rather than on a list row.
+
+Dialog footers use small buttons in one order: Cancel (secondary) first, any middle choice next, the primary or danger action last. A confirmation names what it does with a verb and its object, such as "Delete rule" or "Remove adapter", never a bare "Delete". Inline sidebar forms follow the same order, right-aligned.
+
+Dialogs opened from a Settings page carry the Settings look of Switch and StatusDot automatically: Overlay reads `SettingsScopeContext`, which the Settings view provides. The New chat routing dialog and the standalone `/skills` window stay outside it.
