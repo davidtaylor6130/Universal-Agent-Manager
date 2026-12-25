@@ -38,6 +38,7 @@
 #include <chrono>
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <sstream>
 #include <set>
 #include <stdexcept>
@@ -673,6 +674,143 @@ namespace uam
 			    (config.find("[remote \"svn\"]") != std::string::npos || config.find("\tsource = svn\n") != std::string::npos);
 		}
 
+		/// The folder of the repository a checkout belongs to: its own, or for a linked worktree the one its `.git` file names.
+		std::filesystem::path RepositoryOfCheckout(const std::filesystem::path& checkout)
+		{
+			std::string pointer;
+			if (uam::paths::IsDirectoryNoThrow(checkout / ".git")) return checkout;
+			if (!io::TryReadTextFile(checkout / ".git", pointer, 64 * 1024) || !pointer.starts_with("gitdir: ")) return {};
+			// Git writes a relative name when `worktree.useRelativePaths` is on.
+			const std::filesystem::path linked = (checkout / paths::PathFromUtf8(uam::strings::Trim(pointer.substr(8)))).lexically_normal();
+			return linked.parent_path().filename() == "worktrees" ? linked.parent_path().parent_path().parent_path() : std::filesystem::path();
+		}
+
+		constexpr std::string_view kSvnKeepsHeading = "# Written by UAM: SVN's rules above do not cover these, because SVN tells upper and lower case apart.";
+		constexpr std::string_view kSvnKeepsEnd = "# End of UAM's list.";
+
+		/// An exclude file without the list UAM wrote into it. All else stays, also what a person or agent added in or below that
+		/// list, or saved with other line ends.
+		std::string WithoutSvnKeepsList(const std::string& text)
+		{
+			std::string rules, line;
+			bool listed = false;
+			for (std::istringstream lines(text); std::getline(lines, line);)
+			{
+				const std::string_view rule = std::string_view(line).substr(0, line.ends_with('\r') ? line.size() - 1 : line.size());
+				const bool heading = rule == kSvnKeepsHeading, end = rule == kSvnKeepsEnd;
+				if (!heading && !end && !(listed && rule.starts_with("!/"))) rules += line + "\n";
+				listed = heading || (listed && !end);
+			}
+			return rules;
+		}
+
+		/// The person's own ignore list for every repository, where their Git looks for it. Empty without one.
+		std::filesystem::path PersonalGitIgnoreFile(const std::filesystem::path& worktree, std::stop_token stop)
+		{
+			std::string name;
+			const char* config_home = std::getenv("XDG_CONFIG_HOME");
+			if (GitOutput(worktree, "config --type=path --get core.excludesFile", &name, nullptr, stop)) {}
+			else if (config_home != nullptr && *config_home != '\0') name = std::string(config_home) + "/git/ignore";
+			// Git itself names its home folder, which on Windows is not always the profile folder.
+			else (void)GitOutput(worktree, "-c " + uam::shell::EscapeArg("uam.ignores=~/.config/git/ignore") + " config --type=path --get uam.ignores", &name, nullptr, stop);
+			if (name.empty()) return {};
+			std::error_code ec;
+			const std::filesystem::path file = worktree / paths::PathFromUtf8(name);
+			return std::filesystem::is_regular_file(file, ec) ? file : std::filesystem::path();
+		}
+	}
+
+	bool ShowNewFilesOnlyGitIgnores(const std::filesystem::path& worktree, std::string* error_out, std::stop_token stop)
+	{
+		const std::filesystem::path repository = RepositoryOfCheckout(worktree);
+		std::string config, text;
+		// Only UAM's own copies: a person's repository can have a remote named `svn` too.
+		if (!IsManagedSnapshotRepository(repository.parent_path().parent_path().parent_path(), repository) || !IsSvnSnapshot(repository) || !io::TryReadTextFile(repository / ".git" / "config", config, 64 * 1024) ||
+		    config.find("\tignorecase = true\n") == std::string::npos) return true;
+		const std::filesystem::path info = repository / ".git" / "info", exclude = info / "exclude";
+		if (!uam::paths::PathExistsNoThrow(exclude)) return true;
+		const auto failed = [&] { if (error_out != nullptr) *error_out = "Could not check which new files SVN's ignore rules cover."; return false; };
+		if (!io::TryReadTextFile(exclude, text, 16 * 1024 * 1024)) return failed();
+		const std::string rules = WithoutSvnKeepsList(text);
+		// The exceptions are found anew each time: a later `build` in the place of an earlier `Build` is ignored again.
+		static std::atomic<unsigned> trials{0};
+		const std::string number = std::to_string(trials++);
+		const std::filesystem::path trial = info / ("exclude.trial-" + number), list = info / ("exclude.list-" + number);
+		const auto quoted = [](const std::filesystem::path& path) { return uam::shell::EscapeArg(uam::paths::Utf8PathString(uam::paths::AbsolutePathNoThrow(path))); };
+		// Into a file, because the object files of a large project are more than UAM reads from a command.
+		const auto ignored = [&](const char* ignore_case, const std::filesystem::path& by, std::vector<std::string>& paths)
+		{
+			std::string names;
+			if (!CommandSucceeded(RunCommand(BuildGitCommandInDirectory(worktree, "--no-optional-locks -c core.ignorecase=" + std::string(ignore_case) +
+			    " ls-files --others --ignored --directory -z --exclude-from=" + quoted(by) + " > " + quoted(list)), kVcsCommandTimeoutMs, stop)) ||
+			    !io::TryReadTextFile(list, names, 256 * 1024 * 1024)) return false;
+			paths = GitPathList(names);
+			return true;
+		};
+		std::string exceptions;
+		std::set<std::string> excepted, opened;
+		// The outermost folder that has no exception yet, and nothing below it before the next look: Git does not look inside an
+		// ignored folder, and what a rule of SVN covers inside it must stay ignored.
+		const auto except = [&](const std::string& path)
+		{
+			for (std::size_t end = path.find('/'); ; end = path.find('/', end + 1))
+			{
+				const std::string part = path.substr(0, end);
+				if (opened.contains(part)) return;
+				if (excepted.insert(part).second)
+				{
+					opened.insert(part);
+					std::string line = "!" + ExcludeLine(paths::PathFromUtf8(part));
+					// A name can hold a line break, which a rule cannot; `?` stands for any one character.
+					std::ranges::replace_if(line, [](const char ch) { return ch == '\n' || ch == '\r'; }, '?');
+					exceptions += line + "\n";
+					return;
+				}
+				if (end == std::string::npos || end + 1 == path.size()) return;
+			}
+		};
+		const bool found = [&]
+		{
+			// UAM's exceptions would win from the person's own list, so what that covers, such as `node_modules`, gets none.
+			std::vector<std::string> by_person;
+			bool person_read = false;
+			// Look again until nothing is new.
+			for (std::size_t before = std::string::npos; before != excepted.size();)
+			{
+				before = excepted.size();
+				opened.clear();
+				std::vector<std::string> by_git, by_svn;
+				if (!io::WriteTextFile(trial, rules + exceptions) || !ignored("true", trial, by_git)) return false;
+				if (by_git.empty()) return true;
+				if (!ignored("false", trial, by_svn)) return false;
+				if (by_git == by_svn) return true;
+				if (!person_read)
+				{
+					const std::filesystem::path personal = PersonalGitIgnoreFile(worktree, stop);
+					if (!personal.empty() && !ignored("true", personal, by_person)) return false;
+					person_read = true;
+				}
+				std::set<std::string> stays(by_svn.begin(), by_svn.end());
+				stays.insert(by_person.begin(), by_person.end());
+				for (const std::string& path : by_git)
+				{
+					bool covered = stays.contains(path);
+					for (std::size_t end = path.find('/'); !covered && end != std::string::npos; end = path.find('/', end + 1)) covered = stays.contains(path.substr(0, end + 1));
+					if (!covered) except(path);
+				}
+			}
+			return true;
+		}();
+		std::error_code ec;
+		std::filesystem::remove(trial, ec);
+		std::filesystem::remove(list, ec);
+		if (!found) return failed();
+		const std::string updated = exceptions.empty() ? rules : rules + std::string(kSvnKeepsHeading) + "\n" + exceptions + std::string(kSvnKeepsEnd) + "\n";
+		return updated == text || (exceptions.empty() && rules == text + "\n") || io::WriteTextFile(exclude, updated) || failed();
+	}
+
+	namespace
+	{
 		/// The folder inside the surrounding repository that a snapshot's patch belongs to, as `git apply` options. Without
 		/// it Git skips every file of a patch applied below a repository's own folder and still reports success.
 		bool SnapshotPatchFolder(const std::filesystem::path& source, std::string& options, std::string& error)
@@ -1001,12 +1139,13 @@ namespace uam
 		/// An exclude pathspec makes `git add` fail when the folder is itself git-ignored, so stage everything and unstage the copies.
 		bool StageOutsideAttachmentCopies(const std::filesystem::path& repo, std::string* error_out, std::stop_token stop_token = {})
 		{
-			return GitCommand(repo, "add -A", error_out, stop_token) && GitCommand(repo, "reset -q -- .UAM/attachments", error_out, stop_token);
+			return ShowNewFilesOnlyGitIgnores(repo, error_out, stop_token) && GitCommand(repo, "add -A", error_out, stop_token) && GitCommand(repo, "reset -q -- .UAM/attachments", error_out, stop_token);
 		}
 
 		/// Every changed, new or conflicted file that no commit in `repo` holds yet, attachment copies aside.
 		bool UncommittedFiles(const std::filesystem::path& repo, std::vector<std::string>& files, std::string& error, std::stop_token stop_token = {})
 		{
+			if (!ShowNewFilesOnlyGitIgnores(repo, &error, stop_token)) return false;
 			const ProcessExecutionResult status = RunCommand(BuildGitCommandInDirectory(repo, "status --porcelain=v1 -z --no-renames --untracked-files=all" + OutsideAttachmentCopies()), kVcsCommandTimeoutMs, stop_token);
 			if (!CommandSucceeded(status) || status.output_truncated)
 			{
@@ -1027,6 +1166,7 @@ namespace uam
 			}
 
 			std::string status;
+			if (!ShowNewFilesOnlyGitIgnores(repo, error_out, stop_token)) return false;
 			// Named, so `status.showUntrackedFiles=no` in the user's own Git settings never hides new files.
 			if (!GitOutput(repo, "status --porcelain --untracked-files=normal" + pathspec, &status, error_out, stop_token))
 			{

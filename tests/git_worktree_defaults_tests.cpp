@@ -226,6 +226,129 @@ UAM_TEST(SvnSnapshotIgnoresWhatSvnWouldIgnoreLater)
 	}
 }
 
+UAM_TEST(SvnSnapshotKeepsNewFilesWhoseNameDiffersFromAnIgnoredOneOnlyInCase)
+{
+	const ScopedCleanSvnStatus clean_svn;
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-worktree-svn-ignore-case");
+	const fs::path source = temp.root / "source";
+	fs::create_directories(source / ".svn");
+	UAM_ASSERT(uam::io::WriteTextFile(source / "code.txt", "code\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(source / "Tools" / "old.txt", "versioned\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli", false);
+	chat.id = "svn-ignore-case";
+	chat.workspace_directory = source.string();
+	chat.messages.push_back(Message{MessageRole::User, "Build"});
+	chat.messages.push_back(Message{MessageRole::Assistant, "Done"});
+	chat.messages.push_back(Message{MessageRole::User, "Again"});
+	chat.messages.push_back(Message{MessageRole::Assistant, "Done"});
+	const uam::GitWorktreeService service;
+	const uam::GitWorktreeOperationResult created = service.CreateForChat(app, chat);
+	if (!created.ok) throw TestFailure(created.message);
+	const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+	const auto output = [&](const std::string& arguments)
+	{
+		return uam::strings::Trim(PlatformServicesFactory::Instance().process_service.ExecuteCommand("git -C " + ShellQuoteForTest(worktree.string()) + " " + arguments, 10000).output);
+	};
+	// Git's own setting on a disk that ignores case, so the test means the same on Linux.
+	output("config core.ignorecase true");
+	const fs::path exclude = fs::path(output("rev-parse --path-format=absolute --git-common-dir")) / "info" / "exclude";
+	const std::string rules = "build\ntools\nout\n*.gen\ntools.db\n";
+	// The person's own ignore list, which UAM leaves alone.
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "personal-ignores", ".env\n.idea/\nnode_modules/\nTools.db\n"));
+	output("config core.excludesFile " + ShellQuoteForTest((temp.root / "personal-ignores").string()));
+	UAM_ASSERT(uam::io::WriteTextFile(exclude, rules));
+	const auto write = [&](std::initializer_list<const char*> names) { for (const char* name : names) UAM_ASSERT(uam::io::WriteTextFile(worktree / name, std::string(name) + "\n")); };
+	const auto checkpoint = [&](const int message)
+	{
+		const uam::GitTurnCheckpointResult result = service.CreateTurnCheckpoint(app, chat, message);
+		if (!result.changed) throw TestFailure(result.message);
+		return output("show --name-only --format= HEAD");
+	};
+
+	// Nothing but such files: the turn still changed something.
+	write({"Build/a.txt", "Build/OUT/b.txt", "Build/x.gen", "Build/y.GEN", "Tools/new.txt", "docs/out/c.txt", "Build/.env", "Build/.idea/w.xml", "node_modules/a/Build/i.js", "node_modules/a/index.js", "Tools.db"});
+	const std::string first = checkpoint(1);
+	if (first != "Build/OUT/b.txt\nBuild/a.txt\nBuild/y.GEN\nTools/new.txt") throw TestFailure(first);
+	UAM_ASSERT(uam::io::ReadTextFile(exclude).starts_with(rules));
+
+	std::string reason;
+	if (!service.CanCheckpointTurn(app, chat, &reason)) throw TestFailure(reason);
+
+	// Rules a person or agent adds to the copy stay, inside UAM's list, below it and without a last line break too.
+	write({"Build/OUT/new/OUT/e.txt"});
+	UAM_ASSERT(!service.CanCheckpointTurn(app, chat));
+	std::string edited = uam::io::ReadTextFile(exclude);
+	UAM_ASSERT(edited.find("\n# End of UAM") != std::string::npos);
+	edited.insert(edited.find("# End of UAM"), "inside.txt\n");
+	UAM_ASSERT(uam::io::WriteTextFile(exclude, edited + "notes.txt"));
+	write({"notes.txt", "inside.txt"});
+	UAM_ASSERT(!service.CanCheckpointTurn(app, chat));
+	fs::remove_all(worktree / "Build" / "OUT" / "new");
+	if (!service.CanCheckpointTurn(app, chat, &reason)) throw TestFailure(reason);
+	const std::string kept_text = "\n" + uam::io::ReadTextFile(exclude);
+	for (const std::string rule : {"build", "tools", "out", "*.gen", "tools.db", "inside.txt", "notes.txt"}) if (kept_text.find("\n" + rule + "\n") == std::string::npos) throw TestFailure(kept_text);
+
+	// A new file beside versioned ones of such a folder, and the changes panel before the next checkpoint.
+	write({"Build/later.txt"});
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(app, chat);
+	UAM_ASSERT_EQ(status.error, std::string());
+	UAM_ASSERT(std::ranges::any_of(status.changed_files, [](const uam::VcsChangedFile& file) { return file.path == "Build/later.txt"; }));
+	const std::string second = checkpoint(3);
+	if (second != "Build/later.txt") throw TestFailure(second);
+
+	// What was excepted once is ignored again when it has the ignored name itself.
+	fs::remove_all(worktree / "docs");
+	write({"docs/Out/d.txt"});
+	UAM_ASSERT(!service.CanCheckpointTurn(app, chat));
+	fs::remove_all(worktree / "docs");
+	write({"docs/out/d.txt"});
+	if (!service.CanCheckpointTurn(app, chat, &reason)) throw TestFailure(reason);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(exclude).find("ocs"), std::string::npos);
+	for (const fs::directory_entry& entry : fs::directory_iterator(exclude.parent_path())) UAM_ASSERT_EQ(entry.path().filename().string(), std::string("exclude"));
+}
+
+UAM_TEST(NewFilesOnlyGitIgnoresLeavesThePersonsOwnRepositoryAloneAndFollowsRelativeWorktrees)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-svn-ignore-case-owner");
+	// The person's ignore list in Git's usual place, with no setting that names it.
+	ScopedEnvVar home("HOME", (temp.root / "home").string()), config_home("XDG_CONFIG_HOME", "");
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "home" / ".config" / "git" / "ignore", "node_modules/\n"));
+	const std::string rules = "build\n";
+	const auto make = [&](const fs::path& repository)
+	{
+		fs::create_directories(repository);
+		const auto git = [&](const std::string& arguments) { UAM_ASSERT(RunTestCommand("git -C " + ShellQuoteForTest(repository.string()) + " " + arguments)); };
+		git("init -q");
+		git("config user.name Test");
+		git("config user.email test@example.invalid");
+		git("config core.ignorecase true");
+		git("remote add svn https://example.invalid/project");
+		git("commit -q --allow-empty -m start");
+		UAM_ASSERT(uam::io::WriteTextFile(repository / ".git" / "info" / "exclude", rules));
+		UAM_ASSERT(uam::io::WriteTextFile(repository / "Build" / "a.txt", "new\n"));
+	};
+	std::string error;
+	const fs::path own = temp.root / "project";
+	make(own);
+	UAM_ASSERT(uam::ShowNewFilesOnlyGitIgnores(own, &error));
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(own / ".git" / "info" / "exclude"), rules);
+
+	const fs::path copy = temp.root / "worktrees" / "1a" / "managed-repository-2b", worktree = temp.root / "worktrees" / "1a" / "chat";
+	make(copy);
+	UAM_ASSERT(RunTestCommand("git -C " + ShellQuoteForTest(copy.string()) + " worktree add -q --detach " + ShellQuoteForTest(worktree.string())));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "Build" / "a.txt", "new\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "node_modules" / "Build" / "i.js", "installed\n"));
+	// As Git writes it with `worktree.useRelativePaths`.
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / ".git", "gitdir: ../managed-repository-2b/.git/worktrees/chat\n"));
+	UAM_ASSERT(uam::ShowNewFilesOnlyGitIgnores(worktree, &error));
+	const std::string shown = uam::io::ReadTextFile(copy / ".git" / "info" / "exclude");
+	if (shown.find("\n!/Build\n") == std::string::npos || shown.find("node_modules") != std::string::npos) throw TestFailure(shown);
+}
+
 UAM_TEST(ManagedSnapshotPolicySeparatesSvnAndPlainFoldersBeforeOwnedIntent)
 {
 	UAM_ASSERT(GitAvailableForTests());

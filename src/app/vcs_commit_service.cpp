@@ -2357,6 +2357,7 @@ namespace uam
 
 			void PopulateLocalStatus(const VcsStatusRequest& request, const std::filesystem::path& workspace, const std::filesystem::path& root, VcsCommitStatus& status) const override
 			{
+				if (!request.context_only && !ShowNewFilesOnlyGitIgnores(root, &status.error)) return;
 				const std::string ref = uam::strings::Trim(request.comparison_ref);
 				if (ref == "chat") PopulateChatComparisonDetails(request.app, request.chat, status, root, request.include_line_stats);
 				else if (!ref.empty() && !IsGitObjectId(ref)) status.error = "The saved chat comparison point is invalid.";
