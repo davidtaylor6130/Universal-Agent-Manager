@@ -2228,6 +2228,37 @@ UAM_TEST(ChoosingAModelThatNamesItsEffortForgetsTheSavedEffort)
 	UAM_ASSERT(ChatRepository::LoadLocalChats(temp.root).front().provider_option_choices.empty());
 }
 
+UAM_TEST(ChoosingTheProvidersModelOptionSetsTheChatsOwnModel)
+{
+	// The phone's provider options also list the model, by the ID the provider gave it.
+	for (const bool known : {true, false})
+	{
+		TempDir temp("uam-model-option");
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession chat = HandlerChat("opencode-model-option");
+		chat.provider_id = uam::provider_ids::kOpenCodeCli;
+		chat.model_id = "vendor/one";
+		app.chats.push_back(chat);
+		if (known)
+		{
+			auto session = std::make_unique<uam::AcpSessionState>();
+			session->chat_id = chat.id;
+			session->provider_id = chat.provider_id;
+			session->available_config_options.push_back({.id = "llm", .category = "model", .current_value = "vendor/one", .choices = {{"vendor/one", "One", ""}, {"vendor/two", "Two", ""}}});
+			app.acp_sessions.push_back(std::move(session));
+		}
+		auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler, "setAcpConfigOption", {{"chatId", chat.id}, {"configId", known ? "llm" : "model"}, {"value", "vendor/two"}}, callback));
+		UAM_ASSERT_EQ(callback->successes, 1);
+		const ChatSession saved = ChatRepository::LoadLocalChats(temp.root).front();
+		UAM_ASSERT_EQ(saved.model_id, std::string("vendor/two"));
+		UAM_ASSERT(saved.provider_option_choices.empty());
+	}
+}
+
 // Native child lineage handler packet: existing tests above remain unchanged.
 namespace
 {
