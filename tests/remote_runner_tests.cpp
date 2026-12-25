@@ -10504,6 +10504,39 @@ UAM_TEST(AcpRemoteMessageSentWhileTheHostIsAwayLeavesTheChatUsable)
 	}
 }
 
+UAM_TEST(AcpRemoteDropAsATurnEndsDoesNotReplayItsAnswerIntoTheNextTurn)
+{
+	const std::string answer = R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private-native-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Previous answer."}}}})";
+	const std::string result = R"({"jsonrpc":"2.0","id":7,"result":{"stopReason":"end_turn"}})";
+	RemoteDropFixture fixture("while [ ! -e \"$UAM_TEST_HELPER_STARTED.go\" ]; do sleep 0.02; done; printf '%s\\n' '" + answer + "' '" + result +
+	    "'; : > \"$UAM_TEST_HELPER_STARTED.done\"; ");
+	uam::AcpSessionState& session = fixture.session;
+	fixture.chat.messages.push_back({.role = MessageRole::User, .content = "Previous message"});
+	session.processing = true;
+	session.lifecycle_state = "processing";
+	session.turn_serial = 1;
+	session.turn_first_user_message_index = session.turn_user_message_index = static_cast<int>(fixture.chat.messages.size()) - 1;
+	session.prompt_request_id = 7;
+	session.next_request_id = 8;
+	session.pending_request_methods[7] = "session/prompt";
+	fixture.chat.remote_turn_reconnect_pending = true;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.chat));
+	// The finished turn's output arrived, and the connection dropped before the marker that confirms it.
+	fixture.DropConnection();
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.remote.temp.root / "helper-started.go", ""));
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (!fs::exists(fixture.remote.temp.root / "helper-started.done") && std::chrono::steady_clock::now() < deadline)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	session.stdout_buffer = answer + "\n" + result + "\n";
+	for (int poll = 0; session.running && poll < 100; ++poll) (void)uam::PollAllAcpSessions(fixture.app);
+	UAM_ASSERT(!session.processing && !session.running);
+	UAM_ASSERT_EQ(fixture.chat.messages.back().content, std::string("Previous answer."));
+	UAM_ASSERT_EQ(fixture.chat.remote_delivered_stdout_cursor, answer.size() + result.size() + 2);
+	fixture.SendAndAssertAnswered("Sent after the turn ended");
+	UAM_ASSERT_EQ(std::ranges::count(fixture.chat.messages, std::string("Previous answer."), &Message::content), 1);
+	fixture.SendAndAssertAnswered("Sent as the next message");
+}
+
 UAM_TEST(AcpModelDiscoveryRefusesKnownIncompatibleVersionWithoutStartingASession)
 {
 	TempDir temp("uam-discovery-known-incompatible");

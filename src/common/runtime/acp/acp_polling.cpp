@@ -40,6 +40,8 @@ namespace uam::acp_detail
 		constexpr std::uint64_t kBytesPerMiB = 1024ull * 1024;
 		constexpr double kFatalTransportReconnectDelaySeconds = 0.25;
 		constexpr std::string_view kRemoteAttachedMethod = "uam/remoteAttached";
+		// The proxy writes this line itself, so it is not part of the provider's output.
+		constexpr std::string_view kRemoteAttachedLine = R"({"jsonrpc":"2.0","method":"uam/remoteAttached"})";
 
 		void SettleRemoteMaintenance(AppState& app, AcpSessionState& session, ChatSession& chat)
 		{
@@ -308,6 +310,18 @@ namespace uam::acp_detail
 			return std::string(line);
 		}
 
+		/// <summary>Counts handled provider output. Outside a turn its position is kept on the chat at once: if the connection
+		/// drops before the marker is acknowledged, the helper must not send a finished answer again into the next turn.</summary>
+		void RecordRemoteOutputPosition(AcpSessionState& session, ChatSession& chat, std::size_t bytes)
+		{
+			if (session.remote_output_delivery_token.empty() || !chat.remote_process_exists) return;
+			session.remote_consumed_stdout_cursor += bytes;
+			// A waiting request is still replayed on purpose, and an unfinished turn is replayed up to its saved position.
+			if (session.processing || session.prompt_request_id != 0 || uam::AcpSessionIsWaitingForInput(session) ||
+			    session.claude_self_started_turn || session.remote_source_exit_reported) return;
+			chat.remote_delivered_stdout_cursor = std::max(chat.remote_delivered_stdout_cursor, session.remote_consumed_stdout_cursor);
+		}
+
 		BufferedStdoutResult ProcessBufferedAcpStdout(
 		    AppState& app,
 		    AcpSessionState& session,
@@ -343,6 +357,7 @@ namespace uam::acp_detail
 					result.changed = ProcessAcpLine(app, session, chat, body, browser) || result.changed;
 					if (was_running && !session.running)
 						break;
+					if (body != kRemoteAttachedLine) RecordRemoteOutputPosition(session, chat, frame.consumed_bytes);
 					continue;
 				}
 				const std::size_t newline_pos = FindBufferedAcpNewline(session, consumed);
@@ -358,6 +373,7 @@ namespace uam::acp_detail
 				if (const std::optional<RemoteOutputMarker> marker =
 				        ParseRemoteOutputMarker(session, line))
 				{
+					session.remote_consumed_stdout_cursor = marker->stdout_cursor;
 					session.pending_remote_stdout_cursor = marker->stdout_cursor;
 					session.pending_remote_stderr_cursor = marker->stderr_cursor;
 					session.pending_remote_output_ack_line = marker->ack_line;
@@ -408,6 +424,7 @@ namespace uam::acp_detail
 				{
 					break;
 				}
+				if (line != kRemoteAttachedLine) RecordRemoteOutputPosition(session, chat, line.size() + 1);
 			}
 
 			if (consumed != 0)

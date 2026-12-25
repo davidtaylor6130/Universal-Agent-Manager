@@ -1164,6 +1164,8 @@ namespace uam
 		std::uintmax_t pending_remote_stdout_cursor = 0;
 		std::uintmax_t pending_remote_stderr_cursor = 0;
 		std::uintmax_t remote_consumed_stderr_cursor = 0;
+		/// Provider output position reached by the lines already handled; it can be ahead of the last output marker.
+		std::uintmax_t remote_consumed_stdout_cursor = 0;
 		std::string pending_remote_source_exit_ack_line;
 		bool remote_source_exit_reported = false;
 		int remote_source_exit_code = -1;

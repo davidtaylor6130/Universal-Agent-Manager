@@ -3009,6 +3009,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	session.pending_remote_stdout_cursor = 0;
 	session.pending_remote_stderr_cursor = 0;
 	session.remote_consumed_stderr_cursor = 0;
+	session.remote_consumed_stdout_cursor = 0;
 	session.pending_remote_source_exit_ack_line.clear();
 	session.remote_source_exit_reported = false;
 	session.remote_source_exit_code = -1;
@@ -3036,7 +3037,10 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 		session.remote_output_delivery_token = chat.remote_process_control_token;
 		session.remote_runner_protocol_version = runner_protocol_version;
 		if (session.recovering_remote_turn || session.recovering_remote_process)
+		{
 			session.remote_consumed_stderr_cursor = chat.remote_delivered_stderr_cursor;
+			session.remote_consumed_stdout_cursor = chat.remote_delivered_stdout_cursor;
+		}
 		const std::filesystem::path runner = uam::remote::PackagedRunnerPath();
 		std::error_code runner_error;
 		if (!std::filesystem::is_regular_file(runner, runner_error) || runner_error)
