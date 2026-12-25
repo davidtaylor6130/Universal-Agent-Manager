@@ -13,6 +13,7 @@
 #include "app/memory_service.h"
 #include "app/runtime_activity.h"
 #include "common/runtime/app_time.h"
+#include <csignal>
 #include <functional>
 #include "app/uam_control_service.h"
 #include "common/config/mcp_server_config.h"
@@ -7827,6 +7828,25 @@ UAM_TEST(OpenCodeAcpPreservesAndConfirmsProviderModelVariants)
 	PlatformServicesFactory::Instance().process_service.CloseStdioProcessHandles(*raw_session);
 }
 
+UAM_TEST(ProviderOptionChoicesKeepOneValuePerOptionInOrder)
+{
+	ProviderOptionChoices choices;
+	choices["thinking"] = "on";
+	choices["effort"] = "low";
+	choices["effort"] = "high";
+	UAM_ASSERT_EQ(choices.size(), std::size_t{2});
+	UAM_ASSERT_EQ(choices.begin()->first, std::string("effort"));
+	UAM_ASSERT_EQ(choices.at("effort"), std::string("high"));
+	const std::map<std::string, std::string> expected = {{"thinking", "on"}, {"effort", "high"}};
+	UAM_ASSERT(choices == expected);
+	UAM_ASSERT(nlohmann::json(choices) == nlohmann::json(expected));
+	UAM_ASSERT(choices.find("model") == choices.end());
+	UAM_ASSERT_EQ(choices.erase("model"), std::size_t{0});
+	UAM_ASSERT_EQ(choices.erase("effort"), std::size_t{1});
+	choices.erase(choices.find("thinking"));
+	UAM_ASSERT(choices.empty());
+}
+
 UAM_TEST(OpenCodeEffortChosenWhileStoppedIsSentBeforeTheNextMessage)
 {
 	TempDir temp("uam-opencode-effort-while-stopped");
@@ -13021,6 +13041,35 @@ namespace
 			attachment.path = photo.string();
 			UAM_ASSERT(uam::SendAcpPrompt(app, Chat().id, "Describe the photo.", {}, {attachment}, false, &error));
 		}
+		int Received(const std::string& text) const
+		{
+			const std::string log = fs::exists(received) ? ReadFile(received) : std::string{};
+			int count = 0;
+			for (std::size_t at = log.find(text); at != std::string::npos; at = log.find(text, at + 1)) ++count;
+			return count;
+		}
+		/// <summary>Waits for each prompt in turn, ends its turn, and checks that every one arrived once and in this order.</summary>
+		void ExpectDelivered(const std::vector<std::string>& prompts)
+		{
+			for (const std::string& text : prompts)
+			{
+				UAM_ASSERT(PollUntil([&] { return Received(text) > 0 && Session().prompt_request_id != 0; }));
+				if (&text == &prompts.back()) break;
+				UAM_ASSERT(uam::ProcessAcpLineForTests(app, Session(), Chat(),
+				    nlohmann::json{{"jsonrpc", "2.0"}, {"id", Session().prompt_request_id}, {"result", {{"stopReason", "end_turn"}}}}.dump()));
+			}
+			UAM_ASSERT(PollUntil([&] { return std::ranges::none_of(Chat().messages, [&](const Message& row)
+			    { return row.acp_prompt_not_sent && std::ranges::find(prompts, row.content) != prompts.end(); }); }));
+			const std::string log = ReadFile(received);
+			std::size_t last = 0;
+			for (const std::string& text : prompts)
+			{
+				UAM_ASSERT_EQ(Received(text), 1);
+				UAM_ASSERT(log.find(text) >= last);
+				last = log.find(text);
+			}
+			UAM_ASSERT(Session().queued_user_prompts.empty() && !Session().queue_held && !Chat().acp_queue_held);
+		}
 		bool PollUntil(const std::function<bool()>& done, double seconds = 20.0)
 		{
 			const double limit = uam::GetAppTimeSeconds() + seconds;
@@ -13124,6 +13173,8 @@ UAM_TEST(AcpMessageGivenUpByALaunchSettingChangeCanBeRetried)
 		fixture.app.settings.permission_ai_review_enabled = !fixture.app.settings.permission_ai_review_enabled;
 		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing; }));
 		UAM_ASSERT_EQ(fixture.Launches(), 0);
+		UAM_ASSERT(std::ranges::any_of(fixture.Session().diagnostics, [](const uam::AcpDiagnosticEntryState& entry)
+		    { return entry.reason == "cold_ownership_lost" && entry.detail.starts_with("check=configuration"); }));
 		UAM_ASSERT(fixture.Chat().messages.front().acp_prompt_not_sent && fixture.Chat().messages.front().interrupted);
 		UAM_ASSERT_EQ(fixture.Session().queue_held, queued_behind);
 		UAM_ASSERT_EQ(fixture.Chat().acp_queue_held, queued_behind);
@@ -13224,6 +13275,231 @@ UAM_TEST(AgentRunWhoseProviderFailsDuringSetupFailsAtOnceAndTellsTheParent)
 		UAM_ASSERT(failing_request.empty() || fs::exists(fixture.temp.root / "gemini.reached"));
 		UAM_ASSERT_EQ(fixture.Launches(), 1);
 		UAM_ASSERT(fixture.PollUntil([&] { (void)uam::AgentRunScheduler::Poll(app); return run().root_result_delivered; }));
+	}
+}
+
+UAM_TEST(AcpMessagesSentWhileTheProviderStartsAreDeliveredInOrder)
+{
+	// Sent straight after the first message, or once its start waits for the save, which a prepared setup also reaches.
+	for (const bool start_pending : {false, true})
+	for (const bool central : {false, true})
+	{
+		if (central && !start_pending) continue; // Refused while that setup is prepared, so the draft stays in the composer.
+		StartingProviderFixture fixture("exit 1", 0);
+		fixture.app.settings.central_provider_configuration.enabled = central;
+		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
+		send("First message.");
+		if (start_pending) UAM_ASSERT(fixture.PollUntil([&] { return uam::acp_detail::HasPendingAcpColdLaunch(fixture.Session()); }));
+		send("Second message.");
+		send("Third message.");
+		fixture.ExpectDelivered({"First message.", "Second message.", "Third message."});
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
+	}
+}
+
+UAM_TEST(AcpMessageSentWhileARetriedMessageStartsTheProviderIsDeliveredAfterIt)
+{
+	// A stopped conversation with an unsent message: Retry starts the provider for exactly that row.
+	StartingProviderFixture fixture("exit 1", 0);
+	fixture.app.settings.central_provider_configuration.enabled = true;
+	fixture.Chat().native_session_id = "started-session";
+	fixture.Chat().messages.push_back({.role = MessageRole::User, .content = "Retried message.", .created_at = "2026-12-01 10:00:00"});
+	fixture.Chat().messages.back().acp_prompt_not_sent = fixture.Chat().messages.back().interrupted = true;
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, fixture.Chat()));
+	UAM_ASSERT(uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error));
+	UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().pending_referenced_queue_launch_fingerprint.empty(); }));
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Second message.", {}, {}, false, &fixture.error));
+	fixture.ExpectDelivered({"Retried message.", "Second message."});
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+}
+
+UAM_TEST(AcpSteerWhoseCancelTimesOutBesideASubAgentIsStillDelivered)
+{
+	for (const bool steer_removed : {false, true})
+	{
+		StartingProviderFixture fixture("exit 1", 0);
+		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
+		send("Running message.");
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Received("Running message.") == 1 && fixture.Session().prompt_request_id != 0; }));
+		send("Queued message.");
+		send("Steered message.");
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		fixture.Session().claude_live_background_task_ids.insert("sub-agent"); // The stop now waits for the observed exit.
+		UAM_ASSERT(uam::SteerQueuedAcpPrompt(fixture.app, fixture.Chat().id, 1, &fixture.error));
+		UAM_ASSERT(fixture.Session().cancel_requested);
+		if (steer_removed)
+		{
+			fixture.Session().cancel_requested_time_s = uam::GetAppTimeSeconds() + 3600.0;
+			UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+			UAM_ASSERT(uam::RemoveQueuedAcpPrompt(fixture.app, fixture.Chat().id, 0, &fixture.error));
+		}
+		fixture.Session().cancel_requested_time_s = 0.001; // The stand-in never answers the cancel.
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().local_stop_pending; }));
+		fixture.ExpectDelivered(steer_removed ? std::vector<std::string>{"Queued message."} : std::vector<std::string>{"Steered message.", "Queued message."});
+		UAM_ASSERT_EQ(fixture.Received("Steered message."), steer_removed ? 0 : 1);
+		UAM_ASSERT_EQ(fixture.Received("Running message."), 1);
+		UAM_ASSERT_EQ(fixture.Launches(), 2);
+	}
+}
+
+namespace
+{
+	/// <summary>Steers the second queued message while a sub-agent runs; the cancel times out and the stop waits for the exit.</summary>
+	void SteerIntoATimedOutCancel(StartingProviderFixture& fixture)
+	{
+		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
+		send("Running message.");
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Received("Running message.") == 1 && fixture.Session().prompt_request_id != 0; }));
+		send("Queued message.");
+		send("Steered message.");
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		fixture.Session().claude_live_background_task_ids.insert("sub-agent");
+		UAM_ASSERT(uam::SteerQueuedAcpPrompt(fixture.app, fixture.Chat().id, 1, &fixture.error));
+		fixture.Session().cancel_requested_time_s = 0.001; // The stand-in never answers the cancel.
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().local_stop_pending; }));
+	}
+}
+
+UAM_TEST(AcpStopWhileATimedOutCancelStopsTheProviderEndsTheQueue)
+{
+	StartingProviderFixture fixture("exit 1", 0);
+	SteerIntoATimedOutCancel(fixture);
+	(void)uam::StopAcpSession(fixture.app, fixture.Chat().id);
+	UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().local_stop_pending && fixture.app.acp_process_stop_tasks.empty(); }));
+	(void)fixture.PollUntil([] { return false; }, 0.5);
+	UAM_ASSERT(!fixture.Session().running && !fixture.Session().reconnect_pending && !fixture.Session().queue_held);
+	UAM_ASSERT(fixture.Session().queued_user_prompts.empty() && fixture.Chat().acp_queued_prompts.empty());
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+	UAM_ASSERT_EQ(fixture.Received("Steered message.") + fixture.Received("Queued message."), 0);
+	UAM_ASSERT_EQ(uam::KnownUnsentAcpMessageIndices(fixture.app, fixture.Chat()).size(), static_cast<std::size_t>(2));
+}
+
+UAM_TEST(AcpSteerWhoseTimedOutCancelNeverShowsTheExitKeepsItsQueueForResume)
+{
+	StartingProviderFixture fixture("exit 1", 0);
+	SteerIntoATimedOutCancel(fixture);
+	uam::AsyncAcpProcessStopTask& task = fixture.app.acp_process_stop_tasks.back();
+	const double limit = uam::GetAppTimeSeconds() + 20.0;
+	while (!task.finished->load() && uam::GetAppTimeSeconds() < limit) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+	UAM_ASSERT(task.finished->load());
+	// A process that outlives every attempt takes the place of the one that did exit.
+	auto live = std::make_shared<uam::platform::StdioProcessPlatformFields>();
+	UAM_ASSERT(PlatformServicesFactory::Instance().process_service.StartStdioProcess(*live, fixture.temp.root, {"/bin/sleep", "600"}, &fixture.error));
+	task.owned_process = live;
+	task.result->exit_confirmed = false;
+	task.exit_wait_started_s = uam::GetAppTimeSeconds() - 60.0;
+	UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().local_stop_pending; }));
+	UAM_ASSERT(uam::AcpStopExitUnobserved(fixture.app, fixture.Chat().id));
+	const auto queue = [&]
+	{
+		std::vector<std::pair<std::string, int>> rows;
+		for (const auto& prompt : fixture.Session().queued_user_prompts) rows.emplace_back(prompt.id, prompt.revision);
+		return rows;
+	};
+	UAM_ASSERT(fixture.Session().queue_held && fixture.Chat().acp_queue_held);
+	UAM_ASSERT_EQ(queue().size(), static_cast<std::size_t>(2));
+	// Resume starts nothing beside a process that may be alive, and leaves the queue ready for another Resume.
+	UAM_ASSERT(uam::ResumeQueuedAcpPrompts(fixture.app, fixture.Chat().id, queue(), &fixture.error));
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().queue_held; }));
+	UAM_ASSERT(fixture.Session().last_error.find(uam::kAcpProcessExitUnobservedMessage) != std::string::npos);
+	UAM_ASSERT_EQ(fixture.Launches(), 1);
+	PlatformServicesFactory::Instance().process_service.TerminateStdioProcess(*live, true);
+	UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.acp_process_stop_tasks.empty() && fixture.app.pending_chat_save_at_by_chat_id.empty() && fixture.app.pending_chat_save_tasks.empty(); }));
+	UAM_ASSERT(fixture.Session().queue_held);
+	UAM_ASSERT(uam::ResumeQueuedAcpPrompts(fixture.app, fixture.Chat().id, queue(), &fixture.error));
+	fixture.ExpectDelivered({"Steered message.", "Queued message."});
+	UAM_ASSERT_EQ(fixture.Launches(), 2);
+}
+
+UAM_TEST(AcpRetriedMessageStoppedAfterDeliveryIsNotOfferedAgain)
+{
+	for (const bool retry_last : {true, false})
+	{
+		StartingProviderFixture fixture("exit 1", 0);
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Only message.", {}, {}, false, &fixture.error));
+		UAM_ASSERT(fixture.PollUntil([&] { return uam::acp_detail::HasPendingAcpColdLaunch(fixture.Session()); }));
+		UAM_ASSERT(uam::CancelAcpTurn(fixture.app, fixture.Chat().id, &fixture.error, true, true, true));
+		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing && fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		UAM_ASSERT(fixture.Chat().messages.front().acp_prompt_not_sent);
+		UAM_ASSERT(retry_last ? uam::RetryLastAcpPrompt(fixture.app, fixture.Chat().id, &fixture.error)
+		                      : uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error));
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Received("Only message.") == 1 && fixture.Session().prompt_request_id != 0; }));
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		UAM_ASSERT(uam::CancelAcpTurn(fixture.app, fixture.Chat().id, &fixture.error, true, true, true));
+		UAM_ASSERT(!fixture.Chat().messages.front().acp_prompt_not_sent);
+		UAM_ASSERT(uam::RecoverableUnsentAcpMessageIndices(fixture.app, fixture.Chat()).empty());
+		UAM_ASSERT_EQ(std::ranges::count(fixture.Chat().messages, MessageRole::User, &Message::role), 1);
+		UAM_ASSERT_EQ(fixture.Received("Only message."), 1);
+	}
+}
+
+UAM_TEST(AcpSteerWhileTheProviderRestartsAfterACrashIsDelivered)
+{
+	// The first message reached the provider that died or the one started after it, or it still waits: for the next start,
+	// for a start that is under way after a refused setup, for the chat's mode once that start answered, or for the immediate
+	// start after an exit.
+	enum class Crash { Delivered, DeliveredByRestart, WaitingForStart, StartingAgain, SettingMode, StartingAtOnce };
+	for (const Crash crash : {Crash::Delivered, Crash::DeliveredByRestart, Crash::WaitingForStart, Crash::StartingAgain, Crash::SettingMode, Crash::StartingAtOnce})
+	for (const bool queued : {true, false})
+	{
+		const bool delivered = crash == Crash::Delivered || crash == Crash::DeliveredByRestart;
+		const bool at_once = crash == Crash::StartingAtOnce || crash == Crash::DeliveredByRestart;
+		StartingProviderFixture fixture(at_once ? "exit 1" : kRejectStart, crash == Crash::Delivered ? 0 : 1);
+		if (crash == Crash::SettingMode) fixture.Chat().approval_mode = "plan";
+		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
+		// The restart is held from the poll that schedules it, so the steer always arrives before it.
+		const auto hold_restart = [&]
+		{
+			if (!fixture.Session().reconnect_pending || fixture.Launches() == 0) return false;
+			fixture.Session().reconnect_not_before_time_s = uam::GetAppTimeSeconds() + 3600.0;
+			return !fixture.Session().running;
+		};
+		send("Crashed message.");
+		if (delivered) UAM_ASSERT(fixture.PollUntil([&] { return fixture.Received("Crashed message.") == 1 && fixture.Session().prompt_request_id != 0; }));
+		else if (at_once) UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().crash_restart_attempts == 1; }));
+		else UAM_ASSERT(fixture.PollUntil(hold_restart));
+		send("Queued message.");
+		if (queued) send("Steered message.");
+		if (crash == Crash::Delivered)
+		{
+			UAM_ASSERT_EQ(kill(fixture.Session().child_pid, SIGKILL), 0);
+			UAM_ASSERT(fixture.PollUntil([&] { return hold_restart() && fixture.app.pending_chat_save_at_by_chat_id.empty(); }));
+		}
+		if (crash == Crash::StartingAgain)
+		{
+			fixture.Session().reconnect_not_before_time_s = 0.0;
+			UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().reconnect_pending; }));
+		}
+		if (crash == Crash::SettingMode)
+		{
+			fixture.Session().reconnect_not_before_time_s = 0.0;
+			UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().session_ready && fixture.Session().mode_change_request_id != 0; }));
+		}
+		const int running_request = fixture.Session().prompt_request_id;
+		if (!delivered) UAM_ASSERT(running_request == 0 && fixture.Chat().messages.front().acp_prompt_not_sent);
+		if (queued) UAM_ASSERT(uam::SteerQueuedAcpPrompt(fixture.app, fixture.Chat().id, 1, &fixture.error));
+		else UAM_ASSERT(uam::SteerAcpPrompt(fixture.app, fixture.Chat().id, "Steered message.", {}, {}, false, &fixture.error));
+		if (crash == Crash::DeliveredByRestart)
+		{
+			UAM_ASSERT(fixture.Session().cancel_requested); // A steer still stops a turn the provider has.
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, fixture.Session(), fixture.Chat(),
+			    nlohmann::json{{"jsonrpc", "2.0"}, {"id", running_request}, {"result", {{"stopReason", "cancelled"}}}}.dump()));
+		}
+		if (crash == Crash::SettingMode)
+		{
+			UAM_ASSERT(!fixture.Session().cancel_requested);
+			fixture.Chat().approval_mode.clear(); // Only the first message waits for the mode; the stand-in never answers it.
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, fixture.Session(), fixture.Chat(),
+			    nlohmann::json{{"jsonrpc", "2.0"}, {"id", fixture.Session().mode_change_request_id}, {"result", nlohmann::json::object()}}.dump()));
+		}
+		fixture.Session().reconnect_not_before_time_s = 0.0; // The held wait passes.
+		// A message the provider never got goes out on the restart, ahead of the steer; one it had is not sent twice.
+		fixture.ExpectDelivered(delivered ? std::vector<std::string>{"Steered message.", "Queued message."}
+		                                  : std::vector<std::string>{"Crashed message.", "Steered message.", "Queued message."});
+		UAM_ASSERT_EQ(fixture.Received("Crashed message."), 1);
+		UAM_ASSERT_EQ(fixture.Launches(), 2);
+		UAM_ASSERT(uam::KnownUnsentAcpMessageIndices(fixture.app, fixture.Chat()).empty());
+		UAM_ASSERT_EQ(std::ranges::count(fixture.Chat().messages, MessageRole::User, &Message::role), 3);
 	}
 }
 
