@@ -549,6 +549,141 @@ UAM_TEST(MarkdownStoreSkillImportExcludesReferenceMarkdown)
 	UAM_ASSERT_EQ(preview.front().title, std::string("Bug Find Swarm"));
 }
 
+UAM_TEST(MarkdownStoreImportNamesHeadinglessSkillsAndOffersAChoiceForRepeatedNames)
+{
+	TempDir temp("uam-markdown-import-names");
+	const fs::path root = temp.root / "store";
+	const fs::path skills = temp.root / "skills";
+	fs::create_directories(root);
+	const std::vector<std::pair<std::string, std::string>> files{
+	    {"from-folder", "Use this skill for the first job.\n"},
+	    {"from-name", "---\nname: Release helper\nmetadata:\n  title: Nested\n---\nUse this skill for the second job.\n"},
+	    {"heading-one", "# Overview\n\nFirst overview.\n"},
+	    {"heading-two", "# Overview\n\nSecond overview.\n"},
+	};
+	for (const auto& [folder, text] : files)
+	{
+		fs::create_directories(skills / folder);
+		UAM_ASSERT(uam::io::WriteTextFile(skills / folder / "SKILL.md", text));
+	}
+
+	std::string error;
+	const auto preview = MarkdownStoreService::PreviewImports(root, {{"codex", skills}}, &error);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(preview.size(), static_cast<std::size_t>(4));
+	UAM_ASSERT_EQ(preview[0].title, std::string("from-folder"));
+	UAM_ASSERT_EQ(preview[1].title, std::string("Release helper"));
+	UAM_ASSERT(preview[0].collision_path.empty());
+	UAM_ASSERT(preview[1].collision_path.empty());
+	UAM_ASSERT(preview[2].collision_path.empty());
+	UAM_ASSERT_EQ(preview[3].collision_path, preview[2].source_path);
+
+	std::vector<MarkdownStoreService::ImportRequest> requests;
+	for (const auto& candidate : preview)
+		requests.push_back({candidate.source_provider, candidate.source_path, candidate.collision_path.empty() ? MarkdownStoreService::ImportConflictAction::Skip : MarkdownStoreService::ImportConflictAction::Separate});
+	const auto imported = MarkdownStoreService::ImportEntries(root, requests, &error);
+	UAM_ASSERT(std::ranges::all_of(imported, [](const auto& result) { return result.status == "imported"; }));
+	std::set<std::string> commands;
+	for (const auto& result : imported) UAM_ASSERT(commands.insert(result.entry.command_name).second);
+	UAM_ASSERT_EQ(MarkdownStoreService::ListEntries(root).size(), static_cast<std::size_t>(4));
+}
+
+UAM_TEST(MarkdownStoreKeepsOneDamagedFileFromAffectingTheLibrary)
+{
+	TempDir temp("uam-markdown-damaged");
+	const fs::path root = temp.root / "store";
+	fs::create_directories(root);
+	const fs::path damaged = root / "damaged.uam";
+	const std::string damaged_text = "---\ntitle: Caf\xE9 rules\ncommandName: cafe\n---\n\nServe caf\xE9 au lait.\n";
+	UAM_ASSERT(uam::io::WriteTextFile(damaged, damaged_text));
+	UAM_ASSERT(uam::io::WriteTextFile(root / "healthy.uam", "---\ntitle: Healthy\n---\n\nHealthy body.\n"));
+#if defined(__linux__)
+	UAM_ASSERT(uam::io::WriteTextFile(root / fs::path("bad-\xE9.uam"), "# Bad name\n\nBody.\n"));
+#endif
+
+	std::string error;
+	const auto entries = MarkdownStoreService::ListEntries(root, &error);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(entries.size(), static_cast<std::size_t>(2));
+	for (const auto& entry : entries)
+	{
+		UAM_ASSERT(uam::strings::IsValidUtf8(entry.title));
+		UAM_ASSERT(uam::strings::IsValidUtf8(entry.body));
+		UAM_ASSERT(uam::strings::IsValidUtf8(entry.preview));
+	}
+	MarkdownStoreService::Entry loaded;
+	UAM_ASSERT(MarkdownStoreService::LoadEntry(root, damaged.string(), &loaded, &error));
+	UAM_ASSERT_EQ(loaded.title, std::string("Caf\xEF\xBF\xBD rules"));
+
+	// A favourite keeps the characters the file already has.
+	UAM_ASSERT(MarkdownStoreService::SetFavorite(root, damaged.string(), true, &loaded, &error));
+	UAM_ASSERT(loaded.favorite);
+	UAM_ASSERT(uam::strings::IsValidUtf8(loaded.body));
+	std::string stored;
+	UAM_ASSERT(uam::io::TryReadTextFile(damaged, stored));
+	UAM_ASSERT(stored.find("title: Caf\xE9 rules\n") != std::string::npos);
+	UAM_ASSERT(stored.find("Serve caf\xE9 au lait.\n") != std::string::npos);
+
+	// Saving the replacement marks would lose those characters for good.
+	const MarkdownStoreService::Draft marked{"Coffee rules", "", "", uam::strings::Trim(loaded.body), ""};
+	UAM_ASSERT(!MarkdownStoreService::UpdateEntry(root, damaged.string(), marked, nullptr, &error));
+	UAM_ASSERT(!error.empty());
+	std::string unchanged;
+	UAM_ASSERT(uam::io::TryReadTextFile(damaged, unchanged));
+	UAM_ASSERT_EQ(unchanged, stored);
+	const MarkdownStoreService::Draft corrected{"Coffee rules", "", "", "Serve caf\xC3\xA9 au lait.", ""};
+	UAM_ASSERT(MarkdownStoreService::UpdateEntry(root, damaged.string(), corrected, &loaded, &error));
+
+	const fs::path sources = temp.root / "sources";
+	fs::create_directories(sources);
+	UAM_ASSERT(uam::io::WriteTextFile(sources / "ansi.md", "# Ansi\n\nCaf\xE9.\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(sources / "plain.md", "# Plain\n\nBody.\n"));
+	const auto results = MarkdownStoreService::ImportEntries(root, {{"manual", sources / "ansi.md"}, {"manual", sources / "plain.md"}}, &error);
+	UAM_ASSERT(error.empty());
+	UAM_ASSERT_EQ(results[0].status, std::string("error"));
+	UAM_ASSERT(results[0].message.find("UTF-8") != std::string::npos);
+	UAM_ASSERT_EQ(results[1].status, std::string("imported"));
+}
+
+UAM_TEST(MarkdownStoreFavoriteDoesNotAddBlankLines)
+{
+	TempDir temp("uam-markdown-favorite-lines");
+	const fs::path root = temp.root / "store";
+	fs::create_directories(root);
+	MarkdownStoreService::Entry entry;
+	std::string error;
+	UAM_ASSERT(MarkdownStoreService::CreateEntry(root, {"Steady", "", "", "First line.\n\n  Indented line.", ""}, &entry, &error));
+	const std::string body = entry.body;
+	for (int change = 0; change < 6; ++change)
+		UAM_ASSERT(MarkdownStoreService::SetFavorite(root, entry.file_path.string(), change % 2 == 0, &entry, &error));
+	UAM_ASSERT_EQ(entry.body, body);
+}
+
+UAM_TEST(MarkdownStoreBulkImportGivesEverySkillItsOwnCommandName)
+{
+	TempDir temp("uam-markdown-bulk-import");
+	const fs::path root = temp.root / "store";
+	const fs::path sources = temp.root / "sources";
+	fs::create_directories(root);
+	fs::create_directories(sources);
+	constexpr int kFiles = 40;
+	std::vector<MarkdownStoreService::ImportRequest> requests;
+	for (int index = 0; index < kFiles; ++index)
+	{
+		const fs::path path = sources / ("skill-" + std::to_string(index) + ".md");
+		UAM_ASSERT(uam::io::WriteTextFile(path, "# Same name\n\n" + std::string("Body") + "\n"));
+		requests.push_back({"manual", path, MarkdownStoreService::ImportConflictAction::Separate});
+	}
+	std::string error;
+	// The second import must also avoid the names the library already holds.
+	const auto first = MarkdownStoreService::ImportEntries(root, {requests.begin(), requests.begin() + kFiles / 4}, &error);
+	const auto rest = MarkdownStoreService::ImportEntries(root, {requests.begin() + kFiles / 4, requests.end()}, &error);
+	UAM_ASSERT_EQ(first.size() + rest.size(), static_cast<std::size_t>(kFiles));
+	std::set<std::string> commands;
+	for (const auto& entry : MarkdownStoreService::ListEntries(root, &error)) UAM_ASSERT(commands.insert(entry.command_name).second);
+	UAM_ASSERT_EQ(commands.size(), static_cast<std::size_t>(kFiles));
+}
+
 UAM_TEST(MarkdownStoreImportsEditsFavoritesAndResolvesConflictsWithoutChangingSources)
 {
 	TempDir temp("uam-markdown-library");

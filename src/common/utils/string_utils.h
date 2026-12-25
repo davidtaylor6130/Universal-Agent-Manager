@@ -146,6 +146,24 @@ namespace uam::strings
 		return true;
 	}
 
+	inline constexpr std::string_view kUtf8Replacement = "\xEF\xBF\xBD";
+
+	/// Text with every byte that is not part of valid UTF-8 shown as U+FFFD, so a damaged file can still be read, displayed and serialised.
+	inline std::string ReplaceInvalidUtf8(std::string text)
+	{
+		if (IsValidUtf8(text)) return text;
+		std::string repaired;
+		repaired.reserve(text.size() + kUtf8Replacement.size());
+		for (std::size_t at = 0; at < text.size();)
+		{
+			const std::size_t size = Utf8Scalar(text, at);
+			if (size == 0) repaired += kUtf8Replacement;
+			else repaired.append(text, at, size);
+			at += std::max<std::size_t>(size, 1);
+		}
+		return repaired;
+	}
+
 	// Byte-bounded cuts that never split a UTF-8 sequence, so clipped text stays valid JSON.
 	inline std::string_view Utf8Prefix(std::string_view value, std::size_t max_bytes)
 	{

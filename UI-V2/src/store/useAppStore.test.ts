@@ -7936,6 +7936,45 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(state.memoryLibraryEntries[0].scopeLabel).toBe('General')
   })
 
+  it('shows local memories at once and names the SSH workspace that could not be read', async () => {
+    const scope = { scopeType: 'all', folderId: '', label: 'All memory', rootPath: '' }
+    const memory = (id: string) => ({ id, title: id, category: 'Lessons/User_Lessons', scope: 'local', confidence: 'high', sourceChatId: '', lastObserved: '', occurrenceCount: 1, preview: '', filePath: id })
+    const failure = { scopeType: 'folder', folderId: 'offline', label: 'Offline · Lab', error: 'Host is down' }
+    const lists: Array<{ localOnly?: boolean; succeed: (response: string) => void }> = []
+    ensureTestWindow().cefQuery = vi.fn(({ request, onSuccess }) => {
+      const parsed = JSON.parse(request as string)
+      if (parsed.action === 'listMemoryEntries') lists.push({ localOnly: parsed.payload.localOnly, succeed: (response) => onSuccess?.(response) })
+      else onSuccess?.('{}')
+    }) as TestWindow['cefQuery']
+    const shown = () => useAppStore.getState().memoryLibraryEntries.map((entry) => entry.id)
+
+    const opening = useAppStore.getState().openAllMemoryLibrary()
+    expect(lists[0].localOnly).toBe(true)
+    lists[0].succeed(JSON.stringify({ scope, entries: [memory('all/local')], remoteWorkspaceCount: 2 }))
+    // Opening finishes while the SSH hosts are still being asked.
+    await expect(opening).resolves.toBe(true)
+    expect(shown()).toEqual(['all/local'])
+    expect(useAppStore.getState()).toMatchObject({ memoryLibraryLoading: false, memoryLibraryRemoteLoading: true })
+    expect(lists[1].localOnly).toBeUndefined()
+    lists[1].succeed(JSON.stringify({ scope, entries: [memory('all/local'), memory('remote:lab:one')], failures: [failure], remoteWorkspaceCount: 2 }))
+    await vi.waitFor(() => expect(useAppStore.getState().memoryLibraryRemoteLoading).toBe(false))
+    expect(shown()).toEqual(['all/local', 'remote:lab:one'])
+    expect(useAppStore.getState()).toMatchObject({ memoryLibraryFailures: [failure], memoryLibraryError: '' })
+
+    // A deleted SSH memory disappears although its host has not answered the refresh yet.
+    const deleting = useAppStore.getState().deleteMemoryEntry('remote:lab:one')
+    await vi.waitFor(() => expect(lists).toHaveLength(3))
+    lists[2].succeed(JSON.stringify({ scope, entries: [memory('all/local')], remoteWorkspaceCount: 2 }))
+    await expect(deleting).resolves.toBe(true)
+    expect(shown()).toEqual(['all/local'])
+
+    // Closing the library ignores the late answer.
+    useAppStore.getState().closeMemoryLibrary()
+    lists[3].succeed(JSON.stringify({ scope, entries: [memory('late')], failures: [failure], remoteWorkspaceCount: 2 }))
+    await Promise.resolve()
+    expect(useAppStore.getState()).toMatchObject({ memoryLibraryScope: null, memoryLibraryEntries: [], memoryLibraryFailures: [], memoryLibraryRemoteLoading: false })
+  })
+
   it.each(['all', 'global', 'folder'] as const)('keeps a failed initial %s memory load visible and retryable', async (scopeType) => {
     const requests: Array<{ payload: { scopeType: string; folderId?: string }; succeed: (response: string) => void; fail: (code: number, message: string) => void }> = []
     window.cefQuery = ({ request, onSuccess, onFailure }) => {

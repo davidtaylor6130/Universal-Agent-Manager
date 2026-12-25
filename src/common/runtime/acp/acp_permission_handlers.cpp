@@ -654,21 +654,31 @@ bool WriteAcpMessage(AcpSessionState& session, const nlohmann::json& message, st
 	if (sink_receipt) sink_receipt->reset();
 	if (exact_observed_bytes) exact_observed_bytes->clear();
 	if (const auto native = ProviderRuntimeRegistry::ResolveById(session.provider_id).TryWriteAcpOutOfBandMessage(session, message, error_out)) return *native;
-	const std::string line = SerializeStructuredMessage(session, message);
-
 	const std::string method = AcpMessageMethodForDiagnostics(message);
 	const std::string request_id = AcpMessageRequestIdForDiagnostics(message);
-	const std::string detail = AcpMessageDetailForDiagnostics(message);
+	std::string detail;
+	std::string line;
 	std::string write_error;
+	try
+	{
+		detail = AcpMessageDetailForDiagnostics(message);
+		line = SerializeStructuredMessage(session, message);
+	}
+	catch (const nlohmann::json::exception&)
+	{
+		// Nothing was written: callers treat this as any other failed write, so the message stays unsent instead of appearing delivered.
+		line.clear();
+		write_error = "It contains text that is not valid UTF-8.";
+	}
 	// Capture the SAME serialization passed to the observed sink, before enqueue.
 	if (sink_receipt && exact_observed_bytes) *exact_observed_bytes = line;
-	const bool enqueued = sink_receipt
+	const bool enqueued = line.empty() ? false : sink_receipt
 	    ? PlatformServicesFactory::Instance().process_service.WriteToStdioProcessObserved(session, line.data(), line.size(), *sink_receipt, &write_error)
 	    : PlatformServicesFactory::Instance().process_service.WriteToStdioProcess(session, line.data(), line.size(), &write_error);
 	if (!enqueued)
 	{
-		const std::string runtime_name = RuntimeDisplayName(session);
-		session.last_error = write_error.empty() ? ("Failed to write message to " + runtime_name + ".") : ("Failed to write message to " + runtime_name + ": " + write_error);
+		// The error notice's title already names the provider.
+		session.last_error = write_error.empty() ? "The message was not sent." : "The message was not sent. " + write_error;
 		session.lifecycle_state = kAcpLifecycleError;
 		AppendAcpDiagnostic(session, "write", "write_failed", method, request_id, false, 0, session.last_error, detail);
 		if (error_out != nullptr)

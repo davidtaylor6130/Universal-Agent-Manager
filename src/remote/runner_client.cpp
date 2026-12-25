@@ -1418,13 +1418,13 @@ namespace uam::remote
 		return true;
 	}
 
-	bool RunnerClient::ListMemoryEntries(const std::filesystem::path& workspace, std::vector<MemoryLibraryStore::Entry>& entries, std::string* error_out)
+	bool RunnerClient::ListMemoryEntries(const std::filesystem::path& workspace, std::vector<MemoryLibraryStore::Entry>& entries, std::string* error_out, std::stop_token stop_token)
 	{
 		entries.clear();
-		if (!m_connected && !Connect(error_out)) return false;
+		if (!m_connected && !Connect(error_out, stop_token)) return false;
 		if (!m_projectMemory) { if (error_out != nullptr) *error_out = "Update this host's runner to manage project memory."; return false; }
 		nlohmann::json response;
-		if (!Request({{"type", "memory.list"}, {"workspace", paths::Utf8PathString(workspace)}}, response, error_out)) return false;
+		if (!Request({{"type", "memory.list"}, {"workspace", paths::Utf8PathString(workspace)}}, response, error_out, [stop_token]() { return stop_token.stop_requested(); })) return false;
 		const nlohmann::json& result = response["result"];
 		if (!result.is_object() || !result.contains("entries") || !result["entries"].is_array() || result["entries"].size() > 200) { if (error_out != nullptr) *error_out = "The runner returned invalid project memory."; return false; }
 		for (const nlohmann::json& value : result["entries"])

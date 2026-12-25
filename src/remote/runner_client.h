@@ -221,7 +221,7 @@ namespace uam::remote
 		bool RemoveTextWorker(std::string_view id, std::string* error_out = nullptr);
 		/// Hands value to the helper's read-once drop; remote_path is the only thing an agent receives. Errors never contain the value.
 		bool DropSecret(std::string_view value, std::string& remote_path, std::string* error_out = nullptr, std::stop_token stop_token = {});
-		bool ListMemoryEntries(const std::filesystem::path& workspace, std::vector<MemoryLibraryStore::Entry>& entries, std::string* error_out = nullptr);
+		bool ListMemoryEntries(const std::filesystem::path& workspace, std::vector<MemoryLibraryStore::Entry>& entries, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool CreateMemoryEntry(const std::filesystem::path& workspace, const MemoryLibraryStore::Draft& draft, MemoryLibraryStore::Entry& created, std::string* error_out = nullptr, std::stop_token stop_token = {});
 		bool DeleteMemoryEntry(const std::filesystem::path& workspace, std::string_view id, std::string* error_out = nullptr);
 		bool ReadProjectMemory(const std::filesystem::path& workspace, int budget, std::string& text,

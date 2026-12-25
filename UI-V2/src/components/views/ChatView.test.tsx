@@ -9247,7 +9247,8 @@ describe('ChatView', () => {
     })
 
     const form = host.querySelector('form')
-      expect(form?.textContent).toContain('Universal Agent Manager · Gemini ACP:')
+      expect(form?.textContent).toContain('Universal Agent Manager · Gemini ACP error')
+      expect(form?.textContent?.split('Gemini ACP').length).toBe(2)
       expect(form?.textContent).not.toContain('OpenCode ACP:')
       expect(form?.textContent).toContain('Internal ACP failure')
       expect(form?.textContent).not.toContain('Diagnostics')
@@ -9268,7 +9269,7 @@ describe('ChatView', () => {
       expect(writeText.mock.calls[0][0]).toContain('jsonrpc_error')
       expect(writeText.mock.calls[0][0]).toContain('error.data={"cause":"boom"}')
       const text = host.textContent ?? ''
-      expect(text.indexOf('After tool.')).toBeLessThan(text.indexOf('Gemini ACP:'))
+      expect(text.indexOf('After tool.')).toBeLessThan(text.indexOf('Internal ACP failure'))
       const dismissErrorButton = form?.querySelector<HTMLButtonElement>('button[aria-label="Dismiss composer error"]')
       expect(dismissErrorButton).toBeTruthy()
       act(() => dismissErrorButton?.click())

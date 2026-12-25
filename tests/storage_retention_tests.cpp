@@ -344,3 +344,39 @@ UAM_TEST(StorageRetentionBoundServiceRejectsRootRebindAndOldEngineCallback)
 	UAM_ASSERT_EQ(uam::io::ReadTextFile(second / "uam.log"), "new current log");
 }
 #endif
+
+UAM_TEST(StorageRetentionRemovesUnusedSetupCopiesButNeverOneInUse)
+{
+	TempDir temp("uam-storage-setup-copies");
+	uam::AppState app;
+	app.data_root = temp.root;
+	const fs::path root = temp.root / "runtime" / "provider-setup";
+	const auto install = [&](const std::string& name)
+	{
+		fs::create_directories(root / name);
+		UAM_ASSERT(uam::io::WriteTextFile(root / name / "owner.json", "{}"));
+		fs::last_write_time(root / name / "owner.json", fs::file_time_type::clock::now() - std::chrono::hours(48));
+		return root / name;
+	};
+	const fs::path unused = install("00000000000000aa");
+	const fs::path chat_copy = install("00000000000000bb");
+	const fs::path terminal_copy = install("00000000000000cc");
+	const fs::path control_copy = install("00000000000000dd");
+	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
+	app.acp_sessions.back()->provider_configuration_directory = chat_copy;
+	app.cli_terminals.push_back(std::make_unique<uam::CliTerminalState>());
+	app.cli_terminals.back()->provider_configuration_directory = terminal_copy;
+	app.uam_control_capabilities.emplace_back();
+	app.uam_control_capabilities.back().provider_configuration_directory = control_copy;
+	uam::StorageRetentionService service;
+	PollStorage(service, app, 1000);
+	UAM_ASSERT(!fs::exists(unused));
+	UAM_ASSERT(fs::exists(chat_copy) && fs::exists(terminal_copy) && fs::exists(control_copy));
+
+	// The next pass runs an hour later and takes a copy whose chat has since closed.
+	app.acp_sessions.clear();
+	PollStorage(service, app, 1000 + 3599999);
+	UAM_ASSERT(fs::exists(chat_copy));
+	PollStorage(service, app, 1000 + 3600000);
+	UAM_ASSERT(!fs::exists(chat_copy) && fs::exists(terminal_copy));
+}

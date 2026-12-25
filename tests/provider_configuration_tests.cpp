@@ -2,7 +2,9 @@
 #include "common/provider/provider_setup_location.h"
 #include "test_harness.h"
 #include <barrier>
+#include <future>
 #include <thread>
+#include "app/memory_library_service.h"
 #include "app/provider_configuration_service.h"
 #include "app/provider_model_catalog_service.h"
 #include "app/central_instruction_file_service.h"
@@ -926,6 +928,133 @@ UAM_TEST(CentralMemoryDetailsRemainReadableThroughTheOwnedIndex)
 	UAM_ASSERT(ReadFile(instructions).find(uam::paths::Utf8PathString(bundle.local_directory) + "/memory/index.md") != std::string::npos);
 	UAM_ASSERT_EQ(ReadFile(bundle.local_directory / "memory/global/Lessons/AI_Lessons/example.md"), detail);
 	UAM_ASSERT_EQ(ReadFile(memory / "example.md"), detail);
+}
+
+UAM_TEST(DeletedMemoryLeavesEveryInstalledSetupCopy)
+{
+	TempDir temp("uam-central-memory-delete");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	app.settings.central_provider_configuration.enabled = true;
+	for (const std::string name : {"first", "second"})
+	{
+		ChatFolder folder;
+		folder.id = folder.title = name;
+		folder.directory = uam::paths::Utf8PathString(temp.root / name);
+		fs::create_directories(folder.directory);
+		app.folders.push_back(folder);
+	}
+	std::string error;
+	const auto prepare = [&](const std::string& workspace)
+	{
+		ChatSession chat;
+		chat.provider_id = "opencode-cli";
+		chat.workspace_directory = uam::paths::Utf8PathString(temp.root / workspace);
+		uam::ProviderConfigurationBundle bundle;
+		UAM_ASSERT(uam::PrepareProviderConfiguration(app.data_root, app.settings, chat, ExecutionHost{}, temp.root / workspace, bundle, error));
+		return bundle.local_directory;
+	};
+	const auto save = [&](const std::string& scope_type, const std::string& folder, const std::string& title)
+	{
+		MemoryLibraryService::Scope scope;
+		MemoryLibraryService::Entry entry;
+		UAM_ASSERT(MemoryLibraryService::ResolveScope(app, scope_type, folder, scope, &error));
+		UAM_ASSERT(MemoryLibraryService::CreateEntry(scope, {"Lessons/User_Lessons", title, "Body of " + title, "", "", "high", ""}, &entry, &error));
+		return entry.id;
+	};
+	const std::string shared = save("global", "", "Shared lesson");
+	const std::string local = save("folder", "first", "Local lesson");
+	UAM_ASSERT_EQ(save("folder", "second", "Local lesson"), local);
+	const fs::path oldest = prepare("first");
+	const std::string kept = save("global", "", "Kept lesson");
+	const fs::path newest = prepare("first");
+	const fs::path other = prepare("second");
+	UAM_ASSERT(oldest != newest && newest != other);
+
+	MemoryLibraryService::Scope global;
+	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "global", "", global, &error));
+	const fs::path shared_file = global.root_path / uam::paths::PathFromUtf8(shared);
+	const std::string shared_text = ReadFile(shared_file);
+	UAM_ASSERT(MemoryLibraryService::DeleteEntry(global, shared, &error));
+	for (const fs::path& copy : {oldest, newest, other})
+	{
+		UAM_ASSERT(!fs::exists(copy / "memory/global" / shared));
+		UAM_ASSERT(ReadFile(copy / "memory/index.md").find(shared) == std::string::npos);
+		UAM_ASSERT(ReadFile(copy / "memory/index.md").find("workspace/" + local) != std::string::npos);
+	}
+	UAM_ASSERT(fs::exists(newest / "memory/global" / kept));
+
+	// The same file name in another workspace is another memory. "All memory" deletes through its own ids.
+	MemoryLibraryService::Scope all;
+	UAM_ASSERT(MemoryLibraryService::ResolveScope(app, "all", "", all, &error));
+	std::string all_id;
+	for (const MemoryLibraryService::Entry& entry : MemoryLibraryService::ListEntries(all, &error))
+		if (entry.folder_id == "first") all_id = entry.id;
+	UAM_ASSERT(MemoryLibraryService::DeleteEntry(all, all_id, &error));
+	UAM_ASSERT(!fs::exists(oldest / "memory/workspace" / local));
+	UAM_ASSERT(!fs::exists(newest / "memory/workspace" / local));
+	UAM_ASSERT(fs::exists(other / "memory/workspace" / local));
+
+	// Saving the same memories again returns to the same copy with its complete index.
+	UAM_ASSERT_EQ(save("global", "", "Shared lesson"), shared);
+	UAM_ASSERT(uam::io::WriteTextFile(shared_file, shared_text)); // Its "Last observed" time can be a second later.
+	const fs::path again = prepare("second");
+	UAM_ASSERT_EQ(again, other);
+	UAM_ASSERT(fs::exists(again / "memory/global" / shared));
+	UAM_ASSERT(ReadFile(again / "memory/index.md").find(shared) != std::string::npos);
+}
+
+UAM_TEST(UnusedSetupCopiesAreRemovedAfterADayAndUsedOnesStay)
+{
+	TempDir temp("uam-setup-copy-cleanup");
+	const fs::path root = temp.root / "data" / "runtime" / "provider-setup";
+	const fs::file_time_type now = fs::file_time_type::clock::now();
+	const auto install = [&](const std::string& name, std::chrono::hours age)
+	{
+		fs::create_directories(root / name / "memory");
+		UAM_ASSERT(uam::io::WriteTextFile(root / name / "owner.json", "{}"));
+		UAM_ASSERT(uam::io::WriteTextFile(root / name / "memory" / "index.md", "index"));
+		fs::last_write_time(root / name / "owner.json", now - age);
+		return root / name;
+	};
+	const fs::path unused = install("0000000000000001", std::chrono::hours(25));
+	const fs::path running = install("0000000000000002", std::chrono::hours(500));
+	const fs::path recent = install("0000000000000003", std::chrono::hours(23));
+	const fs::path interrupted = install(".removing-0000000000000004", std::chrono::hours(0));
+	const fs::path foreign = install("my own folder", std::chrono::hours(500));
+#if !defined(_WIN32)
+	fs::create_directories(temp.root / "outside");
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "outside" / "owner.json", "{}"));
+	fs::last_write_time(temp.root / "outside" / "owner.json", now - std::chrono::hours(500));
+	fs::create_directory_symlink(temp.root / "outside", root / "0000000000000005");
+#endif
+	{
+		// A launch being prepared postpones the removal instead of making other launches wait for it.
+		const std::shared_lock<std::shared_mutex> launching(uam::provider_setup_copies::Mutex());
+		const std::size_t removed = std::async(std::launch::async, [&]() { return uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now); }).get();
+		UAM_ASSERT_EQ(removed, std::size_t(1));
+		UAM_ASSERT(fs::exists(unused) && !fs::exists(interrupted));
+	}
+	UAM_ASSERT_EQ(uam::provider_setup_copies::RemoveUnused(temp.root / "data", {"0000000000000002"}, {}, now), std::size_t(1));
+	UAM_ASSERT(!fs::exists(unused) && !fs::exists(interrupted));
+	UAM_ASSERT(fs::exists(running / "memory/index.md") && fs::exists(recent / "memory/index.md") && fs::exists(foreign / "memory/index.md"));
+#if !defined(_WIN32)
+	UAM_ASSERT(fs::is_symlink(root / "0000000000000005") && fs::exists(temp.root / "outside" / "owner.json"));
+#endif
+
+	// Starting a chat with an old copy again counts as use, so it stays for another day.
+	AppSettings settings;
+	settings.central_provider_configuration.enabled = true;
+	ChatSession chat;
+	chat.provider_id = "opencode-cli";
+	chat.workspace_directory = uam::paths::Utf8PathString(temp.root);
+	uam::ProviderConfigurationBundle bundle;
+	std::string error;
+	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, ExecutionHost{}, temp.root, bundle, error));
+	fs::last_write_time(bundle.local_directory / "owner.json", now - std::chrono::hours(500));
+	UAM_ASSERT(uam::PrepareProviderConfiguration(temp.root / "data", settings, chat, ExecutionHost{}, temp.root, bundle, error));
+	(void)uam::provider_setup_copies::RemoveUnused(temp.root / "data", {}, {}, now);
+	UAM_ASSERT(fs::exists(bundle.local_directory / "owner.json"));
 }
 
 UAM_TEST(CentralMemoryDetailFailureKeepsTheOriginalLaunchAndNoBrokenIndex)

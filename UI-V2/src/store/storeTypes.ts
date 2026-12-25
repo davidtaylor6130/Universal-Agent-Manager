@@ -10,7 +10,7 @@ import type { CustomIconInput, CustomIconTarget } from '../types/customIcon'
 import type { ComputerUseActionResult, ComputerUseBackend, ComputerUseControlState, ExecutionHost, RemoteDirectoryBrowseResult, Session, Folder, ViewMode, WorkspaceFolderRecoveryPreview } from '../types/session'
 import type { Message, Attachment, MessageBranchWitness } from '../types/message'
 import type { Provider } from '../types/provider'
-import type { MemoryEntry, MemoryEntryDraft, MemoryLevel, MemoryScope, MemoryScanCandidate } from '../types/memory'
+import type { MemoryEntry, MemoryEntryDraft, MemoryLocationFailure, MemoryLevel, MemoryScope, MemoryScanCandidate } from '../types/memory'
 import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate, MarkdownStoreImportResult } from '../types/markdownStore'
 import type { Goal, GoalStatus } from '../types/goal'
 import type { CustomTheme, StoredTheme } from '../utils/themeStorage'
@@ -256,6 +256,10 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   memoryLibraryEntries: MemoryEntry[]
   memoryLibraryLoading: boolean
   memoryLibraryError: string
+  /** Locations of the combined view that could not be read. */
+  memoryLibraryFailures: MemoryLocationFailure[]
+  /** SSH workspaces are still being read after this computer's memories were shown. */
+  memoryLibraryRemoteLoading: boolean
   isMemoryScanModalOpen: boolean
   memoryScanCandidates: MemoryScanCandidate[]
   selectedMemoryScanChatIds: string[]

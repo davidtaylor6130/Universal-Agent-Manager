@@ -21,6 +21,7 @@ namespace uam
 		bool operator==(const StorageRetentionPolicy&) const = default;
 	};
 
+	/// Also removes installed provider setup copies that nothing has used for a day, at startup and then hourly.
 	/// Owns storage-retention.json independently of ordinary settings snapshots; browser profiles are never traversed.
 	class StorageRetentionService
 	{
@@ -78,6 +79,7 @@ namespace uam
 			uint64_t policy_generation = 0;
 		};
 		void ResetScope();
+		void PollSetupCopies(const AppState& app, int64_t now_ms);
 		void Start(const std::shared_ptr<Task>& task);
 		const bool m_originallyBound;
 		bool m_stopped = false;
@@ -92,5 +94,8 @@ namespace uam
 		int64_t m_clearAtMs = 0;
 		int64_t m_pendingCadenceAtMs = 0;
 		int64_t m_retryAtMs = 0;
+		std::shared_ptr<Owner> m_setupCopies;
+		std::future<void> m_setupCopiesWorker;
+		int64_t m_setupCopiesAtMs = 0;
 	};
 }
