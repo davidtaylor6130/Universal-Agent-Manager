@@ -175,11 +175,11 @@ function ScopedAutoRoutingControl({ projection, live, disabled }: {
           if (choice && !choice.disabled && choice.nativeValue !== undefined) void request('preference', choice.nativeValue)
         }} />
     </div>
-    <div className="px-3 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }} aria-label="Auto routing state">
+    <div className="px-3 pb-1 text-xs" style={{ color: 'var(--text-3)' }} aria-label="Auto routing state">
       <span className="block">{effective}</span>
       {unavailable && <span className="block">{unavailable}</span>}
     </div>
-    <div className="px-3 pb-1 text-[11px]" style={{ color: 'var(--text-3)' }}
+    <div className="px-3 pb-1 text-xs" style={{ color: 'var(--text-3)' }}
       role="status" aria-label="Auto routing progress">
       {working && sending !== 'refresh' && <CircleDashed size={12} className="uam-working-ring inline-block mr-1" style={{ color: 'var(--blue)' }} aria-hidden />}
       {projection.pending.present && <span className="block">Next: {preferenceName(projection, projection.pending.value)}</span>}

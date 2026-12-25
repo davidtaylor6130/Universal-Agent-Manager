@@ -303,7 +303,9 @@ UAM_TEST(UsageOpenCodeAddsDisjointReasoningAndKeepsProviderEstimatesSeparateFrom
 	for (const nlohmann::json bad : {nlohmann::json(nullptr), nlohmann::json(-1), nlohmann::json(1.5), nlohmann::json(9007199254740992ULL)})
 	{
 		message["tokens"]["input"] = bad;
-		UAM_ASSERT(!uam::usage::OpenCodeRecord(message, "session", "message", 100));
+		bool no_tokens = false;
+		UAM_ASSERT(!uam::usage::OpenCodeRecord(message, "session", "message", 100, &no_tokens));
+		UAM_ASSERT(!no_tokens);
 	}
 }
 

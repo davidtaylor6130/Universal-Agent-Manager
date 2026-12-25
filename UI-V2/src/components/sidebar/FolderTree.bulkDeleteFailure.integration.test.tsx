@@ -157,20 +157,24 @@ describe('connected bulk chat deletion failure', () => {
     unchanged()
   })
 
-  it('keeps the pending confirmation and retry selection through Cancel and Escape', async () => {
+  it('reports a refusal after the pending confirmation was closed and keeps the retry selection', async () => {
     await openConfirmation()
     await act(async () => { confirm().click(); await Promise.resolve() })
-    expect(dialog().getAttribute('aria-busy')).toBe('true')
-    const cancel = Array.from(dialog().querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'Cancel')!
-    expect(cancel.disabled).toBe(true)
-    act(() => cancel.click())
-    act(() => window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })))
-    expect(dialog()).not.toBeNull()
+    const close = Array.from(dialog().querySelectorAll<HTMLButtonElement>('button')).find(button => button.textContent === 'Close')!
+    expect(document.activeElement).toBe(close)
+    act(() => close.click())
+    expect(dialog()).toBeNull()
     unchanged()
     expect(pending).toHaveLength(1)
+    // Reopened while it runs: still busy with the same request, so it cannot be sent twice.
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Delete 2 selected chats"]')!.click())
+    expect(confirm().disabled).toBe(true)
+    act(() => document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    expect(dialog()).toBeNull()
     await act(async () => pending[0].onFailure(409, 'Fixture deletion refused: a selected chat is running.'))
-    expect(dialog().getAttribute('aria-busy')).toBe('false')
-    expect(confirm().disabled).toBe(false)
+    expect(dialog()).toBeNull()
+    expect(failures).toHaveLength(1)
+    expect(`${failures[0]?.message} ${failures[0]?.detail}`).toContain('Fixture deletion refused: a selected chat is running.')
     unchanged()
   })
 

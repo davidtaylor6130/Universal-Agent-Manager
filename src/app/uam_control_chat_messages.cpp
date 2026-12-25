@@ -1,6 +1,7 @@
 #include "app/uam_control_chat_messages.h"
 
 #include "app/chat_domain_service.h"
+#include "app/git_worktree_service.h"
 #include "common/config/approval_modes.h"
 #include "common/security/command_safety.h"
 #include "common/utils/string_utils.h"
@@ -108,7 +109,7 @@ namespace uam::uam_control_chat_messages
 		if (!target->temporary_parent_chat_id.empty()) return "That chat is a side chat and cannot receive messages.";
 		if (!target->agent_run_id.empty()) return "That chat is a managed subagent; only its parent run sends it work.";
 		if (!target->goal_owner_chat_id.empty()) return "That chat is a goal iteration and cannot receive messages.";
-		return {};
+		return GitWorktreeService::PendingBranchSendRefusal(*target);
 	}
 
 	std::string NoteText(const ChatSession& caller, std::string_view text)

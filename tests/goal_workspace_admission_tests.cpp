@@ -25,7 +25,7 @@ namespace
 			chat.provider_id = "gemini-cli";
 			chat.workspace_directory = temp.root.string();
 			chat.small_model_mode = true;
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.svn_update_pending = true;
 			chat.goal_command_revision = "private-original-revision";
 			Goal goal;

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { ArrowLeft, Braces, ChevronRight, Download, ListPlus, Plus, Server, Trash2, Wand2 } from 'lucide-react'
+import { ArrowLeft, Braces, ChevronRight, Download, ListPlus, Plus, Server, Wand2, X } from 'lucide-react'
 import { useAppStore, type McpServerConfiguration } from '../../store/useAppStore'
 import { COMPUTER_USE_ENABLED, OPENCODE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import { sendToCEF } from '../../ipc/cefBridge'
@@ -270,17 +270,18 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
   const cancelSetup = () => { setSetup(null); setImportWarnings([]) }
   const setupTitle = setup === 'choose' ? 'Add a server' : setup === 'import' ? 'Import configuration' : 'Step 1 of 2: name and connection'
   const option = (icon: ReactNode, label: string, detail: string, onClick: () => void) => <Tooltip label={detail} side="bottom" align="start">
-    <RowButton className="uam-prov-option" aria-label={label} onClick={onClick}>
-      <span className="uam-prov-option__icon" aria-hidden>{icon}</span>
-      <span className="uam-prov-option__label min-w-0 text-left">{label}</span>
-      <ChevronRight size={14} aria-hidden className="uam-prov-option__chevron" />
+    <RowButton className="uam-step-choice" aria-label={label} onClick={onClick}>
+      <span className="uam-step-choice__icon" aria-hidden>{icon}</span>
+      <span className="uam-step-choice__label">{label}</span>
+      <span className="uam-step-choice__hint">{detail}</span>
+      <ChevronRight size={14} aria-hidden />
     </RowButton>
   </Tooltip>
-  const setupBody = setup === 'choose' ? <div className="grid gap-2">
-    {option(<Download size={16} />, 'Import configuration', OPENCODE_ENABLED ? 'Bring servers over from OpenCode or pasted JSON.' : 'Bring servers over from pasted JSON.', () => { setSetup('import'); setImportText(''); setImportSources([]) })}
-    {option(<Wand2 size={16} />, 'Step by step', 'Answer two short questions. Best for a single new server.', () => { setSetup('guided'); setGuidedName(''); setGuidedTransport('stdio') })}
-    {option(<ListPlus size={16} />, 'Manual form', 'Fill in every field yourself.', () => { const server = newServer(''); setServers(list => [...list, server]); setOpen(server.id); setSetup(null) })}
-    {option(<Braces size={16} />, 'Edit JSON', 'Edit the full server list as JSON.', () => { switchView('json'); setSetup(null) })}
+  const setupBody = setup === 'choose' ? <div className="grid">
+    {option(<Download size={14} />, 'Import configuration', OPENCODE_ENABLED ? 'Bring servers over from OpenCode or pasted JSON.' : 'Bring servers over from pasted JSON.', () => { setSetup('import'); setImportText(''); setImportSources([]) })}
+    {option(<Wand2 size={14} />, 'Step by step', 'Answer two short questions. Best for a single new server.', () => { setSetup('guided'); setGuidedName(''); setGuidedTransport('stdio') })}
+    {option(<ListPlus size={14} />, 'Manual form', 'Fill in every field yourself.', () => { const server = newServer(''); setServers(list => [...list, server]); setOpen(server.id); setSetup(null) })}
+    {option(<Braces size={14} />, 'Edit JSON', 'Edit the full server list as JSON.', () => { switchView('json'); setSetup(null) })}
   </div> : setup === 'import' ? <>
     {OPENCODE_ENABLED && <>
       <p className="text-sm" style={{ color: 'var(--text-2)' }}>Read OpenCode's config or paste its MCP section.</p>
@@ -315,21 +316,21 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
       actions={<>
         <Reveal as="span" open={view === 'form'}><Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => setSetup('choose')}>Add server</Button></Reveal>
         <Reveal open={dirty}><Button size="sm" className="uam-reveal" disabled={busy} onClick={() => { setServers(savedServers); setUamEnabled(savedUam); setJsonText(toJsonText(savedServers, savedUam)) }}>Undo changes</Button></Reveal>
-        <SaveButton size="sm" variant={dirty ? 'primary' : 'secondary'} saving={busy} loading={busy} disabled={busy || !dirty || setup !== null || Boolean(validationError)} disabledReason={setup !== null ? 'Finish or cancel setup before saving.' : validationError || undefined} onClick={() => void save()}>Save</SaveButton>
+        <SaveButton saving={busy} loading={busy} disabled={busy || !dirty || setup !== null || Boolean(validationError)} disabledReason={setup !== null ? 'Finish or cancel setup before saving.' : validationError || undefined} onClick={() => void save()}>Save</SaveButton>
       </>}>
-      <SettingRow title="Editor view" status={issueLine(editorIssue)} control={<Tabs value={view} onChange={switchView} aria-label="Editor view" variant="pill" className="uam-prov-seg">
-          <Tab value="form" className="uam-prov-seg__item" disabled={busy}>Form</Tab>
-          <Tab value="json" className="uam-prov-seg__item" disabled={busy}>JSON</Tab>
+      <SettingRow title="Editor view" status={issueLine(editorIssue)} control={<Tabs value={view} onChange={switchView} aria-label="Editor view" variant="pill">
+          <Tab value="form" disabled={busy}>Form</Tab>
+          <Tab value="json" disabled={busy}>JSON</Tab>
         </Tabs>} />
       <Swap swapKey={view}>{setupPresence.mounted && setupSnapshot.current && view === 'form' ? <div role="group" aria-label="MCP setup" tabIndex={-1} data-closing={setupPresence.closing ? 'true' : undefined}
         className="uam-skills-step uam-skills-step--inline grid gap-3 py-3" onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); if (!busy) cancelSetup() } }}>
-        <div className="flex items-center gap-2"><Button size="sm" disabled={busy} leadingIcon={<ArrowLeft size={14} aria-hidden />} onClick={cancelSetup}>Back</Button><strong className="text-sm">{setupSnapshot.current.title}</strong></div>
+        <div className="flex items-center gap-2"><IconButton size="sm" icon={<ArrowLeft size={15} aria-hidden />} label="Back" disabled={busy} onClick={cancelSetup} /><strong className="text-sm">{setupSnapshot.current.title}</strong></div>
         <Swap swapKey={setupSnapshot.current.step}>{setupSnapshot.current.body}</Swap>
       </div> : view === 'json' ? <div className="grid gap-2 py-3">
         <textarea aria-label="MCP JSON" className="uam-prov-json" rows={20} spellCheck={false} value={jsonText} disabled={busy} onChange={event => setJsonText(event.currentTarget.value)} />
         <p className="uam-set-field__hint"><code>{'"{env:VARIABLE}"'}</code> reads this machine's environment.</p>
       </div> : <>
-        <Reveal open={servers.length === 0}><SettingRow title={<span style={{ color: 'var(--text-3)' }}>No servers yet.</span>} /></Reveal>
+        <Reveal open={servers.length === 0}><p className="uam-prov-sub py-3">No servers yet.</p></Reveal>
         {servers.map((server, index) => {
           const expanded = open === server.id
           const removing = removingIds.has(server.id)
@@ -339,28 +340,28 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
           const scope = [server.workspaceDirectory ? 'Selected workspace' : 'All workspaces', server.executionHostId ? (hosts.find(host => host.id === server.executionHostId)?.label ?? server.executionHostId) : 'All machines'].join(' · ')
           // Wrapper replaces the row's sibling separators, so the separator moves onto it.
           return <div key={server.id} className="uam-prov-collapse" data-state={removing ? 'closed' : 'open'}
-            style={index > 0 ? { borderTop: '1px solid var(--border)', paddingTop: 'var(--sp-3)' } : undefined}>
-          <div className="uam-prov-collapse__inner uam-presence"><SettingRow icon={<Server size={15} aria-hidden />} title={<>{server.name || 'New server'} <span style={{ color: 'var(--text-3)', fontWeight: 400, marginLeft: 'var(--sp-2)' }}>{scope}</span></>}
+            style={index > 0 ? { borderTop: '1px solid var(--border)' } : undefined}>
+          <div className="uam-prov-collapse__inner uam-presence"><SettingRow icon={<Server size={15} aria-hidden />} title={server.name || 'New server'} description={scope}
             status={issueLine(serverIssue(server))}
             control={<>
               {toggle(`${serverName} enabled`, server.enabled, enabled => update(server.id, { enabled }))}
               <IconButton size="sm" aria-expanded={expanded} icon={<ChevronRight size={14} aria-hidden style={{ transform: expanded ? 'rotate(90deg)' : 'none', transition: 'transform var(--dur-fast) var(--ease)' }} />} label={expanded ? `Collapse ${serverName}` : `Edit ${serverName}`} onClick={() => setOpen(expanded ? null : server.id)} />
-              <IconButton variant="danger" size="sm" icon={<Trash2 size={14} />} label={`Delete ${serverName}`} disabled={busy || removing} onClick={() => removeServer(server.id)} />
+              <IconButton size="sm" icon={<X size={14} />} label={`Delete ${serverName}`} disabled={busy || removing} onClick={() => removeServer(server.id)} />
             </>}>
             <ServerEditorCollapse open={expanded}><div className="uam-prov-enter grid gap-3 pb-1">
               <Reveal open={setupHintId === server.id}><p className="uam-set-field__hint">Enter the connection details, then Save.</p></Reveal>
               {text('Name', server.name, name => update(server.id, { name }), 'playwright')}
               <SettingsField label="Connection type" hint={server.transport === 'stdio' ? 'Runs on the same computer as the agent.' : undefined}><MenuSelect label="Connection type" value={server.transport} disabled={busy} onChange={value => update(server.id, { transport: value as McpServerConfiguration['transport'] })} options={[{ value: 'stdio', label: 'Local program' }, { value: 'http', label: 'Remote URL (HTTP)' }, { value: 'sse', label: 'Remote URL (SSE, older servers)' }]} /></SettingsField>
-              <Swap swapKey={server.transport}>{server.transport === 'stdio' ? <>
+              <Swap swapKey={server.transport}><div className="grid gap-3">{server.transport === 'stdio' ? <>
                 {text('Program path', server.command, command => update(server.id, { command }), '/usr/local/bin/npx', SSH_ENABLED ? 'Full path. Over SSH, the path on the remote machine.' : 'Full path.')}
                 <SettingsField label="Arguments" hint="One value per box, no quotes.">
                   {server.args.map((arg, index) => <div key={index} className="flex gap-2 uam-presence" data-state={removingRows.has(`${server.id}|arg|${index}`) ? 'closed' : 'open'}>
                     <input aria-label={`Argument ${index + 1}`} className="uam-field flex-1" value={arg} disabled={busy} onChange={event => { const value = event.currentTarget.value; update(server.id, { args: server.args.map((item, i) => i === index ? value : item) }) }} />
-                    <IconButton size="sm" disabled={busy} icon={<Trash2 size={13} />} label={`Remove argument ${index + 1}`} variant="danger" onClick={() => removeRow(`${server.id}|arg|${index}`, () => setServers(list => list.map(item => item.id === server.id ? { ...item, args: item.args.filter((_, i) => i !== index) } : item)))} />
+                    <IconButton size="sm" disabled={busy} icon={<X size={14} />} label={`Remove argument ${index + 1}`} onClick={() => removeRow(`${server.id}|arg|${index}`, () => setServers(list => list.map(item => item.id === server.id ? { ...item, args: item.args.filter((_, i) => i !== index) } : item)))} />
                   </div>)}
                   <Button size="sm" className="self-start" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => update(server.id, { args: [...server.args, ''] })}>Add argument</Button>
                                   </SettingsField>
-              </> : text('URL', server.url, url => update(server.id, { url }), 'http://mcp.example.com:9001/mcp', SSH_ENABLED ? 'http:// or https://. Over SSH, localhost is the remote machine.' : 'http:// or https://.')}</Swap>
+              </> : text('URL', server.url, url => update(server.id, { url }), 'http://mcp.example.com:9001/mcp', SSH_ENABLED ? 'http:// or https://. Over SSH, localhost is the remote machine.' : 'http:// or https://.')}</div></Swap>
               <SettingsField label={server.transport === 'stdio' ? 'Environment variables' : 'Headers'} hint="Typed values are saved as plain text.">
                 {refs.map((ref, index) => <div key={index} className="flex gap-2 items-center uam-presence" data-state={removingRows.has(`${server.id}|ref|${index}`) ? 'closed' : 'open'}>
                   <input aria-label={`Variable name ${index + 1}`} className="uam-field flex-1" placeholder={server.transport === 'stdio' ? 'API_TOKEN' : 'Authorization'} value={ref.name} disabled={busy} onChange={event => { const name = event.currentTarget.value; setRefs(refs.map((item, i) => i === index ? { ...item, name } : item)) }} />
@@ -368,7 +369,7 @@ export function McpServerSetup({ onBusyChange, onDirtyChange, scopeExecutionHost
                   <Swap className="flex-1 min-w-0" swapKey={ref.value !== undefined ? 'value' : 'variable'}>{ref.value !== undefined
                     ? <input aria-label={`Value ${index + 1}`} className="uam-field flex-1" placeholder="http://mcp.example.com:8081" value={ref.value} disabled={busy} onChange={event => { const value = event.currentTarget.value; setRefs(refs.map((item, i) => i === index ? { ...item, value } : item)) }} />
                     : <input aria-label={`Source variable ${index + 1}`} className="uam-field flex-1" placeholder="MY_TOKEN" value={ref.environmentVariable} disabled={busy} onChange={event => { const environmentVariable = event.currentTarget.value; setRefs(refs.map((item, i) => i === index ? { ...item, environmentVariable } : item)) }} />}</Swap>
-                  <IconButton size="sm" disabled={busy} icon={<Trash2 size={13} />} label={`Remove variable ${index + 1}`} variant="danger" onClick={() => removeRow(`${server.id}|ref|${index}`, () => setServers(list => list.map(item => item.id === server.id ? (item.transport === 'stdio' ? { ...item, environment: item.environment.filter((_, i) => i !== index) } : { ...item, headers: item.headers.filter((_, i) => i !== index) }) : item)))} />
+                  <IconButton size="sm" disabled={busy} icon={<X size={14} />} label={`Remove variable ${index + 1}`} onClick={() => removeRow(`${server.id}|ref|${index}`, () => setServers(list => list.map(item => item.id === server.id ? (item.transport === 'stdio' ? { ...item, environment: item.environment.filter((_, i) => i !== index) } : { ...item, headers: item.headers.filter((_, i) => i !== index) }) : item)))} />
                 </div>)}
                 <Button size="sm" className="self-start" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => setRefs([...refs, { name: '', environmentVariable: '', value: '' }])}>Add {server.transport === 'stdio' ? 'variable' : 'header'}</Button>
                               </SettingsField>

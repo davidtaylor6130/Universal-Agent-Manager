@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "common/config/svn_repository_layout.h"
 #include "common/config/svn_git_mirror_workspaces.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "app/git_worktree_service.h"
 #include "app/vcs_commit_service.h"
 #include "common/config/settings_frontend_json.h"
@@ -172,6 +173,98 @@ UAM_TEST(VcsSettingsSvnGitMirrorWorkspacesRoundTripAndMatchFolders)
 	UAM_ASSERT(damaged.svn_git_mirror_workspaces.empty());
 }
 
+UAM_TEST(VcsSettingsWorkspaceChoicesRoundTripPerComputerAndRejectDamage)
+{
+	TempDir temp("uam-vcs-workspace-choices");
+	const std::string checkout = uam::paths::Utf8PathString(temp.root / "checkout");
+	const auto choice = [](const std::string& host, const std::string& directory, const std::string& type)
+	{ return nlohmann::json{{"executionHostId", host}, {"directory", directory}, {"vcsType", type}}; };
+	std::vector<VcsWorkspaceChoice> parsed;
+	// The last choice for a folder wins, and the same folder on another computer is a different one.
+	UAM_ASSERT(uam::vcs_choice::ParseChoices(nlohmann::json::array({choice("", checkout, "git"), choice("local", checkout, "svn"),
+	    choice("build-box", "/work/game", "git"), choice("windows-box", "D:\\work\\game", "svn")}), parsed));
+	const std::vector<VcsWorkspaceChoice> expected{{"local", checkout, "svn"}, {"build-box", "/work/game", "git"}, {"windows-box", "D:\\work\\game", "svn"}};
+	UAM_ASSERT(parsed == expected);
+	AppSettings settings;
+	UAM_ASSERT(uam::settings_frontend_json::SerializeCommonSettingsFields(settings).at("vcsWorkspaceChoices").empty());
+	settings.vcs_workspace_choices = parsed;
+	UAM_ASSERT(SettingsStore::Save(temp.root / "settings.txt", settings));
+	AppSettings restored;
+	UAM_ASSERT(SettingsStore::Load(temp.root / "settings.txt", restored).loaded);
+	UAM_ASSERT(restored.vcs_workspace_choices == expected);
+	UAM_ASSERT_EQ(uam::settings_frontend_json::SerializeCommonSettingsFields(restored).at("vcsWorkspaceChoices").at(1), choice("build-box", "/work/game", "git"));
+	for (const nlohmann::json& bad : {nlohmann::json("x"), nlohmann::json::array({"/work"}), nlohmann::json::array({choice("local", "relative", "git")}),
+	         nlohmann::json::array({choice("build-box", "relative", "git")}), nlohmann::json::array({choice("local", checkout, "hg")}), nlohmann::json::array({choice("local", checkout, "")})})
+	{
+		UAM_ASSERT(!uam::vcs_choice::ParseChoices(bad, parsed));
+		UAM_ASSERT(parsed == expected);
+	}
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "damaged.txt", "svn_enabled=true\nvcs_workspace_choices=not json\n"));
+	AppSettings damaged;
+	UAM_ASSERT(SettingsStore::Load(temp.root / "damaged.txt", damaged).loaded);
+	UAM_ASSERT(damaged.vcs_workspace_choices.empty());
+}
+
+UAM_TEST(VcsConflictIsFoundOnlyWhereBothSystemsClaimTheFolder)
+{
+	TempDir temp("uam-vcs-conflict");
+	const fs::path root = fs::canonical(temp.root);
+	const auto repository = [](const fs::path& folder)
+	{
+		fs::create_directories(folder / ".git");
+		UAM_ASSERT(uam::io::WriteTextFile(folder / ".git" / "HEAD", "ref: refs/heads/main\n"));
+	};
+	AppSettings settings;
+	const auto follow = [&](const fs::path& folder) { return uam::vcs_choice::Decide(settings, folder).follow; };
+	using uam::vcs_choice::Follow;
+
+	// Both in one folder, and a working copy inside a repository's folder, are conflicts for everything below them.
+	const fs::path same = root / "same";
+	repository(same);
+	fs::create_directories(same / ".svn");
+	fs::create_directories(same / "src");
+	const uam::vcs_choice::Decision asked = uam::vcs_choice::Decide(settings, same / "src");
+	UAM_ASSERT(asked.follow == Follow::Undecided);
+	UAM_ASSERT(asked.conflict->directory == same && asked.conflict->git_path == same / ".git" && asked.conflict->svn_path == same / ".svn");
+	const fs::path inside = root / "outer" / "vendor";
+	repository(root / "outer");
+	fs::create_directories(inside / ".svn");
+	const uam::vcs_choice::Decision nested = uam::vcs_choice::Decide(settings, inside);
+	UAM_ASSERT(nested.follow == Follow::Undecided);
+	UAM_ASSERT(nested.conflict->directory == inside && nested.conflict->git_path == root / "outer" / ".git");
+
+	// A repository inside a working copy owns its files, an empty .git folder is no repository, and one system is no conflict.
+	const fs::path checkout = root / "checkout";
+	fs::create_directories(checkout / ".svn");
+	repository(checkout / "library");
+	fs::create_directories(checkout / "empty" / ".git");
+	for (const fs::path& folder : {checkout, checkout / "library", checkout / "empty", root / "outer", root})
+		UAM_ASSERT(follow(folder) == Follow::NoConflict);
+
+	// The choice belongs to the working copy, so every folder in it follows it and no other working copy does.
+	settings.vcs_workspace_choices = {{"other-computer", same.string(), "svn"}, {"local", same.string(), "git"}};
+	UAM_ASSERT(follow(same) == Follow::Git && follow(same / "src") == Follow::Git);
+	UAM_ASSERT(follow(inside) == Follow::Undecided);
+	settings.vcs_workspace_choices = {{"local", (same / ".").string(), "svn"}};
+	UAM_ASSERT(follow(same / "src") == Follow::Svn);
+	// SVN through Git answers the question too, unless plain SVN was chosen afterwards.
+	settings.svn_git_mirror_workspaces = {same.string()};
+	UAM_ASSERT(follow(same) == Follow::Svn && !uam::vcs_choice::UsesSvnThroughGit(settings, same));
+	settings.vcs_workspace_choices.clear();
+	UAM_ASSERT(follow(same) == Follow::SvnThroughGit && uam::vcs_choice::UsesSvnThroughGit(settings, same));
+#if !defined(_WIN32)
+	// A workspace opened through a link is still that working copy.
+	fs::create_directory_symlink(same / "src", root / "linked");
+	UAM_ASSERT(follow(root / "linked") == Follow::SvnThroughGit);
+#endif
+	// With one system switched off there is nothing to choose.
+	settings.svn_enabled = false;
+	UAM_ASSERT(follow(same) == Follow::Git);
+	settings.svn_enabled = true;
+	settings.git_enabled = false;
+	UAM_ASSERT(follow(inside) == Follow::Svn);
+}
+
 UAM_TEST(VcsSettingsDisabledTypedOperationsStopBeforeLocalOrRemoteAccess)
 {
 	uam::AppState app; app.settings.git_enabled = false; app.settings.svn_enabled = false;
@@ -210,8 +303,11 @@ UAM_TEST(VcsSettingsFilterDetectedSystemsAndRestoreThemWhenEnabled)
 	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(temp.root.string())));
 	app.settings.git_enabled = true;
 	UAM_ASSERT(service.Status(app, chat).vcs_types == std::vector<uam::VcsType>{uam::VcsType::Git});
+	UAM_ASSERT(!service.Status(app, chat).conflict);
 	app.settings.svn_enabled = true;
-	UAM_ASSERT_EQ(service.Status(app, chat).vcs_types.size(), std::size_t{2});
+	// With both on again there are two systems to choose between, so neither is used yet.
+	const uam::VcsCommitStatus both = service.Status(app, chat);
+	UAM_ASSERT(both.vcs_types.empty() && both.conflict && both.conflict->follow.empty());
 }
 
 UAM_TEST(VcsSettingsDisabledGitKeepsOwnedPathsAndSkipsOnlyUncreatedDefaults)
@@ -238,10 +334,11 @@ UAM_TEST(ManagedSnapshotSettingsDefaultOnAndPersistIndependently)
 	const nlohmann::json defaults = uam::settings_frontend_json::SerializeCommonSettingsFields(settings);
 	UAM_ASSERT(defaults.value("gitSnapshotSvn", false));
 	UAM_ASSERT(defaults.value("gitSnapshotPlainFolders", false));
+	UAM_ASSERT(defaults.value("gitRollbackUndoCommits", false));
 	for (const bool svn : {false, true})
 	{
 		const fs::path path = temp.root / "settings.txt";
-		UAM_ASSERT(uam::io::WriteTextFile(path, std::string("git_snapshot_svn=") + (svn ? "true" : "false") + "\ngit_snapshot_plain_folders=" + (svn ? "false" : "true") + "\n"));
+		UAM_ASSERT(uam::io::WriteTextFile(path, std::string("git_snapshot_svn=") + (svn ? "true" : "false") + "\ngit_snapshot_plain_folders=" + (svn ? "false" : "true") + "\ngit_rollback_undo_commits=" + (svn ? "false" : "true") + "\n"));
 		UAM_ASSERT(SettingsStore::Load(path, settings).loaded);
 		UAM_ASSERT(SettingsStore::Save(path, settings));
 		AppSettings loaded;
@@ -249,5 +346,6 @@ UAM_TEST(ManagedSnapshotSettingsDefaultOnAndPersistIndependently)
 		const nlohmann::json projected = uam::settings_frontend_json::SerializeCommonSettingsFields(loaded);
 		UAM_ASSERT_EQ(projected.value("gitSnapshotSvn", !svn), svn);
 		UAM_ASSERT_EQ(projected.value("gitSnapshotPlainFolders", svn), !svn);
+		UAM_ASSERT_EQ(projected.value("gitRollbackUndoCommits", svn), !svn);
 	}
 }

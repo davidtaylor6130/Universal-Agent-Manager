@@ -30,7 +30,7 @@ struct DraftRecoveryView: View
             }
         }
         .padding(14).frame(maxWidth: .infinity, alignment: .leading)
-        .background(UAMTheme.surface, in: .rect(cornerRadius: 16))
+        .background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
         .padding(.horizontal, 14)
         .disabled(!current)
         .alert("Discard this iPhone draft?", isPresented: $discardOpen)

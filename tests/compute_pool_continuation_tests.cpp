@@ -89,7 +89,7 @@ namespace
 			chat.native_session_id = "native-" + id;
 			chat.workspace_directory = temp.root.string();
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			app.chats.push_back(std::move(chat));
 			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, app.chats.back()));
 			return app.chats.back();

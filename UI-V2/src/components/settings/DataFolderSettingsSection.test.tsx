@@ -94,7 +94,7 @@ describe('Application data-folder Settings', () => {
       expect(document.body.textContent).toContain('Unconfirmed folder choice')
       expect(button('Choose folder…').disabled).toBe(true)
       state = { ...initial, pendingFolder: '/canonical/destination', revision: 'app/accepted', lastOperationId: operationId, transitionState: 'awaitingMigration' }
-      await act(async () => button('Refresh folder state').click())
+      await act(async () => document.querySelector<HTMLButtonElement>('button[aria-label="Refresh folder state"]')!.click())
       expect(document.body.textContent).not.toContain('Unconfirmed folder choice')
       expect(document.body.textContent).toContain('Saved folder choice')
     } finally { act(() => second.root.unmount()) }

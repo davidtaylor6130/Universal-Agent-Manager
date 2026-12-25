@@ -26,7 +26,7 @@ class ProviderCliCompatibilityService
 	void StartVersionCheck(uam::AppState& app, bool force, bool include_remote = false) const;
 	bool StartProviderVersionCheck(uam::AppState& app, std::string_view provider_id, bool force, std::string_view execution_host_id = {}, std::string* error_out = nullptr) const;
 	void CheckReenabledProvider(uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id) const;
-	bool StartInstallProviderVersion(uam::AppState& app, std::string_view provider_id, std::string_view version, std::string* error_out = nullptr, std::string_view execution_host_id = {}, bool stop_sessions = false, bool prepare_only = false, bool allow_interactive_elevation = false) const;
+	bool StartInstallProviderVersion(uam::AppState& app, std::string_view provider_id, std::string_view version, std::string* error_out = nullptr, std::string_view execution_host_id = {}, bool stop_sessions = false, bool prepare_only = false, bool allow_interactive_elevation = false, bool use_own_updater = false) const;
 	void StartInstallProviderVersions(uam::AppState& app, const std::vector<std::tuple<std::string, std::string, std::string>>& targets, bool allow_interactive_elevation = false) const;
 	void Poll(uam::AppState& app) const;
 	std::vector<CliProviderVersionOption> SupportedVersionsForProvider(std::string_view provider_id) const;
@@ -64,8 +64,21 @@ std::string StripProviderCliProbeMarkers(std::string output);
 bool ValidateRemoteCliInstallProbeForTests(std::string_view previous, std::string_view current, std::string_view platform, std::string* error);
 std::string BuildInstallAwareCliProbeForTests(std::string_view provider_id, std::string_view platform);
 
+/// <summary>A UAM-owned session that uses a provider installation on one computer, including an idle process.</summary>
+struct ProviderCliBlockingChat
+{
+	std::string provider_id;
+	std::string execution_host_id;
+	std::string chat_id;
+
+	bool operator==(const ProviderCliBlockingChat&) const = default;
+};
+/// <summary>Every such session, for readers that ask about many installations at once.</summary>
+std::vector<ProviderCliBlockingChat> ProviderCliBlockingChats(const uam::AppState& app);
+
 /// <summary>Lists UAM-owned sessions using one provider installation, including idle processes.</summary>
 std::vector<std::string> ProviderCliBlockingChatIds(const uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id = {});
+std::vector<std::string> ProviderCliBlockingChatIds(const std::vector<ProviderCliBlockingChat>& blocking, std::string_view provider_id, std::string_view execution_host_id);
 
 /// <summary>Builds one safe npm transaction from curated provider package/version pairs.</summary>
 std::string BuildBulkNpmInstallCommand(const std::vector<std::pair<std::string, std::string>>& targets);

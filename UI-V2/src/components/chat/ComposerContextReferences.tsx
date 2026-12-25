@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { useCallback, useId, useLayoutEffect, useRef, useState } from 'react'
 import { LoaderCircle } from 'lucide-react'
 import type { ContextReference } from '../../types/contextReference'
@@ -6,7 +7,7 @@ import { CONTEXT_REFERENCE_MAX_COUNT } from '../../utils/contextReferences'
 import { captureWorkspaceFileReference } from '../../utils/fileContextReferences'
 import { captureRepositoryContextReference, type RepositoryReferenceKind } from '../../utils/repositoryContextReferences'
 import { useAppStore } from '../../store/useAppStore'
-import { Dialog, Notice } from '../ui'
+import { Dialog, Disclosure, Notice } from '../ui'
 import { ContextChip } from './ContextChip'
 
 function capturedTime(value: string) {
@@ -20,12 +21,11 @@ const mentionSpelling = (path: string) => path.replace(/\\/g, '/').replace(/^(?:
 function SnapshotDialog({ snapshot, label, onClose }: { snapshot: ContextReference; label: string; onClose: () => void }) {
   return <Dialog size="xl" zIndex={1100} flush label={`Captured ${label}`} closeLabel="Close captured context" onClose={onClose} maxHeight="85vh"
     title={<span className="break-all">{snapshot.sourcePath ?? snapshot.worktreeDirectory ?? snapshot.branchName ?? snapshot.label}</span>}
-    description={<details className="text-xs" style={{ color: 'var(--text-2)' }}>
-      <summary>Details</summary>
+    description={<Disclosure summary="Details">
       <div className="break-all">Host: {snapshot.executionHostId} · Workspace: {snapshot.workspaceDirectory}</div>
       <div className="break-all">Captured: <time dateTime={snapshot.capturedAt}>{capturedTime(snapshot.capturedAt)}</time></div>
       <div className="break-all">Source chat: {snapshot.sourceChatId}{snapshot.sourceChatCreatedAt && <> · Created: <time dateTime={snapshot.sourceChatCreatedAt}>{capturedTime(snapshot.sourceChatCreatedAt)}</time></>}</div>
-    </details>}>
+    </Disclosure>}>
     <p className="px-3 py-2 text-xs" style={{ color: 'var(--text-2)' }}>
       Captured for your message.{snapshot.truncated ? ' Limited to the first 16 KiB; this snapshot is incomplete.' : ' The source may have changed since capture.'}
       {snapshot.kind === 'branch' || snapshot.kind === 'worktree' ? ' This records context only; it does not switch branches or workspaces.' : ''}
@@ -49,15 +49,20 @@ export function useComposerReferences({ chatId, ownerKey, disabled, onBusyChange
   // Each chat incarnation gets a generation; a capture finishing after a switch is discarded.
   const generation = useRef(0)
   const busy = useRef(false)
-  const worktreeConfigured = useAppStore((state) => state.sessions.some((chat) => chat.id === chatId &&
-    chat.workspaceIsolationKind?.trim() === 'gitWorktree' && Boolean(chat.workspaceWorktreeDirectory?.trim())))
+  const worktreeConfigured = useAppStore((state) => {
+    const chat = sessionById(state.sessions, chatId)
+    return chat?.workspaceIsolationKind?.trim() === 'gitWorktree' && Boolean(chat.workspaceWorktreeDirectory?.trim())
+  })
   // Layout effect: a previous chat's chips must not paint for a frame after a switch.
   useLayoutEffect(() => {
     const owned = ++generation.current
     busy.current = false; setPending(null); setError('')
     setReferences(readChatComposerDraft(chatId).references ?? [])
+    // Every pause in typing saves the draft, so its text alone must not render the chat view again.
     const unsubscribe = subscribeChatComposerDraft((id) => {
-      if (id === chatId) setReferences(readChatComposerDraft(chatId).references ?? [])
+      if (id !== chatId) return
+      const next = readChatComposerDraft(chatId).references ?? []
+      setReferences((shown) => JSON.stringify(shown) === JSON.stringify(next) ? shown : next)
     })
     return () => { if (generation.current === owned) generation.current++; unsubscribe(); onBusyChange(false) }
   }, [chatId, ownerKey, onBusyChange])
@@ -154,7 +159,7 @@ export function ComposerReferenceChips({ references }: { references: ComposerRef
         onInspect={() => setSelected({ snapshot, label })} onRemove={() => {
           const chips = rootRef.current?.querySelectorAll<HTMLElement>('.uam-context-chip__body')
           // Falls back to the composer input, where @ offers more references (this group unmounts when empty).
-          removedFocusTarget.current = chips?.[index + 1] ?? chips?.[index - 1] ?? rootRef.current?.closest('.uam-composer-surface')?.querySelector<HTMLElement>('textarea') ?? null
+          removedFocusTarget.current = chips?.[index + 1] ?? chips?.[index - 1] ?? rootRef.current?.closest('.uam-composer-surface')?.querySelector<HTMLElement>('.uam-composer-input') ?? null
           const current = readChatComposerDraft(chatId)
           writeChatComposerDraft(chatId, { ...current, references: (current.references ?? []).filter((reference) => reference.id !== snapshot.id) })
         }} removeLabel={`Remove ${label} reference`} />

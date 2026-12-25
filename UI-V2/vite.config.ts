@@ -1,7 +1,5 @@
 import { defineConfig } from 'vitest/config'
 import react from '@vitejs/plugin-react'
-import { rmSync } from 'node:fs'
-import { join } from 'node:path'
 import { argv } from 'node:process'
 import { buildFeatureDefines } from './src/config/featureDefines'
 
@@ -30,18 +28,8 @@ const excludedFeatureFiles = {
   },
 }
 
-// Phone access ships its web manifest and service worker only when the build includes it.
-const companionExcluded = featureDefines.__UAM_FEATURE_MOBILE_COMPANION__ === 'false'
-const excludedCompanionAssets = {
-  name: 'uam-excluded-companion-assets',
-  transformIndexHtml: (html: string) => companionExcluded ? html.replace(/\s*<link rel="manifest"[^>]*>/, '') : html,
-  closeBundle() {
-    if (companionExcluded) for (const file of ['companion.webmanifest', 'companion-sw.js']) rmSync(join(buildOutDir, file), { force: true })
-  },
-}
-
 export default defineConfig({
-  plugins: [react(), excludedFeatureFiles, excludedCompanionAssets],
+  plugins: [react(), excludedFeatureFiles],
   define: featureDefines,
   base: './',   // relative paths so file:// serving works in CEF
   test: {

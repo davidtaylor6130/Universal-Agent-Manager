@@ -13,6 +13,7 @@ import type { Message } from '../../types/message'
 import type { CppChat, CppMessage } from '../../store/cpp/types'
 import { removeComposerDrafts, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { outgoingScope, readOutgoingAttempts, resetOutgoingPresentation, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
+import { composerInput, inputValue, setInputValue } from '../../test/composerInput'
 
 // Same narrow panel isolation as canonical ChatView tests; sendAcpPrompt is NEVER mocked.
 vi.mock('../chat/ManagedSubagentPanel', () => ({ ManagedSubagentPanel: () => null }))
@@ -41,16 +42,12 @@ describe('ChatView outgoing admission without a delivery witness', () => {
   let root: Root
   let requests: Array<{ action: string; requestId: string; payload: Record<string, unknown> }>
   let callbacks: Array<{ settled: boolean; ack: (data?: unknown) => void; fail: () => void }>
-  let previousUrl: string
-  let previousHistoryState: unknown
   let previousStorageDescriptor: PropertyDescriptor | undefined
 
   beforeEach(() => {
     requests = []; callbacks = []
     previous = useAppStore.getState()
     previousCef = window.cefQuery
-    previousUrl = window.location.href
-    previousHistoryState = window.history.state
     vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
     const saved = new Map<string, string>()
     const storage: Storage = { get length() { return saved.size }, clear: () => saved.clear(),
@@ -59,7 +56,6 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     previousStorageDescriptor = Object.getOwnPropertyDescriptor(window, 'localStorage')
     vi.stubGlobal('localStorage', storage)
     Object.defineProperty(window, 'localStorage', { configurable: true, value: storage })
-    window.history.replaceState({}, '', '/') // Private jsdom surface, never companion transport.
     resetOutgoingPresentation()
     removeComposerDrafts(['delivery-fixture'])
     writeChatComposerDraft('delivery-fixture', { text: TEXT, attachments: [FILE] })
@@ -101,7 +97,6 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     resetOutgoingPresentation(); removeComposerDrafts(['delivery-fixture'])
     useAppStore.setState(previous, true)
     window.cefQuery = previousCef
-    window.history.replaceState(previousHistoryState, '', previousUrl)
     vi.restoreAllMocks(); vi.unstubAllGlobals()
     if (previousStorageDescriptor) Object.defineProperty(window, 'localStorage', previousStorageDescriptor)
     else Reflect.deleteProperty(window, 'localStorage')
@@ -164,7 +159,7 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     publish([...HISTORY, { role: 'assistant', content: 'Unrelated provider diagnostic output', createdAt: '2026-01-02T00:00:00.000Z' }],
       { lifecycleState: 'error', running: false, processing: false, lastError: 'Pull before chat requires a configured upstream' })
     assertRetained(row, article, 'unconfirmed')
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(TEXT)
+    expect(inputValue(composerInput(host))).toBe(TEXT)
     noReplay()
   })
 
@@ -270,9 +265,9 @@ describe('ChatView outgoing admission without a delivery witness', () => {
   })
 
   const editDraft = async (text: string) => {
-    const input = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const input = composerInput(host)!
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text)
+      setInputValue(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     })
   }
@@ -286,7 +281,7 @@ describe('ChatView outgoing admission without a delivery witness', () => {
     expect(idempotencyId(1)).toBe(idempotencyId(0))
     await act(async () => callbacks[1].ack({ duplicateSend: true, originRequestId: sends()[0].requestId }))
     expect(host.querySelectorAll('[data-outgoing-message]')).toHaveLength(1)
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('')
+    expect(inputValue(composerInput(host))).toBe('')
     noReplay(2)
   })
 

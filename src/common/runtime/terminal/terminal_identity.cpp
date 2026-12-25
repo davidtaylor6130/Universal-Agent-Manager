@@ -7,6 +7,7 @@
 #include <iterator>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace uam
 {
@@ -186,22 +187,38 @@ std::string CliTerminalSyncTargetId(const CliTerminalState& terminal)
 	return CliTerminalPrimaryChatId(terminal);
 }
 
-int FindChatIndexForCliTerminal(const AppState& app, const CliTerminalState& terminal)
-{
-	const auto found = FindChatIteratorForCliTerminal(app, terminal);
-	return found == app.chats.end() ? -1 : static_cast<int>(std::distance(app.chats.begin(), found));
-}
-
 const ChatSession* FindChatForCliTerminal(const AppState& app, const CliTerminalState& terminal)
 {
-	const auto found = FindChatIteratorForCliTerminal(app, terminal);
-	return found == app.chats.end() ? nullptr : &*found;
+	const ChatSession* best = nullptr;
+	// Every terminal asks on every poll, and it nearly always names its chat by id, which outranks every other match.
+	for (const std::string* identity : {&terminal.frontend_chat_id, &terminal.attached_chat_id, &terminal.attached_session_id})
+		if (const ChatSession* named = ChatDomainService().FindChatById(app, *identity); named != nullptr && named != best && (best == nullptr || ChatIsBetterCliTerminalMatch(*named, *best)))
+			best = named;
+	if (best != nullptr) return best;
+	int best_priority = 4;
+	for (const ChatSession& chat : app.chats)
+	{
+		const int priority = CliTerminalMatchPriority(app, terminal, chat);
+		if (priority >= 0 && (priority < best_priority || (priority == best_priority && (best == nullptr || ChatIsBetterCliTerminalMatch(chat, *best)))))
+		{
+			best = &chat;
+			best_priority = priority;
+		}
+	}
+	return best;
 }
 
 ChatSession* FindChatForCliTerminal(AppState& app, const CliTerminalState& terminal)
 {
-	const auto found = FindChatIteratorForCliTerminal(app, terminal);
-	return found == app.chats.end() ? nullptr : &*found;
+	// The search only reads, so asking about a terminal leaves the other chats unopened.
+	const ChatSession* found = FindChatForCliTerminal(std::as_const(app), terminal);
+	return found == nullptr ? nullptr : &app.chats.Edit(*found);
+}
+
+int FindChatIndexForCliTerminal(const AppState& app, const CliTerminalState& terminal)
+{
+	const ChatSession* found = FindChatForCliTerminal(app, terminal);
+	return found == nullptr ? -1 : static_cast<int>(found - app.chats.data());
 }
 
 const CliTerminalState* FindCliTerminalForChat(const AppState& app, const ChatSession& chat)

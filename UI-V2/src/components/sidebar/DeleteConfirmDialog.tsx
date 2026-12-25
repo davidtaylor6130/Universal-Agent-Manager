@@ -21,6 +21,7 @@ export function chatDeleteFailure(chatCount: number): string {
 /**
  * The sidebar delete confirmation for chats, workspaces and collections, single or multi-selected.
  * Thin wrapper over ConfirmDialog: states item type, count and contents in one sentence; callers add consequences as children.
+ * Chats and workspaces keep being deleted when it is closed, so callers report a failure as a notification then.
  */
 export function DeleteConfirmDialog({ open, kind, count, name, contents, title, busy = false, error, onConfirm, onCancel, returnFocusTo, children }: {
   open: boolean
@@ -50,6 +51,7 @@ export function DeleteConfirmDialog({ open, kind, count, name, contents, title, 
       label={single ? `Delete ${kind} ${name}${withContents}` : `Delete ${count} selected ${noun}`}
       confirmLabel={`Delete ${noun}`}
       busy={busy}
+      background={kind !== 'collection'}
       error={error}
       onConfirm={onConfirm}
       onCancel={onCancel}
@@ -57,7 +59,7 @@ export function DeleteConfirmDialog({ open, kind, count, name, contents, title, 
     >
       <p>{single ? `The ${kind} “${name}”` : countLabel(count, kind)}{withContents} will be permanently deleted. This cannot be undone.</p>
       {children}
-      <p role="status" aria-live="polite" className={busy ? 'mt-2' : undefined}>{busy ? `Deleting ${countLabel(count, kind)}${withContents}…` : ''}</p>
+      <p role="status" aria-live="polite" className={busy ? 'mt-2' : undefined}>{busy ? `Deleting ${countLabel(count, kind)}${withContents}…${kind === 'collection' ? '' : ' You can close this; it continues in the background.'}` : ''}</p>
     </ConfirmDialog>
   )
 }

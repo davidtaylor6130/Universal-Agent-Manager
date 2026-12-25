@@ -39,24 +39,13 @@ def main():
 
     envelope = json.dumps({'action': 'getInitialState'})
     base = url.removesuffix('/api')
-    for route in ('/companion', '/companion/'):
-        with urllib.request.urlopen(base + route, timeout=10) as response:
-            html = response.read().decode()
-            assert response.status == 200 and 'type="module"' in html
-    import re
-    asset = re.search(r'src="(\./assets/[^"]+)"', html).group(1)
-    for route in ('/' + asset.removeprefix('./'), '/companion/' + asset.removeprefix('./')):
-        with urllib.request.urlopen(base + route, timeout=10) as response:
-            assert response.status == 200 and 'javascript' in response.headers['Content-Type']
-            response.read()  # Detect truncated asset responses, including large lazy chunks.
-    if len(sys.argv) > 3:
-        bundle = pathlib.Path(sys.argv[3])
-        for asset_file in (bundle / 'Contents/Resources/UI-V2/dist/assets').glob('*.js'):
-            with urllib.request.urlopen(base + '/assets/' + asset_file.name, timeout=10) as response:
-                assert response.read() == asset_file.read_bytes(), asset_file.name
-    with urllib.request.urlopen(base + '/companion.webmanifest', timeout=10) as response:
-        manifest = json.load(response)
-        assert manifest['start_url'] == '/companion' and manifest['display'] == 'standalone'
+    # The phone browser UI was removed; the server no longer serves files on GET.
+    for route in ('/companion', '/companion/', '/companion.webmanifest', '/index.html'):
+        try:
+            urllib.request.urlopen(base + route, timeout=10)
+            raise AssertionError(route + ' is still served')
+        except urllib.error.HTTPError as error:
+            assert error.code == 404, (route, error.code)
     if len(sys.argv) > 4:
         assert request(envelope, origin=sys.argv[4])[0] == 200
         assert request(envelope, origin=sys.argv[4] + '.invalid')[0] == 401

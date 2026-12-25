@@ -8,26 +8,31 @@ import { fallbackProviderForId } from '../../utils/providerMetadata'
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
 vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
+
+const noop = () => {}
+const toolbarProps = (providerId: string): ComponentProps<typeof ComposerToolbar> => {
+  const provider = fallbackProviderForId(providerId)
+  return {
+    provider, providers: [provider], providerId, canChangeProvider: false, canSend: true,
+    runtimeStatusLabel: 'Stopped', runtimeStatusColor: '',
+    featurePreference: 'provider', uamAgentId: 'build', uamAgentNextTurn: false, permissionModeId: 'default', permissionsManagedByUam: true,
+    permissionControlsDisabled: false, providerModes: [], uamAgents: [], computerUseMode: false, computerUseAwaitingTarget: false,
+    memoryLevel: 'default', memoryLevelInForce: 'off', defaultMemoryLevel: 'off', smallModelMode: false, modelOpen: false, modelMenuRef: createRef<HTMLDivElement>(),
+    workspaceDirectory: '/private/fixture', executionHostId: 'local', onToggleModel: noop, onSelectProviderModel: noop, onSelectModel: noop,
+    onSelectReviewerModel: noop, onSelectReasoning: noop, onSelectSpeed: noop, onSelectConfigOption: noop, onSelectProviderMode: noop,
+    onSelectUamAgent: noop, onSelectPermissionMode: noop, onToggleComputerUseMode: noop, onSelectMemoryLevel: noop, onToggleSmallModelMode: noop,
+    goalArmed: false, goalActive: false, goalPaused: false, onToggleGoal: noop,
+    onCancelTurn: noop, onAttachFile: noop, onOpenMarkdownStore: noop, dictationState: 'idle', dictationElapsedSeconds: 0,
+    dictationAvailable: false, onToggleDictation: noop,
+  }
+}
+
 describe('Composer unavailable Gemini thinking', () => {
   it('exposes the saved unavailable choice and keyboard Default recovery for an alias', () => {
     window.cefQuery = undefined
     useAppStore.setState({ providerChatDefaults: {}, providerModelCatalogs: [] })
-    const provider = fallbackProviderForId('gemini-cli')
     const onSelectReasoning = vi.fn()
-    const noop = () => {}
-    const props: ComponentProps<typeof ComposerToolbar> = {
-      provider, providers: [provider], providerId: 'gemini', canChangeProvider: false, canSend: true,
-      runtimeStatusLabel: 'Stopped', runtimeStatusColor: '', modelId: 'auto-gemini-3', reasoningEffort: 'high',
-      featurePreference: 'provider', uamAgentId: 'build', uamAgentNextTurn: false, permissionModeId: 'default', permissionsManagedByUam: true,
-      permissionControlsDisabled: false, providerModes: [], uamAgents: [], computerUseMode: false, computerUseAwaitingTarget: false,
-      memoryLevel: 'default', defaultMemoryLevel: 'off', smallModelMode: false, modelOpen: false, modelMenuRef: createRef<HTMLDivElement>(),
-      workspaceDirectory: '/private/fixture', executionHostId: 'local', onToggleModel: noop, onSelectProviderModel: noop, onSelectModel: noop,
-      onSelectReviewerModel: noop, onSelectReasoning, onSelectSpeed: noop, onSelectConfigOption: noop, onSelectProviderMode: noop,
-      onSelectUamAgent: noop, onSelectPermissionMode: noop, onToggleComputerUseMode: noop, onSelectMemoryLevel: noop, onToggleSmallModelMode: noop,
-      goalArmed: false, goalActive: false, goalPaused: false, onToggleGoal: noop,
-      onCancelTurn: noop, onAttachFile: noop, onOpenMarkdownStore: noop, dictationState: 'idle', dictationElapsedSeconds: 0,
-      dictationAvailable: false, onToggleDictation: noop,
-    }
+    const props = { ...toolbarProps('gemini-cli'), providerId: 'gemini', modelId: 'auto-gemini-3', reasoningEffort: 'high', onSelectReasoning }
     const host = document.createElement('div'); document.body.append(host)
     const root = createRoot(host)
     try {
@@ -43,6 +48,27 @@ describe('Composer unavailable Gemini thinking', () => {
       // Native button activation is a click; JSDOM does not synthesize it from Enter.
       act(() => clear.click())
       expect(onSelectReasoning).toHaveBeenCalledWith('')
+    } finally { act(() => root.unmount()); host.remove() }
+  })
+})
+
+describe('Composer provider mode', () => {
+  const mode = (id: string, name: string) => ({ id, name })
+  it.each([
+    ['text with the reason when the agent has no Plan mode', [mode('default', 'Default')], 'default', false],
+    ['a menu when there is a choice', [mode('default', 'Default'), mode('plan', 'Plan')], 'default', true],
+    ['a menu when the chat still has to leave Plan', [mode('default', 'Default')], 'plan', true],
+  ])('is %s', (_name, providerModes, providerModeId, menu) => {
+    window.cefQuery = undefined
+    const host = document.createElement('div'); document.body.append(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(<ComposerToolbar {...toolbarProps('gemini-cli')} providerModes={providerModes} providerModeId={providerModeId} />))
+      act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Options"]')!.click())
+      const row = [...document.body.querySelectorAll('.uam-cmenu__setting')].find((element) => element.firstElementChild?.textContent === 'Mode')!
+      expect(row.querySelector('[role="combobox"]') !== null).toBe(menu)
+      expect(row.textContent).toContain('Default')
+      expect(document.body.textContent!.includes('This agent has no Plan mode.')).toBe(!menu)
     } finally { act(() => root.unmount()); host.remove() }
   })
 })

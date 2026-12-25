@@ -270,6 +270,92 @@ UAM_TEST(SvnBaselineCancelledOnChatDelete)
 	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, disabled, &error) == uam::ChatBaselineReadiness::Unavailable);
 }
 
+#ifndef _WIN32
+namespace
+{
+	/// Puts a program that sleeps first in front of the real `tool` for the fixture's lifetime, so a stop or the time budget always
+	/// arrives while it runs. `when` limits the delay to calls whose first argument it names.
+	struct SlowToolForTest
+	{
+		TempDir bin{"uam-slow-tool"};
+		std::unique_ptr<ScopedEnvVar> path;
+
+		SlowToolForTest(const std::string& tool, const std::string& when)
+		{
+			const std::string previous = uam::env::GetNonEmptyString("PATH").value_or("");
+			const fs::path shim = bin.root / tool;
+			UAM_ASSERT(uam::io::WriteTextFile(shim, "#!/bin/sh\ncase \"$1\" in " + when + ") sleep 20;; esac\nPATH=" + ShellQuoteForTest(previous) + " exec " + tool + " \"$@\"\n"));
+			fs::permissions(shim, fs::perms::owner_all);
+			path = std::make_unique<ScopedEnvVar>("PATH", bin.root.string() + ":" + previous);
+		}
+	};
+}
+
+UAM_TEST(SvnBaselineAlreadySavedSurvivesAStopButNotAChatDelete)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	Write(fixture.checkout / "a.txt", "one\ntwo\nlocal\n");
+	fixture.Capture();
+	const fs::path record = fixture.app.data_root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(fixture.chat.id)) + ".json");
+	const fs::path copies = fs::path(record).replace_extension(".svn");
+	const std::string saved = ReadFile(record);
+	// After a restart the chat has messages, so a removed baseline could never be recorded again.
+	fixture.chat.persisted_message_count = 2;
+	std::string error;
+	{
+		const SlowToolForTest slow("git", "*");
+		UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, fixture.chat, &error) == uam::ChatBaselineReadiness::Pending);
+		uam::CancelChatRepositoryBaseline(fixture.app, fixture.chat.id);
+		UAM_ASSERT(uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(fixture.chat.id), {}, &error) == uam::ChatBaselineReadiness::Failed);
+	}
+	UAM_ASSERT_EQ(ReadFile(record), saved);
+	UAM_ASSERT(fs::exists(copies / "0"));
+	// The next launch reads it again.
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, fixture.chat, &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(fixture.chat.id), {}, &error) == uam::ChatBaselineReadiness::Ready);
+	Write(fixture.checkout / "b.txt", "b2\n");
+	UAM_ASSERT_EQ(Paths(fixture.SinceChat()), (std::set<std::string>{"b.txt"}));
+
+	// Deleting the chat during the same read still removes everything.
+	fixture.app.repository_baseline_preparations.clear();
+	{
+		const SlowToolForTest slow("git", "*");
+		UAM_ASSERT(uam::PrepareChatRepositoryBaseline(fixture.app, fixture.chat, &error) == uam::ChatBaselineReadiness::Pending);
+		uam::DeleteChatRepositoryBaseline(fixture.app, fixture.chat.id);
+		UAM_ASSERT(uam::WaitForChatRepositoryBaseline(fixture.app.repository_baseline_preparations.at(fixture.chat.id), {}, &error) == uam::ChatBaselineReadiness::Failed);
+	}
+	UAM_ASSERT(!fs::exists(record));
+	UAM_ASSERT(!fs::exists(copies));
+}
+
+UAM_TEST(SvnBaselineTimeBudgetIncludesSvnCommands)
+{
+	if (!RealSvnAvailable()) return;
+	SvnBaselineChat fixture;
+	Write(fixture.checkout / "a.txt", "one\ntwo\nlocal\n");
+	Write(fixture.checkout / "notes" / "n.txt", "n\n");
+	const fs::path record = fixture.app.data_root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(fixture.chat.id)) + ".json");
+	const ScopedSvnBaselineLimits limits(5000, 64ull * 1024 * 1024, 1000, 16ull * 1024 * 1024, std::chrono::milliseconds(1500));
+	// Whichever svn command is slow, the launch waits for the budget only, and the record says that it is incomplete.
+	for (const std::string command : {"status", "info", "propget"})
+	{
+		fs::remove(record);
+		const auto started = std::chrono::steady_clock::now();
+		{
+			const SlowToolForTest slow("svn", command);
+			fixture.Capture();
+		}
+		UAM_ASSERT(std::chrono::steady_clock::now() - started < std::chrono::seconds(10));
+		UAM_ASSERT(!nlohmann::json::parse(ReadFile(record))["complete"].get<bool>());
+		UAM_ASSERT(!fs::exists(fs::path(record).replace_extension(".svn")));
+	}
+	const uam::VcsCommitStatus status = fixture.SinceChat();
+	UAM_ASSERT(status.baseline_unavailable);
+	UAM_ASSERT(status.changed_files.empty());
+}
+#endif
+
 UAM_TEST(SvnBaselineShowsBinaryChangesAsBinary)
 {
 	if (!RealSvnAvailable()) return;

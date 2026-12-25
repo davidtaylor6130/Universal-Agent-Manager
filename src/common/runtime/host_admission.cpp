@@ -273,7 +273,11 @@ namespace uam::host_admission
 			decision.run_anyway_offered = request.work_class == WorkClass::Interactive && (reason == Reason::SlotsFull || reason == Reason::Overloaded);
 			switch (reason)
 			{
-			case Reason::SlotsFull: decision.message = "Waiting for " + label + " (" + std::to_string(in_use) + "/" + std::to_string(limit) + ")"; break;
+			case Reason::SlotsFull:
+				// Run anyway can put a computer over its limit, so one finishing may not make room.
+				if (in_use > limit) decision.message = std::to_string(in_use) + " agents are running on " + label + ", over its limit of " + std::to_string(limit) + ". This one starts when there is room.";
+				else decision.message = std::to_string(in_use) + " of " + std::to_string(limit) + (limit == 1 ? " agent is" : " agents are") + " running on " + label + ". This one starts when one finishes.";
+				break;
 			case Reason::BackgroundBudgetFull: decision.message = "Waiting for " + label + " (background " + std::to_string(in_use) + "/" + std::to_string(limit) + ")"; break;
 			case Reason::Busy: decision.message = "Waiting for " + label + ": busy" + load_detail(); break;
 			case Reason::Overloaded: decision.message = "Waiting for " + label + ": overloaded" + load_detail(); break;

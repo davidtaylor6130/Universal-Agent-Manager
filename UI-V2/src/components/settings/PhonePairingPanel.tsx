@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { QRCodeSVG } from 'qrcode.react'
 import { QrCode } from 'lucide-react'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure } from '../../utils/appFailure'
 import { Button, usePresence } from '../ui'
 import { SettingRow } from './SettingsPrimitives'
@@ -54,7 +54,7 @@ export function PhonePairingPanel({ url, enabled }: PhonePairingPanelProps) {
   }, [payload])
 
   const show = async () => {
-    if (!enabled || !nativePhoneUrl || busy || isCompanionContext()) return
+    if (!enabled || !nativePhoneUrl || busy) return
     const request = ++generation.current
     setBusy(true)
     try {
@@ -75,7 +75,6 @@ export function PhonePairingPanel({ url, enabled }: PhonePairingPanelProps) {
     }
   }
 
-  if (isCompanionContext()) return null
   return <SettingRow
     title="Pair iPhone"
     description={!enabled ? 'Available when phone access is ready.' : !nativePhoneUrl ? 'A secure phone address is required for pairing.' : 'Scan this in the Universal Agent Manager iPhone app. Each code uses a new token, so other paired devices must pair again.'}
@@ -86,7 +85,7 @@ export function PhonePairingPanel({ url, enabled }: PhonePairingPanelProps) {
   >
     {qrPresence.mounted && <div className="flex flex-col items-start gap-2 py-2 uam-presence" data-state={qrPresence.closing ? 'closed' : 'open'}>
       <QRCodeSVG value={shownPayload.current} size={232} level="M" marginSize={4} title="Universal Agent Manager iPhone pairing code" style={{ maxWidth: '100%', height: 'auto' }} />
-      <p className="text-xs" style={{ color: 'var(--text-2)' }}>This code grants access to Universal Agent Manager. It hides after two minutes. Showing it issued a new token; other paired phones and browsers must pair again.</p>
+      <p className="text-xs" style={{ color: 'var(--text-2)' }}>This code grants access to Universal Agent Manager. It hides after two minutes. Showing it issued a new token; other paired phones must pair again.</p>
     </div>}
   </SettingRow>
 }

@@ -88,6 +88,37 @@ describe('useUpdateMonitor', () => {
     }
   })
 
+  it('sends force only for Stop and update and passes the busy-host code back', async () => {
+    const previous = useAppStore.getState()
+    const remoteHost = { id: 'homelab', label: 'Homelab', transport: 'ssh' as const, sshAlias: 'homelab', runnerStatus: 'ready' as const, runnerVersion: '5.2.2', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 }
+    useAppStore.setState({ appVersion: '5.2.3', runnerProtocolVersion: 3, updateChecksEnabled: false, executionHosts: [remoteHost] })
+    const payloads: Record<string, unknown>[] = []
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: Record<string, unknown> }
+      if (parsed.action !== 'installRemoteHost') { onSuccess('{}'); return }
+      payloads.push(parsed.payload)
+      if (parsed.payload.force) onSuccess('{"ok":true}')
+      else onFailure(423, 'A provider CLI check or update is running on this host; update the helper after it finishes.')
+    }
+    let result: ReturnType<typeof useUpdateMonitor> | undefined
+    function Results() { result = useUpdateMonitor(); return null }
+    const root = createRoot(document.createElement('div'))
+    try {
+      act(() => root.render(<Results />))
+      let refused: Awaited<ReturnType<typeof result.applyRemoteHelperUpdate>> | undefined
+      await act(async () => { refused = await result!.applyRemoteHelperUpdate('homelab') })
+      expect(refused).toMatchObject({ ok: false, code: 423 })
+      expect(payloads[0]).not.toHaveProperty('force')
+      expect(result!.updates).toHaveLength(1)
+      await act(async () => { await result!.applyRemoteHelperUpdate('homelab', true) })
+      expect(payloads[1]).toMatchObject({ id: 'homelab', force: true })
+      expect(result!.updates).toHaveLength(0)
+    } finally {
+      act(() => root.unmount())
+      useAppStore.setState(previous, true)
+    }
+  })
+
   it('reports a helper update that succeeded with a warning without marking the helper ready', async () => {
     const previous = useAppStore.getState()
     const remoteHost = { id: 'homelab', label: 'Homelab', transport: 'ssh' as const, sshAlias: 'homelab', runnerStatus: 'ready' as const, runnerVersion: '4.9.0-beta-32', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 }
@@ -131,7 +162,7 @@ describe('useUpdateMonitor', () => {
       expect(payload.allowInteractiveElevation).toBe(true)
       for (const target of payload.targets) {
         requests.push(target.executionHostId)
-        push(target.executionHostId, { status: 'installing', running: true, lastInstallStatus: 'running' })
+        push(target.executionHostId, { status: 'installing', running: true, lastInstallStatus: 'running', installAttempt: 1 })
       }
       onSuccess('{}')
     }
@@ -301,6 +332,32 @@ describe('useUpdateMonitor', () => {
     } finally {
       act(() => root.unmount())
       useAppStore.setState(previous, true)
+    }
+  })
+
+  it('alerts once per failed install without the Updates panel open', () => {
+    const failures: AppFailure[] = []
+    const listen = (event: Event) => failures.push((event as CustomEvent<AppFailure>).detail)
+    window.addEventListener(APP_FAILURE_EVENT, listen)
+    const push = (lastInstallStatus: 'running' | 'failed', installAttempt: number, message: string) => act(() => useAppStore.setState({ updateChecksEnabled: false, cliVersionManager: { providers: [
+      { providerId: 'codex-cli', installedVersion: '1.0.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'verified', message, running: false, lastInstallStatus, installAttempt, lastCommand: '', lastOutput: '' },
+    ] } }))
+    function Results() { useUpdateMonitor(); return null }
+    const host = document.createElement('div')
+    const root = createRoot(host)
+    try {
+      push('running', 1, '')
+      act(() => root.render(<Results />))
+      push('failed', 1, 'Update command failed.')
+      expect(failures).toEqual([expect.objectContaining({ message: 'Codex update failed', detail: 'Update command failed.' })])
+      push('failed', 1, 'Checking installed Codex version...')
+      expect(failures).toHaveLength(1)
+      // The same refusal of a second attempt is a second failure.
+      push('failed', 2, 'Update command failed.')
+      expect(failures).toHaveLength(2)
+    } finally {
+      window.removeEventListener(APP_FAILURE_EVENT, listen)
+      act(() => root.unmount())
     }
   })
 
@@ -598,6 +655,10 @@ describe('automatic provider update release age', () => {
 
   it('installs the newest release that is at least seven days old instead of a newer one', async () => {
     expect(await autoInstallRequests({ '1.0.0': { daysAgo: 90 }, '1.5.0': { daysAgo: 8 }, '2.0.0': { daysAgo: 2 } })).toEqual(target('1.5.0'))
+  })
+
+  it('never auto-updates a CLI that did not come from npm, Homebrew or WinGet', async () => {
+    expect(await autoInstallRequests({ '1.0.0': { daysAgo: 90 }, '2.0.0': { daysAgo: 30 } }, { installMethod: 'unknown' })).toEqual([])
   })
 
   it('waits when every newer release is younger than seven days', async () => {

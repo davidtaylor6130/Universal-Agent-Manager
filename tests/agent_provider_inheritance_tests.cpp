@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/memory/memory_policy.h"
 #include "common/paths/workspace_root.h"
 
 using namespace uam_test;
@@ -60,6 +61,43 @@ UAM_TEST(AgentChildSameProviderAliasesInheritModelOptionsAndExplicitOverride)
 	AgentProviderFixture fixture;
 	UAM_ASSERT_EQ(fixture.Enqueue("codex", "explicit-child-model").model_id, std::string("explicit-child-model"));
 }
+
+UAM_TEST(AgentChildStartsWithTheMemoryLevelOfItsRootChat)
+{
+	for (const std::string& provider : {"codex-cli", "claude-cli"})
+		for (const std::string& level : {"off", "readOnly", "balanced", "default"})
+		{
+			AgentProviderFixture fixture;
+			fixture.app.settings.memory_level_default = "strict";
+			fixture.app.chats.front().memory_level = level;
+			fixture.app.chats.front().memory_enabled = level != "off";
+			const ChatSession& child = fixture.Enqueue(provider);
+			UAM_ASSERT_EQ(child.memory_level, level);
+			UAM_ASSERT_EQ(child.memory_enabled, level != "off");
+			UAM_ASSERT_EQ(uam::memory_policy::Resolve(fixture.app, child), level == "default" ? std::string("strict") : level);
+			const auto saved = ChatRepository::LoadLocalChat(fixture.app.data_root, child.id);
+			UAM_ASSERT(saved.has_value());
+			UAM_ASSERT_EQ(saved->memory_level, level);
+		}
+}
+
+#if UAM_ENABLE_RUNTIME_CUSTOM_ACP
+UAM_TEST(AgentChildOfACustomAcpChatKeepsItsAgentUnlessItUsesAnotherProvider)
+{
+	for (const std::string& provider : {"", "codex-cli"})
+	{
+		AgentProviderFixture fixture;
+		fixture.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		fixture.app.chats.front().provider_id = "custom-acp";
+		fixture.app.chats.front().custom_acp_agent_id = "agent-2";
+		std::string run_id;
+		std::string error;
+		// Custom ACP takes only built-in agents.
+		UAM_ASSERT(uam::AgentRunScheduler::Enqueue(fixture.app, "root", {}, "build", "Bounded task.", &run_id, &error, provider));
+		UAM_ASSERT_EQ(fixture.app.chats.back().custom_acp_agent_id, std::string(provider.empty() ? "agent-2" : ""));
+	}
+}
+#endif
 
 UAM_TEST(AgentCrossProviderDefaultsDoNotInheritParentModelOptionsOrWeakenSafety)
 {

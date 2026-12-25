@@ -306,6 +306,60 @@ UAM_TEST(RemoteAcknowledgedSpoolIsReclaimedProgressivelyAndReplayStaysCorrect)
 	UAM_ASSERT(request({{"type", "process.stop"}}).value("ok", false));
 }
 
+UAM_TEST(RemoteOutputFolderLivesInTheHelpersOwnFolderAndIsRecreatedWhenRemoved)
+{
+	TempDir temp("uam-retirement-spool-root");
+	const fs::path root = temp.root / "helper";
+	const fs::path system_temporary = temp.root / "tmp";
+	fs::create_directories(root);
+	fs::create_directories(system_temporary);
+#if !defined(_WIN32)
+	ScopedEnvVar tmpdir("TMPDIR", system_temporary.string());
+	// A helper from before the move left its folder in the temporary folder.
+	const fs::path orphan = system_temporary / "uam-runner-spool-older";
+	UAM_ASSERT(uam::io::WriteTextFile(orphan / ".owner-lock", ""));
+#endif
+	RunnerState state(uam::remote::kMaxSpoolBytesPerStream, {}, root);
+	const fs::path spool = RunnerStateRetirementTestAccess::SpoolDirectory(state);
+	UAM_ASSERT(fs::equivalent(spool.parent_path(), root));
+#if !defined(_WIN32)
+	state.RemoveOrphanedSpools();
+	UAM_ASSERT(!fs::exists(orphan));
+
+	fs::remove_all(spool); // As a cleaner on the host does.
+	const auto request = [&state](nlohmann::json value)
+	{
+		value["id"] = "recreate";
+		value["sessionId"] = "recreate";
+		value["controlToken"] = "recreate-token";
+		return state.HandleProcessRequest(value);
+	};
+	UAM_ASSERT(request({{"type", "process.start"}, {"cwd", temp.root.string()}, {"argv", {"/bin/sh", "-c", "printf saved"}}}).value("ok", false));
+	UAM_ASSERT(fs::exists(spool / ".owner-lock"));
+	UAM_ASSERT((fs::status(spool).permissions() & fs::perms::mask) == fs::perms::owner_all);
+	RunnerState other(uam::remote::kMaxSpoolBytesPerStream, {}, root);
+	other.RemoveOrphanedSpools();
+	UAM_ASSERT(fs::exists(spool / "recreate.stdout")); // The recreated folder is owned like the first one.
+	std::string output;
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+	while (output.empty() && std::chrono::steady_clock::now() < deadline)
+	{
+		const nlohmann::json polled = request({{"type", "process.poll"}});
+		UAM_ASSERT(polled.value("ok", false));
+		UAM_ASSERT(uam::base64::Decode(polled["result"].value("stdoutBase64", ""), output));
+		if (output.empty()) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	UAM_ASSERT_EQ(output, std::string("saved"));
+	UAM_ASSERT(request({{"type", "process.stop"}}).value("ok", false));
+	UAM_ASSERT(request({{"type", "process.remove"}}).value("ok", false));
+
+	fs::remove_all(spool);
+	UAM_ASSERT(request({{"type", "secret.drop"}, {"dataBase64", uam::base64::Encode("value")}}).value("ok", false));
+	fs::remove_all(spool);
+	UAM_ASSERT(request({{"type", "worker.prepare"}, {"workerId", "worker-0123456789"}, {"providerId", "claude-cli"}}).value("ok", false));
+#endif
+}
+
 UAM_TEST(RemoteOrphanedSpoolsAreRemovedOnlyWhenTheirOwnerIsGone)
 {
 	TempDir temp("uam-retirement-orphans");

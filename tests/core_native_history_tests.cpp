@@ -9,6 +9,7 @@
 #include "remote/remote_workspace_terminal.h"
 #include "common/config/custom_icon.h"
 #include "common/config/companion_network.h"
+#include "app/attachment_preview_service.h"
 #include "app/chat_lifecycle_service.h"
 #include "app/chat_search_service.h"
 #include "app/local_chat_bundle_service.h"
@@ -1305,6 +1306,49 @@ UAM_TEST(ColdToolCallContentLookupIsDetachedIdentityBoundAndAmbiguitySafe)
 	UAM_ASSERT(!uam::LoadToolCallContentSnapshot(temp.root, duplicate_identity, tool.id).has_value());
 	UAM_ASSERT(uam::LoadToolCallContentSnapshot(temp.root,
 	    uam::CaptureToolCallContentIdentity(*duplicate_cold, static_cast<std::size_t>(1)), tool.id).has_value());
+}
+
+UAM_TEST(ColdToolCallAndAttachmentReadOnlyTheirOwnMessage)
+{
+	TempDir temp("uam-cold-tool-one-message");
+	ChatSession chat;
+	chat.id = "cold-tool-one-message";
+	chat.provider_id = "codex";
+	chat.updated_at = "2026-10-01T00:00:00.000Z";
+	for (int index = 0; index < 40; ++index)
+	{
+		Message message{MessageRole::Assistant, std::string(4096, 'm')};
+		ToolCall tool;
+		tool.id = "tool-" + std::to_string(index);
+		tool.result_text = "output " + std::to_string(index);
+		message.tool_calls = {tool};
+		MessageAttachment attachment;
+		attachment.id = "image-" + std::to_string(index);
+		attachment.name = "image.png";
+		attachment.path = ".UAM/attachments/" + attachment.id + ".png";
+		attachment.mime_type = "image/png";
+		message.attachments = {attachment};
+		chat.messages.push_back(std::move(message));
+	}
+	UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+	const std::optional<ChatSession> cold = ChatRepository::LoadLocalChat(temp.root, chat.id, false);
+	UAM_ASSERT(cold);
+	UAM_ASSERT(ChatRepository::ReadMessagePage(temp.root, *cold, 1)); // Opening the chat indexed its file.
+	const std::uint64_t read = ChatRepository::TranscriptBytesReadForTests();
+	const std::optional<uam::ToolCallContentSnapshot> resolved = uam::LoadToolCallContentSnapshot(temp.root, uam::CaptureToolCallContentIdentity(*cold, std::size_t{7}), "tool-7");
+	UAM_ASSERT(resolved);
+	UAM_ASSERT_EQ(resolved->tool_call, chat.messages[7].tool_calls.front());
+	UAM_ASSERT(!uam::LoadToolCallContentSnapshot(temp.root, uam::CaptureToolCallContentIdentity(*cold, std::size_t{7}), "tool-8"));
+	const uam::attachment_preview::ChatSnapshot identity = uam::attachment_preview::CaptureChatSnapshot(*cold);
+	const std::optional<uam::attachment_preview::AttachmentSnapshot> attachment = uam::attachment_preview::LoadPersistedAttachmentSnapshot(temp.root, identity, 9, "image-9");
+	UAM_ASSERT(attachment);
+	UAM_ASSERT_EQ(attachment->attachment, chat.messages[9].attachments.front());
+	UAM_ASSERT(!uam::attachment_preview::LoadPersistedAttachmentSnapshot(temp.root, identity, 9, "image-10"));
+	UAM_ASSERT_EQ(ChatRepository::TranscriptBytesReadForTests(), read);
+	// A different conversation than the one shown is still refused.
+	uam::attachment_preview::ChatSnapshot stale = identity;
+	stale.messages_digest += "stale";
+	UAM_ASSERT(!uam::attachment_preview::LoadPersistedAttachmentSnapshot(temp.root, stale, 9, "image-9"));
 }
 
 UAM_TEST(ChatRepositoryHydratesMissingDatesWithoutChangingPersistedHistory)

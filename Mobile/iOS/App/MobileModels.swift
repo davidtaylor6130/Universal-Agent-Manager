@@ -34,6 +34,14 @@ struct MobileConnection: Codable, Identifiable, Equatable
         pairingCertificate = try values.decodeIfPresent(String.self, forKey: .pairingCertificate)
     }
 
+    /// The HTTPS origin (scheme, host, port) a saved address talks to; trust and credentials belong to one origin.
+    static func origin(of address: String) -> String?
+    {
+        guard let url = URL(string: address.trimmingCharacters(in: .whitespacesAndNewlines)),
+              let endpoint = try? CompanionEndpoint(baseURL: url).apiURL else { return nil }
+        return "\(endpoint.scheme ?? "")://\(endpoint.host ?? ""):\(endpoint.port ?? 443)"
+    }
+
     static func paired(name: String, address: URL, saved: [MobileConnection], preferredID: String?) throws -> MobileConnection
     {
         let endpoint = try CompanionEndpoint(baseURL: address).apiURL

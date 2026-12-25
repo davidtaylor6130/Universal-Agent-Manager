@@ -9,13 +9,14 @@ import { Session } from '../../types/session'
 import { useAppStore } from '../../store/useAppStore'
 import { FOCUS_ACTIVE_INPUT_EVENT } from '../../utils/activeInputFocus'
 import { getTopmostModal } from '../../utils/modalFocus'
-import { sendToCEF, isCefContext, isCompanionContext, createRequestId } from '../../ipc/cefBridge'
+import { sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { normalizeCliLifecycleState, cliLifecycleIsProcessing, cliOutputMatchesBinding } from '../../store/cpp/reconcile'
 import type { CliLifecycleState } from '../../store/useAppStore'
 import { COPILOT_ENABLED } from '../../config/buildFeatures'
 import { COPILOT_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, providerMetadataForId } from '../../utils/providerMetadata'
 import { resolveDocumentTheme } from '../../utils/themeStorage'
 import { UserInputInlineCard } from '../chat/QuestionInput'
+import { useQuestionMemory } from '../chat/questionMemoryStore'
 import { useResolvedTheme } from '../../hooks/useTheme'
 
 interface CLIViewProps {
@@ -32,6 +33,7 @@ interface StartCliTerminalResponse {
   turnState?: 'idle' | 'busy' | string
   lastError?: string
   pendingSteer?: boolean
+  hostAdmissionWait?: { message: string; runAnyway: boolean }
   replayData?: string
 }
 
@@ -76,7 +78,6 @@ function terminalTheme(isDark: boolean) {
 export function CLIView({ session }: CLIViewProps) {
   const terminalFont = useTypographyStore((state) => state.preferences.terminalFont)
   const terminalSize = useTypographyStore((state) => state.preferences.terminalSize)
-  const companion = isCompanionContext()
   const terminalRef = useRef<HTMLDivElement>(null)
   const termInstanceRef = useRef<Terminal | null>(null)
   const fitAddonRef = useRef<FitAddon | null>(null)
@@ -93,6 +94,7 @@ export function CLIView({ session }: CLIViewProps) {
   }))
   const runHeldWorkAnyway = useAppStore((s) => s.runHeldWorkAnyway)
   const pendingUserInput = useAppStore(s => s.acpBindingBySessionId[session.id]?.pendingUserInput)
+  const questionMemory = useQuestionMemory(session, pendingUserInput)
   const resolveAcpUserInput = useAppStore(s => s.resolveAcpUserInput)
   const setCliBinding = useAppStore((s) => s.setCliBinding)
   const refreshCliProviderVersion = useAppStore((s) => s.refreshCliProviderVersion)
@@ -155,9 +157,9 @@ export function CLIView({ session }: CLIViewProps) {
       fontFamily: MONO_FONTS[typography.terminalFont].family,
       fontSize: typography.terminalSize,
       lineHeight: 1,
-      cursorBlink: !companion,
+      cursorBlink: true,
       cursorStyle: 'block',
-      theme: companion ? { ...terminalTheme(true), background: '#000', foreground: '#fff' } : terminalTheme(isDark),
+      theme: terminalTheme(isDark),
       minimumContrastRatio: 4.5,
       allowTransparency: true,
       scrollback: 5000,
@@ -174,82 +176,6 @@ export function CLIView({ session }: CLIViewProps) {
 
       termInstanceRef.current = term
       fitAddonRef.current = fitAddon
-
-      if (companion) {
-        let cancelled = false
-        let reading = false
-        let reconnectAfterRead = false
-        let inputFailed = false
-        let timer: ReturnType<typeof setTimeout> | undefined
-        let attached: { terminalId: string; startupTime: number; cursor: number } | null = null
-        type CompanionTerminalResponse = { terminalId: string; sourceChatId: string; startupTime: number; cursor: number; cols: number; rows: number; replayData: string }
-        const fail = (error: string, inputFailure = false) => {
-          if (inputFailure) inputFailed = true
-          if (!cancelled) setCliBinding(session.id, { lastError: error })
-        }
-        const read = async (operation: 'attach' | 'read') => {
-          if (cancelled || reading || document.visibilityState === 'hidden') return
-          reading = true
-          try {
-            const binding = useAppStore.getState().cliBindingBySessionId[session.id]
-            const terminalId = attached?.terminalId || binding?.terminalId || ''
-            const response = await sendToCEF<CompanionTerminalResponse>({ action: 'companionCliTerminal', payload: {
-              chatId: session.id, terminalId, operation,
-              ...(attached ? { startupTime: attached.startupTime, cursor: attached.cursor } : {}),
-            } })
-            if (cancelled) return
-            if (!response.ok || !response.data) {
-              fail(response.error || 'Terminal unavailable. Retry attaching to continue.')
-              return
-            }
-            const data = response.data
-            if (operation === 'attach') term.reset()
-            // Preserve the owned process grid without resizing the desktop terminal.
-            term.resize(data.cols, data.rows)
-            const screen = term.element?.querySelector<HTMLElement>('.xterm-screen')
-            if (terminalRef.current && screen?.style.width) terminalRef.current.style.width = screen.style.width
-            if (data.replayData) term.write(decodeReplayData(data.replayData))
-            attached = { terminalId: data.terminalId, startupTime: data.startupTime, cursor: data.cursor }
-            if (!inputFailed) setCliBinding(session.id, { lastError: '' })
-            timer = setTimeout(() => { void read('read').catch(() => fail('Connection lost. Retry attaching to continue.')) }, 500)
-          } finally {
-            reading = false
-            // An online/visible event can precede the failed request settling.
-            // Coalesce it into one retry while retaining the owned process cursor.
-            if (reconnectAfterRead && !cancelled && !document.hidden) {
-              reconnectAfterRead = false
-              if (timer) clearTimeout(timer)
-              void read(attached ? 'read' : 'attach').catch(() => fail('Connection lost. Retry attaching to continue.'))
-            }
-          }
-        }
-        const onData = term.onData((data) => {
-          if (cancelled || !attached) return
-          void sendToCEF({ action: 'companionCliTerminal', payload: {
-            chatId: session.id, terminalId: attached.terminalId, startupTime: attached.startupTime, operation: 'write', data,
-          } }).then((response) => { if (!response.ok) fail(response.error || 'Terminal input could not be delivered.', true) })
-        })
-        const reconnect = () => {
-          if (document.visibilityState === 'hidden') { reconnectAfterRead = false; if (timer) clearTimeout(timer); return }
-          if (timer) clearTimeout(timer)
-          if (reading) { reconnectAfterRead = true; return }
-          void read(attached ? 'read' : 'attach').catch(() => fail('Connection lost. Retry attaching to continue.'))
-        }
-        document.addEventListener('visibilitychange', reconnect)
-        window.addEventListener('online', reconnect)
-        void read('attach').catch(() => fail('Connection lost. Retry attaching to continue.'))
-        return () => {
-          cancelled = true
-          if (timer) clearTimeout(timer)
-          onData.dispose()
-          document.removeEventListener('visibilitychange', reconnect)
-          window.removeEventListener('online', reconnect)
-          termInstanceRef.current = null
-          fitAddonRef.current = null
-          if (terminalRef.current) terminalRef.current.style.width = ''
-          term.dispose()
-        }
-      }
 
       if (isCefContext()) {
         const attachmentId = createRequestId('terminal-view')
@@ -365,6 +291,7 @@ export function CLIView({ session }: CLIViewProps) {
             pendingSteer: Boolean(data.pendingSteer),
             turnState: lifecycleState === 'unknown' ? 'unknown' : processing ? 'busy' : 'idle',
             lastError: data.lastError ?? '',
+            hostAdmissionWait: data.hostAdmissionWait,
           })
 
           if (!cliTranscript?.content && data.replayData) {
@@ -468,9 +395,9 @@ export function CLIView({ session }: CLIViewProps) {
   // Refit and recolor the live terminal on theme change.
   useEffect(() => {
     if (termInstanceRef.current?.options) {
-      termInstanceRef.current.options.theme = companion ? { ...terminalTheme(true), background: '#000', foreground: '#fff' } : terminalTheme(resolvedTheme === 'dark')
+      termInstanceRef.current.options.theme = terminalTheme(resolvedTheme === 'dark')
     }
-    if (!companion) requestAnimationFrame(() => fitAddonRef.current?.fit())
+    requestAnimationFrame(() => fitAddonRef.current?.fit())
   }, [resolvedTheme])
 
   if (!providerSupported) {
@@ -505,29 +432,25 @@ export function CLIView({ session }: CLIViewProps) {
             dismissLabel="Dismiss terminal error"
             onDismiss={() => setDismissedTerminalError(visibleTerminalError)}
             actions={<>
-              {(!cliBinding?.running || companion) && (
+              {!cliBinding?.running && (
                 <Button
                   size="sm"
-                  aria-label={companion ? "Retry terminal attachment" : "Retry terminal start"}
+                  aria-label="Retry terminal start"
                   onClick={() => {
                     setDismissedTerminalError('')
                     setCliBinding(session.id, { lastError: '' })
                     setTerminalStartAttempt((attempt) => attempt + 1)
                   }}
                 >
-                  {companion ? 'Retry attach' : 'Retry'}
+                  Retry
                 </Button>
               )}
-              {!companion && (
-                <Button size="sm" aria-label="Check provider CLI" onClick={() => void refreshCliProviderVersion(currentProviderId)}>
-                  Check CLI
-                </Button>
-              )}
-              {!companion && (
-                <Button size="sm" aria-label="Open CLI settings" onClick={() => setSettingsOpen(true)}>
-                  Settings
-                </Button>
-              )}
+              <Button size="sm" aria-label="Check provider CLI" onClick={() => void refreshCliProviderVersion(currentProviderId)}>
+                Check CLI
+              </Button>
+              <Button size="sm" aria-label="Open CLI settings" onClick={() => setSettingsOpen(true)}>
+                Settings
+              </Button>
             </>}
           >
             {visibleTerminalError}
@@ -535,15 +458,8 @@ export function CLIView({ session }: CLIViewProps) {
         </div>
       )}
 
-      {companion && <div data-cli-controls className="flex flex-wrap gap-2 border-b p-2" style={{ borderColor: 'var(--border)' }}>
-        <Button size="sm" variant="ghost" onClick={() => termInstanceRef.current?.focus()}>Keyboard</Button>
-        <Button size="sm" variant="ghost" onClick={() => termInstanceRef.current?.input('\x1b', true)}>Esc</Button>
-        <Button size="sm" variant="ghost" onClick={() => termInstanceRef.current?.input('\t', true)}>Tab</Button>
-        <Button size="sm" variant="ghost" aria-label="Interrupt terminal" onClick={() => termInstanceRef.current?.input('\x03', true)}>Ctrl C</Button>
-        <Button size="sm" variant="ghost" onClick={() => termInstanceRef.current?.input('\x1b[A', true)} aria-label="Up arrow">↑</Button>
-        <Button size="sm" variant="ghost" onClick={() => termInstanceRef.current?.input('\x1b[B', true)} aria-label="Down arrow">↓</Button>
-      </div>}
       {pendingUserInput?.requestId.startsWith('uam-control:') && <UserInputInlineCard
+        memory={questionMemory}
         input={pendingUserInput}
         sessionId={session.id}
         autoOpen={false}
@@ -551,8 +467,8 @@ export function CLIView({ session }: CLIViewProps) {
       />}
       {/* Terminal area */}
       <div
-        className={`flex-1 ${companion ? 'overflow-auto' : 'overflow-hidden'}`}
-        style={{ background: companion ? '#000' : 'var(--term-bg)', padding: '12px 18px 18px' }}
+        className="flex-1 overflow-hidden"
+        style={{ background: 'var(--term-bg)', padding: '12px 18px 18px' }}
       >
         <div ref={terminalRef} data-uam-terminal className="h-full" />
       </div>

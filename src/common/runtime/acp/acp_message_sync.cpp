@@ -60,6 +60,32 @@ Message& EnsureAssistantMessage(ChatSession& chat, AcpSessionState& session)
 	return chat.messages.back();
 }
 
+namespace
+{
+	/// <summary>The messages are as the last sync left them, and so is the message the turn is writing to.</summary>
+	bool MessagesUntouchedSinceSync(const ChatSession& chat, const AcpSessionState& session)
+	{
+		const AcpSessionState::MessageSyncPoint& point = session.message_sync_point;
+		return point.messages != 0 && point.messages == chat.messages.revision() && point.assistant_message_index == session.current_assistant_message_index;
+	}
+
+	/// <summary>The current message holds everything the turn has so far, so text that arrives now only has to be appended.</summary>
+	bool MessageHoldsTurn(const ChatSession& chat, const AcpSessionState& session)
+	{
+		return MessagesUntouchedSinceSync(chat, session) && session.current_assistant_message_index >= 0 &&
+		    session.message_sync_point.tool_calls.revision == session.tool_calls.revision() && session.message_sync_point.turn_events == session.turn_events.revision();
+	}
+
+	/// <summary>Call after the last write of an update, or the next one finds the state touched and compares everything again.</summary>
+	void RememberMessageSync(const ChatSession& chat, AcpSessionState& session)
+	{
+		session.message_sync_point = {session.tool_calls.position(), session.turn_events.revision(), chat.messages.revision(), session.current_assistant_message_index};
+		// Blocks no event of this turn accounts for are replaced by the first event that does, not extended.
+		const Message* const message = CurrentAssistantMessage(chat, session);
+		if (message != nullptr && !message->blocks.empty() && std::ranges::none_of(session.turn_events.items(), PersistableTurnEvent)) session.message_sync_point = {};
+	}
+}
+
 bool AppendThoughtChunk(ChatSession& chat, AcpSessionState& session, const std::string& chunk)
 {
 	if (chunk.empty())
@@ -67,10 +93,16 @@ bool AppendThoughtChunk(ChatSession& chat, AcpSessionState& session, const std::
 		return false;
 	}
 
+	const bool holds_turn = MessageHoldsTurn(chat, session);
 	const bool starts_new_block = AppendThoughtTurnEvent(session, chunk);
 	Message& message = EnsureAssistantMessage(chat, session);
 	AppendThoughtText(message.thoughts, chunk, starts_new_block);
-	(void)SyncMessageBlocksFromTurnEvents(message, session);
+	if (holds_turn)
+	{
+		AppendTurnTextToMessageBlocks(message, session, chunk);
+		RememberMessageSync(chat, session);
+	}
+	else (void)SyncMessageBlocksFromTurnEvents(message, session);
 	chat.updated_at = AcpTimestampNow();
 	return true;
 }
@@ -82,39 +114,41 @@ std::string AppendAssistantChunk(ChatSession& chat, AcpSessionState& session, co
 		return "";
 	}
 
-	std::string current_assistant_text;
+	// Identified native chunks are incremental; explicit load replay was consumed by the caller.
+	std::string delta;
 	if (identity.empty())
 	{
-		if (const Message* current_message = CurrentAssistantMessage(chat, session))
-			current_assistant_text = current_message->content;
+		const Message* const current_message = CurrentAssistantMessage(std::as_const(chat), session);
+		const std::string no_text;
+		delta = AssistantDeltaForIncomingText(session, current_message == nullptr ? no_text : current_message->content, chunk);
 	}
-
-	// Identified native chunks are incremental; explicit load replay was consumed by the caller.
-	const std::string delta = identity.empty()
-	    ? AssistantDeltaForIncomingText(session, current_assistant_text, chunk) : chunk;
+	else delta = chunk;
 	if (delta.empty())
 	{
 		return "";
 	}
 
-	Message* current_message = CurrentAssistantMessage(chat, session);
-	Message& message = current_message == nullptr ? EnsureAssistantMessage(chat, session) : *current_message;
+	const bool holds_turn = MessageHoldsTurn(chat, session);
+	Message& message = EnsureAssistantMessage(chat, session);
 	if (!session.pending_assistant_thoughts.empty())
 	{
 		AppendThoughtText(message.thoughts, session.pending_assistant_thoughts, !message.thoughts.empty());
 		session.pending_assistant_thoughts.clear();
 	}
 	message.content += delta;
-	(void)SyncAcpToolCallsToAssistantMessage(chat, session, false);
+	if (!holds_turn) (void)SyncAcpToolCallsToAssistantMessage(chat, session, false);
 	chat.updated_at = AcpTimestampNow();
 	if (session.turn_assistant_message_index < 0)
 	{
 		session.turn_assistant_message_index = session.current_assistant_message_index;
 	}
 	AppendAssistantTextTurnEvent(session, delta, identity);
-	(void)SyncCurrentAssistantMessageBlocksFromTurnEvents(chat, session);
+	if (holds_turn) AppendTurnTextToMessageBlocks(message, session, delta);
+	else (void)SyncCurrentAssistantMessageBlocksFromTurnEvents(chat, session);
+	RememberMessageSync(chat, session);
 	// Quarantined summary chunks are saved above, but must not enter the plain-text fast stream.
-	return !session.turn_events.empty() && session.turn_events.back().type == "context_compaction_summary" ? std::string{} : delta;
+	const std::vector<AcpTurnEventState>& events = session.turn_events.items();
+	return !events.empty() && events.back().type == "context_compaction_summary" ? std::string{} : delta;
 }
 
 ToolCall PersistedToolCallFromAcpToolCall(const AcpToolCallState& tool_call)
@@ -162,34 +196,6 @@ void ApplyPersistedToolCall(AcpToolCallState& tool_call, const ToolCall& persist
 	tool_call.child_activity = persisted.child_activity;
 }
 
-bool UpsertPersistedToolCall(std::vector<ToolCall>& tool_calls, const AcpToolCallState& tool_call)
-{
-	if (tool_call.id.empty())
-	{
-		return false;
-	}
-
-	const ToolCall persisted = PersistedToolCallFromAcpToolCall(tool_call);
-	for (ToolCall& existing : tool_calls)
-	{
-		if (existing.id != persisted.id)
-		{
-			continue;
-		}
-
-		if (existing == persisted)
-		{
-			return false;
-		}
-
-		existing = persisted;
-		return true;
-	}
-
-	tool_calls.push_back(persisted);
-	return true;
-}
-
 bool SyncAcpToolCallsToAssistantMessage(ChatSession& chat, AcpSessionState& session, bool create_if_missing)
 {
 	if (session.tool_calls.empty())
@@ -198,52 +204,74 @@ bool SyncAcpToolCallsToAssistantMessage(ChatSession& chat, AcpSessionState& sess
 	}
 
 	bool changed = false;
+	bool every_call_placed = true;
 	const double now = GetAppTimeSeconds();
-	for (std::size_t index = 0; index < session.tool_calls.size(); ++index)
+	const bool untouched = MessagesUntouchedSinceSync(chat, session);
+	const bool blocks_current = untouched && session.message_sync_point.turn_events == session.turn_events.revision();
+	// Read without opening either list: a turn's finished tool outputs are neither copied nor compared again for an update
+	// of its newest call. The call before the first one opened is looked at once more, because a later call settles it.
+	const std::vector<AcpToolCallState>& tool_calls = session.tool_calls.items();
+	const std::vector<Message>& messages = chat.messages.items();
+	const std::size_t kept = untouched ? session.tool_calls.UnchangedPrefix(session.message_sync_point.tool_calls) : 0;
+	for (std::size_t index = kept == 0 ? 0 : kept - 1; index < tool_calls.size(); ++index)
 	{
-		AcpToolCallState& tool_call = session.tool_calls[index];
+		const AcpToolCallState& tool_call = tool_calls[index];
 		if (tool_call.id.empty()) continue;
 		// Every provider's tool calls reach this sink. Feed each finished call to the stream watch once, after a later
 		// call has started, so a result that arrives in a later update is the one hashed.
 		const bool finished = !uam::strings::IsBlank(tool_call.status) && !uam::acp_statuses::IsActiveStatus(tool_call.status);
 		// The start also bounds an open call for the turn inactivity decision, so a call restored on reattach is stamped too.
-		if (tool_call.stream_watch_started_s == 0.0) tool_call.stream_watch_started_s = finished ? -1.0 : now;
+		if (tool_call.stream_watch_started_s == 0.0) session.tool_calls[index].stream_watch_started_s = finished ? -1.0 : now;
 		if (!tool_call.stream_watch_observed)
 		{
-			if (finished && tool_call.stream_watch_finished_s == 0.0) tool_call.stream_watch_finished_s = now;
-			if (finished && index + 1 < session.tool_calls.size())
+			if (finished && tool_call.stream_watch_finished_s == 0.0) session.tool_calls[index].stream_watch_finished_s = now;
+			if (finished && index + 1 < tool_calls.size())
 			{
-				tool_call.stream_watch_observed = true;
+				session.tool_calls[index].stream_watch_observed = true;
 				const double duration = tool_call.stream_watch_started_s < 0.0 ? -1.0 : tool_call.stream_watch_finished_s - tool_call.stream_watch_started_s;
 				session.stream_watch.ObserveTool(uam::strings::NonEmptyOrFallback(tool_call.title, tool_call.kind), tool_call.args_json, tool_call.content,
 				                                 duration, tool_call.stream_watch_finished_s);
 			}
 		}
-		Message* message = nullptr;
-		const std::unordered_map<std::string, int>::const_iterator owner = session.tool_call_message_indices.find(tool_call.id);
-		if (owner != session.tool_call_message_indices.end())
+		int owner_index = -1;
+		if (const auto owner = session.tool_call_message_indices.find(tool_call.id); owner != session.tool_call_message_indices.end())
 		{
-			const int index = owner->second;
-			if (index < 0 || index >= static_cast<int>(chat.messages.size()) ||
-			    chat.messages[static_cast<std::size_t>(index)].role != MessageRole::Assistant) continue;
-			message = &chat.messages[static_cast<std::size_t>(index)];
+			owner_index = owner->second;
+			if (owner_index < 0 || owner_index >= static_cast<int>(messages.size()) ||
+			    messages[static_cast<std::size_t>(owner_index)].role != MessageRole::Assistant) continue;
 		}
 		else
 		{
-			message = CurrentAssistantMessage(chat, session);
-			if (message == nullptr && create_if_missing) message = &EnsureAssistantMessage(chat, session);
-			if (message == nullptr) continue;
-			session.tool_call_message_indices.emplace(tool_call.id, session.current_assistant_message_index);
+			if (CurrentAssistantMessage(std::as_const(chat), session) == nullptr)
+			{
+				if (!create_if_missing)
+				{
+					every_call_placed = false;
+					continue;
+				}
+				(void)EnsureAssistantMessage(chat, session);
+			}
+			owner_index = session.current_assistant_message_index;
+			session.tool_call_message_indices.emplace(tool_call.id, owner_index);
 		}
-		changed |= UpsertPersistedToolCall(message->tool_calls, tool_call);
+		ToolCall persisted = PersistedToolCallFromAcpToolCall(tool_call);
+		const std::vector<ToolCall>& saved = messages[static_cast<std::size_t>(owner_index)].tool_calls;
+		const std::size_t position = static_cast<std::size_t>(std::ranges::find(saved, persisted.id, &ToolCall::id) - saved.begin());
+		if (position < saved.size() && saved[position] == persisted) continue;
+		std::vector<ToolCall>& updated = chat.messages[static_cast<std::size_t>(owner_index)].tool_calls;
+		if (position < updated.size()) updated[position] = std::move(persisted);
+		else updated.push_back(std::move(persisted));
+		changed = true;
 	}
 	// Earlier segments retain their own blocks when a late tool result arrives after a steer.
-	if (Message* message = CurrentAssistantMessage(chat, session))
+	if (Message* message = blocks_current ? nullptr : CurrentAssistantMessage(chat, session))
 		changed |= SyncMessageBlocksFromTurnEvents(*message, session);
 	if (changed)
 	{
 		chat.updated_at = AcpTimestampNow();
 	}
+	if (every_call_placed) RememberMessageSync(chat, session);
+	else session.message_sync_point = {};
 	return changed;
 }
 

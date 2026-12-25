@@ -55,7 +55,7 @@ describe('subagent transcript window', () => {
     expect(host.querySelector('[role="slider"][aria-label="Navigate user messages"]')).not.toBeNull()
     expect(host.querySelectorAll('[data-message-index]').length).toBe(TRANSCRIPT_BATCH)
     expect(buttons()).not.toEqual(expect.arrayContaining(['Earlier messages', 'Later messages', 'Load earlier history']))
-    expect(host.querySelector('textarea, form')).toBeNull()
+    expect(host.querySelector('textarea, form, .uam-composer-input')).toBeNull()
   })
 
   it('reveals every loaded older row by scrolling up, never dropping rows', async () => {

@@ -6,6 +6,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { expectWithinBudget, INTERACTION_BUDGET_MS } from '../../test/interactionBudgets'
 import type { Message } from '../../types/message'
 import type { Session } from '../../types/session'
+import { composerInput } from '../../test/composerInput'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 const initial = useAppStore.getState()
@@ -46,7 +47,7 @@ describe('settings navigation code-path performance', () => {
     useAppStore.setState({ sessions: [{ ...session, messageCount: count }], messages: { [session.id]: messages },
       historyStartIndexBySessionId: { [session.id]: count - pageSize } })
     await act(async () => root.render(<AppShell />))
-    const draft = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const draft = composerInput(host)!
     expect(draft).not.toBeNull()
     const settings = host.querySelector<HTMLButtonElement>('[aria-label="Settings"]')!
     // Resolve React.lazy once; repeated navigation is measured without transform/import time.
@@ -63,7 +64,7 @@ describe('settings navigation code-path performance', () => {
     expectWithinBudget('settings close to retained chat', INTERACTION_BUDGET_MS, () => {
       act(() => host.querySelector<HTMLButtonElement>('[aria-label="Back to chats"]')!.click())
       expect(host.querySelector<HTMLElement>('[data-testid="chat-region"]')!.hidden).toBe(false)
-      expect(host.querySelector('.uam-composer-textarea')).toBe(draft)
+      expect(composerInput(host)).toBe(draft)
       expect(host.querySelector('[aria-label="Settings workspace"]')).toBeNull()
     })
     console.info(`[performance] ${count} total messages: settings open ${openMs.toFixed(2)}ms, close ${(performance.now() - closedAt).toFixed(2)}ms`)

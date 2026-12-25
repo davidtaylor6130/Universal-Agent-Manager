@@ -148,6 +148,7 @@ sys.stdout.buffer.write(base64.b64decode(value) if '-d' in sys.argv else base64.
         def run(name, success=True):
             result = subprocess.run(['/bin/sh', '-c', scripts[name]], env=env, capture_output=True, text=True, timeout=20)
             assert (result.returncode == 0) == success, (name, result.returncode, result.stdout, result.stderr)
+            return result.stdout + result.stderr  # The guard returns both streams, and any recovery output keeps the host fenced.
         def prior(first=False, manifest=True, checksum=True):
             assert (not binary.exists()) if first else binary.read_bytes() == old
             for name, exists, data in [('uam-runner.manifest.json', manifest, prior_manifest), ('uam-runner.sha256', checksum, prior_checksum)]:
@@ -167,7 +168,7 @@ sys.stdout.buffer.write(base64.b64decode(value) if '-d' in sys.argv else base64.
             print('PASS ' + name, flush=True)
         def commit():
             setup(); run('activate'); published(); assert marker.exists()
-            run('commit'); run('rollback'); published(); clean()
+            run('commit'); assert not journal.exists(); run('rollback'); published(); clean()
         case('Linux commit publishes verified corresponding files', commit)
         def presence():
             for first in (False, True):
@@ -218,6 +219,37 @@ sys.stdout.buffer.write(base64.b64decode(value) if '-d' in sys.argv else base64.
                         assert not journal.exists()
                         assert (home / 'restarts').exists() == (not first)
         case('Linux interrupted journal restores eight prior states before any old helper restart', recovery)
+        def finished_journal():
+            setup(); run('activate'); assert run('recover').splitlines()[0] == 'R', 'An unfinished activation was not reported'
+            setup(); run('activate'); run('commit'); assert run('recover') == '', 'A committed install still looked interrupted'
+            published(); clean()
+            # Builds before the journal was removed at commit, and a completed rollback, leave one without its marker.
+            for finish in ('commit', 'rollback'):
+                setup(); run('activate'); saved = journal.read_bytes(); run(finish); journal.write_bytes(saved)
+                (home / 'stops').unlink(missing_ok=True)
+                assert run('recover') == '', 'A leftover journal was reported as an interrupted install'
+                assert not journal.exists() and not (home / 'stops').exists() and not (home / 'restarts').exists()
+                published() if finish == 'commit' else prior()
+                clean()
+            setup(); journal.write_text('../escape\nmetadata\n' + protocol + '\n'); run('recover', False)
+            assert journal.exists(), 'An unreadable journal was dropped'
+        case('Linux journal of a finished install is dropped silently while an unfinished or unreadable one is not', finished_journal)
+        def login_shells():
+            tested = []
+            request = 'UAM_INSTALL_AUTHORIZE:metadata\n1:' + base64.b64encode(b"printf '%s' 'guarded \\ !'").decode() + '\n'
+            for shell in ('sh', 'bash', 'dash', 'zsh', 'fish', 'tcsh'):
+                if not shutil.which(shell): continue
+                for usable_timeout in (True, False):
+                    setup(); marker.write_text('')
+                    tool('timeout', '#!/bin/sh\n' + ('shift; exec "$@"\n' if usable_timeout else 'exit 1\n'))
+                    result = subprocess.run([shutil.which(shell), '-c', scripts['guard']], input=request, env=env, capture_output=True, text=True, timeout=20)
+                    (tools / 'timeout').unlink()
+                    expected = ['UAM_INSTALL_LOCK_READY:metadata', 'UAM_INSTALL_RESULT:1:0:' + base64.b64encode(b'guarded \\ !').decode()]
+                    assert result.returncode == 0 and result.stdout.splitlines() == expected, (shell, usable_timeout, result)
+                    assert not marker.exists(), shell + ' did not run the guard rollback'
+                tested.append(shell)
+            print('Login shells tested: ' + ', '.join(tested), flush=True)
+        case('Linux install guard works from every installed login shell with and without a usable timeout', login_shells)
         def legacy_recovery():
             setup()
             backup.write_bytes(old); backup.chmod(0o700)

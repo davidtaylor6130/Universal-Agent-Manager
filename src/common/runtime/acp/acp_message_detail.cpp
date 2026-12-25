@@ -2,6 +2,7 @@
 
 #include "common/runtime/acp/acp_content.h"
 #include "common/runtime/acp/acp_protocol_methods.h"
+#include "common/utils/log_redaction.h"
 #include "common/utils/nlohmann_json_utils.h"
 
 #include <sstream>
@@ -98,7 +99,8 @@ std::string AcpMessageDetailForDiagnostics(const nlohmann::json& message)
 	}
 	if (const nlohmann::json* result = uam::nlohmann_json::FindField(message, "result"); result != nullptr)
 	{
-		return "response_result=" + CapDiagnosticString(result->dump(), kMaxAcpDiagnosticFieldBytes);
+		// A typed answer or a decision: its size and how many answers it holds, never the text.
+		return "response_result=" + uam::log_redaction::Outline(*result);
 	}
 	return "";
 }

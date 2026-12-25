@@ -1,10 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
-const bridge = vi.hoisted(() => ({ cef: false, companion: false, send: vi.fn(async () => ({ ok: true })) }))
+const bridge = vi.hoisted(() => ({ cef: false, send: vi.fn(async () => ({ ok: true })) }))
 vi.mock('../ipc/cefBridge', async (importOriginal) => ({
   ...await importOriginal<typeof import('../ipc/cefBridge')>(),
   isCefContext: () => bridge.cef,
-  isCompanionContext: () => bridge.companion,
   sendToCEF: bridge.send,
 }))
 import { useAppStore } from './useAppStore'
@@ -16,7 +15,6 @@ const prompt = (id: string, text = id) => ({ id, revision: 1, text, uamAgentId: 
 
 beforeEach(() => {
   bridge.cef = false
-  bridge.companion = false
   bridge.send.mockReset().mockResolvedValue({ ok: true })
   useAppStore.setState({ acpBindingBySessionId: { chat: { queuedPrompts: [prompt('one'), prompt('two')] } }, cliBindingBySessionId: {}, messages: { chat: [] }, cliTranscriptBySessionId: {}, chatHistoryErrorBySessionId: {} })
 })
@@ -144,9 +142,8 @@ describe('queued prompt identity', () => {
     expect(useAppStore.getState().chatSearchNavigation?.phase).toBe('ready')
   })
 
-  it.each(['readonly', 'companion', 'discarded', 'delivered'] as const)('blocks %s unsent discard before IPC', async (restriction) => {
+  it.each(['readonly', 'discarded', 'delivered'] as const)('blocks %s unsent discard before IPC', async (restriction) => {
     bridge.cef = true
-    bridge.companion = restriction === 'companion'
     useAppStore.setState({ sessions: [{ id: 'chat', importedReadOnly: restriction === 'readonly' } as never],
       messages: { chat: [{ id: 'row', sessionId: 'chat', role: 'user', content: 'Unsent', acpPromptNotSent: restriction !== 'delivered',
         acpPromptDiscarded: restriction === 'discarded', createdAt: new Date() }] },
@@ -231,12 +228,8 @@ describe('native transcript release', () => {
     useAppStore.getState().unloadSessionMessages('chat')
     expect(bridge.send).toHaveBeenCalledTimes(1)
   })
-  it('keeps companion eviction local and does not release active turns', () => {
+  it('does not release active turns', () => {
     bridge.cef = true
-    bridge.companion = true
-    useAppStore.getState().unloadSessionMessages('chat')
-    expect(bridge.send).not.toHaveBeenCalled()
-    bridge.companion = false
     useAppStore.setState({ messages: { chat: [] }, acpBindingBySessionId: { chat: { processing: true } } })
     useAppStore.getState().unloadSessionMessages('chat')
     expect(bridge.send).not.toHaveBeenCalled()
@@ -320,12 +313,11 @@ describe('definitely-unsent local editing', () => {
     expect(await useAppStore.getState().editUnsentMessage('chat', 7, f.row, ` \t${text}\r\n`, f.retained)).toEqual({ ok: true })
     expect(useAppStore.getState().messages.chat[0].content).toBe(text)
   })
-  it.each(['readonly', 'companion', 'queue', 'pending-direct', 'receipt', 'processing', 'output', 'stale-object', 'foreign-resource', 'duplicate-resource'] as const)(
+  it.each(['readonly', 'queue', 'pending-direct', 'receipt', 'processing', 'output', 'stale-object', 'foreign-resource', 'duplicate-resource'] as const)(
     'rejects %s local edits before IPC', async restriction => {
       const f = fixture()
       let retained = f.retained
       if (restriction === 'readonly') useAppStore.setState({ sessions: [{ ...f.session, importedReadOnly: true } as never] })
-      if (restriction === 'companion') bridge.companion = true
       if (restriction === 'stale-object') useAppStore.setState({ messages: { chat: [{ ...f.row }, f.later] } })
       if (restriction === 'output') useAppStore.setState({ messages: { chat: [f.row, { ...f.later, role: 'assistant', content: 'Substantive response' }] } })
       if (restriction === 'foreign-resource') retained = [...retained, { id: 'foreign', name: 'foreign', type: 'file', size: 0 }]

@@ -1,4 +1,4 @@
-import { sendToCEF, isCefContext, isCompanionContext, createRequestId } from '../../ipc/cefBridge'
+import { sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import {
   applyDocumentTheme,
   normalizeCustomTheme,
@@ -19,7 +19,7 @@ import {
 } from '../cpp/reconcile'
 import { DEFAULT_NATIVE_IMPORT_STARTUP_MAX_AGE_DAYS, sanitizeVcsStorageSettings, sanitizeProviderAvailability, sanitizeVoiceInputSettings } from '../cpp/sanitizers'
 import type { NewChatWorktreeContext, VcsSettingsRequest, StorageSettingsRequest, ProviderAvailabilityRequest, VoiceInputSettingsRequest } from '../cpp/types'
-import type { AppState, ZustandSet, ZustandGet } from '../storeTypes'
+import type { AppState, LinkedSettingsSection, ZustandSet, ZustandGet } from '../storeTypes'
 import type { PermissionCommandRule, PermissionRuleTestResult } from '../../types/permissionRules'
 
 export function readDocumentTheme(): StoredTheme {
@@ -151,8 +151,12 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     sidebarPinnedChatOrder: [] as string[],
     sidebarActiveChatOrder: [] as string[],
     steerActiveTurnOnSend: false,
+    gettingStartedPending: false,
+    gettingStartedView: 'auto' as const,
+    requestedSettingsSection: null,
     permissionCommandRules: [],
     permissionAiReviewEnabled: true,
+    permissionAiReviewOutsideReads: false,
     nativeImportExcludedTitlePrefixes: [] as string[],
     nativeImportExcludedDirectories: [] as string[],
     nativeImportStartupMaxAgeDays: DEFAULT_NATIVE_IMPORT_STARTUP_MAX_AGE_DAYS,
@@ -180,7 +184,7 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
       if (!pendingRequestIdsByKey.has(requestKey)) { confirmedTheme = get().theme; confirmedThemeSerial = themeRequestSerial }
       persistTheme(theme, get().customThemes)
       set({ theme })
-      if (isCefContext() && !isCompanionContext()) {
+      if (isCefContext()) {
         const serial = ++themeRequestSerial
         const requestId = createRequestId('setTheme')
         rememberPendingRequest(requestKey, requestId)
@@ -242,7 +246,7 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
 
     setVcsSettings: async (settings: VcsSettingsRequest) => {
       if (typeof settings.gitEnabled !== 'boolean' || typeof settings.svnEnabled !== 'boolean') return false
-      const optionalKeys = ['gitAutoWorktree', 'gitSnapshotSvn', 'gitSnapshotPlainFolders', 'gitDefaultBaseBranch', 'gitPullBeforeChat', 'svnUpdateBeforeChat', 'svnRepositoryLayouts', 'svnGitMirrorWorkspaces', 'gitPortMethod', 'worktreeCleanupEnabled', 'worktreeRetentionDays']
+      const optionalKeys = ['gitAutoWorktree', 'gitSnapshotSvn', 'gitSnapshotPlainFolders', 'gitRollbackUndoCommits', 'gitDefaultBaseBranch', 'gitPullBeforeChat', 'svnUpdateBeforeChat', 'svnRepositoryLayouts', 'svnGitMirrorWorkspaces', 'vcsWorkspaceChoices', 'gitPortMethod', 'worktreeCleanupEnabled', 'worktreeRetentionDays']
       const parsed = sanitizeVcsStorageSettings(settings)
       const raw = settings as unknown as Record<string, unknown>
       if (Object.keys(settings).some((key) => key !== 'gitEnabled' && key !== 'svnEnabled' &&
@@ -363,22 +367,25 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
       return response.ok
     },
 
-    setPermissionCommandRules: async (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean }) => {
+    setPermissionCommandRules: async (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean; aiReviewOutsideReads?: boolean }) => {
       if (!isCefContext()) {
         set({
           ...(patch.rules ? { permissionCommandRules: patch.rules } : {}),
           ...(patch.aiReviewEnabled !== undefined ? { permissionAiReviewEnabled: patch.aiReviewEnabled } : {}),
+          ...(patch.aiReviewOutsideReads !== undefined ? { permissionAiReviewOutsideReads: patch.aiReviewOutsideReads } : {}),
         })
         return { ok: true }
       }
       const payload: Record<string, unknown> = {}
       if (patch.rules) payload.rules = patch.rules
       if (patch.aiReviewEnabled !== undefined) payload.aiReviewEnabled = patch.aiReviewEnabled
+      if (patch.aiReviewOutsideReads !== undefined) payload.aiReviewOutsideReads = patch.aiReviewOutsideReads
       const response = await sendToCEF({ action: 'setPermissionCommandRules', payload, requestId: createRequestId('setPermissionCommandRules') })
       if (!response.ok) return { ok: false, error: response.error ?? 'Could not save the permission rules.' }
       set({
         ...(patch.rules ? { permissionCommandRules: patch.rules } : {}),
         ...(patch.aiReviewEnabled !== undefined ? { permissionAiReviewEnabled: patch.aiReviewEnabled } : {}),
+        ...(patch.aiReviewOutsideReads !== undefined ? { permissionAiReviewOutsideReads: patch.aiReviewOutsideReads } : {}),
       })
       return { ok: true }
     },
@@ -426,7 +433,16 @@ export function createUiSlice(set: ZustandSet, get: ZustandGet, inCef: boolean) 
     setSettingsOpen: (open: boolean) => {
       // Retire embedded memory before closing, so it cannot reappear as a standalone overlay.
       if (!open && get().isSettingsOpen) get().closeMemoryLibrary()
-      set({ isSettingsOpen: open })
+      set({ isSettingsOpen: open, ...(!open && { requestedSettingsSection: null }) })
+    },
+    openSettingsSection: (section: LinkedSettingsSection) => set({ isSettingsOpen: true, requestedSettingsSection: section }),
+    openGettingStarted: () => set({ gettingStartedView: 'open' }),
+    closeGettingStarted: () => set({ gettingStartedView: 'closed' }),
+    finishGettingStarted: async () => {
+      set({ gettingStartedView: 'closed' })
+      if (!get().gettingStartedPending || !isCefContext()) return
+      const response = await sendToCEF({ action: 'dismissGettingStarted', requestId: createRequestId('dismissGettingStarted') })
+      if (!response.ok) reportAppFailure('Could not save that setup is finished.', 'It opens again the next time you start UAM.')
     },
     setWorkingDisplayMode: (workingDisplayMode: 'compact' | 'verbose') => set((state: AppState) => {
       writeStoredAppShellLayout({ ...state, workingDisplayMode })

@@ -34,10 +34,7 @@ vi.mock('@xterm/xterm', () => ({
     write(data: string | Uint8Array) {
       xtermState.writesByInstance[this.index].push(data)
     }
-    reset() {}
-    resize(cols: number, rows: number) { this.cols = cols; this.rows = rows }
     focus() { xtermState.focusedInstances.push(this.index) }
-    input(data: string) { xtermState.inputByInstance[this.index]?.(data) }
     writeln() {}
     dispose() {
       xtermState.disposeCount += 1
@@ -129,6 +126,32 @@ describe('CLIView', () => {
     expect(host.querySelector('input')).toBeNull()
     await act(async () => root.unmount())
     host.remove()
+  })
+
+  it('keeps a typed answer when CLI View is left and opened again', async () => {
+    const session = { id: 'native-chat', name: 'Native', providerId: 'gemini-cli', folderId: null, createdAt: new Date(0), updatedAt: new Date(0), viewMode: 'cli' as const }
+    useAppStore.setState({ sessions: [session], providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }], acpBindingBySessionId: { 'native-chat': {
+      pendingUserInput: { status: 'pending', requestId: 'uam-control:kept', itemId: 'question', questions: [
+        { id: 'note', header: 'Note', question: 'Which note?', options: [], isOther: true, isSecret: false },
+      ] },
+    } } })
+    const open = async () => {
+      const host = document.createElement('div')
+      document.body.appendChild(host)
+      const root = createRoot(host)
+      await act(async () => root.render(<CLIView session={session} />))
+      await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('Answer questions'))!.click())
+      return { field: () => document.body.querySelector<HTMLInputElement>('input[aria-label="Which note?"]')!, leave: async () => { await act(async () => root.unmount()); host.remove() } }
+    }
+    let view = await open()
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(view.field(), 'Half a note')
+      view.field().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await view.leave()
+    view = await open()
+    expect(view.field().value).toBe('Half a note')
+    await view.leave()
   })
 
   it('scopes late cleanup to its old attachment after a replacement view mounts', async () => {
@@ -373,6 +396,30 @@ describe('CLIView', () => {
     }
   })
 
+  it('shows the wait for a free slot from the start reply and clears it once the terminal runs', async () => {
+    ;(window as TestWindow).cefQuery = ({ request, onSuccess }) => onSuccess(JSON.parse(request).action === 'startCliTerminal'
+      ? JSON.stringify({ terminalId: 'term-1', startupTime: 0, sourceChatId: 'chat-1', running: false, lifecycleState: 'stopped', turnState: 'idle', lastError: '', hostAdmissionWait: { message: '8 of 8 agents are running on this computer. This one starts when one finishes.', runAnyway: true } })
+      : '{}')
+    useAppStore.setState({ providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }] })
+    const session = { id: 'chat-1', name: 'Gemini Session', providerId: 'gemini-cli', viewMode: 'cli' as const, folderId: null, createdAt: new Date(), updatedAt: new Date() }
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      await act(async () => { root.render(<CLIView session={session} />); await new Promise((resolve) => setTimeout(resolve, 0)) })
+      const notice = () => host.querySelector('[data-testid="cli-host-admission-wait"]')
+      expect(notice()?.textContent).toContain('8 of 8 agents are running on this computer. This one starts when one finishes.')
+      expect(notice()?.textContent).toContain('Run anyway')
+      act(() => useAppStore.getState().setCliBinding('chat-1', { startupTime: 5, running: true }))
+      expect(notice()).toBeNull()
+      act(() => useAppStore.getState().setCliBinding('chat-1', { running: false }))
+      expect(notice()).toBeNull()
+    } finally {
+      act(() => root.unmount())
+      host.remove()
+    }
+  })
+
   it('retries a transient terminal startup failure without remounting', async () => {
     let startCalls = 0
     ;(window as TestWindow).cefQuery = ({ request, onSuccess, onFailure }) => {
@@ -575,96 +622,6 @@ describe('CLIView', () => {
 
     act(() => root.unmount())
     host.remove()
-  })
-
-  it('passively attaches on mobile, reads and writes the same process, and cleans polling without detaching desktop', async () => {
-    vi.useFakeTimers()
-    window.history.replaceState({}, '', '/companion')
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
-    Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: (key: string) => key === 'uam-companion-token' ? 'paired' : null, setItem: vi.fn(), removeItem: vi.fn() } })
-    const requests: Array<{ action: string; payload: Record<string, unknown> }> = []
-    let disconnected = false
-    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
-      const request = JSON.parse(init.body)
-      requests.push(request)
-      if (disconnected && request.payload.operation === 'read') return { ok: false, json: async () => ({ error: 'Connection lost.' }) }
-      return { ok: true, json: async () => ({ terminalId: 'term-owned', sourceChatId: 'chat-owned', startupTime: 42,
-        cursor: request.payload.operation === 'read' ? 6 : 5, cols: 100, rows: 30,
-        replayData: btoa(request.payload.operation === 'read' ? '!' : request.payload.operation === 'write' ? '' : 'hello') }) }
-    }))
-    useAppStore.setState({ providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#fff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }] })
-    useAppStore.getState().setCliBinding('chat-owned', { terminalId: 'term-owned', boundChatId: 'chat-owned', running: true })
-    const host = document.createElement('div')
-    const root = createRoot(host)
-    const session = { id: 'chat-owned', name: 'Owned', providerId: 'gemini-cli', viewMode: 'cli' as const, folderId: null, createdAt: new Date(), updatedAt: new Date() }
-    try {
-      await act(async () => { root.render(<CLIView session={session} />) })
-      expect(requests[0]).toMatchObject({ action: 'companionCliTerminal', payload: { operation: 'attach', chatId: 'chat-owned', terminalId: 'term-owned' } })
-      await act(async () => { vi.advanceTimersByTime(500); await Promise.resolve() })
-      expect(requests[1].payload).toMatchObject({ operation: 'read', startupTime: 42, cursor: 5 })
-      await act(async () => { xtermState.inputByInstance[0]('x'); await Promise.resolve() })
-      expect(requests[2].payload).toMatchObject({ operation: 'write', startupTime: 42, data: 'x' })
-      await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Interrupt terminal"]')!.click() })
-      expect(requests.at(-1)?.payload).toMatchObject({ operation: 'write', startupTime: 42, data: '\x03' })
-      expect(xtermState.writesByInstance[0].map((bytes) => new TextDecoder().decode(bytes as Uint8Array))).toEqual(['hello', '!'])
-      disconnected = true
-      await act(async () => { vi.advanceTimersByTime(500); await Promise.resolve() })
-      expect(host.textContent).toContain('Connection lost.')
-      disconnected = false
-      await act(async () => { host.querySelector<HTMLButtonElement>('[aria-label="Retry terminal attachment"]')!.click() })
-      expect(requests.at(-1)?.payload).toMatchObject({ operation: 'attach', chatId: 'chat-owned', terminalId: 'term-owned' })
-      expect(host.textContent).not.toContain('Connection lost.')
-      await act(async () => root.unmount())
-      const count = requests.length
-      await act(async () => { vi.advanceTimersByTime(5000) })
-      expect(requests).toHaveLength(count)
-      expect(requests.every((request) => request.action === 'companionCliTerminal')).toBe(true)
-    } finally { vi.useRealTimers(); window.history.replaceState({}, '', '/'); window.localStorage.removeItem('uam-companion-token') }
-  })
-
-  it.each(['online', 'visibilitychange'])('recovers when %s arrives before an interrupted companion read settles', async (eventName) => {
-    vi.useFakeTimers()
-    window.history.replaceState({}, '', '/companion')
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'visible' })
-    Object.defineProperty(window, 'localStorage', { configurable: true, value: { getItem: () => 'paired', removeItem: vi.fn() } })
-    const requests: Array<{ payload: Record<string, unknown> }> = []
-    let finishInterruptedRead: (() => void) | undefined
-    vi.stubGlobal('fetch', vi.fn(async (_url, init) => {
-      const request = JSON.parse(init.body)
-      requests.push(request)
-      if (requests.length === 2) {
-        await new Promise<void>((resolve) => { finishInterruptedRead = resolve })
-        throw new Error('Interrupted connection')
-      }
-      return { ok: true, json: async () => ({ terminalId: 'term-owned', sourceChatId: 'chat-owned', startupTime: 42,
-        cursor: requests.length === 1 ? 5 : 6, cols: 100, rows: 30, replayData: btoa(requests.length === 1 ? 'hello' : '!') }) }
-    }))
-    useAppStore.setState({ providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#fff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }] })
-    useAppStore.getState().setCliBinding('chat-owned', { terminalId: 'term-owned', boundChatId: 'chat-owned', running: true })
-    const host = document.createElement('div')
-    const root = createRoot(host)
-    const session = { id: 'chat-owned', name: 'Owned', providerId: 'gemini-cli', viewMode: 'cli' as const, folderId: null, createdAt: new Date(), updatedAt: new Date() }
-    try {
-      await act(async () => { root.render(<CLIView session={session} />) })
-      await act(async () => { vi.advanceTimersByTime(500); await Promise.resolve() })
-      expect(requests).toHaveLength(2)
-      await act(async () => {
-        const target = eventName === 'online' ? window : document
-        target.dispatchEvent(new Event(eventName))
-        target.dispatchEvent(new Event(eventName))
-      })
-      await act(async () => { finishInterruptedRead!(); await Promise.resolve() })
-      expect(requests).toHaveLength(3)
-      expect(requests[2].payload).toMatchObject({ operation: 'read', startupTime: 42, cursor: 5 })
-      expect(xtermState.writesByInstance[0].map((bytes) => new TextDecoder().decode(bytes as Uint8Array))).toEqual(['hello', '!'])
-      expect(xtermState.constructCount).toBe(1)
-      expect(host.textContent).not.toContain('Connection lost.')
-    } finally {
-      await act(async () => root.unmount())
-      vi.useRealTimers()
-      window.history.replaceState({}, '', '/')
-      window.localStorage.removeItem('uam-companion-token')
-    }
   })
 
   it('focuses an existing active terminal without launching or disturbing the other pane', async () => {

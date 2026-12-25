@@ -40,7 +40,7 @@ export const Button = forwardRef<HTMLButtonElement, ButtonProps>(function Button
   const reasonId = useId()
   const reasonActive = Boolean(disabledReason && blocked)
   return (
-    <Tooltip label={reasonActive ? disabledReason : undefined}>
+    <Tooltip label={reasonActive ? disabledReason : undefined} stable={disabledReason !== undefined}>
       <button
         ref={ref}
         type="button"

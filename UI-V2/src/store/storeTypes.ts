@@ -10,7 +10,7 @@ import type { CustomIconInput, CustomIconTarget } from '../types/customIcon'
 import type { ComputerUseActionResult, ComputerUseBackend, ComputerUseControlState, ExecutionHost, RemoteDirectoryBrowseResult, Session, Folder, ViewMode, WorkspaceFolderRecoveryPreview } from '../types/session'
 import type { Message, Attachment, MessageBranchWitness } from '../types/message'
 import type { Provider } from '../types/provider'
-import type { MemoryEntry, MemoryEntryDraft, MemoryLevel, MemoryScope, MemoryScanCandidate } from '../types/memory'
+import type { MemoryEntry, MemoryEntryDraft, MemoryLocationFailure, MemoryLevel, MemoryScope, MemoryScanCandidate } from '../types/memory'
 import type { MarkdownStoreConflictAction, MarkdownStoreDraft, MarkdownStoreEntry, MarkdownStoreImportCandidate, MarkdownStoreImportResult } from '../types/markdownStore'
 import type { Goal, GoalStatus } from '../types/goal'
 import type { CustomTheme, StoredTheme } from '../utils/themeStorage'
@@ -28,6 +28,7 @@ import type {
   CppSettings,
   CppCliDebugState,
   CppDeletionProgress,
+  CppPendingDeletion,
   EditorFileAssociation,
   GitWorktreeResult,
   GitWorktreeStatus,
@@ -42,6 +43,9 @@ import type {
   ProviderAvailabilityOverride,
   VoiceInputSettings,
   VcsStorageSettings,
+  WorktreeCleanup,
+  WorktreeCleanupAnswer,
+  WorktreeCleanupQuestion,
   VcsSettingsRequest,
   StorageSettingsRequest,
   ProviderAvailabilityRequest,
@@ -104,6 +108,9 @@ export type AcpPromptPresentationObserver = ((identity: { requestId: string; ses
   submissionToken?: string
 }
 
+/** Settings pages other surfaces link to; each exists in every build. */
+export type LinkedSettingsSection = 'chat-data' | 'agents' | 'provider-summary' | 'permission-rules' | 'central-configuration'
+
 export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   providerAvailability: ProviderAvailabilityOverride[]
   startupNativeImports: StartupNativeImportStatus
@@ -162,10 +169,17 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   sidebarPinnedChatOrder: string[]
   sidebarActiveChatOrder: string[]
   steerActiveTurnOnSend: boolean
+  /** Native: true from a first run until the getting started guide is closed. */
+  gettingStartedPending: boolean
+  /** This window's guide: `auto` follows gettingStartedPending; an explicit open or close wins over it. */
+  gettingStartedView: 'auto' | 'open' | 'closed'
+  /** Page Settings should show next; Settings clears it once it has asked to move there. */
+  requestedSettingsSection: LinkedSettingsSection | null
   /** User allow/ask/deny rules checked locally before AI review; validated natively on load and save. */
   permissionCommandRules: PermissionCommandRule[]
   /** Whether AI Review asks the reviewer model about requests no rule decides. */
   permissionAiReviewEnabled: boolean
+  permissionAiReviewOutsideReads: boolean
   gitEnabled: boolean
   svnEnabled: boolean
   updateChecksEnabled: boolean
@@ -237,6 +251,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   shellActionNotification: string
   statusLine: string
   deletionProgress?: CppDeletionProgress
+  /** Deleted items whose files could not be removed yet; native-owned, null when nothing is pending. */
+  pendingDeletion: CppPendingDeletion | null
   workspaceFolderRecoveryError: string
 
   // UI
@@ -249,10 +265,15 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   newChatFolderId: string | null
   newChatWorktreeContext: NewChatWorktreeContext | null
   isSettingsOpen: boolean
+  worktreeCleanup: WorktreeCleanup
   memoryLibraryScope: MemoryScope | null
   memoryLibraryEntries: MemoryEntry[]
   memoryLibraryLoading: boolean
   memoryLibraryError: string
+  /** Locations of the combined view that could not be read. */
+  memoryLibraryFailures: MemoryLocationFailure[]
+  /** SSH workspaces are still being read after this computer's memories were shown. */
+  memoryLibraryRemoteLoading: boolean
   isMemoryScanModalOpen: boolean
   memoryScanCandidates: MemoryScanCandidate[]
   selectedMemoryScanChatIds: string[]
@@ -343,7 +364,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   applyShellActions: () => Promise<boolean>
   dismissShellActionNotification: () => Promise<void>
   refreshCliProviderVersion: (providerId?: string, executionHostId?: string) => Promise<boolean>
-  applyCliProviderVersion: (providerId: string, version: string, executionHostId?: string) => Promise<boolean>
+  applyCliProviderVersion: (providerId: string, version: string, executionHostId?: string, useOwnUpdater?: boolean) => Promise<boolean>
   browseMarkdownStoreDirectory: (currentValue: string) => Promise<string | null>
   setMarkdownStoreDirectory: (directory: string) => Promise<boolean>
   openMarkdownStore: () => Promise<boolean>
@@ -367,9 +388,12 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getChatWorktreeStatus: (id: string) => Promise<GitWorktreeStatus | null>
   createChatWorktree: (id: string) => Promise<GitWorktreeResult>
   discardChatWorktreeChanges: (id: string) => Promise<GitWorktreeResult>
+  /** Resolves to why it was refused, or an empty string. */
+  answerWorktreeCleanup: (question: Pick<WorktreeCleanupQuestion, 'id' | 'state'>, answer: WorktreeCleanupAnswer) => Promise<string>
+  restoreChatWorktree: (id: string) => Promise<string>
   portChatWorktreeChanges: (id: string) => Promise<GitWorktreeResult>
   previewChatTurnRollback: (id: string, messageIndex: number) => Promise<GitTurnCheckpointResult | null>
-  rollbackChatTurn: (id: string, messageIndex: number) => Promise<GitTurnCheckpointResult | null>
+  rollbackChatTurn: (id: string, messageIndex: number, undoCommits: boolean) => Promise<GitTurnCheckpointResult | null>
   getChatFileChangeReceipts: (id: string) => Promise<ChatFileChangeReceiptsResponse>
   /** With `reportFailure`, a failed or malformed bridge reply comes back as a status whose `error` is set instead of null. */
   getVcsCommitStatus: (id: string, vcsType?: VcsType, options?: { includeLineStats?: boolean; contextOnly?: boolean; requestId?: string; comparisonRef?: string; reportFailure?: boolean; systemId?: string }) => Promise<VcsCommitStatus | null>
@@ -425,6 +449,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   workspaceDeletionError: string
   deleteFolder: (id: string) => Promise<boolean>
   deleteFolders: (ids: string[]) => Promise<boolean>
+  /** Tries again to remove what an earlier deletion left; settles when the try ended. */
+  retryPendingDeletion: () => Promise<void>
   browseFolderDirectory: (currentValue: string) => Promise<string | null>
   listRemoteDirectories: (executionHostId: string, directory: string) => Promise<RemoteDirectoryBrowseResult>
   setCustomIcon: (targetType: CustomIconTarget, targetId: string, icon: CustomIconInput) => Promise<boolean>
@@ -472,7 +498,7 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   reorderQueuedAcpPrompts: (sessionId: string, expected: { id: string; revision: number }[], orderedIds: string[]) => Promise<boolean>
   /** automatic: asked by the UI itself rather than by Refresh or Retry; the backend skips it while its cached models are current. */
   discoverProviderModels: (sessionId: string, providerId?: string, workspaceDirectory?: string, executionHostId?: string, automatic?: boolean) => Promise<boolean>
-  setAcpConfigOption: (sessionId: string, configId: string, value: string) => Promise<boolean>
+  setAcpConfigOption: (sessionId: string, configId: string, value: string, onFailure?: (reason: string) => void) => Promise<boolean>
   cancelAcpTurn: (sessionId: string) => Promise<boolean>
   /** True when accepted; otherwise false, or the backend's reason for refusing it. */
   resolveAcpPermission: (sessionId: string, requestId: string, optionId: string | 'cancelled') => Promise<boolean | string>
@@ -502,11 +528,17 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   /** Saves what composer Send does while a turn runs: steer it (true) or queue for the next turn (false). */
   setSteerActiveTurnOnSend: (steer: boolean) => Promise<boolean>
   /** Saves the permission rules and/or the AI review switch; resolves with the native validation error on failure. */
-  setPermissionCommandRules: (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean }) => Promise<{ ok: boolean; error?: string }>
+  setPermissionCommandRules: (patch: { rules?: PermissionCommandRule[]; aiReviewEnabled?: boolean; aiReviewOutsideReads?: boolean }) => Promise<{ ok: boolean; error?: string }>
   /** Asks the native matcher which of these (draft) rules decides a typed command. */
   testPermissionCommandRules: (rules: PermissionCommandRule[], command: string) => Promise<PermissionRuleTestResult | { error: string }>
   setNewChatModalOpen: (open: boolean, folderId?: string | null, worktreeContext?: NewChatWorktreeContext | null) => void
   setSettingsOpen: (open: boolean) => void
+  openSettingsSection: (section: LinkedSettingsSection) => void
+  openGettingStarted: () => void
+  /** Closes setup for this run only; an unfinished first run shows it again at the next start. */
+  closeGettingStarted: () => void
+  /** Closes setup for good: it was finished or skipped on purpose. */
+  finishGettingStarted: () => Promise<void>
   setSettingsScopeHostId: (hostId: string) => void
   setSidebarCollapsed: (collapsed: boolean) => void
   setCommitPanelOpen: (open: boolean) => void

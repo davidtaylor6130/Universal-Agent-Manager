@@ -4,7 +4,7 @@
 
 This repository generates a single canonical Visual Studio solution:
 
-- `Builds/universal_agent_manager.sln`
+- `Builds/universal_agent_manager.sln`, or `Builds/universal_agent_manager.slnx` with Visual Studio 2026
 
 Open that solution when working on the app in Visual Studio. The main executable is the only project you normally need to run.
 
@@ -60,4 +60,4 @@ These are created by CMake or Visual Studio to support builds and testing:
 
 You may also see additional `.sln` files under `Builds/_deps/`. Those belong to fetched dependencies and are not the main UAM solution.
 
-If the workspace starts to feel crowded, focus on `Builds/universal_agent_manager.sln` and ignore the generated dependency solutions.
+If the workspace starts to feel crowded, focus on that solution and ignore the generated dependency solutions.

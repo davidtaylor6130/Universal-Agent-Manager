@@ -79,11 +79,11 @@ class BuildConfiguratorTests(unittest.TestCase):
     def test_old_tools_fail_preflight_with_specific_versions(self):
         from types import SimpleNamespace
         def version(argv, **_):
-            return SimpleNamespace(returncode=0, stdout='v20.0.0' if argv[0] == 'node' else 'cmake version 3.19.0')
+            return SimpleNamespace(returncode=0, stdout='v20.0.0' if argv[0] == 'node' else 'cmake version 3.23.3')
         with patch.object(module.shutil, 'which', return_value='/fixture/tool'), patch.object(module.platform, 'system', return_value='Linux'), patch.object(module.subprocess, 'run', side_effect=version):
             errors = module.prerequisites()
             self.assertTrue(any('20.19+' in error for error in errors))
-            self.assertTrue(any('CMake 3.20' in error for error in errors))
+            self.assertTrue(any('CMake 3.24' in error for error in errors))
 
     def test_build_failure_does_not_claim_artifact_or_launch(self):
         config = module.configuration({'source': str(self.source)})
@@ -93,6 +93,55 @@ class BuildConfiguratorTests(unittest.TestCase):
         self.assertFalse(module.STATE['running'])
         self.assertEqual(module.STATE['artifact'], '')
         self.assertIn('fixture unavailable', module.STATE['message'])
+
+    def test_a_failed_first_configure_leaves_nothing_that_breaks_the_next_build(self):
+        config = module.configuration({'source': str(self.source)})
+        destination = config[1]
+        subbuild = destination / '_deps/cef-subbuild'
+        left_over = [destination / 'CMakeCache.txt', destination / 'CMakeFiles/rules', subbuild / 'CMakeCache.txt']
+
+        def run(argv, **_):
+            if '-S' in argv or any('"-S"' in part for part in argv):
+                for path in left_over:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.touch()
+                return Mock(stdout=[], **{'wait.return_value': 1})
+            return Mock(stdout=[], **{'wait.return_value': 0})
+
+        with patch.object(module, 'reserve_local_build_version', return_value='4.9.0-alpha-18'), patch.object(module.subprocess, 'Popen', side_effect=run):
+            module.build(config)
+            self.assertIn('Preparing the build failed', module.STATE['message'])
+            self.assertEqual([path for path in left_over if path.exists()], [])
+            self.assertTrue(subbuild.is_dir())
+            # A folder that was configured before keeps its settings.
+            left_over[0].touch()
+            module.build(config)
+        self.assertTrue(all(path.exists() for path in left_over))
+
+    def test_visual_studio_search_includes_build_tools_and_falls_back_to_preview(self):
+        finder = self.source / 'Microsoft Visual Studio/Installer/vswhere.exe'
+        finder.parent.mkdir(parents=True)
+        finder.touch()
+        queries = []
+
+        def search(argv, **_):
+            queries.append(argv)
+            return Mock(stdout='C:/VS Preview\n' if '-prerelease' in argv else '')
+
+        with patch.dict(module.os.environ, {'ProgramFiles(x86)': str(self.source)}), patch.object(module.subprocess, 'run', side_effect=search):
+            self.assertEqual(module.visual_studio('installationPath'), 'C:/VS Preview')
+        self.assertEqual(len(queries), 2)
+        self.assertNotIn('-prerelease', queries[0])
+        self.assertTrue(all(query[query.index('-products') + 1] == '*' for query in queries))
+        self.assertTrue(all('[17.0,' in query for query in queries))
+
+    def test_cmake_must_know_the_installed_visual_studio(self):
+        listing = Mock(stdout='* Visual Studio 17 2022          = Generates Visual Studio 2022 project files.')
+        with patch.object(module.subprocess, 'run', return_value=listing):
+            for version, known in [('17.0', True), ('18.0', False)]:
+                with patch.dict(module.os.environ, {'VisualStudioVersion': version}):
+                    module.os.environ.pop('CMAKE_GENERATOR', None)
+                    self.assertEqual(module.cmake_knows_visual_studio(), known)
 
     def test_build_reserves_once_and_passes_the_same_version_to_configuration(self):
         config = module.configuration({'source': str(self.source)})

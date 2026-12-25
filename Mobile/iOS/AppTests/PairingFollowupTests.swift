@@ -107,6 +107,67 @@ import UAMKit
         }
     }
 
+    private func editingModel(_ suite: String, accept: @escaping @MainActor () -> Bool, checks: @escaping @MainActor () -> Void, written: @escaping @MainActor (String) -> Void) throws -> MobileAppModel
+    {
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        let store = DraftStore(directory: FileManager.default.temporaryDirectory.appendingPathComponent(suite))
+        addTeardownBlock { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite); try? FileManager.default.removeItem(at: store.directory) }
+        let model = MobileAppModel(preferences: preferences, draftStore: store, requestHandler: { _, _ in [:] },
+                                   pairingRequestHandler: { _ in checks(); if !accept() { throw MobileError.message("Unreachable") }; return ["chats": [], "folders": []] },
+                                   credentialWriter: { token, _ in written(token) }, credentialReader: { _ in "saved-token" })
+        model.setForeground(false)
+        return model
+    }
+
+    func testEditingASavedEnvironmentRenamesLocallyAndChecksChangesBeforeSaving() async throws
+    {
+        var checks = 0, written: [String] = [], accept = true
+        let model = try editingModel("uam-edit-environment-" + UUID().uuidString, accept: { accept }, checks: { checks += 1 }, written: { written.append($0) })
+        let saved = MobileConnection(id: "edit-me", name: "Old name", address: "https://old.example/companion", pairingCertificate: oldRoot)
+        model.connections = [saved]; model.activeConnectionID = saved.id
+
+        try await model.updateConnection(saved.id, name: "  Studio Mac  ", address: saved.address, token: "")
+        XCTAssertEqual(checks, 0, "A rename needs no network check.")
+        XCTAssertEqual(model.connections.first?.name, "Studio Mac")
+
+        // Same origin, new path: the scanned certificate and saved token stay.
+        accept = false
+        do { try await model.updateConnection(saved.id, name: "Studio Mac", address: "https://old.example/api", token: ""); XCTFail("A failed check must not save") }
+        catch {}
+        XCTAssertEqual(model.connections.first?.address, saved.address, "A failed check keeps the old address.")
+        XCTAssertTrue(written.isEmpty, "A failed check writes no credential.")
+        accept = true
+        try await model.updateConnection(saved.id, name: "Studio Mac", address: "https://old.example/api", token: "")
+        XCTAssertEqual(model.connections.first?.id, saved.id, "Editing keeps the environment's id and drafts.")
+        XCTAssertEqual(model.connections.first?.address, "https://old.example/api")
+        XCTAssertEqual(model.connections.first?.pairingCertificate, oldRoot, "The same origin keeps its scanned trust.")
+        XCTAssertTrue(written.isEmpty, "An empty token keeps the saved one for the same origin.")
+
+        try await model.updateConnection(saved.id, name: "Studio Mac", address: "https://old.example/api", token: " new-token ")
+        XCTAssertEqual(written, ["new-token"])
+    }
+
+    func testEditingAnEnvironmentToANewOriginNeedsItsOwnTokenAndDropsScannedTrust() async throws
+    {
+        var checks = 0, written: [String] = []
+        let model = try editingModel("uam-edit-origin-" + UUID().uuidString, accept: { true }, checks: { checks += 1 }, written: { written.append($0) })
+        let saved = MobileConnection(id: "edit-me", name: "Studio", address: "https://old.example/companion", pairingCertificate: oldRoot)
+        let other = MobileConnection(id: "other", name: "Laptop", address: "https://laptop.example:8443/companion")
+        model.connections = [saved, other]; model.activeConnectionID = other.id
+
+        do { try await model.updateConnection(saved.id, name: "Studio", address: "https://new.example/companion", token: ""); XCTFail("A new origin must not receive the saved token") }
+        catch {}
+        do { try await model.updateConnection(saved.id, name: "Studio", address: "https://laptop.example:8443/api", token: "t"); XCTFail("Two environments must not share an origin") }
+        catch {}
+        XCTAssertEqual(checks, 0, "Refused edits never contact the new address.")
+
+        try await model.updateConnection(saved.id, name: "Studio", address: "https://new.example/companion", token: "new-origin-token")
+        XCTAssertEqual(checks, 1)
+        XCTAssertEqual(written, ["new-origin-token"])
+        XCTAssertNil(model.connections.first?.pairingCertificate, "A new origin never inherits scanned trust.")
+        XCTAssertEqual(model.activeConnectionID, other.id, "Editing an inactive environment does not switch to it.")
+    }
+
     func testScannedNameIsAlsoTrimmedBeforeTheSame160CharacterLimit() throws
     {
         let name = "  " + String(repeating: "n", count: 180) + "  "

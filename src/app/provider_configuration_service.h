@@ -6,6 +6,7 @@
 #include "app/markdown_store_service.h"
 #include "app/memory_service.h"
 #include "common/provider/provider_setup.h"
+#include "common/provider/provider_setup_copies.h"
 #include "common/provider/gemini_options.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/config/execution_host_config.h"
@@ -38,11 +39,10 @@ namespace uam
 		    (checked_version == "1.17.20" || checked_version == "1.18.35");
 	}
 
-	/// <summary>Compile native launch resources; preserve the queued agent instructions when supplied. SSH receives bytes and unresolved secret references.</summary>
-	inline bool PrepareProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
+	inline bool CompileProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
 	    const ChatSession& chat, const ExecutionHost& host, const std::filesystem::path& workspace,
-	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions = nullptr,
-	    std::string_view checked_provider_version = {}, bool require_session_mcp_configuration = false, bool host_instructions_in_prompt = false)
+	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions,
+	    std::string_view checked_provider_version, bool require_session_mcp_configuration, bool host_instructions_in_prompt)
 	{
 		bundle = {};
 		// Source workspace settings follow isolated worktrees; the active workspace can override them.
@@ -99,7 +99,7 @@ namespace uam
 			for (const std::string& source : configuration.instruction_files)
 			{
 				std::string bytes;
-				if (!provider_setup::ReadFile(uam::paths::PathFromUtf8(source), bytes, error)) return false;
+				if (!provider_setup::ReadFile(uam::paths::PathFromUtf8(source), bytes, error, {}, provider_setup::kSharedInstructionFile)) return false;
 				resource_bytes += bytes.size();
 				if (resource_bytes > provider_setup::kMaxFileBytes) { error = "Central instructions exceed 2 MiB."; return false; }
 				instructions += "\n\n" + bytes;
@@ -115,7 +115,7 @@ namespace uam
 				catalog = AgentDefinitionService::Load(data_root, uam::paths::PathFromUtf8(chat.workspace_source_directory));
 				selected = std::find_if(catalog.definitions.begin(), catalog.definitions.end(), [&](const AgentDefinition& agent) { return agent.id == chat.uam_agent_id; });
 			}
-			if (selected == catalog.definitions.end()) { error = "The selected UAM agent is unavailable: " + chat.uam_agent_id; return false; }
+			if (selected == catalog.definitions.end()) { error = AgentDefinitionService::UnavailableMessage(catalog, data_root, chat.uam_agent_id); return false; }
 			instructions += "\n\n" + (selected_agent_instructions ? *selected_agent_instructions : selected->instructions);
 			instructions += "\n\nUAM agent definitions are available below. Delegate through UAM tools only when permitted by the selected agent.\n";
 			for (const AgentDefinition& agent : catalog.definitions)
@@ -136,35 +136,47 @@ namespace uam
 				const std::filesystem::path root = uam::paths::PathFromUtf8(source);
 				std::error_code ec;
 				if (!provider_setup::NoSymlinks(root) || !std::filesystem::is_directory(root, ec) || ec)
-				{ error = "Central skill folder is missing or a symbolic link: " + source; return false; }
+				{ error = provider_setup::PathProblem(root, provider_setup::kSharedSkillFolder, {}, true); return false; }
 				std::vector<std::filesystem::path> skills;
-				if (std::filesystem::is_regular_file(root / "SKILL.md", ec)) skills.push_back(root);
+				// A folder without SKILL.md is skipped; one that cannot be inspected stops the launch instead of losing its skill.
+				std::error_code entry_error;
+				const auto holds_skill = [&](const std::filesystem::path& folder)
+				{
+					const bool found = std::filesystem::is_directory(folder, entry_error) && std::filesystem::is_regular_file(folder / "SKILL.md", entry_error);
+					if (!entry_error || entry_error == std::errc::no_such_file_or_directory || entry_error == std::errc::not_a_directory) return found;
+					error = provider_setup::PathProblem(folder / "SKILL.md", provider_setup::kSharedSkillFile, {}, false, entry_error);
+					return false;
+				};
+				error.clear();
+				if (holds_skill(root)) skills.push_back(root);
 				else
 				{
-					for (const std::filesystem::directory_entry& entry : std::filesystem::directory_iterator(root, ec))
-						if (entry.is_directory(ec) && std::filesystem::is_regular_file(entry.path() / "SKILL.md", ec)) skills.push_back(entry.path());
-					if (ec) { error = "Could not list central skill folders."; return false; }
+					for (std::filesystem::directory_iterator it(root, ec), end; error.empty() && !ec && it != end; it.increment(ec))
+						if (holds_skill(it->path())) skills.push_back(it->path());
+					if (!error.empty()) return false;
+					if (ec) { error = provider_setup::PathProblem(root, provider_setup::kSharedSkillFolder, {}, true, ec); return false; }
 				}
 				for (const std::filesystem::path& skill : skills)
 				{
 					const std::string name = uam::paths::Utf8PathString(skill.filename());
 					if (!skill_names.insert(name).second) { error = "Central skill folders contain the same skill name: " + name; return false; }
 					instructions += "- " + name + ": __UAM_RESOURCE_ROOT__/skills/" + name + "/SKILL.md\n";
-					for (const std::filesystem::directory_entry& entry : std::filesystem::recursive_directory_iterator(skill, ec))
+					for (std::filesystem::recursive_directory_iterator it(skill, ec), end; !ec && it != end; it.increment(ec))
 					{
-						if (entry.is_symlink(ec)) { error = "Central skill assets cannot contain symbolic links."; return false; }
-						if (entry.is_directory(ec)) continue;
+						const std::filesystem::directory_entry& entry = *it;
+						if (entry.is_symlink(entry_error)) { error = provider_setup::PathProblem(entry.path(), provider_setup::kSharedSkillFile); return false; }
+						if (entry.is_directory(entry_error)) continue;
 						const std::string destination = "skills/" + name + "/" + uam::paths::PortablePathString(entry.path().lexically_relative(skill));
 						if (!provider_setup::SafeRelativePath(destination) || bundle.files.size() >= provider_setup::kMaxFiles)
 						{ error = "Central skill assets contain an invalid path or too many files."; return false; }
 						std::string bytes;
-						if (!provider_setup::ReadFile(entry.path(), bytes, error)) return false;
+						if (!provider_setup::ReadFile(entry.path(), bytes, error, {}, provider_setup::kSharedSkillFile)) return false;
 						resource_bytes += bytes.size();
 						if (resource_bytes > provider_setup::kMaxBundleBytes) { error = "Central resources exceed 32 MiB."; return false; }
 						bundle.files[destination] = std::move(bytes);
-						if ((entry.status(ec).permissions() & (std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec)) != std::filesystem::perms::none) executable_files.insert(destination);
+						if ((entry.status(entry_error).permissions() & (std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec)) != std::filesystem::perms::none) executable_files.insert(destination);
 					}
-					if (ec) { error = "Could not read central skill assets."; return false; }
+					if (ec) { error = provider_setup::PathProblem(skill, provider_setup::kSharedSkillFolder, {}, true, ec); return false; }
 				}
 			}
 			if (!settings.markdown_store_directory.empty())
@@ -185,24 +197,34 @@ namespace uam
 					bundle.files["skills/" + name + "/SKILL.md"] = entry.body;
 					const std::filesystem::path source = uam::paths::PathFromUtf8(entry.source_path);
 					std::error_code ec;
-					if (source.filename() != "SKILL.md" || !std::filesystem::is_regular_file(source, ec)) continue;
-					for (const std::filesystem::directory_entry& asset : std::filesystem::recursive_directory_iterator(source.parent_path(), ec))
+					std::error_code entry_error;
+					if (source.filename() != "SKILL.md") continue;
+					if (!std::filesystem::is_regular_file(source, entry_error))
 					{
-						if (asset.is_symlink(ec)) { error = "Imported skill assets cannot contain symbolic links."; return false; }
-						if (asset.is_directory(ec) || asset.path() == source) continue;
+						if (!entry_error || entry_error == std::errc::no_such_file_or_directory) continue;
+						error = provider_setup::PathProblem(source, provider_setup::kLibrarySkillFile, {}, false, entry_error);
+						return false;
+					}
+					for (std::filesystem::recursive_directory_iterator it(source.parent_path(), ec), end; !ec && it != end; it.increment(ec))
+					{
+						const std::filesystem::directory_entry& asset = *it;
+						if (asset.is_symlink(entry_error)) { error = provider_setup::PathProblem(asset.path(), provider_setup::kLibrarySkillFile); return false; }
+						if (asset.is_directory(entry_error) || asset.path() == source) continue;
 						const std::string destination = "skills/" + name + "/" + uam::paths::PortablePathString(asset.path().lexically_relative(source.parent_path()));
 						if (!provider_setup::SafeRelativePath(destination) || bundle.files.size() >= provider_setup::kMaxFiles) { error = "An imported skill contains invalid paths or too many assets."; return false; }
 						std::string bytes;
-						if (!provider_setup::ReadFile(asset.path(), bytes, error)) return false;
+						if (!provider_setup::ReadFile(asset.path(), bytes, error, {}, provider_setup::kLibrarySkillFile)) return false;
 						resource_bytes += bytes.size();
 						if (resource_bytes > provider_setup::kMaxBundleBytes) { error = "Central resources exceed 32 MiB."; return false; }
 						bundle.files[destination] = std::move(bytes);
-						if ((asset.status(ec).permissions() & (std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec)) != std::filesystem::perms::none) executable_files.insert(destination);
+						if ((asset.status(entry_error).permissions() & (std::filesystem::perms::owner_exec | std::filesystem::perms::group_exec | std::filesystem::perms::others_exec)) != std::filesystem::perms::none) executable_files.insert(destination);
 					}
-					if (ec) { error = "Could not read imported skill assets."; return false; }
+					if (ec) { error = provider_setup::PathProblem(source.parent_path(), provider_setup::kLibrarySkillFolder, {}, true, ec); return false; }
 				}
 			}
 			if (!host_instructions_in_prompt && host.instruction_text && !host.instruction_text->empty()) instructions += "\n\n" + *host.instruction_text;
+			// Instruction files are the user's own; text that is not UTF-8 must still reach a provider that takes JSON.
+			instructions = strings::ReplaceInvalidUtf8(std::move(instructions));
 			if (instructions.size() > provider_setup::kMaxFileBytes)
 			{ error = "Combined provider instructions exceed 2 MiB."; return false; }
 			bundle.files["AGENTS.md"] = std::move(instructions);
@@ -251,10 +273,14 @@ namespace uam
 		if (gemini_thinking_override) bundle.manifest["geminiThinking"] = {{"model", chat.model_id}, {"effort", chat.reasoning_effort}, {"cliVersion", checked_provider_version}};
 		for (const auto& [name, bytes] : bundle.files)
 			bundle.manifest["files"][name] = {{"size", bytes.size()}, {"digest", provider_setup::Digest(bytes)}, {"executable", executable_files.contains(name)}};
+		// Memories of different workspaces can share a file name; deleting one removes only its own copies.
+		if (std::ranges::any_of(bundle.files, [](const std::pair<const std::string, std::string>& file) { return file.first.starts_with("memory/workspace/"); }))
+			bundle.manifest["memoryWorkspace"] = strings::ReplaceInvalidUtf8(uam::paths::Utf8PathString(uam::paths::NormalizeExistingPath(MemoryService::LocalMemoryRoot(workspace))));
 		std::string memory_manifest_error;
 		if (memory_resources_added && !provider_setup::ValidateManifest(bundle.manifest, memory_manifest_error))
 		{
 			// Optional memory must not turn an otherwise valid launch into a manifest-limit failure.
+			bundle.manifest.erase("memoryWorkspace");
 			for (std::map<std::string, std::string>::iterator file = bundle.files.begin(); file != bundle.files.end();)
 			{
 				if (!file->first.starts_with("memory/")) { ++file; continue; }
@@ -276,17 +302,21 @@ namespace uam
 			    " progressiveMcp=" + (open_code_discovery ? "applied" : "not-applied") + " mcpServers=" + std::to_string(servers.size()) + " [" + names + "]" +
 			    " instructionsBytes=" + std::to_string(instructions == bundle.files.end() ? 0 : instructions->second.size()));
 		}
-		// A link above the data folder is the user's own path; links below it stay refused.
-		std::filesystem::path resolved_data_root = data_root;
-		std::error_code resolve_error;
-		if (!provider_setup::NoSymlinks(data_root))
+		bundle.local_directory = provider_setup_copies::Root(data_root) / provider_setup::Digest(bundle.manifest.dump());
+		// Deleting a memory shortens the index in this copy; if the same memory is saved again, the full index is installed again.
+		if (const auto index = bundle.files.find("memory/index.md"); index != bundle.files.end())
 		{
-			const std::filesystem::path resolved = std::filesystem::weakly_canonical(data_root, resolve_error);
-			if (!resolve_error) resolved_data_root = resolved;
+			const std::filesystem::path installed = bundle.local_directory / "memory" / "index.md";
+			std::string bytes;
+			std::string read_error;
+			std::error_code ec;
+			if (uam::paths::PathExistsNoThrow(installed) && provider_setup::ReadFile(installed, bytes, read_error) && bytes != index->second) std::filesystem::remove(installed, ec);
 		}
-		bundle.local_directory = resolved_data_root / "runtime" / "provider-setup" / provider_setup::Digest(bundle.manifest.dump());
 		std::vector<std::string> missing;
 		if (!provider_setup::Prepare(bundle.local_directory, bundle.manifest, missing, error)) return false;
+		// Marks the copy as used now, so upkeep never takes one that this launch is about to run with.
+		std::error_code used_error;
+		std::filesystem::last_write_time(bundle.local_directory / "owner.json", std::filesystem::file_time_type::clock::now(), used_error);
 		// Prepare fully verified the existing bundle directory; each install still checks every component below it.
 		for (const std::string& name : missing)
 		{
@@ -295,11 +325,36 @@ namespace uam
 			std::filesystem::create_directories(target.parent_path(), ec);
 			if (ec || !provider_setup::WriteRuntimeFile(target, bundle.files.at(name), error, false, bundle.local_directory))
 			{
-				uam::diagnostics::Write("[central-config] Could not install central resource " + name + ": " + (ec ? ec.message() : error));
-				error = "Could not install the central provider resources.";
+				if (ec) error = provider_setup::SetupWriteProblem(target.parent_path(), ec);
+				uam::diagnostics::Write("[central-config] " + error);
 				return false;
 			}
 		}
 		return true;
+	}
+
+	/// <summary>Compile native launch resources; preserve the queued agent instructions when supplied. SSH receives bytes and unresolved secret references.</summary>
+	/// <param name="setup_copy">Keeps upkeep out of the installed copy until the caller has applied it; pass it wherever the copy is applied on this computer.</param>
+	inline bool PrepareProviderConfiguration(const std::filesystem::path& data_root, const AppSettings& settings,
+	    const ChatSession& chat, const ExecutionHost& host, const std::filesystem::path& workspace,
+	    ProviderConfigurationBundle& bundle, std::string& error, const std::string* selected_agent_instructions = nullptr,
+	    std::string_view checked_provider_version = {}, bool require_session_mcp_configuration = false, bool host_instructions_in_prompt = false,
+	    std::shared_lock<std::shared_mutex>* setup_copy = nullptr)
+	{
+		std::shared_lock<std::shared_mutex> lock(provider_setup_copies::Mutex());
+		bool prepared = false;
+		// One unusable resource stops this launch with its reason; an escaped exception would also hold up every other chat.
+		try
+		{
+			prepared = CompileProviderConfiguration(data_root, settings, chat, host, workspace, bundle, error, selected_agent_instructions,
+			    checked_provider_version, require_session_mcp_configuration, host_instructions_in_prompt);
+		}
+		catch (const std::exception& exception)
+		{
+			diagnostics::Write("[central-config] Setup preparation failed: " + provider_setup::ValidText(exception.what()));
+			error = "The provider's setup could not be prepared because one of its files has a name or text UAM cannot use.";
+		}
+		if (prepared && setup_copy != nullptr) *setup_copy = std::move(lock);
+		return prepared;
 	}
 }

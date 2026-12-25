@@ -70,6 +70,9 @@ function focusedElement(): HTMLElement | null {
   return active instanceof HTMLElement && active !== document.body ? active : null
 }
 
+/** True inside the Settings view, so dialogs opened from a Settings page carry the Settings look of Switch and StatusDot although they are portalled out of it. */
+export const SettingsScopeContext = createContext(false)
+
 /**
  * Full-viewport modal layer rendered at <body>, so no ancestor transform,
  * filter or overflow can clip it. Direct children animate in and out.
@@ -83,6 +86,7 @@ export function Overlay({ open, children, onBackdropMouseDown, className, style,
   // Inside <Presence>, the parent's exit window closes this overlay so its out-animation plays.
   const presenceOpen = useContext(OverlayStateContext) !== 'closed'
   open = open && presenceOpen
+  const settingsScope = useContext(SettingsScopeContext)
   const { mounted, closing } = usePresence(open)
   // Keep the last open content on screen while it animates out.
   const lastChildren = useRef(children)
@@ -132,7 +136,7 @@ export function Overlay({ open, children, onBackdropMouseDown, className, style,
   return createPortal(
     <div
       ref={layerRef}
-      className={cx('uam-overlay fixed inset-0 flex items-center justify-center p-4', dim && 'uam-overlay--dim', className)}
+      className={cx('uam-overlay fixed inset-0 flex items-center justify-center p-4', dim && 'uam-overlay--dim', settingsScope && 'uam-settings-scope', className)}
       data-state={closing ? 'closed' : 'open'}
       role={ownsDialog ? role : undefined}
       aria-modal={ownsDialog ? 'true' : undefined}

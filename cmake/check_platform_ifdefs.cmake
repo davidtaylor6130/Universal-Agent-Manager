@@ -1,3 +1,4 @@
+cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED SOURCE_ROOT)
   message(FATAL_ERROR "SOURCE_ROOT is required")
 endif()
@@ -18,6 +19,9 @@ set(UAM_ALLOWED_FILES
   "src/common/provider/markdown_template_catalog.cpp"
   "src/common/utils/command_line_words.cpp"
 )
+
+# Existing files that still need moving; the list may only shrink.
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/platform_ifdef_baseline.txt" UAM_BASELINE_FILES REGEX "^[^#]")
 
 set(UAM_VIOLATIONS "")
 
@@ -46,10 +50,18 @@ foreach(UAM_FILE IN LISTS UAM_SOURCE_FILES)
   endif()
 
   file(READ "${UAM_FILE}" UAM_CONTENTS)
+  # A directive may continue on the next line after a backslash.
+  string(REGEX REPLACE "\\\\\r?\n" " " UAM_CONTENTS "${UAM_CONTENTS}")
 
-  string(REGEX MATCH "(#[ \t]*if[^\\n]*(_WIN32|__APPLE__)|\\b(_WIN32|__APPLE__)\\b)" UAM_HAS_PLATFORM_MACRO "${UAM_CONTENTS}")
+  # Covers #if, #ifdef, #ifndef and the matching #elif forms, with or without defined(). CMake has no \b or \n in a
+  # bracket expression, so the newlines here are real characters.
+  string(REGEX MATCH "\n[ \t]*#[ \t]*(if|elif)[^\r\n]*(_WIN32|__APPLE__)" UAM_HAS_PLATFORM_MACRO "\n${UAM_CONTENTS}")
 
-  if(UAM_HAS_PLATFORM_MACRO)
+  if(UAM_REL_PATH IN_LIST UAM_BASELINE_FILES)
+    if(NOT UAM_HAS_PLATFORM_MACRO)
+      message(STATUS "No platform conditional left in ${UAM_REL_PATH}; remove it from cmake/platform_ifdef_baseline.txt.")
+    endif()
+  elseif(UAM_HAS_PLATFORM_MACRO)
     list(APPEND UAM_VIOLATIONS "${UAM_REL_PATH}")
   endif()
 endforeach()

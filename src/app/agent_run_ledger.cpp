@@ -1081,7 +1081,7 @@ namespace uam
 	{
 		AgentRunLoadResult result = LoadAllImpl(data_root, true, {});
 		uam::excluded_provider_data::RemoveRuns(result.runs);
-		uam::excluded_provider_data::RemoveRuns(result.inert_managed);
+		FilterInertAndOrphans(result, [](std::vector<AgentRun>& runs) { uam::excluded_provider_data::RemoveRuns(runs); });
 		return result;
 	}
 
@@ -1090,6 +1090,7 @@ namespace uam
 	{
 		AgentRunLoadResult result = LoadAllImpl(data_root, false, after_primary_size_for_tests);
 		uam::excluded_provider_data::RemoveRuns(result.runs);
+		uam::excluded_provider_data::RemoveRuns(result.orphans);
 		return result;
 	}
 
@@ -1240,7 +1241,10 @@ namespace uam
 
 		if (unread_files > 0)
 			AddLoadError(result, std::to_string(unread_files) + " agent-run records beyond the 64 MiB load budget were not read: they were neither executed nor interrupted.");
-		std::unordered_set<std::string> invalid;
+		std::unordered_set<std::string> inert_ids;
+		for (const AgentRun& run : result.inert_managed) inert_ids.insert(run.id);
+		std::unordered_set<std::string> cyclic;
+		std::unordered_set<std::string> orphaned;
 		for (const auto& [id, run] : runs)
 		{
 			std::unordered_set<std::string> seen{id};
@@ -1248,10 +1252,18 @@ namespace uam
 			while (!parent.empty())
 			{
 				const auto found = runs.find(parent);
-				if (found == runs.end() || !seen.insert(parent).second)
+				if (found == runs.end())
 				{
-					invalid.insert(id);
-					AddLoadError(result, "Agent run " + id + " has a missing or cyclic parent.");
+					orphaned.insert(id);
+					// Below an inert record the parent is known and only out of runtime admission. A read-only caller finds
+					// the orphan in the result, so one leftover record does not make the whole ledger unavailable.
+					if (recover && !inert_ids.contains(parent)) AddLoadError(result, "Agent run " + id + " has a missing parent; it is kept out of execution until it expires.");
+					break;
+				}
+				if (!seen.insert(parent).second)
+				{
+					cyclic.insert(id);
+					AddLoadError(result, "Agent run " + id + " has a cyclic parent.");
 					break;
 				}
 				parent = found->second.parent_run_id;
@@ -1259,7 +1271,7 @@ namespace uam
 		}
 		for (auto& [id, run] : runs)
 		{
-			if (!invalid.contains(id)) result.runs.push_back(std::move(run));
+			if (!cyclic.contains(id)) (orphaned.contains(id) ? result.orphans : result.runs).push_back(std::move(run));
 		}
 		return result;
 	}
@@ -1320,6 +1332,7 @@ namespace uam
 		};
 		for (const AgentRun& run : loaded.runs) consider(run);
 		for (const AgentRun& run : loaded.inert_managed) consider(run);
+		for (const AgentRun& run : loaded.orphans) consider(run);
 		std::ranges::sort(terminal, std::greater{}, &Terminal::written);
 		const auto cutoff = std::filesystem::file_time_type::clock::now() - kTerminalRetention;
 		std::unordered_set<std::string> expired;
@@ -1329,7 +1342,7 @@ namespace uam
 		for (bool changed = true; changed && !expired.empty();)
 		{
 			changed = false;
-			for (const std::vector<AgentRun>* records : {&loaded.runs, &loaded.inert_managed})
+			for (const std::vector<AgentRun>* records : {&loaded.runs, &loaded.inert_managed, &loaded.orphans})
 				for (const AgentRun& run : *records)
 					if (!run.parent_run_id.empty() && !expired.contains(run.id) && expired.erase(run.parent_run_id) > 0) changed = true;
 		}
@@ -1351,6 +1364,7 @@ namespace uam
 		}
 		std::erase_if(loaded.runs, [&](const AgentRun& run) { return removed.contains(run.id); });
 		std::erase_if(loaded.inert_managed, [&](const AgentRun& run) { return removed.contains(run.id); });
+		std::erase_if(loaded.orphans, [&](const AgentRun& run) { return removed.contains(run.id); });
 		return removed.size();
 	}
 

@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "common/memory/memory_policy.h"
 #include "app/startup_native_import_service.h"
 #include "app/agent_run_ledger.h"
 #include "app/agent_run_scheduler.h"
@@ -1076,6 +1077,37 @@ UAM_TEST(StartupNativeHistoryScansOnceOffThreadAndPublishesOnlySelectedChats)
 	UAM_ASSERT_EQ(app.composer_text, std::string("unsent next prompt"));
 	UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(app.data_root, "second")));
 	UAM_ASSERT_EQ(ChatRepository::LoadLocalChatSummaries(app.data_root).size(), std::size_t{1});
+}
+
+UAM_TEST(StartupNativeHistoryKeepsAnImportedMemoryLevelOrFollowsTheSettings)
+{
+	for (const bool all : {false, true})
+	{
+		TempDir temp("uam-startup-history-memory");
+		uam::AppState app;
+		StartupWorkspace(app, temp.root);
+		app.settings.memory_level_default = "off";
+		ChatSession plain = StartupHistory(temp.root / "workspace", "plain");
+		ChatSession leveled = StartupHistory(temp.root / "workspace", "leveled");
+		leveled.memory_level = "balanced";
+		uam::StartupNativeImportService service(FixtureScanner({plain, leveled}));
+		service.Initialize(app);
+		WaitForStartup(service, app);
+		const uam::StartupNativeImportSnapshot ready = service.Snapshot();
+		std::vector<std::string> selected;
+		if (!all) for (const auto& candidate : ready.candidates) selected.push_back(candidate.candidate_id);
+		std::string error;
+		UAM_ASSERT(service.Decide(app, ready.generation, selected, {}, &error, {}, all));
+		WaitForStartup(service, app);
+		UAM_ASSERT_EQ(app.chats.size(), std::size_t{2});
+		for (const ChatSession& chat : app.chats)
+		{
+			const bool has_level = chat.native_session_id == "leveled";
+			UAM_ASSERT_EQ(chat.memory_level, std::string(has_level ? "balanced" : "default"));
+			UAM_ASSERT_EQ(uam::memory_policy::Resolve(app, chat), std::string(has_level ? "balanced" : "off"));
+			UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(app.data_root, chat.id)->memory_level, chat.memory_level);
+		}
+	}
 }
 
 UAM_TEST(StartupNativeCandidatesExcludeOwnedDeletedDuplicateAndUnregisteredHistories)

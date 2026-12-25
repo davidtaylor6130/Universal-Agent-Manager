@@ -1,5 +1,6 @@
 import { clearChatLeaf, chatGridLeaves, readChatGridLayout, setChatInLeaf, writeChatGridLayout } from './chatGridStorage'
 import type { Session } from '../types/session'
+import { sessionById } from './sessionIndex'
 import { ANTIGRAVITY_CLI_PROVIDER_ID, CODEX_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, OPENCODE_CLI_PROVIDER_ID } from './providerMetadata'
 
 type ParentVisit = { parentId: string; providerId: string; hostId: string; parentCreatedAt: number; parentWorkspace?: string }
@@ -48,28 +49,21 @@ function parentMatches(child: Session, parent: Session, visit: ParentVisit) {
     host(parent) === visit.hostId && host(child) === visit.hostId && sameWorkspace(parent, child) && parentWorkspaceMatches(parent, visit.parentWorkspace)
 }
 
-const indexes = new WeakMap<Session[], Map<string, Session>>()
-const indexed = (sessions: Session[]) => {
-  let byId = indexes.get(sessions)
-  if (!byId) indexes.set(sessions, byId = new Map(sessions.map(session => [session.id, session])))
-  return byId
-}
-
 /** The single lineage predicate: hiding a child and rendering it under its parent both use this. */
-function linkedParent(child: Session, byId: Map<string, Session>) {
+function linkedParent(child: Session, sessions: Session[]) {
   const visit = parentVisit(child)
-  const parent = visit && byId.get(visit.parentId)
-  return parent && parentMatches(child, parent, visit) && lineageIsAcyclic(child, byId) ? parent : undefined
+  const parent = visit && sessionById(sessions, visit.parentId)
+  return parent && parentMatches(child, parent, visit) && lineageIsAcyclic(child, sessions) ? parent : undefined
 }
 
-function lineageIsAcyclic(child: Session, byId: Map<string, Session>) {
+function lineageIsAcyclic(child: Session, sessions: Session[]) {
   const seen = new Set<string>()
   let current: Session | undefined = child
   while (current) {
     if (seen.has(current.id)) return false
     seen.add(current.id)
     const link = parentVisit(current)
-    current = link ? byId.get(link.parentId) : undefined
+    current = link ? sessionById(sessions, link.parentId) : undefined
   }
   return true
 }
@@ -103,7 +97,7 @@ export function rememberSubagentParent(parent: Session, childChatId: string) {
   listeners.forEach(listener => listener())
 }
 
-export const subagentParentFor = (child: Session, sessions: Session[]) => linkedParent(child, indexed(sessions))
+export const subagentParentFor = (child: Session, sessions: Session[]) => linkedParent(child, sessions)
 
 export type SubagentRoute = ParentVisit & ({ kind: 'managed'; runId: string; transcriptChatId?: string; title?: string; status?: string } | { kind: 'native'; chatId: string })
 const routes = new Map<string, SubagentRoute>()
@@ -160,9 +154,8 @@ export function nativeSubagentChildren(parentId: string, sessions: Session[]): S
     cachedSessions = sessions
     cachedRevision = revision
     childGroups = new Map()
-    const byId = indexed(sessions)
     for (const child of sessions) {
-      const parent = linkedParent(child, byId)
+      const parent = linkedParent(child, sessions)
       if (!parent) continue
       const children = childGroups.get(parent.id) || []
       children.push(child)

@@ -3,7 +3,7 @@ import Foundation
 /// One connection pool per CompanionClient. The delegate never retains its owner.
 final class BoundedTransport: @unchecked Sendable
 {
-    private let delegate: TransportDelegate
+    let delegate: TransportDelegate
     private let session: URLSession
 
     init(configuration: URLSessionConfiguration, trust: CompanionTrust? = nil)
@@ -30,7 +30,7 @@ final class BoundedTransport: @unchecked Sendable
     }
 }
 
-private final class TransportDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable
+final class TransportDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable
 {
     private final class Entry
     {
@@ -44,6 +44,7 @@ private final class TransportDelegate: NSObject, URLSessionDataDelegate, @unchec
     private let lock = NSLock()
     private var operations: [Int: Entry] = [:]
     private var stopped = false
+    private var trustRejected = false
 
     func register(_ request: URLRequest, operation: BoundedRequest, session: URLSession) -> URLSessionDataTask?
     {
@@ -82,7 +83,11 @@ private final class TransportDelegate: NSObject, URLSessionDataDelegate, @unchec
     { operation(dataTask)?.urlSession(session, dataTask: dataTask, didReceive: data) }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?)
-    { operation(task)?.urlSession(session, task: task, didCompleteWithError: error) }
+    {
+        // URLSession reports a refused server certificate as a plain cancellation. Name the real cause.
+        let refused = (error as? URLError)?.code == .cancelled && lock.withLock { trustRejected }
+        operation(task)?.urlSession(session, task: task, didCompleteWithError: refused ? URLError(.serverCertificateUntrusted) : error)
+    }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void)
     {
@@ -97,7 +102,8 @@ private final class TransportDelegate: NSObject, URLSessionDataDelegate, @unchec
         let space = challenge.protectionSpace
         guard challenge.previousFailureCount == 0, let serverTrust = space.serverTrust,
               trust.evaluate(serverTrust, host: space.host, port: space.port, protocol: space.protocol) else
-        { completionHandler(.cancelAuthenticationChallenge, nil); return }
+        { lock.withLock { trustRejected = true }; completionHandler(.cancelAuthenticationChallenge, nil); return }
+        lock.withLock { trustRejected = false }
         completionHandler(.useCredential, URLCredential(trust: serverTrust))
     }
 }

@@ -38,6 +38,14 @@ namespace uam
 			return !result.output_truncated;
 		}
 
+		/// Keeps the end of standard error, where the reason for a failure is.
+		inline void AppendDiagnosticTail(ProcessExecutionResult& result, const char* bytes, std::size_t len)
+		{
+			constexpr std::size_t kMaxDiagnosticTail = 4096;
+			result.diagnostic_tail.append(bytes, len);
+			if (result.diagnostic_tail.size() > kMaxDiagnosticTail) result.diagnostic_tail.erase(0, result.diagnostic_tail.size() - kMaxDiagnosticTail);
+		}
+
 		enum class StandardInputReadStatus { Data, Pending, EndOfStream, Error };
 		struct StandardInputReadResult
 		{
@@ -104,6 +112,12 @@ class IPlatformProcessService
 	virtual bool CaptureCommandOutput(const std::string& command, std::string* output_out, int* raw_status_out, std::string* error_out = nullptr) const = 0;
 	virtual int NormalizeCapturedCommandExitCode(int raw_status) const = 0;
 	virtual ProcessExecutionResult ExecuteCommand(const std::string& command, int timeout_ms = -1, std::stop_token stop_token = {}) const = 0;
+	/// <summary>ExecuteCommand for output that is parsed: `output` is standard output alone, and the end of standard error is in
+	/// `diagnostic_tail`, so a warning never becomes part of the parsed text.</summary>
+	virtual ProcessExecutionResult ExecuteCommandForParsing(const std::string& command, int timeout_ms = -1, std::stop_token stop_token = {}) const
+	{
+		return ExecuteCommand(command, timeout_ms, stop_token);
+	}
 	/// Nonblocking redirected-stdin read for the process's sole input consumer. Never owns/closes stdin.
 	/// Unsupported services return Error; there is no hidden reader thread or console read.
 	virtual uam::platform::StandardInputReadResult ReadStandardInput(char*, std::size_t) const

@@ -11,7 +11,7 @@ void UamQueryHandler::HandleListRepositoryMatches(CefRefPtr<CefBrowser> browser,
 {
 	(void)browser;
 	if (!payload.is_object() || !payload.empty()) { cb->Failure(400, "Repository matching takes no arguments."); return; }
-	if (m_workspaceDeletionPending || m_app.folders.size() > 512) { cb->Failure(409, "Workspace inventory is unavailable."); return; }
+	if (m_app.folders.size() > 512) { cb->Failure(409, "Workspace inventory is unavailable."); return; }
 	std::shared_ptr<void> slot = uam::AcquireWorkspaceVcsContextSlot(m_pendingWorkspaceVcsContexts);
 	if (!slot) { cb->Failure(429, "Repository context is busy; try again shortly."); return; }
 	const std::vector<ExecutionHost> hosts = m_app.settings.execution_hosts;
@@ -28,7 +28,7 @@ void UamQueryHandler::HandleListRepositoryMatches(CefRefPtr<CefBrowser> browser,
 	    [this, captured, inventory, data_root](AsyncCefResult& result)
 	    {
 		    const std::vector<uam::RepositoryRouteWorkspace> current = uam::CaptureRepositoryRouteWorkspaces(m_app.folders, m_app.settings.execution_hosts);
-		    if (m_workspaceDeletionPending || m_app.data_root != data_root || !uam::RepositoryRouteSnapshotMatches(captured, current))
+		    if (m_app.data_root != data_root || !uam::RepositoryRouteSnapshotMatches(captured, current))
 		    { result = AsyncFailure(409, "The workspace inventory changed while repository matches were loading."); return; }
 		    if (!result.ok) return;
 		    m_app.repository_route_workspaces = *inventory;

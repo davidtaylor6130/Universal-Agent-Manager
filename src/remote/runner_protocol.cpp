@@ -112,14 +112,59 @@ namespace uam::remote
 		return FrameReadResult::Ok;
 	}
 
+	std::string EncodeFrameBody(const nlohmann::json& message, std::string* error)
+	{
+		try
+		{
+			std::string body = message.dump();
+			if (body.size() <= kMaxRunnerFrameBytes) return body;
+			SetError(error, "Runner response exceeds the frame limit.");
+		}
+		catch (const nlohmann::json::exception&)
+		{
+			SetError(error, "Runner response contains text that is not valid UTF-8.");
+		}
+		return {};
+	}
+
+	nlohmann::json WithValidUtf8(const nlohmann::json& value)
+	{
+		return nlohmann::json::parse(value.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
+	}
+
+	std::string RunnerRequestType(const nlohmann::json& request)
+	{
+		const auto type = request.find("type");
+		return type != request.end() && type->is_string() ? type->get<std::string>() : std::string{};
+	}
+
+	nlohmann::json AnswerRunnerRequest(const nlohmann::json& request, const std::function<nlohmann::json()>& handle,
+	                                   std::string& body)
+	{
+		nlohmann::json response;
+		std::string error;
+		try
+		{
+			response = handle();
+			// An error is only shown, so its code and reason survive a file name or system message with bad bytes.
+			if (!response.value("ok", false)) response = WithValidUtf8(response);
+			body = EncodeFrameBody(response, &error);
+			if (!body.empty()) return response;
+			response = ErrorResponse(request, "unsendable_response", error);
+		}
+		catch (...)
+		{
+			// Fixed text: the exception's own can hold the same unsendable bytes.
+			response = ErrorResponse(request, "request_failed", "The SSH helper could not complete this request.");
+		}
+		body = EncodeFrameBody(response);
+		return response;
+	}
+
 	bool WriteFrame(std::ostream& output, const nlohmann::json& message, std::string* error)
 	{
-		const std::string body = message.dump();
-		if (body.empty() || body.size() > kMaxRunnerFrameBytes)
-		{
-			SetError(error, "Runner response exceeds the frame limit.");
-			return false;
-		}
+		const std::string body = EncodeFrameBody(message, error);
+		if (body.empty()) return false;
 		const std::uint32_t size = static_cast<std::uint32_t>(body.size());
 		const std::array<unsigned char, 4> header = {
 		    static_cast<unsigned char>((size >> 24U) & 0xffU),
@@ -220,6 +265,7 @@ namespace uam::remote
 			                          {"processOutputAcknowledgement", state != nullptr},
 			                          {"channelOutputAcknowledgement", state != nullptr},
 		                          {"leasedChannelTake", state != nullptr},
+		                          {"heldToolNotice", state != nullptr},
 		                          {"providerNativeContext", state != nullptr},
 		                          {"centralProviderConfiguration", state != nullptr},
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI

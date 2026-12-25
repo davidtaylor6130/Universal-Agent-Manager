@@ -1,5 +1,6 @@
 #pragma once
 
+#include "common/security/command_rules.h"
 #include "common/utils/env_utils.h"
 #include "common/vcs/vcs_provider_declaration.h"
 
@@ -30,6 +31,7 @@ struct ReadScope
 	bool windows_search = false;
 #endif
 	bool resolve_executables = true; // Admitted executables must resolve to files outside the workspace.
+	bool outside_workspace = false;  // Only OutsideReadScope sets this, to find reads AI Review may judge; it never admits one.
 };
 
 /// <summary>Set on every structured provider process so admitted Git reads never start a pager, and locally never a
@@ -210,9 +212,55 @@ inline std::optional<std::filesystem::path> ScopeRelative(std::string_view opera
 	return target.lexically_relative(workspace);
 }
 
+/// <summary>Whether two paths reach the same place or one holds the other, compared by file identity as well as by name:
+/// macOS volume aliases, substituted drives and mounts give one folder several resolved names.</summary>
+inline bool Overlaps(const std::filesystem::path& first, const std::filesystem::path& second)
+{
+	if (Within(first, second) || Within(second, first)) return true;
+	const auto holds = [](const std::filesystem::path& folder, std::filesystem::path path)
+	{
+		for (;;)
+		{
+			std::error_code error;
+			if (std::filesystem::equivalent(folder, path, error) && !error) return true;
+			const std::filesystem::path parent = path.parent_path();
+			if (parent.empty() || parent == path) return false;
+			path = parent;
+		}
+	};
+	return holds(first, second) || holds(second, first);
+}
+
+/// <summary>A local path beyond the workspace that AI Review may be allowed to judge: fully written out, and neither in
+/// UAM's data root, nor a folder that holds it (a recursive read would reach it), nor named like a credential.</summary>
+inline bool OutsideReadable(std::string_view operand, const ReadScope& scope)
+{
+	if (!scope.local || scope.data_root.empty() || Unscoped(operand) || ForeignDrivePath(operand)) return false;
+	// Wildcards and variables can expand to another place; a leading double separator names a network share or device.
+	if (operand.find_first_of("*?[]{}$%`") != std::string_view::npos ||
+	    (operand.size() > 1 && (operand[0] == '/' || operand[0] == '\\') && (operand[1] == '/' || operand[1] == '\\'))) return false;
+	const bool drive = operand.size() > 1 && operand[1] == ':'; // ForeignDrivePath refused these off Windows.
+	if (operand.find(':', drive ? 2 : 0) != std::string_view::npos) return false;
+	const std::filesystem::path base = BaseDirectory(scope);
+	const std::filesystem::path typed = operand.empty() ? base : base / Utf8Path(operand);
+	const std::filesystem::path data_root = Resolved(scope.data_root, true);
+	if (data_root.empty()) return false;
+	// A tool may follow links before `..` or tidy the text first, which are different places after a link, so both must pass.
+	for (const std::filesystem::path& target : {Resolved(typed, true), Folded(typed.lexically_normal())})
+	{
+		if (target.empty() || Overlaps(target, data_root)) return false;
+		const std::string text = Utf8Text(target);
+		if (text.starts_with("//")) return false; // A mapped drive or link that leads to a network share.
+		for (const char* name : {"/.vol", "/proc", "/dev", "/System/Volumes"}) // System folders that reopen files under other names.
+			if (const std::filesystem::path alias = Folded(name); Within(target, alias) || Within(alias, target)) return false;
+		if (command_rules::LooksCredentialLike(text) || text.ends_with("/auth.json") || text.ends_with("/hosts.yml")) return false; // CLI sign-ins.
+	}
+	return !command_rules::LooksCredentialLike(operand);
+}
+
 inline bool InsideScope(std::string_view operand, const ReadScope& scope)
 {
-	return ScopeRelative(operand, scope).has_value();
+	return ScopeRelative(operand, scope).has_value() || (scope.outside_workspace && OutsideReadable(operand, scope));
 }
 
 /// <summary>The program a shell would run for an admitted name must be a file outside the workspace, found through an
@@ -360,6 +408,14 @@ inline bool IsInsideReadScope(std::string_view path, const ReadScope& scope)
 	return read_only_detail::InsideScope(path, scope);
 }
 
+/// <summary>A copy of the scope that also accepts readable paths beyond the workspace, for choosing what AI Review may
+/// judge. The captured scope itself never changes, so ceilings and automatic approvals keep the workspace boundary.</summary>
+inline ReadScope OutsideReadScope(ReadScope scope)
+{
+	scope.outside_workspace = true;
+	return scope;
+}
+
 /// <summary>The resolved, case-folded path relative to the workspace (links followed locally) when it is inside the read scope.</summary>
 inline std::optional<std::filesystem::path> ReadScopeRelativePath(std::string_view path, const ReadScope& scope)
 {
@@ -385,6 +441,7 @@ inline bool IsReadOnlyCommand(std::string_view command, const ReadScope& scope)
 	if (executable == "which") return Arguments(words, 1, {"as", "", "--all|--skip-alias|--skip-functions|--skip-dot|--skip-tilde|--show-dot|--show-tilde", ""}, scope);
 	if (executable == "where" || executable == "type") return Arguments(words, 1, {"", "", "", ""}, scope);
 	if (Lower(executable) == "get-content") return Arguments(words, 1, {"", "", "-raw|-force|-wait|-asbytestream", "-path|-literalpath|-totalcount|-tail|-encoding|-readcount|-delimiter", {}, "-path|-literalpath"}, scope, true, true);
+	if (scope.outside_workspace) return false; // Another folder's repository brings its own configuration, so Git and SVN stay in the workspace.
 	for (const vcs::VcsProviderDeclaration* provider : vcs::kVcsProviderDeclarations)
 	{
 		if (executable != provider->executable) continue;

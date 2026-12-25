@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -42,6 +43,34 @@ namespace uam
 		bool binary = false;
 		std::string content_fingerprint;
 		std::string previous_path;
+		/// SVN: an unchanged item of `svn:externals`, or anything inside an external folder. It belongs to another working copy, so it
+		/// is no local change of this one. A changed file external is not marked: svn keeps it in this working copy.
+		bool external = false;
+		/// SVN: the other side of a move, as svn printed it (`../a` when it is outside the workspace). A replaced item can have both.
+		std::string moved_from;
+		std::string moved_to;
+		/// SVN: paths that must be committed with this one, such as the other side of its move or the copied folder it is in.
+		/// One that is not in the list of changed files means this row cannot be committed from this workspace.
+		std::vector<std::string> commit_with;
+		/// SVN: why this row cannot be committed as it stands, for the person; empty when it can. Conflicts and externals show in `status`.
+		std::string commit_blocked;
+		/// SVN: a folder rather than a file. An unversioned folder on another computer is not recognised.
+		bool folder = false;
+		/// SVN: a deleted, copied, moved or replaced folder. SVN commits it whole, with contents the list does not show.
+		bool whole_folder = false;
+		/// SVN tree conflict: an update brought in an item where this unversioned one was. svn has scheduled the repository's for
+		/// deletion, so the conflict is settled by keeping either version, never by leaving it as it is.
+		bool blocks_incoming = false;
+	};
+
+	/// Both Git and SVN files claim the workspace. `follow` is what the person chose: `git`, `svn`, `svn-git` for SVN
+	/// through Git, or empty while UAM waits for the choice and follows neither.
+	struct VcsConflictStatus
+	{
+		std::string directory;
+		std::string git_path;
+		std::string svn_path;
+		std::string follow;
 	};
 
 	struct VcsCommitStatus
@@ -76,6 +105,7 @@ namespace uam
 		std::string snapshot_source_directory;
 		/// The source system's read and update capabilities offered for that source (`history`, `update`, `originComparison`).
 		std::vector<std::string> snapshot_source_capabilities;
+		std::optional<VcsConflictStatus> conflict;
 	};
 
 	struct VcsCommitResult
@@ -204,11 +234,11 @@ namespace uam
 		std::string error;
 	};
 
-	/// <summary>A path the working copy can merge from (SVN): its origin (a sync merge), or a branch copied from this main
-	/// line (a reintegrate merge).</summary>
+	/// <summary>What the workspace can merge from. SVN: its origin (a sync merge), or a branch copied from this main line
+	/// (a reintegrate merge). Git: another local branch, with only `path` set.</summary>
 	struct VcsMergeSource
 	{
-		/// Repository path, such as `/trunk` or `/branches/feature-x`.
+		/// SVN: repository path, such as `/trunk` or `/branches/feature-x`. Git: the branch name.
 		std::string path;
 		bool reintegrate = false;
 		/// Revisions merge tracking still has to merge from it.
@@ -224,11 +254,11 @@ namespace uam
 		{
 			/// Merge `branch` into the current branch. SVN also needs `revision` from a Preview of the same source.
 			Merge,
-			/// Abandon the merge in progress. SVN deletes only `added` (paths the merge reported adding) and reverts the rest.
+			/// Abandon the merge in progress. Files the person created are kept.
 			Abort,
 			/// Commit the merge in progress as a whole, with `message` or the system's own merge message when empty.
 			Commit,
-			/// SVN: list what the working copy can merge from.
+			/// List what the workspace can merge from.
 			Sources,
 			/// SVN: dry run of merging `branch`, pinning the repository revision a following Merge uses.
 			Preview,
@@ -237,7 +267,6 @@ namespace uam
 		std::string branch;
 		std::string message;
 		std::string revision;
-		std::vector<std::string> added;
 		/// SVN: the saved repository layouts, to recognise main lines, branches and tags.
 		std::vector<SvnRepositoryLayout> layouts;
 	};
@@ -249,24 +278,40 @@ namespace uam
 		bool conflicts = false;
 		/// Workspace-relative paths left conflicted, when `conflicts` is set.
 		std::vector<std::string> conflicted_files;
+		/// Git: the current branch already held everything on the chosen branch, so nothing changed.
+		bool up_to_date = false;
 		/// The merge commit after a clean merge or a committed one; for an SVN Preview, the pinned repository revision.
 		std::string revision;
 		/// After an abort: tracked files that still differ from the commit before the merge. Git's abort keeps edits that
 		/// were never staged, such as a resolution in progress, so the person is told rather than told all is restored.
+		/// SVN: the person's own files that the abort kept and that are unversioned now.
+		/// After a committed Git merge: submodules whose folder is on another commit than the merge recorded.
 		std::vector<std::string> remaining_files;
-		/// SVN Sources: the working copy's repository path and what it can merge from.
+		/// Sources: where a merge goes (SVN: the working copy's repository path, Git: the current branch) and what it can merge from.
 		std::string target;
 		std::vector<VcsMergeSource> sources;
 		/// SVN Preview: what the merge would do, one row per path with svn's action letter.
 		std::vector<VcsHistoryPath> previewed;
-		/// SVN Merge: paths the merge added, which Abort may delete.
-		std::vector<std::string> added;
+		/// SVN Merge: incoming paths svn left out because something it does not track was in the way. The merge is not complete.
+		std::vector<std::string> skipped;
+		/// SVN Preview and Merge: svn stops at the first conflicts when it merges in steps, so the source has later revisions that
+		/// this merge does not bring in. Merging again after this one is resolved and committed brings them in.
+		bool revisions_left = false;
+		/// SVN Commit: refused because this branch has newer commits; Update runs despite the merge, and then the commit can.
+		bool update_needed = false;
 		std::string output;
 		std::string error;
 	};
 
 	/// <summary>Runs one system's client with `args` in the captured workspace, locally or on its SSH host, honouring the caller's cancellation.</summary>
 	using VcsCommandRunner = std::function<ProcessExecutionResult(const std::vector<std::string>& args, int timeout_ms)>;
+	/// <summary>Runs `git args...` as argv in a workspace on this computer, with UAM's Git safety options.</summary>
+	VcsCommandRunner LocalGitRunner(std::filesystem::path workspace, std::stop_token stop);
+	/// <summary>Why merging `ref` into the current branch would lose local files, naming them; empty when it would not. Git
+	/// silently replaces or deletes ignored files in a merge's way, so every merge UAM runs checks this first.</summary>
+	std::string GitMergeOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
+	/// <summary>The same for resetting a worktree without tracked changes to `ref`.</summary>
+	std::string GitResetOverwriteRefusal(const VcsCommandRunner& run, const std::string& ref);
 
 	std::string VcsTypeToString(VcsType type);
 	VcsType VcsTypeFromString(std::string_view value);
@@ -288,10 +333,14 @@ namespace uam
 	/// operation, or a chat isolated in a snapshot of it is porting back. `action` completes "stop it before …".</summary>
 	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, std::string_view action, std::vector<std::string>& fenced);
 
+	/// <summary>How long a command on an SSH host is looked for again after its connection drops.</summary>
+	void SetRemoteVcsReconnectWindowForTests(std::chrono::milliseconds window);
+
 	class VcsCommitService
 	{
 	  public:
-		bool CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::stop_token cancellation = {}) const;
+		/// <summary>`storage_failed_out` tells a record UAM could not save, which a retry can fix, from a repository Git could not read.</summary>
+		bool CaptureChatBaseline(const AppState& app, const ChatSession& chat, std::string* error_out = nullptr, std::stop_token cancellation = {}, bool* storage_failed_out = nullptr) const;
 		VcsCommitStatus Status(const AppState& app, const ChatSession& chat, VcsType requested_type = VcsType::Git, bool include_line_stats = true, std::string_view comparison_ref = {}, bool context_only = false) const;
 		std::string Diff(const AppState& app, const ChatSession& chat, const std::string& path, VcsType type, std::string* error_out = nullptr, std::string_view comparison_ref = {}) const;
 		VcsCommitResult Commit(const AppState& app, const ChatSession& chat, VcsType type, const std::string& message, const std::vector<std::string>& files) const;
@@ -305,9 +354,11 @@ namespace uam
 		/// takes the repository's version and `mine-full` keeps the local version, each for the whole file.</summary>
 		VcsResolveResult Resolve(const AppState& app, const ChatSession& chat, VcsType type, const std::string& path, const std::string& accept, std::stop_token stop = {}) const;
 		/// <summary>Merges the local branch `branch` into the workspace's current branch with a merge commit. Refuses a detached
-		/// HEAD, uncommitted changes or a merge already in progress; on conflicts stops and lists them. Never pushes.</summary>
+		/// HEAD, uncommitted changes, a merge already in progress or an untracked or ignored file in its way; on conflicts
+		/// stops and lists them. Never pushes.</summary>
 		VcsMergeResult Merge(const AppState& app, const ChatSession& chat, VcsType type, const std::string& branch, std::stop_token stop = {}) const;
-		/// <summary>Abandons the merge in progress, restoring the workspace to its state before the merge.</summary>
+		/// <summary>Abandons the merge in progress, restoring tracked files to their state before the merge. Refuses when that
+		/// would replace or delete an untracked or ignored file, or an ignored one changed while in conflict.</summary>
 		VcsMergeResult AbortMerge(const AppState& app, const ChatSession& chat, VcsType type, std::stop_token stop = {}) const;
 		/// <summary>Runs one merge operation; Merge and AbortMerge are its two common forms.</summary>
 		VcsMergeResult RunMerge(const AppState& app, const ChatSession& chat, VcsType type, const VcsMergeRequest& request, std::stop_token stop = {}) const;

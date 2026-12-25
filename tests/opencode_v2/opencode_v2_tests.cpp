@@ -278,6 +278,7 @@ int main(int argc, char** argv)
 			native.Event("session.tool.called", {{"id", "edit_outside"}, {"input", {{"filePath", "/outside/file"}}}});
 			native.Event("permission.asked", {{"id", "per_outside"}, {"action", "external_directory"}, {"resources", Json::array({"/outside/*"})}, {"source", {{"type", "tool"}, {"id", "edit_outside"}}}});
 			Check(native.output.back()["params"]["toolCall"]["kind"] == "other", "workspace edit mode would automatically approve external access");
+			Check(native.output.back()["params"]["toolCall"]["title"] == "External directory access", "UAM's AI Review recognizes external access by this title");
 		});
 		Run("InvalidTokenCountsRemainUnknownWithoutBreakingCompletion", []
 		{

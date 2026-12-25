@@ -69,6 +69,10 @@ namespace uam::memory
 			else if (ch != ' ' && ch != '\t' && ch != '\r') line_start = false;
 			if (!append(ch)) break;
 		}
-		return file.bad() ? std::string{} : uam::strings::SafeLine(preview, 320, true);
+		if (file.bad()) return {};
+		// Replacement marks are longer than the bytes they stand for, so the limit is applied again.
+		std::string line = uam::strings::ReplaceInvalidUtf8(uam::strings::SafeLine(preview, 320, true));
+		line.resize(uam::strings::Utf8Prefix(line, 320).size());
+		return line;
 	}
 }

@@ -5,7 +5,7 @@ import { parseUamPushPayload } from '../../store/push/uamPush'
 import { APP_FAILURE_EVENT } from '../../utils/appFailure'
 
 const bridge = vi.hoisted(() => ({ send: vi.fn() }))
-vi.mock('../../ipc/cefBridge', async (original) => ({ ...await original<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => false, sendToCEF: bridge.send }))
+vi.mock('../../ipc/cefBridge', async (original) => ({ ...await original<typeof import('../../ipc/cefBridge')>(), sendToCEF: bridge.send }))
 import { COMPANION_CONFIRMATIONS_EVENT, CompanionConfirmationPrompt } from './CompanionConfirmationPrompt'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true

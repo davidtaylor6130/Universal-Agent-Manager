@@ -22,13 +22,14 @@ if args.artifacts:
     if app.exists():
         resources = app / 'Contents/Resources'
         assert (app / 'Contents/Frameworks/UAM Computer Use.app').exists() == (flags['COMPUTER_USE'] == 'ON')
+        assert (resources / 'SoftwareCursor.png').exists() == (flags['COMPUTER_USE'] == 'ON')
     else:
         resources = args.build / args.config
         assert (resources / 'universal_agent_manager.exe').exists()
-    assert (resources / 'SoftwareCursor.png').exists() == (flags['COMPUTER_USE'] == 'ON')
+        assert not (resources / 'SoftwareCursor.png').exists(), 'Only the macOS app reads the cursor image'
     assert (resources / 'remote').exists() == (flags['SSH'] == 'ON')
-    companion_chunks = list((resources / 'UI-V2/dist/assets').glob('CompanionShell-*.js'))
-    assert bool(companion_chunks) == (flags['MOBILE_COMPANION'] == 'ON'), 'Wrong mobile frontend chunks'
+    # The browser phone companion was removed; no build may ship its frontend chunk.
+    assert not list((resources / 'UI-V2/dist/assets').glob('CompanionShell-*.js')), 'Removed browser companion chunk shipped'
     if flags['MOBILE_COMPANION'] == 'OFF':
         assert not (resources / 'companion').exists()
 print('Feature sources' + (' and artifacts' if args.artifacts else '') + ' match: ' + ', '.join(f'{key}={value}' for key, value in flags.items()))

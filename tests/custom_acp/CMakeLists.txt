@@ -9,7 +9,8 @@ add_executable(uam_custom_acp_agent_tests
 target_include_directories(uam_custom_acp_agent_tests PRIVATE ../../src)
 target_link_libraries(uam_custom_acp_agent_tests PRIVATE nlohmann_json::nlohmann_json)
 target_compile_features(uam_custom_acp_agent_tests PRIVATE cxx_std_20)
-target_compile_definitions(uam_custom_acp_agent_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+target_compile_definitions(uam_custom_acp_agent_tests PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN
+  ${UAM_FEATURE_DEFINITIONS} ${UAM_PROVIDER_DEFINITIONS})
 if(WIN32)
   target_link_libraries(uam_custom_acp_agent_tests PRIVATE advapi32)
 endif()

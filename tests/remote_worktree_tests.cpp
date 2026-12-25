@@ -227,7 +227,7 @@ UAM_TEST(RemoteWorktreeFailedMessageRetryRetainsRawIntentThroughPendingCancellat
 	chat.messages.front().interrupted = true;
 	chat.messages.front().acp_prompt_not_sent = true;
 	chat.approval_mode.clear();
-	chat.memory_enabled = false;
+	chat.memory_enabled = false; chat.memory_level = "off";
 	fixture.app.settings.central_provider_configuration.enabled = false;
 	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
 	std::string error;
@@ -362,6 +362,83 @@ UAM_TEST(RemoteWorktreeAutomaticPlainDirectorySkipsInapplicablePull)
 #endif
 }
 
+UAM_TEST(RemoteWorktreeWithGitAndSvnFollowsOnlyTheChosenSystem)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	for (const std::string choice : {"", "git", "svn"})
+	{
+		RemoteWorktreeFixture fixture;
+		fs::create_directory(fixture.source / ".svn");
+		const std::string host = fixture.app.chats.front().execution_host_id;
+		// A choice made for the same folder on this computer says nothing about the SSH host.
+		fixture.app.settings.vcs_workspace_choices = {{"local", fixture.source.string(), "git"}};
+		if (!choice.empty()) fixture.app.settings.vcs_workspace_choices.push_back({host, fixture.source.string(), choice});
+		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = fixture.Start();
+		const bool ready = fixture.Settle(task);
+		const ChatSession& chat = fixture.app.chats.front();
+		if (choice.empty())
+		{
+			UAM_ASSERT(!ready);
+			UAM_ASSERT(task->error.find((fixture.source / ".git").string()) != std::string::npos);
+			UAM_ASSERT(task->error.find((fixture.source / ".svn").string()) != std::string::npos);
+			UAM_ASSERT(task->error.find("Choose Git, SVN or SVN through Git") != std::string::npos);
+			UAM_ASSERT_EQ(chat.workspace_isolation_kind, std::string(uam::paths::kPendingGitWorktreeIsolationKind));
+			continue;
+		}
+		if (!ready) Fail(task->error.c_str(), __FILE__, __LINE__);
+		// Isolated SSH copies come from Git, so a folder that follows SVN is used directly.
+		UAM_ASSERT_EQ(uam::paths::IsGitWorktreeIsolated(chat), choice == "git");
+		UAM_ASSERT_EQ(chat.workspace_worktree_directory.empty(), choice == "svn");
+	}
+#endif
+}
+
+UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	for (const bool through_link : {false, true})
+	for (const std::string choice : {"", "git", "svn"})
+	{
+		RemoteWorktreeFixture fixture;
+		// Only the SVN files are here: no SVN client on the host can read this working copy.
+		fs::create_directory(fixture.source / ".svn");
+		ChatSession& chat = fixture.app.chats.front();
+		chat.workspace_isolation_kind.clear();
+		chat.messages.clear();
+		chat.persisted_message_count = 0;
+		if (through_link)
+		{
+			const fs::path link = fixture.temp.root / "linked-source";
+			fs::create_directory_symlink(fixture.source, link);
+			chat.workspace_directory = link.string();
+		}
+		if (!choice.empty()) fixture.app.settings.vcs_workspace_choices = {{chat.execution_host_id, fixture.source.string(), choice}};
+		const uam::VcsCommitService service;
+		const uam::VcsCommitStatus status = service.Status(fixture.app, chat);
+		UAM_ASSERT(status.conflict.has_value());
+		UAM_ASSERT_EQ(status.conflict->follow, choice);
+		UAM_ASSERT_EQ(status.conflict->git_path, (fixture.source / ".git").string());
+		UAM_ASSERT_EQ(status.conflict->svn_path, (fixture.source / ".svn").string());
+		UAM_ASSERT_EQ(status.available, choice == "git");
+		// SVN's own failure is reported only once SVN is the system to use.
+		const std::string update = service.Update(fixture.app, chat, uam::VcsType::Svn).error;
+		const std::string expected = choice.empty() ? "UAM does not know which to follow" : choice == "git" ? "This workspace follows Git" : "";
+		UAM_ASSERT(expected.empty() ? update.find("follow") == std::string::npos : update.find(expected) != std::string::npos);
+		std::string error;
+		if (service.CaptureChatBaseline(fixture.app, chat, &error) != (choice == "git")) Fail((choice + ": " + error).c_str(), __FILE__, __LINE__);
+		IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+		const ProcessExecutionResult refs = process.ExecuteCommand("git -C " + ShellQuoteForTest(fixture.source.string()) + " for-each-ref refs/uam/chat-baselines", 10000);
+		UAM_ASSERT(refs.ok && refs.exit_code == 0);
+		UAM_ASSERT_EQ(uam::strings::Trim(refs.output).empty(), choice != "git");
+		// With SVN switched off there is nothing to choose, so Git works as before.
+		fixture.app.settings.svn_enabled = false;
+		UAM_ASSERT(service.Status(fixture.app, chat).available);
+	}
+#endif
+}
+
 UAM_TEST(RemoteWorktreePlainExplicitOverrideAndCorruptGitStillFailClosed)
 {
 #if !defined(_WIN32) && UAM_ENABLE_SSH
@@ -388,6 +465,34 @@ UAM_TEST(RemoteWorktreePlainExplicitOverrideAndCorruptGitStillFailClosed)
 		if (scenario == "corrupt-git" || scenario == "corrupt-ancestor-git")
 			UAM_ASSERT_EQ(ReadFile(marker), std::string("gitdir: missing-private-git-metadata\n"));
 		UAM_ASSERT(fixture.app.acp_sessions.empty() && fixture.app.cli_terminals.empty());
+	}
+#endif
+}
+
+UAM_TEST(RemoteWorktreeFirstSendNamesWhatTheRepositoryIsMissing)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	for (const std::string scenario : {"no-commits", "no-commits-with-base", "missing-base", "invalid-base", "damaged-head"})
+	{
+		RemoteWorktreeFixture fixture;
+		if (scenario.starts_with("no-commits"))
+		{
+			fs::remove_all(fixture.source / ".git");
+			UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(fixture.source.string())));
+		}
+		if (scenario == "missing-base" || scenario == "no-commits-with-base") fixture.app.settings.git_default_base_branch = "release-line";
+		if (scenario == "invalid-base") fixture.app.settings.git_default_base_branch = "bad..name";
+		if (scenario == "damaged-head") UAM_ASSERT(fs::remove_all(fixture.source / ".git" / "objects") > 0);
+		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = fixture.Start();
+		UAM_ASSERT(!fixture.Settle(task));
+		const std::string expected = scenario.starts_with("no-commits") ? "Make a first commit in " + fixture.source.string()
+		    : scenario == "missing-base" ? "The default base branch release-line is missing"
+		    : scenario == "invalid-base" ? "The default Git base branch is invalid." : "fatal: not a git repository";
+		if (task->error.find(expected) == std::string::npos) throw TestFailure(scenario + ": " + task->error);
+		UAM_ASSERT_EQ(fixture.app.chats.front().workspace_isolation_kind, std::string(uam::paths::kPendingGitWorktreeIsolationKind));
+		UAM_ASSERT_EQ(ReadFile(fixture.source / "source.txt"), std::string("committed source\n"));
+		UAM_ASSERT(!fs::exists(task->receipt_file));
 	}
 #endif
 }
@@ -948,7 +1053,7 @@ UAM_TEST(RemotePlainWorkspacePreparationKeepsAcceptedInputUnheldUntilRealFailure
 		ChatSession& chat = fixture.app.chats.front();
 		chat.workspace_directory = plain.string();
 		chat.approval_mode.clear();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
 		const std::vector<Message> messages = chat.messages;
 		std::string error;

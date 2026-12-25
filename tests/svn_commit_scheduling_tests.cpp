@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/svn_git_mirror_service.h"
 #include "app/svn_history.h"
 #include "common/security/command_safety.h"
 #include "common/security/read_only_command.h"
@@ -30,9 +31,8 @@ namespace
 				"printf '\\n' >> " + ShellQuoteForTest((temporary.root / "argv").string()) + "\n"
 				"case \"$1\" in\n"
 				"info) printf '1\\n';;\n"
-				"status) for arg do target=\"$arg\"; done; case \"$*\" in *--depth*) target=${target%@}; if test -f " + ShellQuoteForTest((temporary.root / "retained").string()) + "; then case \"$target\" in *nested|*name@.txt) printf 'A       %s\\n' \"$target\"; exit 0;; esac; fi; case \"$target\" in *missing.txt) printf '!       %s\\n' \"$target\";; *new.txt|*name@.txt|*nested) printf '?       %s\\n' \"$target\";; *) printf 'M       %s\\n' \"$target\";; esac;;\n"
-				// Like real svn, the panel query echoes paths in the form of its target (absolute targets print absolute paths).
-				"*) case \"$target\" in .) cat " + ShellQuoteForTest((temporary.root / "noise").string()) + "; printf '?       new.txt\\n!       missing.txt\\n';; /*) cat " + ShellQuoteForTest((temporary.root / "noise").string()) + "; printf '?       %s/new.txt\\n!       %s/missing.txt\\n' \"$target\" \"$target\";; *) target=${target%@}; printf 'A       %s\\n' \"$target\"; if test -d \"$target\"; then for child in \"$target\"/*; do printf 'A       %s\\n' \"$child\"; done; fi;; esac;; esac;;\n"
+				// Like real svn, a query echoes paths in the form of its target (absolute targets print absolute paths).
+				"status) for arg do target=\"$arg\"; done; cat " + ShellQuoteForTest((temporary.root / "noise").string()) + "; if test \"$target\" = .; then cat " + ShellQuoteForTest((temporary.root / "rows").string()) + "; else printf '?       %s/new.txt\\n!       %s/missing.txt\\n' \"$target\" \"$target\"; fi;;\n"
 				"add|delete) test ! -f " + ShellQuoteForTest((temporary.root / "fail").string()) + ";;\n"
 				"commit) test ! -f " + ShellQuoteForTest((temporary.root / "fail-commit").string()) + " || exit 1; test ! -f " + ShellQuoteForTest((temporary.root / "retained").string()) + " || exit 0; grep -q '^add ' " + ShellQuoteForTest(commands.string()) + " && grep -q '^delete ' " + ShellQuoteForTest(commands.string()) + ";;\n"
 				"diff) :;;\n"
@@ -41,9 +41,13 @@ namespace
 			fs::permissions(shim, fs::perms::owner_exec | fs::perms::owner_read | fs::perms::owner_write);
 			path = std::make_unique<ScopedEnvVar>("PATH", temporary.root.string() + ":" + uam::env::GetNonEmptyString("PATH").value_or(""));
 			UAM_ASSERT(uam::io::WriteTextFile(workspace / "new.txt", "selected\n"));
+			SetRows("?       new.txt\n!       missing.txt\n");
 			// Changelist, external and tree-conflict lines that real `svn status` interleaves with file rows.
 			UAM_ASSERT(uam::io::WriteTextFile(temporary.root / "noise", "\n--- Changelist 'review':\nX       vendor\n\nPerforming status on external item at 'vendor':\n      >   local file edit, incoming file delete or move upon update\nSummary of conflicts:\n  Tree conflicts: 1\n"));
 		}
+
+		/// The changed rows `svn status` lists for the whole workspace.
+		void SetRows(const std::string& rows) const { UAM_ASSERT(uam::io::WriteTextFile(temporary.root / "rows", rows)); }
 
 		std::vector<std::vector<std::string>> Calls(const std::string& action) const
 		{
@@ -98,6 +102,7 @@ UAM_TEST(SvnNestedPegNamedAdditionSchedulesOnlyShallowParents)
 	fs::create_directories(fixture.workspace / "nested");
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.workspace / "nested" / "name@.txt", "nested selected\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.workspace / "nested" / "unselected.txt", "retain\n"));
+	fixture.SetRows("?       nested\n");
 	(void)uam::VcsCommitService().Commit(fixture.app, fixture.chat, uam::VcsType::Svn, "private fixture", {"nested/name@.txt"});
 	const std::string commands = uam::io::ReadTextFile(fixture.commands);
 	UAM_ASSERT(commands.find("name@.txt@") != std::string::npos);
@@ -137,7 +142,9 @@ UAM_TEST(SvnRetainedSchedulingRetryIncludesAddedParentWithoutUnselectedChildren)
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.workspace / "nested" / "name@.txt", "selected\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.workspace / "nested" / "unselected.txt", "retain\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.temporary.root / "fail-commit", "fail\n"));
+	fixture.SetRows("?       nested\n!       missing.txt\n");
 	UAM_ASSERT(!uam::VcsCommitService().Commit(fixture.app, fixture.chat, uam::VcsType::Svn, "first attempt", {"nested/name@.txt", "missing.txt"}).ok);
+	fixture.SetRows("A       nested\nA       nested/name@.txt\nD       missing.txt\n");
 	fs::remove(fixture.temporary.root / "fail-commit");
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.temporary.root / "retained", "scheduled\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(fixture.commands, ""));
@@ -188,7 +195,18 @@ UAM_TEST(SvnStatusParserAcceptsOnlyValidStatusRows)
 	    "M    K  locked-edit.txt\n"
 	    "\n--- Changelist 'review':\n"
 	    "M       in-list.txt\n"
+	    "    S   switched\n"
+	    "    SK  switched-locked.txt\n"
+	    "M   S   switched-edit.txt\n"
+	    "D       old\n"
+	    "        > moved to /workspace/root/new\n"
+	    "A  +    new\n"
+	    "        > moved from /workspace/root/old\n"
+	    "R  +    left\n"
+	    "        > swapped places with right\n"
 	    "X       vendor\n"
+	    "    X   shared.h\n"
+	    "M   X   shared-edit.h\n"
 	    "\nPerforming status on external item at 'vendor':\n"
 	    "M       vendor/lib.c\n"
 	    "Summary of conflicts:\n"
@@ -199,30 +217,36 @@ UAM_TEST(SvnStatusParserAcceptsOnlyValidStatusRows)
 	const std::vector<uam::VcsChangedFile> files = uam::ParseSvnStatusOutput(output, "/workspace/root");
 	const std::vector<std::pair<std::string, std::string>> expected = {
 	    {"plain.txt", "M"}, {"props-only", " M"}, {"copied.txt", "A  +"}, {"tree.txt", "      C"}, {"locked-edit.txt", "M    K"}, {"in-list.txt", "M"},
-	    {"vendor", "X"}, {"vendor/lib.c", "M"}, {"caf\xC3\xA9 name.txt", "?"}, {"absolute.txt", "?"}};
+	    {"switched-edit.txt", "M   S"}, {"old", "D"}, {"new", "A  +"}, {"left", "R  +"},
+	    {"vendor", "X"}, {"shared.h", "    X"}, {"shared-edit.h", "M   X"}, {"vendor/lib.c", "M"}, {"caf\xC3\xA9 name.txt", "?"}, {"absolute.txt", "?"}};
 	UAM_ASSERT_EQ(files.size(), expected.size());
 	for (std::size_t index = 0; index < expected.size(); ++index)
 	{
 		UAM_ASSERT_EQ(files[index].path, expected[index].first);
 		UAM_ASSERT_EQ(files[index].status, expected[index].second);
+		// Unchanged externals and everything inside an external folder are no change here; an edited file external is.
+		UAM_ASSERT_EQ(files[index].external, files[index].path == "vendor" || files[index].path == "shared.h" || files[index].path == "vendor/lib.c");
 	}
+	const auto row = [&](const std::string& path) { return *std::ranges::find(files, path, &uam::VcsChangedFile::path); };
+	UAM_ASSERT_EQ(row("old").moved_to, "new");
+	UAM_ASSERT(row("old").moved_from.empty());
+	UAM_ASSERT_EQ(row("new").moved_from, "old");
+	UAM_ASSERT_EQ(row("left").moved_from, "right");
+	UAM_ASSERT_EQ(row("left").moved_to, "right");
+	UAM_ASSERT(row("tree.txt").moved_from.empty() && row("tree.txt").moved_to.empty());
 }
 
 UAM_TEST(SvnRemoteSchedulingUsesPegTargetsEmptyDepthAndFolderContents)
 {
 	std::vector<std::vector<std::string>> calls;
-	std::string kind = "file";
 	const auto svn = [&](const std::vector<std::string>& args)
 	{
 		calls.push_back(args);
 		ProcessExecutionResult result;
 		result.ok = true;
 		result.exit_code = 0;
-		const std::string& target = args.back();
-		if (args[0] == "status" && args[2] == "--depth")
-			result.output = target == "dir@" ? "?       dir\n" : target == "gone.txt@" ? "!       gone.txt\n" : "M       " + target.substr(0, target.size() - 1) + "\n";
-		else if (args[0] == "status") result.output = "A       dir\nA       dir/f.txt\n";
-		else if (args[0] == "info") result.output = kind + "\n";
+		const bool scheduled = std::ranges::any_of(calls, [](const std::vector<std::string>& call) { return call.front() == "add"; });
+		if (args[0] == "status") result.output = std::string("M       -dash.txt\nM       a@b.txt\n!       gone.txt\nA       other\n") + (scheduled ? "A       dir\nA       dir/f.txt\n" : "?       dir\n");
 		return result;
 	};
 	const auto find = [&](const std::string& action)
@@ -237,11 +261,10 @@ UAM_TEST(SvnRemoteSchedulingUsesPegTargetsEmptyDepthAndFolderContents)
 	UAM_ASSERT_EQ(find("commit"), (std::vector<std::string>{"commit", "--non-interactive", "--depth", "empty", "--force-log", "-m", "-message", "--",
 	                                                       "-dash.txt@", "a@b.txt@", "dir@", "gone.txt@", "dir/f.txt@"}));
 
-	// Deleted directories and escaping selections are refused before any scheduling.
-	for (const std::vector<std::string>& selection : std::vector<std::vector<std::string>>{{"gone.txt"}, {"../outside.txt"}, {"/absolute.txt"}, {"dir/.svn/entries"}})
+	// Escaping and no longer changed selections are refused before any scheduling.
+	for (const std::vector<std::string>& selection : std::vector<std::vector<std::string>>{{"clean.txt"}, {"../outside.txt"}, {"/absolute.txt"}, {"dir/.svn/entries"}})
 	{
 		calls.clear();
-		kind = "dir";
 		UAM_ASSERT(!uam::VcsCommitService::CommitSvnSelectionForTests(svn, "message", selection, error));
 		UAM_ASSERT(!error.empty());
 		UAM_ASSERT(find("add").empty() && find("delete").empty() && find("commit").empty());
@@ -305,6 +328,26 @@ UAM_TEST(SvnLineStatsFallBackToEachFileAndOlderPegSpelling)
 	UAM_ASSERT_EQ(calls.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(scheduled[0].additions, 0);
 	UAM_ASSERT_EQ(scheduled[1].additions, 1);
+}
+
+UAM_TEST(SvnLineCountsIncludeChangedLinesThatLookLikeFileHeaders)
+{
+	const auto svn = [](const std::vector<std::string>&)
+	{
+		ProcessExecutionResult result;
+		result.ok = true;
+		result.exit_code = 0;
+		// A removed SQL comment `-- old` prints as `--- old`, and an added `++ i` as `+++ i`.
+		result.output = "Index: a.sql\n===\n--- a.sql\t(revision 1)\n+++ a.sql\t(working copy)\n@@ -1,2 +1,2 @@\n--- old\n-x\n+++ i\n+y\n"
+		                "Index: b.txt\n===\n--- b.txt\n+++ b.txt\n\nProperty changes on: b.txt\n___\nAdded: svn:keywords\n## -0,0 +1 ##\n+Id\n";
+		return result;
+	};
+	std::vector<uam::VcsChangedFile> files = {{"a.sql", "M", true}, {"b.txt", " M", true}};
+	uam::VcsCommitService::ApplySvnLineStatsForTests(svn, files);
+	UAM_ASSERT_EQ(files[0].additions, 2);
+	UAM_ASSERT_EQ(files[0].deletions, 2);
+	UAM_ASSERT_EQ(files[1].additions, 1);
+	UAM_ASSERT_EQ(files[1].deletions, 0);
 }
 
 UAM_TEST(SvnReadOnlyCommandsAvoidPromptsWithoutAllowingWritesOrDiffHelpers)
@@ -572,10 +615,305 @@ UAM_TEST(SvnRealStatusSkipsExternalHeadersAndRefusesExternals)
 	{
 		const uam::VcsCommitResult result = uam::VcsCommitService().Commit(svn.app, svn.chat, uam::VcsType::Svn, "external", {selection});
 		UAM_ASSERT(!result.ok);
-		UAM_ASSERT_EQ(result.error, "Resolve SVN conflicts, obstructions or external paths before committing.");
+		// The refusal names what was selected.
+		UAM_ASSERT_EQ(result.error, "'" + selection + "' comes from svn:externals, which this commit leaves alone. Commit it from its own checkout, or with svn.");
 	}
 	// Refusal happens before scheduling: the external file stays unversioned.
 	UAM_ASSERT(svn.ChangedPaths().contains("vendor/lib.txt"));
+}
+
+namespace
+{
+	const uam::VcsChangedFile& ChangedRow(const uam::VcsCommitStatus& status, const std::string& path)
+	{
+		const auto found = std::ranges::find(status.changed_files, path, &uam::VcsChangedFile::path);
+		if (found == status.changed_files.end()) throw TestFailure("no changed row for " + path);
+		return *found;
+	}
+
+	/// Commits folders `name`, each holding a.txt and sub/b.txt.
+	void AddFolders(const RealSvnCheckout& svn, const std::vector<std::string>& names)
+	{
+		for (const std::string& name : names)
+		{
+			fs::create_directories(svn.workspace / name / "sub");
+			UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / name / "a.txt", "a\n"));
+			UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / name / "sub" / "b.txt", "b\n"));
+			UAM_ASSERT(svn.Svn({"add", "--", name}));
+		}
+		UAM_ASSERT(svn.Svn({"commit", "-m", "baseline"}));
+		UAM_ASSERT(svn.Svn({"update"}));
+	}
+
+	uam::VcsCommitResult CommitPaths(const RealSvnCheckout& svn, const std::vector<std::string>& files)
+	{
+		return uam::VcsCommitService().Commit(svn.app, svn.chat, uam::VcsType::Svn, "selection", files);
+	}
+
+	std::string Listed(const RealSvnCheckout& svn)
+	{
+		return uam::RunSvn(svn.workspace, {"list", "--non-interactive", "-R", "--", svn.url}).output;
+	}
+}
+
+UAM_TEST(SvnRealFolderReplacedByAFileIsConfirmedAsWhole)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"dir", "plain"});
+	UAM_ASSERT(svn.Svn({"delete", "--", "dir", "plain/a.txt"}));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "dir", "now a file\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "plain" / "a.txt", "new file\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "dir", "plain/a.txt"}));
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	UAM_ASSERT(ChangedRow(status, "dir").whole_folder);
+	UAM_ASSERT(!ChangedRow(status, "plain/a.txt").whole_folder);
+	const uam::VcsCommitResult result = CommitPaths(svn, {"dir", "plain/a.txt"});
+	if (!result.ok) throw TestFailure(result.error);
+	UAM_ASSERT(Listed(svn).starts_with("dir\nplain/\n"));
+}
+
+UAM_TEST(SvnRealStatusTellsFoldersFromFiles)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"gone", "deleted", "props"});
+	for (const char* name : {"added", "loose"}) fs::create_directories(svn.workspace / name);
+	for (const char* name : {"added/f.txt", "loose.txt"}) UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / name, "text\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "added"}));
+	UAM_ASSERT(svn.Svn({"delete", "--", "deleted"}));
+	UAM_ASSERT(svn.Svn({"propset", "note", "x", "--", "props", "props/a.txt"}));
+	fs::remove_all(svn.workspace / "gone");
+	std::set<std::string> folders;
+	for (const uam::VcsChangedFile& file : uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false).changed_files)
+		if (file.folder) folders.insert(file.path);
+	UAM_ASSERT(folders.contains("added") && folders.contains("loose") && folders.contains("deleted") && folders.contains("props") && folders.contains("gone") && folders.contains("gone/sub"));
+	for (const char* file : {"added/f.txt", "loose.txt", "deleted/a.txt", "props/a.txt", "gone/a.txt"}) UAM_ASSERT(!folders.contains(file));
+}
+
+UAM_TEST(SvnRealNewWorkspaceFolderCommitsWithItsContents)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"dir"});
+	UAM_ASSERT(svn.Svn({"copy", "--", "dir", "copied"}));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "copied" / "a.txt", "edited\n"));
+	fs::create_directories(svn.workspace / "added");
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "added" / "f.txt", "f\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "added"}));
+	const fs::path checkout = svn.workspace;
+	const auto open = [&](const char* folder)
+	{
+		svn.chat.workspace_directory = (checkout / folder).string();
+		return uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	};
+	UAM_ASSERT(ChangedRow(open("copied"), "a.txt").commit_with == std::vector<std::string>{"."});
+	const uam::VcsCommitResult apart = CommitPaths(svn, {"a.txt"});
+	UAM_ASSERT_EQ(apart.error, "'a.txt' is inside '.', a copied, moved or replaced folder that is not committed yet. Select that folder too.");
+	const uam::VcsCommitResult copied = CommitPaths(svn, {".", "a.txt"});
+	if (!copied.ok) throw TestFailure(copied.error);
+
+	UAM_ASSERT(ChangedRow(open("added"), ".").commit_with == std::vector<std::string>{"f.txt"});
+	UAM_ASSERT_EQ(CommitPaths(svn, {"."}).error, "Select the scheduled items inside this new SVN folder too; committing the folder alone would leave them unpublished.");
+	const uam::VcsCommitResult added = CommitPaths(svn, {"f.txt"});
+	if (!added.ok) throw TestFailure(added.error);
+	UAM_ASSERT(Listed(svn).find("added/f.txt\n") != std::string::npos);
+}
+
+UAM_TEST(SvnRealItemsGoneAfterSchedulingDoNotStopACommit)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"dir"});
+	fs::create_directories(svn.workspace / "new");
+	for (const char* name : {"loose.txt", "new/kept.txt", "new/gone.txt"}) UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / name, "text\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "loose.txt", "new"}));
+	fs::remove(svn.workspace / "loose.txt");
+	fs::remove(svn.workspace / "new" / "gone.txt");
+	const uam::VcsCommitResult nothing = CommitPaths(svn, {"loose.txt"});
+	UAM_ASSERT(!nothing.ok && nothing.error.starts_with("Nothing was sent to SVN:"));
+	const uam::VcsCommitResult rest = CommitPaths(svn, {"new", "new/kept.txt", "new/gone.txt"});
+	if (!rest.ok) throw TestFailure(rest.error);
+	UAM_ASSERT(Listed(svn).ends_with("new/\nnew/kept.txt\n"));
+	UAM_ASSERT(svn.ChangedPaths().empty());
+}
+
+UAM_TEST(SvnRealRowsACommitWouldRefuseSayWhy)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"dir", "blocked", "keep"});
+	UAM_ASSERT(svn.Svn({"delete", "--", "dir"}));
+	fs::create_directories(svn.workspace / "dir");
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "dir" / "new.txt", "new\n"));
+	fs::remove_all(svn.workspace / "blocked");
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "blocked", "in the way\n"));
+	UAM_ASSERT(svn.Svn(svn.workspace, {"checkout", svn.url + "/keep", "nested"}));
+	fs::create_directories(svn.workspace / "holder");
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "holder" / "beside.txt", "beside\n"));
+	UAM_ASSERT(svn.Svn(svn.workspace, {"checkout", svn.url + "/keep", "holder/inner"}));
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	const std::map<std::string, std::string> expected = {
+	    {"dir/new.txt", "Its folder 'dir' is being deleted. Commit that deletion first."},
+	    {"blocked", "Something else is in its place. Move that away first."},
+	    {"nested", "It is an SVN working copy of its own. Commit it from there."},
+	};
+	for (const auto& [path, reason] : expected) UAM_ASSERT_EQ(ChangedRow(status, path).commit_blocked, reason);
+	UAM_ASSERT(ChangedRow(status, "dir").commit_blocked.empty());
+	UAM_ASSERT_EQ(CommitPaths(svn, {"dir/new.txt"}).error, "'dir/new.txt' cannot be committed. " + expected.at("dir/new.txt"));
+	// The folder around a nested working copy is refused before anything in it is scheduled.
+	UAM_ASSERT(CommitPaths(svn, {"holder"}).error.starts_with("'holder/inner' is an SVN working copy of its own"));
+	UAM_ASSERT(ChangedRow(uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false), "holder").status == "?");
+}
+
+UAM_TEST(SvnRealDeletedAndMissingFoldersCommitWhole)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"dir", "gone", "keep"});
+	UAM_ASSERT(svn.Svn({"delete", "--", "dir", "keep/a.txt"}));
+	fs::remove_all(svn.workspace / "gone");
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	// svn lists only the deleted folder, so the row says that its contents go with it.
+	UAM_ASSERT(ChangedRow(status, "dir").whole_folder);
+	UAM_ASSERT(ChangedRow(status, "dir").commit_with.empty());
+	UAM_ASSERT(!ChangedRow(status, "keep/a.txt").whole_folder);
+	const uam::VcsCommitResult deleted = CommitPaths(svn, {"dir"});
+	if (!deleted.ok) throw TestFailure(deleted.error);
+	UAM_ASSERT(Listed(svn).find("dir/") == std::string::npos);
+	// What was not selected is still only local.
+	UAM_ASSERT(Listed(svn).find("keep/a.txt") != std::string::npos);
+
+	// A folder removed outside svn lists what was in it; deleting the folder needs those rows too.
+	const uam::VcsCommitResult partial = CommitPaths(svn, {"gone"});
+	UAM_ASSERT(!partial.ok);
+	UAM_ASSERT_EQ(partial.error, "Select the missing items inside 'gone' too; SVN deletes the folder with everything in it.");
+	const uam::VcsCommitResult missing = CommitPaths(svn, {"gone", "gone/a.txt", "gone/sub", "gone/sub/b.txt"});
+	if (!missing.ok) throw TestFailure(missing.error);
+	UAM_ASSERT_EQ(Listed(svn), std::string("keep/\nkeep/a.txt\nkeep/sub/\nkeep/sub/b.txt\n"));
+	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"keep/a.txt"}));
+}
+
+UAM_TEST(SvnRealMovedFolderCommitsBothSidesAndKeepsUnselectedEdits)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"old", "outer", "copied"});
+	UAM_ASSERT(svn.Svn({"move", "--", "old", "new"}));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "new" / "a.txt", "edited\n"));
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	UAM_ASSERT(ChangedRow(status, "old").whole_folder && ChangedRow(status, "new").whole_folder);
+	UAM_ASSERT_EQ(ChangedRow(status, "old").commit_with, (std::vector<std::string>{"new"}));
+	UAM_ASSERT_EQ(ChangedRow(status, "new").commit_with, (std::vector<std::string>{"old"}));
+	UAM_ASSERT_EQ(ChangedRow(status, "new/a.txt").commit_with, (std::vector<std::string>{"new"}));
+
+	const std::string before = Listed(svn);
+	UAM_ASSERT_EQ(CommitPaths(svn, {"new"}).error, "'new' and 'old' are two sides of one move, which SVN commits together. Select both.");
+	UAM_ASSERT_EQ(CommitPaths(svn, {"old"}).error, "'old' and 'new' are two sides of one move, which SVN commits together. Select both.");
+	// An unselected copied folder is never published just because a file in it was selected.
+	UAM_ASSERT_EQ(CommitPaths(svn, {"new/a.txt"}).error, "'new/a.txt' is inside 'new', a copied, moved or replaced folder that is not committed yet. Select that folder too.");
+	UAM_ASSERT_EQ(Listed(svn), before);
+
+	const uam::VcsCommitResult moved = CommitPaths(svn, {"old", "new"});
+	if (!moved.ok) throw TestFailure(moved.error);
+	UAM_ASSERT(Listed(svn).find("old/") == std::string::npos);
+	UAM_ASSERT(Listed(svn).find("new/sub/b.txt") != std::string::npos);
+	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"new/a.txt"}));
+	UAM_ASSERT_EQ(uam::RunSvn(svn.workspace, {"cat", "--non-interactive", "--", svn.url + "/new/a.txt"}).output, std::string("a\n"));
+	const uam::VcsCommitResult edited = CommitPaths(svn, {"new/a.txt"});
+	if (!edited.ok) throw TestFailure(edited.error);
+
+	// A folder moved out of one that was then deleted belongs with that outer deletion. Everything listed commits at once.
+	UAM_ASSERT(svn.Svn({"update"}));
+	UAM_ASSERT(svn.Svn({"move", "--", "outer/sub", "rescued"}));
+	UAM_ASSERT(svn.Svn({"delete", "--", "outer"}));
+	UAM_ASSERT(svn.Svn({"copy", "--", "copied", "copy"}));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "copy" / "a.txt", "edited\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "copy" / "new.txt", "new\n"));
+	const uam::VcsCommitStatus nested = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	UAM_ASSERT_EQ(ChangedRow(nested, "rescued").commit_with, (std::vector<std::string>{"outer"}));
+	UAM_ASSERT_EQ(ChangedRow(nested, "copy/new.txt").commit_with, (std::vector<std::string>{"copy"}));
+	const std::set<std::string> all = svn.ChangedPaths();
+	const uam::VcsCommitResult everything = CommitPaths(svn, {all.begin(), all.end()});
+	if (!everything.ok) throw TestFailure(everything.error);
+	UAM_ASSERT(svn.ChangedPaths().empty());
+
+	// A replaced folder goes with its new contents, and the other way round.
+	UAM_ASSERT(svn.Svn({"update"}));
+	UAM_ASSERT(svn.Svn({"delete", "--", "copied"}));
+	fs::create_directories(svn.workspace / "copied");
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "copied" / "fresh.txt", "fresh\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "copied"}));
+	UAM_ASSERT(!CommitPaths(svn, {"copied"}).ok);
+	UAM_ASSERT(!CommitPaths(svn, {"copied/fresh.txt"}).ok);
+	const uam::VcsCommitResult replaced = CommitPaths(svn, {"copied", "copied/fresh.txt"});
+	if (!replaced.ok) throw TestFailure(replaced.error);
+	UAM_ASSERT(svn.ChangedPaths().empty());
+	UAM_ASSERT(Listed(svn).find("copied/a.txt") == std::string::npos);
+}
+
+UAM_TEST(SvnRealMoveOutOfTheWorkspaceFolderIsRefusedByName)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"inner", "elsewhere"});
+	UAM_ASSERT(svn.Svn({"move", "--", "elsewhere/a.txt", "inner/moved.txt"}));
+	svn.chat.workspace_directory = (svn.workspace / "inner").string();
+	const uam::VcsCommitStatus status = uam::VcsCommitService().Status(svn.app, svn.chat, uam::VcsType::Svn, false);
+	UAM_ASSERT_EQ(ChangedRow(status, "moved.txt").commit_with, (std::vector<std::string>{"../elsewhere/a.txt"}));
+	UAM_ASSERT_EQ(CommitPaths(svn, {"moved.txt"}).error, "'moved.txt' is one side of a move whose other side, '../elsewhere/a.txt', is outside this workspace. SVN commits both together: use a chat at the checkout's root, or svn itself.");
+}
+
+UAM_TEST(SvnRealSwitchedFolderIsNoChangeButItsFilesCommit)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	AddFolders(svn, {"lib"});
+	UAM_ASSERT(svn.Svn({"copy", "-m", "branch", "--", svn.url + "/lib", svn.url + "/lib2"}));
+	UAM_ASSERT(svn.Svn({"switch", "--ignore-ancestry", "--", svn.url + "/lib2", "lib"}));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "lib" / "a.txt", "switched edit\n"));
+	// The switched folder itself has nothing to commit, so it is not listed; what changed inside it is.
+	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"lib/a.txt"}));
+	const uam::VcsCommitResult committed = CommitPaths(svn, {"lib/a.txt"});
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(svn.ChangedPaths().empty());
+}
+
+UAM_TEST(SvnCommitReadsStatusOnceForManyNestedFiles)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready) return;
+	std::vector<std::string> files;
+	for (int index = 0; index < 200; ++index)
+	{
+		const std::string path = "one/two" + std::to_string(index % 4) + "/three/four/f" + std::to_string(index) + ".txt";
+		fs::create_directories((svn.workspace / path).parent_path());
+		UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / path, "v1\n"));
+		files.push_back(path);
+	}
+	UAM_ASSERT(svn.Svn({"add", "--", "one"}));
+	UAM_ASSERT(svn.Svn({"commit", "-m", "baseline"}));
+	for (const std::string& path : files) UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / path, "v2\n"));
+	std::map<std::string, int> calls;
+	const auto counted = [&](const std::vector<std::string>& args) { ++calls[args.front()]; return uam::RunSvn(svn.workspace, args); };
+	std::string error;
+	if (!uam::VcsCommitService::CommitSvnSelectionForTests(counted, "many", files, error)) throw TestFailure(error);
+	UAM_ASSERT_EQ(calls, (std::map<std::string, int>{{"commit", 1}, {"status", 1}}));
+	UAM_ASSERT(svn.ChangedPaths().empty());
+
+	// Files that are new and in new folders are read once more after they are scheduled.
+	calls.clear();
+	files.clear();
+	for (int index = 0; index < 4; ++index)
+	{
+		const std::string path = "new/deep/f" + std::to_string(index) + ".txt";
+		fs::create_directories((svn.workspace / path).parent_path());
+		UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / path, "new\n"));
+		if (index != 3) files.push_back(path);
+	}
+	if (!uam::VcsCommitService::CommitSvnSelectionForTests(counted, "new", files, error)) throw TestFailure(error);
+	UAM_ASSERT_EQ(calls["status"], 2);
+	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"new/deep/f3.txt"}));
 }
 
 UAM_TEST(SvnSnapshotSkipsSvnIgnoredItemsAndKeepsThemUntracked)
@@ -669,6 +1007,85 @@ UAM_TEST(SvnSnapshotReadsAndUpdatesSourceWorkingCopyAndPortsBackAsPatchUnderMerg
 	UAM_ASSERT(ported.ok && ported.message.find(uam::kSnapshotPatchPortNotice) != std::string::npos);
 	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("chat change\n"));
 	UAM_ASSERT_EQ(svn.ChangedPaths(), (std::set<std::string>{"app.txt"}));
+}
+
+namespace
+{
+void PortMirrorChatBack(const bool own_branch)
+{
+	RealSvnCheckout svn;
+	if (!svn.ready || !GitAvailableForTests()) return;
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "app.txt", "$Id$\nfirst\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "plain.txt", "plain\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "old@2.txt", "$Rev$\n"));
+	UAM_ASSERT(svn.Svn({"add", "--", "app.txt", "plain.txt", "old@2.txt@"}));
+	UAM_ASSERT(svn.Svn({"propset", "svn:keywords", "Id Rev", "--", "app.txt", "old@2.txt@"}));
+	UAM_ASSERT(svn.Svn({"commit", "-m", "first"}));
+	UAM_ASSERT(svn.Svn({"update"}));
+	const std::string expanded = ReadFile(svn.workspace / "app.txt");
+	UAM_ASSERT(expanded.starts_with("$Id: app.txt "));
+
+	svn.app.settings.git_enabled = true;
+	svn.app.settings.svn_git_mirror_workspaces = {svn.workspace.string()};
+	svn.app.data_root = svn.temporary.root / "data";
+	svn.app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli");
+	chat.workspace_directory = svn.workspace.string();
+	svn.app.chats.push_back(chat);
+	ChatSession& isolated = svn.app.chats.front();
+	const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(svn.app, isolated);
+	if (!created.ok) throw TestFailure(created.message);
+	const fs::path worktree = isolated.workspace_worktree_directory;
+	UAM_ASSERT_EQ(ReadFile(worktree / "app.txt"), std::string("$Id$\nfirst\n"));
+
+	// Another person commits; the chat pulls the revision and moves its work on top of it.
+	const fs::path other = svn.temporary.root / "other";
+	UAM_ASSERT(svn.Svn(svn.temporary.root, {"checkout", svn.url, "other"}));
+	UAM_ASSERT(uam::io::WriteTextFile(other / "plain.txt", "theirs\n"));
+	UAM_ASSERT(svn.Svn(other, {"commit", "-m", "second"}));
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "app.txt", "$Id$\nfirst\nchat line\n"));
+	fs::remove(worktree / "old@2.txt");
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture commit -am chat"));
+	const fs::path repository = uam::SvnGitMirrorChatRepositoryOf(worktree, uam::CreateSvnGitMirrorRunner());
+	const uam::SvnGitMirrorResult pulled = uam::PullSvnGitMirrorChat({svn.app.data_root, svn.workspace, {}, {}}, repository, isolated.workspace_branch_name, uam::CreateSvnGitMirrorRunner());
+	if (!pulled.ok) throw TestFailure(pulled.error);
+	UAM_ASSERT(RunGitForTest(worktree, "-c user.email=fixture@example.test -c user.name=Fixture rebase"));
+	UAM_ASSERT_EQ(ReadFile(worktree / "plain.txt"), std::string("theirs\n"));
+	if (own_branch)
+	{
+		// The chat carries on in another branch that tracks its first one, named as the mirror's own empty branch.
+		const std::string head = uam::strings::Trim(ReadFile(repository / ".git" / "HEAD"));
+		const std::string name = head.substr(head.rfind('/') + 1);
+		UAM_ASSERT(!name.empty());
+		UAM_ASSERT(RunGitForTest(worktree, "switch -c " + name + " --track " + isolated.workspace_branch_name));
+	}
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "new.txt", "chat file\n"));
+
+	// An edit in the working copy to a file the chat also changed is refused and stays as it was.
+	UAM_ASSERT(uam::io::WriteTextFile(svn.workspace / "app.txt", expanded + "mine\n"));
+	const uam::GitWorktreeOperationResult conflicted = uam::GitWorktreeService().PortChatChanges(svn.app, isolated);
+	UAM_ASSERT(!conflicted.ok && conflicted.message.find("Source changed after the isolation baseline at app.txt") != std::string::npos);
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), expanded + "mine\n");
+	UAM_ASSERT(svn.Svn({"revert", "--", "app.txt"}));
+
+	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(svn.app, isolated);
+	if (!ported.ok) throw TestFailure(ported.message);
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "app.txt"), std::string("$Id$\nfirst\nchat line\n"));
+	UAM_ASSERT(!fs::exists(svn.workspace / "old@2.txt"));
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "new.txt"), std::string("chat file\n"));
+	UAM_ASSERT(isolated.workspace_worktree_directory.empty() && !fs::exists(worktree));
+	std::set<std::string> changed{"app.txt", "old@2.txt", "new.txt"};
+	// The other person's revision still comes from SVN, not from the port. Only a branch that tracks SVN shows which that is.
+	if (own_branch) changed.insert("plain.txt");
+	UAM_ASSERT_EQ(ReadFile(svn.workspace / "plain.txt"), own_branch ? std::string("theirs\n") : std::string("plain\n"));
+	UAM_ASSERT_EQ(svn.ChangedPaths(), changed);
+}
+}
+
+UAM_TEST(SvnMirrorChatPortsBackToItsWorkingCopy)
+{
+	PortMirrorChatBack(false);
+	PortMirrorChatBack(true);
 }
 #endif
 

@@ -17,7 +17,7 @@ interface McpStatus {
   connectedProofAvailable: boolean
   handshakeProofAvailable?: boolean
   computerUseBuiltInAvailable?: boolean
-  providers: Array<{ providerId: string; status: 'disabled' | 'missing' | 'configured-unverified' | 'failed' | 'handshake-confirmed' | 'connected'; detail: string; activeSessionCount: number; configuredSessionCount: number; uamControlEnabled?: boolean; sharedSetupEnabled?: boolean; progressiveMcpDiscoveryEnabled?: boolean; mcpServers?: Array<{ id: string; name: string; enabled: boolean }> }>
+  providers: Array<{ providerId: string; status: 'disabled' | 'missing' | 'configured-unverified' | 'failed' | 'handshake-confirmed' | 'connected'; detail: string; toolsPaused?: boolean; activeSessionCount: number; configuredSessionCount: number; uamControlEnabled?: boolean; sharedSetupEnabled?: boolean; progressiveMcpDiscoveryEnabled?: boolean; mcpServers?: Array<{ id: string; name: string; enabled: boolean }> }>
 }
 
 const PROGRESSIVE_MCP_SETTING = OPENCODE_ENABLED ? 'opencode-progressive-mcp' : ''
@@ -196,17 +196,17 @@ export function ProviderConnections({ providerId, selectedHostId, onProviderSele
     </>}>
     <div className="uam-prov-card overflow-x-auto">
       <table className="uam-prov-matrix w-full text-xs text-left" aria-label="Provider connection overview">
-        <thead><tr style={{ borderBottom: '1px solid var(--border)' }}>{['Provider', 'Status', 'UAM MCP', ...(COMPUTER_USE_ENABLED ? ['Computer use'] : []), 'Shared setup'].map(label => <th key={label} className={`uam-prov-label uam-prov-th px-2 py-2${label === 'Provider' ? ' uam-prov-sticky uam-prov-th--provider' : ''} font-medium`}>{label}</th>)}{collapseServers
-          ? <th className="uam-prov-label uam-prov-th px-2 py-2 font-medium">MCP servers</th>
-          : servers.map(server => <th key={server.id} className="uam-prov-label uam-prov-th px-2 py-2 font-medium">{server.name}</th>)}</tr></thead>
+        <thead><tr style={{ borderBottom: '1px solid var(--border)' }}>{['Provider', 'Status', 'UAM MCP', ...(COMPUTER_USE_ENABLED ? ['Computer use'] : []), 'Shared setup'].map(label => <th key={label} className={`uam-label uam-prov-th px-2 py-2${label === 'Provider' ? ' uam-prov-sticky uam-prov-th--provider' : ''} font-medium`}>{label}</th>)}{collapseServers
+          ? <th className="uam-label uam-prov-th px-2 py-2 font-medium">MCP servers</th>
+          : servers.map(server => <th key={server.id} className="uam-label uam-prov-th px-2 py-2 font-medium">{server.name}</th>)}</tr></thead>
         <tbody>{ids.map(id => {
           const metadata = providerMetadataForId(id)
           const runtime = runtimeProviders.find(provider => provider.id === id)
           const terminalOnly = runtime?.supportsStructured === undefined ? metadata.structuredProtocol === 'none' : !runtime.supportsStructured
           const version = hostVersions.find(item => item.providerId === id)
           const health = status?.executionHostId === activeHostId ? status.providers.find(item => item.providerId === id) : undefined
-          const healthLabel = health?.status === 'connected' && status?.connectedProofAvailable ? 'Connected' : health?.status === 'handshake-confirmed' && status?.handshakeProofAvailable ? 'Responding' : health?.status === 'configured-unverified' ? 'Set up, not checked' : health?.status === 'failed' ? 'Failed' : health?.status === 'missing' ? 'Not configured' : health?.status === 'disabled' ? 'Disabled' : 'Unknown'
-          const healthTone: StatusTone = terminalOnly ? 'neutral' : healthLabel === 'Connected' ? 'success' : healthLabel === 'Failed' ? 'error' : healthLabel === 'Not configured' ? 'warning' : 'neutral'
+          const healthLabel = health?.status === 'connected' && status?.connectedProofAvailable ? 'Connected' : health?.status === 'handshake-confirmed' && status?.handshakeProofAvailable ? 'Responding' : health?.status === 'configured-unverified' ? 'Set up, not checked' : health?.status === 'failed' ? 'Failed' : health?.status === 'missing' ? health.toolsPaused ? 'Paused' : 'Not configured' : health?.status === 'disabled' ? 'Disabled' : 'Unknown'
+          const healthTone: StatusTone = terminalOnly ? 'neutral' : healthLabel === 'Connected' ? 'success' : healthLabel === 'Failed' ? 'error' : healthLabel === 'Not configured' || healthLabel === 'Paused' ? 'warning' : 'neutral'
           // The best-effort Custom ACP agent has no CLI to version, no UAM tool connection and no shared launch setup.
           const bestEffort = providerIsBestEffort(id)
           const cli = bestEffort ? 'No CLI' : version?.installedVersion || (version?.status === 'checking' ? 'Checking' : version?.status === 'unavailable' ? 'Not installed' : 'Not checked')
@@ -219,7 +219,7 @@ export function ProviderConnections({ providerId, selectedHostId, onProviderSele
             : computerUseRevocationPending && computerUseEnabled === true ? "On. Chat controls are still stopping. Turn off for all chats to retry cleanup."
             : computerUseRevocationPending ? 'Cleanup pending. Retry disabling in Computer Use settings.'
             : !computerUseKnown ? 'Global status not confirmed. Check Computer Use settings.'
-            : computerUseEnabled ? 'Available. Each chat still needs you to choose the window it can control.' : 'Off. Turn Computer Use on in Computer Use settings.'
+            : computerUseEnabled ? 'Available. Each chat asks before it uses a new app.' : 'Off. Turn Computer Use on in Computer Use settings.'
           // ui: raw button kept — provider name cell is a table cell with bespoke overview styling.
           return <tr key={id} style={{ borderTop: '1px solid var(--border)' }}>
             <td className="uam-prov-sticky uam-prov-provider-cell px-3 py-2"><button type="button" className="uam-prov-provider" title={cli} onClick={() => onProviderSelect?.(id)} disabled={!onProviderSelect}><ProviderLogo providerId={id}/><span className="grid min-w-0"><span className="uam-prov-provider__name">{metadata.shortName}</span></span></button></td>

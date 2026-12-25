@@ -28,10 +28,10 @@ Build profiles may exclude providers, SSH, phone access or computer use. A provi
 | Conversations and layout | [Chat](docs/chat/chat.md), [Sidebar](docs/sidebar/sidebar.md) |
 | Shared resources | [Central Setup](docs/settings/central-setup/central-setup.md), [Memory](docs/memory/memory.md) |
 | Local and remote work | [Workspaces](docs/workspaces/workspaces.md), [Execution environments](docs/remote-environments/remote-environments.md) |
-| Optional controls | [Computer use](docs/computer-use.md), [Phone browser access](docs/phone-access.md) |
+| Optional controls | [Computer use](docs/computer-use.md), [Phone access](docs/phone-access.md) |
 | Interface consistency | [UI design language](docs/ui/design-language.md) |
 
-UAM stores its own history and settings locally. Provider CLIs and configured transcription services may send supplied data to their services. Optional phone access is a browser interface published by the main device, not an installed phone application or UAM cloud backend. See [security and managed deployment](docs/security-enterprise.md) for the boundaries.
+UAM stores its own history and settings locally. Provider CLIs and configured transcription services may send supplied data to their services. Optional phone access is a restricted API published by the main device for the native iPhone app, not a UAM cloud backend. See [security and managed deployment](docs/security-enterprise.md) for the boundaries.
 
 ## Working on UAM
 

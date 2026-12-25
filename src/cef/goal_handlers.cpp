@@ -59,7 +59,7 @@ namespace
 			goals.push_back({goal.id, goal.objective, static_cast<int>(goal.status), goal.token_budget, goal.tokens_used,
 			    goal.blocked_turn_count, goal.last_blocker, goal.last_blocker_kind, goal.last_diagnostic, goal.last_decision_source,
 			    goal.completed_items, goal.remaining_items, goal.current_step, goal.last_verification, goal.last_next_prompt,
-			    goal.same_next_prompt_count, goal.last_assistant_text, goal.same_assistant_text_count, goal.loop_count, goal.unreviewed_resume_count, goal.max_iterations,
+			    goal.same_next_prompt_count, goal.last_assistant_text, goal.same_assistant_text_count, goal.loop_count, goal.unreviewed_resume_count, goal.limit_resets_at_epoch_s, goal.max_iterations,
 			    goal.created_at, goal.updated_at, goal.execution_owner, goal.provider_command, binding,
 			    goal.worker_model_id, goal.reviewer_model_id, goal.creator, goal.creator_provider_id,
 			    goal.creator_agent_id, goal.creator_run_id, goal.creator_request_key_hash});
@@ -463,7 +463,7 @@ void UamQueryHandler::HandleResumeGoal(CefRefPtr<CefBrowser> browser, const nloh
 		const Goal* goal = uam::GoalService::FindGoalById(m_app, chat_id, goal_id);
 		const bool native = goal && goal->execution_owner == "provider" && ChatDomainService().FindChatById(m_app, chat_id)->provider_id == uam::provider_ids::kCodexCli;
 		const uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id);
-		const bool deferred = !native && session && !uam::AcpSessionHasActiveTurn(*session);
+		const bool deferred = !native && session && goal && !uam::acp_detail::GoalContinuationMustWait(*session, *goal);
 		const bool resumed = uam::acp_detail::ResumeGoal(m_app, chat_id, goal_id, failure, restart, true, false,
 	        uam::acp_detail::GoalResumeStage::AfterReceipt, std::move(admitted), std::move(continuation_owned), deferred ? completion : std::function<void(bool, std::string)>{});
 		if (!deferred || !resumed) completion(resumed, failure ? *failure : std::string());

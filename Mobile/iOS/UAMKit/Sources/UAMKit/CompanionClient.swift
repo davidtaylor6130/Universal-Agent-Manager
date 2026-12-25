@@ -198,6 +198,8 @@ public actor CompanionClient
         active[id] = operation
         defer { active[id] = nil }
         let (data, response) = try await operation.perform(request)
+        if response.statusCode == 409, let message = (try? CompanionProtocol.decode(data))?["error"]?.stringValue,
+           !message.isEmpty, message.count <= 500 { throw CompanionError.conflict(message) }
         guard (200...299).contains(response.statusCode) else { throw CompanionError.http(status: response.statusCode) }
         return try CompanionProtocol.decode(data)
     }

@@ -1,5 +1,6 @@
 #include "common/provider/custom_acp/custom_acp_provider_runtime.h"
 
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/custom_acp_config.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_profile_constants.h"
@@ -72,17 +73,11 @@ bool CustomAcpProviderRuntime::PrepareStructuredLaunch(uam::AcpSessionState& ses
 	return true;
 }
 
-bool CustomAcpChatStarted(const ChatSession& chat)
-{
-	return !chat.native_session_id.empty() || (!chat.messages_loaded && chat.persisted_message_count > 0) ||
-	    std::ranges::any_of(chat.messages, [](const Message& message) { return message.role != MessageRole::User; });
-}
-
 bool BindCustomAcpChatAgent(ChatSession& chat)
 {
 	if (!chat.custom_acp_agent_id.empty()) return false;
 	uam::custom_acp::AgentConfig agent;
-	if (!uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), {}, CustomAcpChatStarted(chat), agent).empty()) return false;
+	if (!uam::custom_acp::ResolveChatAgent(uam::custom_acp::ActiveAgents(), {}, uam::custom_acp::ChatStarted(chat), agent).empty()) return false;
 	chat.custom_acp_agent_id = agent.id;
 	return true;
 }

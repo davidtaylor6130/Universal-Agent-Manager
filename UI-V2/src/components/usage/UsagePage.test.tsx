@@ -348,6 +348,9 @@ describe('UsagePage', () => {
       act(() => root.render(<UsagePage onClose={() => {}} />))
       await answer('')
       period('30 days'); await answer(failure)
+      // Fresh figures are on screen, so the notice does not say that usage failed to load.
+      expect(host.querySelector('[role="alert"]')!.textContent).toContain('Usage is not up to date')
+      expect(host.querySelector('[role="alert"]')!.textContent).toContain('No space left on device.')
       act(() => host.querySelector<HTMLButtonElement>('button[aria-label="Dismiss usage error"]')!.click())
       expect(document.activeElement?.textContent).toBe('Usage')
       period('7 days')

@@ -27,7 +27,7 @@ namespace
 			ChatSession chat;
 			chat.id = "held-queue";
 			chat.provider_id = "codex-cli";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			for (const std::string& id : {"one", "two"})
 			{
 				uam::AcpQueuedUserPromptState prompt;

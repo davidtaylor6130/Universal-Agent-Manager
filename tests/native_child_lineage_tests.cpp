@@ -278,8 +278,6 @@ UAM_TEST(NativeChildLineageUnloadedSaveAndPageKeepReceipt)
 
 UAM_TEST(NativeChildLineageNativeOverlayKeepsSavedReceipt)
 {
-	// Requires root's coordinated two-field OverlayLocalChatState integration;
-	// this worker does not edit the frozen runtime orchestration source.
 	for (const std::string provider : {"codex-cli", "opencode-cli", "gemini-cli", "claude-cli", "copilot-cli"})
 	{
 		NativeLineageFixture fixture(provider);
@@ -294,6 +292,35 @@ UAM_TEST(NativeChildLineageNativeOverlayKeepsSavedReceipt)
 		fixture.AssertReceipt(native);
 		UAM_ASSERT_EQ(native.native_session_id, fixture.child.native_session_id);
 		UAM_ASSERT_EQ(native.imported_read_only, fixture.child.imported_read_only);
+	}
+}
+
+UAM_TEST(NativeChildOpenKeepsSettingsOfASavedChildMissingFromTheOpenChats)
+{
+	for (const std::string provider : {"gemini-cli", "claude-cli", "copilot-cli"})
+	{
+		NativeLineageFixture fixture(provider);
+		ChatSession saved = fixture.child;
+		saved.title = "My child title"; saved.pinned = true; saved.custom_icon = {"text", "AB"}; saved.snoozed_until_ms = 1800000000000; saved.uam_agent_id = "plan";
+		UAM_ASSERT(ChatRepository::SaveChat(fixture.temp.root, saved));
+		ChatSession native = fixture.child;
+		native.updated_at = "2026-10-16T10:02:00Z";
+		native.messages.push_back({MessageRole::Assistant, "Newer child answer"});
+		uam::AppState app;
+		app.data_root = fixture.temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		app.chats = {fixture.parent};
+		const std::vector<ChatSession> summaries = ChatRepository::LoadLocalChatSummariesReadOnly(app.data_root);
+		const ProviderProfile* profile = ProviderProfileStore::FindById(app.provider_profiles, provider);
+		UAM_ASSERT(profile != nullptr);
+		const ChatSession parent = fixture.parent;
+		const ChatSession* opened = ChatHistorySyncService().FindOrImportNativeSessionChatForOpen(app, parent, *profile, fixture.native_child_id, false, &native, false, {}, &summaries);
+		UAM_ASSERT(opened != nullptr);
+		UAM_ASSERT_EQ(opened->messages.size(), std::size_t(2));
+		UAM_ASSERT_EQ(opened->title, saved.title);
+		UAM_ASSERT_EQ(opened->custom_icon.value, std::string("AB"));
+		UAM_ASSERT_EQ(opened->uam_agent_id, std::string("plan"));
+		UAM_ASSERT(opened->pinned && opened->snoozed_until_ms == saved.snoozed_until_ms && opened->imported_read_only);
 	}
 }
 

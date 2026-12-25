@@ -133,11 +133,13 @@ Current bridge actions, grouped by domain (the live dispatch table is `UamQueryH
 | `createChatWorktree` | Create a per-chat git worktree |
 | `discardChatWorktreeChanges` | Discard changes in a chat worktree |
 | `portChatWorktreeChanges` | Port worktree changes back to the base branch |
+| `answerWorktreeCleanup` | Answer about an unused worktree that holds work: `{id, state, answer}` with `told`, `keep`, `remove` or `saveChanges`; refused when `state` no longer matches |
+| `restoreChatWorktree` | Put back a chat's worktree that was reduced to its changed files |
 | `getVcsCommitStatus` | Return VCS status for the commit panel |
 | `getVcsFileDiff` | Return a file diff for the commit panel |
 | `commitVcsChanges` | Commit staged changes |
 | `resolveVcsConflict` | Mark one conflicted SVN path resolved (`working`, `theirs-full` or `mine-full`) |
-| `mergeVcsBranch` | Merge a local branch into the chat's current Git branch (`branch`), or abort the merge in progress (`abort`) |
+| `mergeVcsBranch` | List what the workspace can merge from (`sources`), merge a local branch into the chat's current Git branch (`branch`), or abort the merge in progress (`abort`) |
 | `getVcsHistory` | Return one page of revision history for the commit panel |
 | `getVcsRevisionDiff` | Return the patch one revision applied to a path |
 | `updateVcsWorkspace` | Update the working copy to the latest revision |
@@ -197,6 +199,7 @@ CMake options (all default `ON`):
 -DUAM_ENABLE_RUNTIME_CLAUDE_CLI=ON
 -DUAM_ENABLE_RUNTIME_OPENCODE_CLI=ON
 -DUAM_ENABLE_RUNTIME_COPILOT_CLI=ON
+-DUAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI=ON
 ```
 
 Disabling a flag excludes that runtime from the registry. Removed runtime flags for old structured providers, Ollama, and RAG intentionally fail configuration.
@@ -228,7 +231,7 @@ Builds/Release/universal_agent_manager.exe   (CEF's bootstrap.exe; loads univers
 Tests:
 
 ```bash
-cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON
+cmake -S . -B Builds/tests -DCMAKE_BUILD_TYPE=Debug -DUAM_BUILD_TESTS=ON -DUAM_PACKAGE_REMOTE_RUNNERS=OFF
 cmake --build Builds/tests --config Debug
 ctest --test-dir Builds/tests -C Debug --output-on-failure
 ```

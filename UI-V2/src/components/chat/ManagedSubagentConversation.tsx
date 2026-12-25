@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Square } from 'lucide-react'
 import { Button, Notice, motionAllowed } from '../ui'
@@ -95,7 +96,7 @@ function ManagedConversationContent({ sourceChatId, runId, transcriptChatId, tit
   const [attempt, setAttempt] = useState(0)
   const busy = useRef(false)
   const revisionOwner = useRef(managedRevisionOwner(useAppStore.getState().sessions.find(session => session.id === sourceChatId)))
-  const parentOwner = useAppStore(state => managedRevisionOwner(state.sessions.find(session => session.id === sourceChatId)))
+  const parentOwner = useAppStore(state => managedRevisionOwner(sessionById(state.sessions, sourceChatId)))
   const currentParent = () => {
     const parent = useAppStore.getState().sessions.find(session => session.id === sourceChatId)
     return Boolean(parent && Number.isFinite(parent.createdAt.getTime()) && !parent.importedReadOnly && revisionOwner.current && managedRevisionOwner(parent) === revisionOwner.current)

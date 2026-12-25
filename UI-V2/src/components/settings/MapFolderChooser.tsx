@@ -115,8 +115,8 @@ export function MapFolderChooser({ hosts, workspaces, folders, preselect, inline
       <div className="uam-rv-actions">
         <span className="uam-rv-muted" role="status">{missing ? `Choose a remote folder for ${missing === 1 ? 'the selected workspace' : `all ${missing} selected workspaces`}.` : 'Added to your unsaved routing changes.'}</span>
         <span className="uam-rv-actions__spacer" />
-        <Button size="sm" variant="ghost" onClick={onClose}>Cancel</Button>
-        <Button size="sm" variant="primary" disabled={selected.length === 0 || missing > 0} onClick={apply}>{selected.length ? `Map ${selected.length}` : 'Map'}</Button>
+        <Button size="sm" onClick={onClose}>Cancel</Button>
+        <Button size="sm" variant="primary" disabled={selected.length === 0 || missing > 0} onClick={apply}>{selected.length > 1 ? `Map ${selected.length} folders` : 'Map folder'}</Button>
       </div>
   </>
   return inline

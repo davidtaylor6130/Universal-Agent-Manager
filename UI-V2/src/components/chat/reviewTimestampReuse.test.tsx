@@ -15,7 +15,7 @@ afterEach(() => { vi.unstubAllEnvs(); vi.restoreAllMocks() })
 
 // Keep correctness oracles separate from the spy on production formatter calls.
 const realTimeFormatter = Date.prototype.toLocaleTimeString
-const localTime = (date: Date) => realTimeFormatter.call(date, [], { hour: '2-digit', minute: '2-digit' })
+const localTime = (date: Date) => realTimeFormatter.call(date, [], { hour: 'numeric', minute: '2-digit' })
 const realDateTimeFormatter = Date.prototype.toLocaleString
 const localDateTime = (date: Date) => realDateTimeFormatter.call(date, [], { dateStyle: 'medium', timeStyle: 'short' })
 const messageAt = (createdAt: Date): Message => ({ id: 'same-message-id', sessionId: 'timestamp-chat',
@@ -64,7 +64,7 @@ describe('review-label timestamp reuse', () => {
     // The invalid-to-valid transition must use the current Date again.
     expect(reviewAssistantLabel('Codex', message)).toBe(`Codex · recorded-model · ${restoredTime}`)
     expect(format).toHaveBeenCalledTimes(4)
-    expect(format).toHaveBeenLastCalledWith([], { hour: '2-digit', minute: '2-digit' })
+    expect(format).toHaveBeenLastCalledWith([], { hour: 'numeric', minute: '2-digit' })
   })
 
   it('does not reuse another chat’s time when a message ID is repeated', () => {

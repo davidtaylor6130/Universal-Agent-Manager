@@ -14,14 +14,14 @@ describe('native settings data actions', () => {
   })
 
   it('preserves independent snapshot booleans and rejects nonboolean values', () => {
-    expect(sanitizeVcsStorageSettings({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true })).toEqual({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true })
+    expect(sanitizeVcsStorageSettings({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: false })).toEqual({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true, gitRollbackUndoCommits: false })
     expect(sanitizeVcsStorageSettings({ gitSnapshotSvn: 'false', gitSnapshotPlainFolders: 0 })).toEqual({})
   })
 
   it('hydrates snapshot policy without resetting omitted values and sends explicit false atomically', async () => {
     useAppStore.setState({ gitSnapshotSvn: false, gitSnapshotPlainFolders: true })
-    useAppStore.getState().loadFromCef(sanitizeCppAppState({ folders: [], chats: [], providers: [], settings: { gitSnapshotPlainFolders: false } })!)
-    expect(useAppStore.getState()).toMatchObject({ gitSnapshotSvn: false, gitSnapshotPlainFolders: false })
+    useAppStore.getState().loadFromCef(sanitizeCppAppState({ folders: [], chats: [], providers: [], settings: { gitSnapshotPlainFolders: false, gitRollbackUndoCommits: false } })!)
+    expect(useAppStore.getState()).toMatchObject({ gitSnapshotSvn: false, gitSnapshotPlainFolders: false, gitRollbackUndoCommits: false })
     const requests: Array<{ action: string; payload: unknown }> = []
     window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}') }
     await expect(useAppStore.getState().setVcsSettings({ gitEnabled: true, svnEnabled: true, gitSnapshotSvn: true, gitSnapshotPlainFolders: false })).resolves.toBe(true)
@@ -128,6 +128,14 @@ describe('native settings data actions', () => {
     accept!()
     await expect(pending).resolves.toBe(true)
     expect(useAppStore.getState().providerAvailability).toEqual(pushed)
+  })
+
+  it('shows a provider as on again when native state also carries a switch for a provider this build leaves out', () => {
+    useAppStore.setState({ providerAvailability: [{ providerId: 'antigravity-cli', executionHostId: 'local', enabled: false }] })
+    useAppStore.getState().loadFromCef(sanitizeCppAppState({ stateRevision: useAppStore.getState().lastAppliedStateRevision + 1, folders: [], chats: [], providers: [], settings: { providerAvailability: [{ providerId: 'left-out-agent', executionHostId: 'local', enabled: false }] } })!)
+    expect(useAppStore.getState().providerAvailability).toEqual([])
+    // With no provider list in the state, every built-in provider stands in for it.
+    expect(useAppStore.getState().providers.map((provider) => provider.id)).toEqual(['gemini-cli', 'codex-cli', 'claude-cli', 'opencode-cli', 'copilot-cli', 'antigravity-cli'])
   })
 
   it('maps voice saves to native keys without sending capabilities or secret values', async () => {

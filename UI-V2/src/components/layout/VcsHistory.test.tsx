@@ -414,7 +414,7 @@ describe('commit panel SVN actions', () => {
 
     await act(async () => { useAppStore.setState({ updateVcsWorkspace: vi.fn(async () => ({ ok: false, conflicts: false, revision: '', output: '', error: 'Stop the active chat runtime before updating the working copy.' })) }) })
     await act(async () => button('Update').click())
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('Stop the active chat runtime')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('Stop the active chat runtime')
   })
 
   it('shows each external the update could not reach on its own line', async () => {
@@ -478,17 +478,37 @@ describe('commit panel SVN actions', () => {
     it('offers whole-file choices for a text conflict and only Mark resolved for a tree conflict', async () => {
       await act(async () => root.render(<VcsCommitPanel />))
       await act(async () => button('Resolve conflict in a.txt').click())
-      // The menu has its own raised surface, like the other menus, rather than showing the rows through it.
+      // The shared menu class gives it the same raised surface as the other menus, rather than showing the rows through it.
       const menu = document.body.querySelector<HTMLElement>('[role="menu"][aria-label="Resolve conflict in a.txt"]')!
-      expect(menu.style.background).toBe('var(--surface)')
-      expect(menu.style.border).toBe('1px solid var(--border-bright)')
-      expect(menu.style.boxShadow).toBe('var(--elev-3)')
+      expect(menu.classList).toContain('uam-viewport-menu')
       const items = () => [...document.body.querySelectorAll('[role="menuitem"]')].map((item) => item.textContent)
       expect(items().map((text) => text?.split(/(?=Keep|Discards)/)[0])).toEqual(['Mark resolved', 'Use the repository version', 'Keep my version'])
+      // For a tracked file these two still discard something.
+      expect([...document.body.querySelectorAll('[role="menuitem"]')].map((item) => item.classList.contains('uam-menu-item--danger'))).toEqual([false, true, true])
       await act(async () => button('Resolve conflict in a.txt').click())
       await act(async () => button('Resolve conflict in x.txt').click())
       expect(items()).toHaveLength(1)
       expect(items()[0]).toContain('Mark resolved')
+    })
+
+    it('makes the person choose a version where an update met a file SVN did not track, and says where theirs went', async () => {
+      useAppStore.setState({
+        getVcsCommitStatus: vi.fn(async () => ({ ...conflicted, changedFiles: [{ path: 'new.txt', status: 'D     C', staged: false, additions: 0, deletions: 0, binary: false, blocksIncoming: true }] })),
+        resolveVcsConflict: vi.fn(async () => ({ ok: true, output: "Your version of 'new.txt' was kept as 'new.txt.local', which SVN does not track.", error: '' })),
+      })
+      await act(async () => root.render(<VcsCommitPanel />))
+      await act(async () => button('Resolve conflict in new.txt').click())
+      const items = [...document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')]
+      expect(items.map((item) => item.textContent)).toEqual(['Use the repository versionKeeps yours beside it as .local', 'Keep my versionAs a change to the repository version'])
+      // Both versions are kept either way, so nothing here is red.
+      expect(items.some((item) => item.classList.contains('uam-menu-item--danger'))).toBe(false)
+      await act(async () => items[0].click())
+      const dialog = document.body.querySelector('[role="dialog"], [role="alertdialog"]')!
+      expect(dialog.querySelector('.uam-btn--danger')).toBeNull()
+      expect(dialog.textContent).toContain('stays beside it, not tracked by SVN')
+      await act(async () => [...dialog.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent === 'Use the repository version')!.click())
+      expect(useAppStore.getState().resolveVcsConflict).toHaveBeenCalledWith('chat-a', 'svn', 'new.txt', 'theirs-full')
+      expect(host.querySelector('[role="status"]')!.textContent).toContain("was kept as 'new.txt.local'")
     })
 
     it('resolves only after confirmation, then refreshes the changed files', async () => {
@@ -564,7 +584,7 @@ describe('commit panel SVN actions', () => {
     await act(async () => button('Stop').click())
     expect(useAppStore.getState().cancelVcsRequest).toHaveBeenCalledWith(updateVcsWorkspace.mock.calls[0][2])
     await act(async () => pending.resolve({ ok: false, conflicts: false, revision: '', output: '', error: 'The update was stopped.' }))
-    expect(host.querySelector('[role="status"]')!.textContent).toContain('The update was stopped.')
+    expect(host.querySelector('[role="alert"]')!.textContent).toContain('The update was stopped.')
   })
 
   it('keeps a running update visible with Stop after switching to another chat and back', async () => {

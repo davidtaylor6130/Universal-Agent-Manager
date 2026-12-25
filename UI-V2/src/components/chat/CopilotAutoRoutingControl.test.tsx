@@ -124,13 +124,11 @@ describe('Copilot Auto routing native action control', () => {
     expect(host.textContent).not.toContain('Current refusal')
   })
 
-  it('guards standalone previews while retaining companion bridge support', async () => {
+  it('guards standalone previews', () => {
     window.cefQuery = undefined; render()
     expect(host.querySelector<HTMLButtonElement>('[role="combobox"]')!.disabled).toBe(true)
     act(() => button('Refresh Auto routing').click())
     expect(sendToCEF).not.toHaveBeenCalled()
-    window.history.replaceState({}, '', '/companion'); render(); choose('Default'); await act(async () => {})
-    expect(sendToCEF).toHaveBeenCalledTimes(1)
   })
 })
 

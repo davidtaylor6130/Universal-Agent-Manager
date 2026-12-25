@@ -2,6 +2,7 @@
 // Extracted from ChatView.tsx (MO-3). Pure functions — no React, no side effects.
 
 import type { AcpBinding, AcpModel } from '../../store/useAppStore'
+import type { AcpMode } from '../../store/cpp/types'
 import type { Provider } from '../../types/provider'
 import {
   providerCapabilities,
@@ -11,6 +12,7 @@ import {
   OPENCODE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
+  CUSTOM_ACP_PROVIDER_ID,
   providerRuntimeKindLabel,
   providerShortName,
   GEMINI_DEFAULT_MODEL_LABELS,
@@ -34,6 +36,23 @@ export const CODEX_SPEED_INHERIT_ID = '__uam_inherit__'
 
 export function providerRuntimeLabel(provider?: Provider, acp?: ModelCatalogSource) {
   return providerRuntimeKindLabel(provider, acp?.protocolKind)
+}
+
+const DEFAULT_MODE: AcpMode = { id: 'default', name: 'Default', description: 'Use the provider default behaviour.' }
+const PLAN_MODE: AcpMode = { id: 'plan', name: 'Plan', description: 'Research and plan before implementation.' }
+
+/** The Default and Plan choices for the composer. A Custom ACP agent keeps its own mode for Default, so that is always
+ * offered; Plan is offered until the running agent has shown it has none. */
+export function providerModeOptions(
+  providerId: string,
+  acp: Pick<AcpBinding, 'availableModes' | 'running' | 'lifecycleState'> | undefined,
+  currentModeId: string,
+): AcpMode[] {
+  const offered = acp?.availableModes.filter((mode) => mode.id === 'default' || mode.id === 'plan') ?? []
+  if (providerId !== CUSTOM_ACP_PROVIDER_ID) return offered.length > 0 ? offered : [DEFAULT_MODE, PLAN_MODE]
+  const reported = Boolean(acp?.running) && acp?.lifecycleState !== 'starting'
+  const plan = offered.find((mode) => mode.id === 'plan') ?? (!reported || currentModeId === 'plan' ? PLAN_MODE : undefined)
+  return [offered.find((mode) => mode.id === 'default') ?? DEFAULT_MODE, ...(plan ? [plan] : [])]
 }
 
 export function titleFromModelId(modelId: string) {

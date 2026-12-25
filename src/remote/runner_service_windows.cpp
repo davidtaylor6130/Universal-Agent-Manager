@@ -17,6 +17,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -218,11 +219,9 @@ namespace uam::remote
 			return message.is_object() ? FrameReadResult::Ok : FrameReadResult::Error;
 		}
 
-		bool WritePipeFrame(HANDLE pipe, const nlohmann::json& message,
-		                    HANDLE stop_event = nullptr)
+		bool WritePipeBody(HANDLE pipe, const std::string& body, HANDLE stop_event = nullptr)
 		{
-			const std::string body = message.dump();
-			if (body.empty() || body.size() > kMaxRunnerFrameBytes) return false;
+			if (body.empty()) return false;
 			const std::uint32_t size = static_cast<std::uint32_t>(body.size());
 			const std::array<unsigned char, 4> header = {
 			    static_cast<unsigned char>((size >> 24U) & 0xffU),
@@ -231,6 +230,11 @@ namespace uam::remote
 			    static_cast<unsigned char>(size & 0xffU)};
 			return WriteExact(pipe, reinterpret_cast<const char*>(header.data()), header.size(), stop_event) &&
 			       WriteExact(pipe, body.data(), body.size(), stop_event);
+		}
+
+		bool WritePipeFrame(HANDLE pipe, const nlohmann::json& message)
+		{
+			return WritePipeBody(pipe, EncodeFrameBody(message));
 		}
 
 		Handle ConnectPipe(std::string_view runner_version)
@@ -348,54 +352,67 @@ namespace uam::remote
 			const HANDLE accepted = listener->Release();
 			listener.emplace(next);
 			auto done = std::make_shared<std::atomic<bool>>(false);
-			clients.push_back({done, std::jthread([&, pipe = accepted, done]
+			const auto serve = [&, pipe = accepted, done]
 			{
 				Handle client(pipe);
-				for (;;)
+				try
 				{
-					nlohmann::json request;
-					if (ReadPipeFrame(client.Get(), request, stop_event.Get()) != FrameReadResult::Ok) break;
-					if (request.value("type", "") == "service.shutdown")
+					for (;;)
 					{
-						std::scoped_lock dispatch_lock(dispatch_mutex);
-						const bool busy = state.HasManagedProcesses();
-						if (busy)
+						nlohmann::json request;
+						if (ReadPipeFrame(client.Get(), request, stop_event.Get()) != FrameReadResult::Ok) break;
+						const std::string type = RunnerRequestType(request);
+						std::string body;
+						if (type == "service.shutdown")
 						{
-							(void)WritePipeFrame(client.Get(),
-							    {{"id", request.value("id", "")},
-							     {"type", "service.shutdown"}, {"ok", false},
-							     {"error", {{"code", "processes_active"},
-							                {"message", "Runner service still owns remote processes."}}}});
-							continue;
+							std::scoped_lock dispatch_lock(dispatch_mutex);
+							const nlohmann::json answer = AnswerRunnerRequest(request, [&]() -> nlohmann::json
+							{
+								if (state.HasManagedProcesses())
+									return {{"id", request.value("id", "")}, {"type", "service.shutdown"}, {"ok", false},
+									        {"error", {{"code", "processes_active"},
+									                   {"message", "Runner service still owns remote processes."}}}};
+								return {{"id", request.value("id", "")}, {"type", "service.shutdown"}, {"ok", true},
+								        {"result", nlohmann::json::object()}};
+							}, body);
+							(void)WritePipeBody(client.Get(), body);
+							if (!answer.value("ok", false)) continue;
+							// Publish shutdown only after its reply is written; the stop event cancels clients.
+							stopping.store(true, std::memory_order_release);
+							(void)SetEvent(stop_event.Get());
+							(void)WakeServer(runner_version);
+							break;
 						}
-						(void)WritePipeFrame(client.Get(), {{"id", request.value("id", "")},
-						    {"type", "service.shutdown"}, {"ok", true},
-						    {"result", nlohmann::json::object()}});
-						// Publish shutdown only after its reply is written; the stop event cancels clients.
-						stopping.store(true, std::memory_order_release);
-						(void)SetEvent(stop_event.Get());
-						(void)WakeServer(runner_version);
-						break;
+						const nlohmann::json response = AnswerRunnerRequest(request, [&]() -> nlohmann::json
+						{
+							if (type != "process.start" && type != "channel.open")
+								return HandleRunnerRequest(request, runner_version, &state);
+							std::scoped_lock dispatch_lock(dispatch_mutex);
+							if (stopping.load(std::memory_order_acquire))
+								return {{"id", request.value("id", "")}, {"type", "error"}, {"ok", false},
+								        {"error", {{"code", "service_stopping"},
+								                   {"message", "Runner service is stopping."}}}};
+							return HandleRunnerRequest(request, runner_version, &state);
+						}, body);
+						if (!WritePipeBody(client.Get(), body, stop_event.Get())) break;
+						// The answer that was sent: an error in place of an exit report leaves that exit owed.
+						state.ConfirmResponseDelivered(request, response);
 					}
-					nlohmann::json response;
-					if (request.value("type", "") == "process.start" ||
-					    request.value("type", "") == "channel.open")
-					{
-						std::scoped_lock dispatch_lock(dispatch_mutex);
-						response = stopping.load(std::memory_order_acquire)
-						    ? nlohmann::json{{"id", request.value("id", "")},
-						                     {"type", "error"}, {"ok", false},
-						                     {"error", {{"code", "service_stopping"},
-						                                {"message", "Runner service is stopping."}}}}
-						    : HandleRunnerRequest(request, runner_version, &state);
-					}
-					else
-						response = HandleRunnerRequest(request, runner_version, &state);
-					if (!WritePipeFrame(client.Get(), response, stop_event.Get())) break;
-					state.ConfirmResponseDelivered(request, response);
+				}
+				catch (...)
+				{
+					// Only this bridge ends. Escaping the thread would end the helper and every process it owns.
 				}
 				done->store(true, std::memory_order_release);
-			})});
+			};
+			try
+			{
+				clients.push_back({done, std::jthread(serve)});
+			}
+			catch (const std::system_error&)
+			{
+				(void)CloseHandle(accepted); // Windows is out of threads: refuse this bridge, which can connect again, and keep every session.
+			}
 		}
 		return 0;
 	}

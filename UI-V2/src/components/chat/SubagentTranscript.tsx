@@ -233,7 +233,7 @@ export function SubagentHeader({ title, parentName, detail, onBack, onClose, onR
       <h3 ref={headingRef} tabIndex={-1} className="uam-subagent-header__title truncate text-sm font-semibold" style={{ color: 'var(--text)' }}>{title}</h3>
       {/* Tooltip sits on the non-focusable lineage so focusing the heading does not open it. */}
       <Tooltip label={`${title}\n${lineage}`}>
-        <span className="truncate text-[10px]" style={{ color: 'var(--text-3)' }}>{detail ? `${lineage} · ${detail}` : lineage}</span>
+        <span className="truncate text-xs" style={{ color: 'var(--text-3)' }}>{detail ? `${lineage} · ${detail}` : lineage}</span>
       </Tooltip>
     </div>
     {children}

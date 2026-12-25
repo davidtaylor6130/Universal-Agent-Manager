@@ -22,7 +22,7 @@ function ComposerContextReferences({ chatId, draft, disabled, onBusyChange }: { 
     <button type="button" disabled={references.actionsDisabled} onClick={() => references.captureRepository('branch')}>Reference branch</button>
     <button type="button" disabled={references.actionsDisabled} onClick={() => references.captureRepository('worktree')}>Reference worktree</button>
     <ComposerReferenceChips references={references} />
-    <textarea aria-label="Composer input" />
+    <div className="uam-composer-input" role="textbox" aria-label="Composer input" contentEditable suppressContentEditableWarning tabIndex={0} />
   </div>
 }
 const snapshot = captureContextReference({ kind: 'file', id: 'captured-file', sourceChatId: 'file-chip', sourcePath: '/work/readme.md',
@@ -122,7 +122,7 @@ it('keeps duplicate snapshots distinguishable and moves removal focus to the nex
     expect(document.activeElement).toBe(host.querySelector('.uam-context-chip__body'))
     expect(readChatComposerDraft('file-chip').references).toEqual([other])
     act(() => host.querySelector<HTMLButtonElement>('.uam-context-chip__remove')!.click())
-    expect(document.activeElement).toBe(host.querySelector('textarea'))
+    expect(document.activeElement).toBe(host.querySelector('.uam-composer-input'))
   } finally { act(() => root.unmount()); host.remove() }
 })
 

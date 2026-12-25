@@ -36,7 +36,6 @@ namespace
 	constexpr int kQueryRetryLimit = 2;
 	constexpr std::chrono::seconds kPendingProbeInterval{2};
 	constexpr std::chrono::seconds kPendingDeadline{10};
-	constexpr std::chrono::seconds kSummaryDeadline{90};
 	constexpr std::chrono::milliseconds kStreamPublicationInterval{200};
 
 	struct Cursor
@@ -521,6 +520,7 @@ struct OpenCodeCompactionSyncService::State
 		std::int64_t duration_ms = 0;
 	};
 	ExecuteQuery execute;
+	std::chrono::milliseconds summary_deadline{};
 	std::map<std::string, Context> contexts;
 	std::shared_ptr<Work> active;
 	std::unique_ptr<std::jthread> worker;
@@ -670,7 +670,7 @@ struct OpenCodeCompactionSyncService::State
 		if (same_marker_owner)
 		{
 			const std::size_t before = session.turn_events.size();
-			std::erase_if(session.turn_events, [&](const AcpTurnEventState& event)
+			session.turn_events.erase_if([&](const AcpTurnEventState& event)
 			{
 				return event.type == "context_compaction_pending" &&
 				    context.native_pending_markers.contains(event.request_id_json) &&
@@ -850,7 +850,7 @@ struct OpenCodeCompactionSyncService::State
 		bool changed = RetypeSummaries(blocks, owner.completed);
 		if (changed && retained)
 		{
-			std::vector<AcpTurnEventState> events = session.turn_events;
+			std::vector<AcpTurnEventState> events = session.turn_events.items();
 			if (!RetypeSummaries(events, owner.completed)) return false;
 			// Updating retained events directly preserves every tool owner and delivery field.
 			session.turn_events = std::move(events);
@@ -1183,7 +1183,7 @@ struct OpenCodeCompactionSyncService::State
 					for (std::pair<const Cursor, Summary>& item : context.owner->completed)
 						if (item.second.has_text && !item.second.ready)
 						{
-							if (item.second.deadline == std::chrono::steady_clock::time_point{}) item.second.deadline = std::chrono::steady_clock::now() + kSummaryDeadline;
+							if (item.second.deadline == std::chrono::steady_clock::time_point{}) item.second.deadline = std::chrono::steady_clock::now() + summary_deadline;
 							if (std::chrono::steady_clock::now() >= item.second.deadline) { context.error = "Native compaction summary text exceeded its 90 second deadline."; break; }
 							work->kind = QueryKind::Text; work->summary_cursor = item.first; text = &item.second; break;
 						}
@@ -1217,9 +1217,10 @@ struct OpenCodeCompactionSyncService::State
 	}
 };
 
-OpenCodeCompactionSyncService::OpenCodeCompactionSyncService(ExecuteQuery execute)
+OpenCodeCompactionSyncService::OpenCodeCompactionSyncService(ExecuteQuery execute, std::chrono::milliseconds summary_deadline)
     : m_state(std::make_unique<State>(execute))
 {
+	m_state->summary_deadline = summary_deadline;
 	OpenCodeCompactionHistoryService::ExecuteQuery history_execute;
 	if (execute)
 		history_execute = [execute](const OpenCodeCompactionHistoryService::Query& query, std::stop_token stop)
@@ -1278,6 +1279,13 @@ void OpenCodeCompactionSyncService::ObserveBeforeTurnReset(AppState& app, AcpSes
 		{
 			if (m_state->active && m_state->active->identity.chat_id == chat.id) m_state->active->cancellation.request_stop();
 			context->error.clear();
+			// Retry reads again from nothing: a spent deadline, query budget or half-read text would fail it at once.
+			context->query_timeouts = 0;
+			context->retry_at = {};
+			if (context->owner)
+				for (std::pair<const Cursor, Summary>& item : context->owner->completed)
+					if (!item.second.ready)
+						item.second = Summary{.id = item.second.id, .has_text = item.second.has_text, .requires_tool = item.second.requires_tool};
 			if (!context->owner)
 			{
 				context->baseline = false;

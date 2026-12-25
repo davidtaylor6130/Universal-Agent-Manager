@@ -28,8 +28,11 @@ struct PendingInputView: View
                         {
                             Text(permission.text("title", "Permission requested")).font(.subheadline.weight(.medium))
                             if !permission.text("content").isEmpty
-                            { Text(permission.text("content")).font(.system(size: 12, design: .monospaced)).textSelection(.enabled) }
-                            ForEach(permission.objects("options"), id: \.selfID) { option in
+                            { Text(permission.text("content")).font(.uamMono(12, relativeTo: .caption)).textSelection(.enabled) }
+                            // Computer Use is allowed or denied only on the computer it controls.
+                            if permission.flag("desktopOnly")
+                            { Text("Answer it on the computer.").font(.caption).foregroundStyle(.secondary) }
+                            ForEach(permission.flag("desktopOnly") ? [] : permission.objects("options"), id: \.selfID) { option in
                                 Button(option.text("name", option.text("id")))
                                 {
                                     Task
@@ -44,36 +47,59 @@ struct PendingInputView: View
                                     .disabled(model.busyActions.contains("resolveAcpPermission"))
                             }
                         }
-                        if !input.isEmpty
+                        if !input.object("secretRequest").isEmpty
+                        { SecretRequestView(input: input, chatID: originChatID, contextID: originContextID).id(input.text("requestId")) }
+                        else if !input.isEmpty
                         {
                             ForEach(input.objects("questions"), id: \.selfID) { question in questionView(question) }
-                            Button("Send answer")
+                            // Computer Use is allowed or denied only on the computer it controls.
+                            if desktopOnly(input)
+                            { Text("Answer it on the computer.").font(.caption).foregroundStyle(.secondary) }
+                            else
                             {
-                                var answers: [String: [String]] = [:]
-                                for question in input.objects("questions")
+                                Button("Send answer")
                                 {
-                                    let id = question.text("id")
-                                    var values = Array(selected[id] ?? []).sorted()
-                                    if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
-                                    answers[id] = values
-                                }
-                                Task
+                                    var answers: [String: [String]] = [:]
+                                    for question in input.objects("questions")
+                                    {
+                                        let id = question.text("id")
+                                        var values = Array(selected[id] ?? []).sorted()
+                                        if let text = freeText[id]?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty { values.append(text) }
+                                        answers[id] = values
+                                    }
+                                    send(answers, chatID: originChatID, requestID: inputRequestID, contextID: originContextID)
+                                }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                                // An MCP server's form may be refused as a whole; no field can use this id.
+                                if input.flag("canDecline")
                                 {
-                                    guard model.draftContextID == originContextID, model.activeChatID == originChatID,
-                                          !inputRequestID.isEmpty, let current = model.chat,
-                                          current.id == originChatID,
-                                          current.runtime.object("pendingUserInput").text("requestId") == inputRequestID else { return }
-                                    await model.perform("resolveAcpUserInput", ["chatId": originChatID, "requestId": inputRequestID, "answers": answers])
+                                    Button("Decline") { send(["mcp:action": ["Decline"]], chatID: originChatID, requestID: inputRequestID, contextID: originContextID) }
+                                        .buttonStyle(.bordered).disabled(model.busyActions.contains("resolveAcpUserInput"))
                                 }
-                            }.buttonStyle(.borderedProminent).disabled(!canAnswer(input) || model.busyActions.contains("resolveAcpUserInput"))
+                            }
                         }
                     }.padding(.top, 10)
                 }.frame(maxHeight: 270)
             } label: {
                 Label("Your input is needed", systemImage: "hand.raised").font(.subheadline.weight(.medium))
             }
-        }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: 20))
+        }.padding(15).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
             .id(permission.text("requestId", input.text("requestId")))
+    }
+
+    private func send(_ answers: [String: [String]], chatID: String, requestID: String, contextID: String)
+    {
+        Task
+        {
+            guard model.draftContextID == contextID, model.activeChatID == chatID, !requestID.isEmpty,
+                  let current = model.chat, current.id == chatID,
+                  current.runtime.object("pendingUserInput").text("requestId") == requestID else { return }
+            await model.perform("resolveAcpUserInput", ["chatId": chatID, "requestId": requestID, "answers": answers])
+        }
+    }
+
+    private func desktopOnly(_ input: WireObject) -> Bool
+    {
+        input.flag("desktopOnly") || input.objects("questions").contains { $0.text("id") == "computerUse" }
     }
 
     private func canAnswer(_ input: WireObject) -> Bool
@@ -88,7 +114,7 @@ struct PendingInputView: View
     {
         let id = question.text("id")
         Text(question.text("question")).font(.subheadline)
-        ForEach(question.objects("options"), id: \.optionLabel) { option in
+        ForEach(id == "computerUse" ? [] : question.objects("options"), id: \.optionLabel) { option in
             let label = option.text("label")
             Button
             {
@@ -116,6 +142,70 @@ struct PendingInputView: View
             else { TextField("Your answer", text: binding, axis: .vertical).textFieldStyle(.roundedBorder).lineLimit(1...5) }
         }
     }
+}
+
+/// An agent's secret request. The typed value lives only in this field and the outgoing request.
+private struct SecretRequestView: View
+{
+    @Environment(MobileAppModel.self) private var model
+    let input: WireObject
+    let chatID: String
+    let contextID: String
+    @State private var value = ""
+
+    var body: some View
+    {
+        let request = input.object("secretRequest")
+        let provider = request.text("provider", "The agent")
+        let needsAllow = request.flag("planOptIn")
+        let entry = !needsAllow && model.canEnterSecrets
+        let busy = model.busyActions.contains("resolveAcpUserInput") || model.busyActions.contains("submitSecretRequest")
+        Text(needsAllow ? "\(provider) asks for a secret in Plan mode" : "\(provider) asks for a secret").font(.subheadline.weight(.medium))
+        Text(request.text("label")).font(.subheadline).textSelection(.enabled)
+        if !request.text("reason").isEmpty { Text("\(provider): \(request.text("reason"))").font(.caption).foregroundStyle(.secondary) }
+        if needsAllow { note("Plan mode doesn't allow secrets. Allow this one request to show the field; the mode stays Plan.") }
+        else if entry
+        {
+            SecureField(request.text("placeholder").isEmpty ? "Secret" : request.text("placeholder"), text: $value).textFieldStyle(.roundedBorder)
+                .textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.send).onSubmit(submit).disabled(busy)
+                .accessibilityLabel(request.text("label")).accessibilityIdentifier("secretField")
+            if !value.isEmpty, value.count < 6 { note("Values under 6 characters can't be hidden if the agent prints them.") }
+            note("Sent over this phone’s verified HTTPS connection to \(destination(request)). The agent gets a file path, never the value.")
+        }
+        else { note("Enter it on the computer.") }
+        HStack(spacing: 10)
+        {
+            Button("Decline") { answer(allow: false) }.buttonStyle(.bordered).disabled(busy).accessibilityIdentifier("declineSecret")
+            if needsAllow
+            { Button("Allow once") { answer(allow: true) }.buttonStyle(.borderedProminent).disabled(busy).accessibilityIdentifier("allowSecretOnce") }
+            else if entry
+            { Button("Submit", action: submit).buttonStyle(.borderedProminent).disabled(value.isEmpty || busy || !model.connected).accessibilityIdentifier("submitSecret") }
+        }.controlSize(.large)
+    }
+
+    private func note(_ text: String) -> some View
+    { Text(text).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true) }
+
+    /// The paired address is named because a computer chooses its own display name.
+    private func destination(_ request: WireObject) -> String
+    {
+        let computer = model.connection.map { connection in URL(string: connection.address)?.host.map { "\(connection.name) (\($0))" } ?? connection.name } ?? "your computer"
+        let host = request.object("host").text("name")
+        return host.isEmpty ? computer : "\(computer), then on to \(host)"
+    }
+
+    private func submit()
+    {
+        let typed = value
+        Task
+        {
+            // A failed delivery keeps the entry for another try.
+            if await model.submitSecret(typed, chatID: chatID, contextID: contextID, requestID: input.text("requestId")) { value = "" }
+        }
+    }
+
+    private func answer(allow: Bool)
+    { Task { await model.answerSecretRequest(allow: allow, chatID: chatID, contextID: contextID, requestID: input.text("requestId")) } }
 }
 
 private extension Dictionary where Key == String, Value == Any

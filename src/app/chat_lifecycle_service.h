@@ -1,12 +1,16 @@
 #pragma once
 
 #include "common/state/app_state.h"
+#include "common/chat/chat_folder_store.h"
 #include "common/chat/chat_repository.h"
+#include "common/runtime/terminal/terminal_provider_cli.h"
 
 #include <optional>
 #include <functional>
+#include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <vector>
 
 namespace uam { class PreparedBranchOriginals; }
@@ -27,6 +31,38 @@ namespace uam
 		std::string error;
 	};
 
+	/// <summary>Text facts that decide which provider history kept chats and workspaces own. The UI thread copies them
+	/// without touching the disk; a worker resolves their paths.</summary>
+	struct DeletionOwnershipFacts
+	{
+		struct Chat
+		{
+			std::string provider_id;
+			std::string execution_host_id;
+			std::string workspace_directory;
+			std::string workspace_worktree_directory;
+			std::string native_session_id;
+			std::string resolved_native_session_id;
+			/// <summary>Where a local chat without its own directory runs.</summary>
+			std::string default_directory;
+			/// <summary>An archived agent chat protects its session, not its workspace.</summary>
+			bool session_only = false;
+			bool operator==(const Chat&) const = default;
+		};
+		std::vector<Chat> chats;
+		std::vector<ChatFolder> kept_folders;
+	};
+
+	/// <summary>A kept chat whose saved file still has to follow its new branch link.</summary>
+	struct RelinkedChatSave
+	{
+		/// <summary>Metadata only; the messages stay the ones in the saved file.</summary>
+		ChatSession chat;
+		std::string storage_revision;
+		/// <summary>The open chat holds its messages, which SupplyRelinkedTranscripts copies if the saved file lacks them.</summary>
+		bool transcript_in_memory = false;
+	};
+
 	/// <summary>Owned snapshot for background staging and cleanup. Live state is committed on the UI thread.</summary>
 	struct WorkspaceDeletionTask
 	{
@@ -36,18 +72,40 @@ namespace uam
 		std::unordered_set<std::string> retained_native_keys;
 		std::unordered_set<std::string> retained_workspace_keys;
 		std::vector<NativeDeletionOwner> retained_native_owners;
-		std::unordered_map<std::string, std::string> native_stores_by_directory;
+		DeletionOwnershipFacts ownership;
+		/// <summary>True once the record on disk names the owners in ownership.</summary>
+		bool ownership_recorded = false;
+		bool ownership_failed = false;
+		bool tombstones_saved = false;
+		std::vector<std::string> added_tombstones;
+		std::shared_ptr<PreparedFolderSave> prepared_folders;
+		/// <summary>Set by the commit for the worker that writes what the commit changed in memory.</summary>
+		std::vector<RelinkedChatSave> relinked_saves;
+		std::vector<RevisionedVector<Message>> released_transcripts;
+		std::unordered_set<std::string> context_in_use_ids;
+		StagedAttachmentReferences kept_attachments;
+		std::vector<std::string> commit_failures;
+		std::vector<std::string> newer_relinked_saves;
+		bool committed = false;
+		bool metadata_persisted = false;
+		bool outcome_published = false;
 		/// <summary>Requested chat families or workspaces refused by their safeguards while the rest proceed.</summary>
 		std::vector<DeletionRejection> rejected;
 		/// <summary>Worker-only logical item completions; observers must marshal live state to the UI thread.</summary>
 		std::function<void(std::size_t, std::size_t, const std::string&)> progress;
+		/// <summary>What could not be removed and why, one item per line. Set when a phase fails.</summary>
+		std::string failure_detail;
+		/// <summary>Continues the deletion already recorded on disk instead of recording a new one.</summary>
+		bool resume_pending = false;
+		/// <summary>Kept chats whose saved file still names a deleted chat as its parent, found on the worker of another try.</summary>
+		std::unordered_set<std::string> relinked_ids;
 		bool commit_rejected = false;
 		bool deleting_chats = false;
 		bool metadata_saved = false;
-		bool settings_saved = false;
 	};
 
-	/// <summary>Checks live runtime safeguards and captures deletion snapshots on the UI thread.</summary>
+	/// <summary>Checks live runtime safeguards and captures deletion snapshots on the UI thread. Loaded transcripts of the
+	/// deleted chats move into the task; RestoreDeletionTranscripts returns them when the deletion does not commit.</summary>
 	bool PrepareWorkspaceDeletion(AppState& app, const std::vector<std::string>& folder_ids, WorkspaceDeletionTask& task);
 	/// <summary>Preflights selected chats and captures only their rollback snapshots.</summary>
 	bool PrepareChatDeletion(AppState& app, const std::vector<std::string>& chat_ids, WorkspaceDeletionTask& task);
@@ -55,12 +113,51 @@ namespace uam
 	bool PrepareChatDeletionBatch(AppState& app, const std::vector<std::string>& chat_ids, WorkspaceDeletionTask& task);
 	/// <summary>Multi-selection preflight: admits each workspace separately and records refused workspaces in task.rejected.</summary>
 	bool PrepareWorkspaceDeletionBatch(AppState& app, const std::vector<std::string>& folder_ids, WorkspaceDeletionTask& task);
+	/// <summary>Resolves the captured owners to provider sessions and workspaces on a worker. Reads the disk, writes nothing.</summary>
+	void ResolveDeletionOwnership(WorkspaceDeletionTask& task);
 	/// <summary>Writes the durable recovery transaction using only owned snapshots on a worker.</summary>
 	bool StageWorkspaceDeletion(WorkspaceDeletionTask& task);
-	/// <summary>Persists branch and folder metadata, then merges deletion into current live state on the UI thread.</summary>
+	/// <summary>Gives the chats of a deletion that stopped before its commit their loaded transcripts back.</summary>
+	void RestoreDeletionTranscripts(AppState& app, WorkspaceDeletionTask& task);
+	enum class DeletionCommitStep { RecordOwnership, Committed, Rejected };
+	/// <summary>Merges a staged deletion into live state on the UI thread, in memory only. Answers RecordOwnership when the
+	/// record on disk does not match the current owners yet: run RecordDeletionOwnership on a worker, then call this again.</summary>
+	DeletionCommitStep AdvanceDeletionCommit(AppState& app, WorkspaceDeletionTask& task);
+	/// <summary>Resolves the captured owners and writes the final record and tombstones on a worker.</summary>
+	bool RecordDeletionOwnership(WorkspaceDeletionTask& task);
+	/// <summary>Writes branch links and staged file removals after the commit, on a worker. Cleanup runs it when needed.
+	/// False when a kept chat's saved file lacks messages that UAM has in memory: call SupplyRelinkedTranscripts on the UI
+	/// thread, then this again.</summary>
+	bool PersistCommittedDeletion(WorkspaceDeletionTask& task);
+	bool NeedsRelinkedTranscripts(const WorkspaceDeletionTask& task);
+	void SupplyRelinkedTranscripts(const AppState& app, WorkspaceDeletionTask& task);
+	/// <summary>Runs every commit step on the calling thread.</summary>
 	void CommitWorkspaceDeletion(AppState& app, WorkspaceDeletionTask& task);
 	/// <summary>Removes committed history on a worker; failures retain the recovery transaction.</summary>
 	bool CleanupWorkspaceDeletion(WorkspaceDeletionTask& task);
+	/// <summary>Tells the user about a deletion whose cleanup did not finish, or withdraws that once it did.</summary>
+	void PublishDeletionOutcome(AppState& app, WorkspaceDeletionTask& task, bool completed);
+	/// <summary>Publishes the outcome of a deletion that stopped on the way, for example because its worker could not run. A record
+	/// on disk still deletes its chats at the next start, so they stay locked for another try instead of being given back.</summary>
+	void SettleStoppedDeletion(AppState& app, WorkspaceDeletionTask& task);
+	/// <summary>Captures the unfinished deletion for another try through the ordinary stage, commit and cleanup phases.
+	/// False with a status line when it cannot run now, or without a pending deletion when nothing is left to do.</summary>
+	bool PreparePendingDeletionRetry(AppState& app, WorkspaceDeletionTask& task);
+
+	/// <summary>Chats and workspaces that the user deleted but UAM has not finished removing from disk.</summary>
+	struct PendingDeletionItems
+	{
+		std::unordered_set<std::string> chat_ids;
+		std::unordered_set<std::string> folder_ids;
+	};
+	/// <summary>Reads the deletion record, so every reader of saved chats can leave deleted items out. Empty without one.</summary>
+	PendingDeletionItems ReadPendingDeletionItems(const std::filesystem::path& data_root);
+	/// <summary>Leaves the deleted chats out and gives their branches the parent the finished deletion would.</summary>
+	void HidePendingDeletionChats(const std::filesystem::path& data_root, std::vector<ChatSession>& chats);
+	void HidePendingDeletionFolders(const std::filesystem::path& data_root, std::vector<ChatFolder>& folders);
+	/// <summary>The recorded copies of those chats, which still name the provider sessions that must not be imported again.</summary>
+	std::vector<ChatSession> ReadPendingDeletionChats(const std::filesystem::path& data_root);
+	std::vector<ChatFolder> ReadPendingDeletionFolders(const std::filesystem::path& data_root);
 
 	struct WorkspaceFolderRecoveryChat
 	{
@@ -160,6 +257,8 @@ namespace uam
 	/// move, so an interruption between the two writes never leaves a saved chat naming an unsaved workspace.
 	/// The hook runs between those writes so tests can inspect the files an interruption would leave.</summary>
 	bool MigrateWorkspaceFolderOwnership(AppState& app, const std::function<void()>& between_saves_for_tests = {});
+	/// <summary>Finishes a deletion an earlier run left behind. False means something is still pending: app.pending_deletion
+	/// names it, its record is kept for the next try, and UAM starts normally without the deleted items.</summary>
 	bool RecoverPendingDeletionTransaction(AppState& app);
 	bool BranchFromMessageAndRetry(AppState& app, const std::string& source_chat_id, int message_index, const std::optional<std::string>& replacement_content, std::string* branch_id_out = nullptr, std::string* error_out = nullptr, const std::optional<std::string>& operation_id = std::nullopt, std::string* warning_out = nullptr, const std::optional<std::vector<std::string>>& retained_attachment_ids = std::nullopt, const ChatSession* prepared_source = nullptr, const ChatSession* prepared_existing_branch = nullptr, uam::PreparedBranchOriginals* prepared_originals = nullptr, const std::optional<std::vector<std::string>>& retained_markdown_store_files = std::nullopt, bool select_chat = true, bool regenerate = true);
 	/// Companion callers retain their explicit selection/regeneration controls.

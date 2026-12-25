@@ -412,6 +412,7 @@ const ProviderCliPolicy* OpenCodeCliProviderRuntime::CliVersionPolicy() const
 		.executable_name = "opencode",
 		.version_probe_command = "opencode --version",
 		.homebrew_package = "opencode",
+		.self_update_command = "opencode upgrade",
 		.preferred_version = "latest",
 		.fallback_version = "1.18.15",
 		.minimum_version = uam::opencode::kAcpPermissionMediationMinimumVersion,

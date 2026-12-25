@@ -111,7 +111,11 @@ export function RepositoryDiffDialog({
           ) : diff.length === 0 ? (
             <div className="p-6 text-center text-sm" style={{ color: 'var(--text-2)' }}>No textual diff is available for this file.</div>
           ) : (
-            <UnifiedDiff key={`${chatId}:${file.path}:${comparisonRef ?? ""}`} diff={diff} path={file.path} layout={shownLayout} />
+            <>
+              {/* Native replaces each byte that is not UTF-8 with U+FFFD, so the text shown is not exactly the file's. */}
+              {diff.includes('\uFFFD') && <div className="m-3 shrink-0"><Notice tone="warning" dismissible={false}>Some characters in this file are not UTF-8 and are shown as �. A copied patch may not apply to those lines.</Notice></div>}
+              <UnifiedDiff key={`${chatId}:${file.path}:${comparisonRef ?? ""}`} diff={diff} path={file.path} layout={shownLayout} />
+            </>
           )}
         </div>
     </Dialog>

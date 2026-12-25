@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { InlineSubagentGroup } from './InlineSubagentGroup'
 import { HtmlViewCard } from './HtmlViewCard'
 import { groupInlineSubagents, isInlineSubagentLaunch, managedLaunchRunId } from './inlineSubagents'
@@ -9,8 +10,10 @@ import { SubagentGroup, subagentState } from './SubagentGroup'
 import { isManagedSubagentTool } from './managedSubagents'
 import { ImageAttachmentPreview } from './ImageAttachmentPreview'
 import { ContextChip, type ContextChipKind } from './ContextChip'
-import { MarkdownContent } from '../markdown/Markdown'
-import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import { MarkdownContent, MessageSkillTokensContext } from '../markdown/Markdown'
+import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { findSkillTokens, sameSkillPath } from '../../utils/skillTokens'
+import type { MarkdownStoreEntry } from '../../types/markdownStore'
 import { useAppStore } from '../../store/useAppStore'
 import type {
   AcpPendingPermission,
@@ -84,7 +87,7 @@ function NativeSubAgentHistory({ sourceChatId, tool }: { sourceChatId: string; t
     state.acpBindingBySessionId[sourceChatId]?.providerId || DEFAULT_PROVIDER_ID
   )
   const providers = useAppStore((state) => state.providers)
-  const session = useAppStore((state) => state.sessions.find((candidate) => candidate.id === chatId))
+  const session = useAppStore((state) => sessionById(state.sessions, chatId))
   const messages = useAppStore((state) => state.messages[chatId]) ?? []
   const historyStartIndex = useAppStore((state) => state.historyStartIndexBySessionId[chatId] ?? 0)
   const selectedTool = messages.find((message) => message.id === selectedToolRef?.messageId)
@@ -227,7 +230,7 @@ function NativeSubAgentHistory({ sourceChatId, tool }: { sourceChatId: string; t
       {messages.length === 0 && <div className="text-xs" style={{ color: 'var(--text-3)' }}>No messages recorded.</div>}
       {messages.map((message) => (
         <article key={message.id} className="space-y-2" style={{ borderLeft: '2px solid var(--border-bright)', paddingLeft: 10 }}>
-          <div className="text-[10px] uppercase" style={{ color: 'var(--text-3)' }}>{message.role}</div>
+          <div className="uam-label">{message.role}</div>
           <PersistedMessageContent
             message={message}
             workingMode={workingDisplayMode}
@@ -378,13 +381,13 @@ export function PlanBlock({
       style={{
         border: '1px solid color-mix(in srgb, var(--blue) 42%, var(--border))',
         borderLeft: '4px solid var(--blue)',
-        borderRadius: 6,
+        borderRadius: 'var(--r-sm)',
         background: 'color-mix(in srgb, var(--blue) 9%, var(--surface))',
         color: 'var(--text)',
         padding: 10,
       }}
     >
-      <div className="flex items-center gap-2 text-[11px] font-semibold" style={{ color: 'var(--text)' }}>
+      <div className="flex items-center gap-2 text-xs font-semibold" style={{ color: 'var(--text)' }}>
         <span>Plan</span>
       </div>
       {planSummary && <MarkdownContent content={planSummary} />}
@@ -405,17 +408,10 @@ export function PlanBlock({
           <Tooltip label={actionsDisabled ? disabledTitle : 'Approve plan'}>
             <Button
               size="sm"
-              className="h-7 px-3 text-[11px] font-medium"
+              variant="primary"
               disabled={actionsDisabled}
               // Radix tooltips don't fire on disabled buttons; native title carries the reason.
               title={actionsDisabled ? disabledTitle : undefined}
-              style={{
-                borderRadius: 6,
-                border: '1px solid color-mix(in srgb, var(--green) 52%, var(--border-bright))',
-                background: actionsDisabled ? 'var(--surface-up)' : 'color-mix(in srgb, var(--green) 16%, var(--surface-up))',
-                color: actionsDisabled ? 'var(--text-3)' : 'var(--text)',
-                opacity: actionsDisabled ? 0.65 : 1,
-              }}
               onClick={() => {
                 if (!actionsDisabled) onApprove?.()
               }}
@@ -426,16 +422,9 @@ export function PlanBlock({
           <Tooltip label={actionsDisabled ? disabledTitle : 'Deny plan'}>
             <Button
               size="sm"
-              className="h-7 px-3 text-[11px] font-medium"
               disabled={actionsDisabled}
+              // Radix tooltips don't fire on disabled buttons; native title carries the reason.
               title={actionsDisabled ? disabledTitle : undefined}
-              style={{
-                borderRadius: 6,
-                border: '1px solid color-mix(in srgb, var(--red) 48%, var(--border-bright))',
-                background: actionsDisabled ? 'var(--surface-up)' : 'color-mix(in srgb, var(--red) 12%, var(--surface-up))',
-                color: actionsDisabled ? 'var(--text-3)' : 'var(--text)',
-                opacity: actionsDisabled ? 0.65 : 1,
-              }}
               onClick={() => {
                 if (!actionsDisabled) onDeny?.()
               }}
@@ -518,16 +507,16 @@ export function GoalReviewBlock({ review }: { review: GoalReviewDecision }) {
       style={{
         border: '1px solid color-mix(in srgb, var(--purple) 44%, var(--border))',
         borderLeft: '4px solid var(--purple)',
-        borderRadius: 6,
+        borderRadius: 'var(--r-sm)',
         background: 'color-mix(in srgb, var(--purple) 10%, var(--surface))',
         color: 'var(--text)',
         padding: 10,
       }}
     >
-      <div className="flex items-center gap-2 text-[11px] font-semibold">
+      <div className="flex items-center gap-2 text-xs font-semibold">
         <span>Goal Review</span>
         <span
-          className="ml-auto inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] uppercase"
+          className="ml-auto inline-flex items-center gap-1 rounded-sm px-1.5 py-0.5 uam-label"
           style={{
             border: `1px solid color-mix(in srgb, ${decision.color} 48%, var(--border))`,
             color: decision.color,
@@ -567,7 +556,7 @@ export function GoalReviewBlock({ review }: { review: GoalReviewDecision }) {
   )
 }
 
-/** Static transcript divider for an interrupted, unsent or stopped response. */
+/** Static transcript divider for an interrupted, unsent or stopped response, or a reply that began in a new provider session. */
 export function InterruptedDivider({ label }: { label: string }) {
   return <div className="conversation-interrupted"><CircleAlert size={12} aria-hidden /><span>{label}</span></div>
 }
@@ -666,8 +655,9 @@ export function PersistedMessageBlocksContent({
             onSelectTool={id => onSelectTool(message.id, id)} />} />
         if (launchesOnly) return null
         const block = entry.entry
-        if (block.type === 'html_view') return <HtmlViewCard key={`html-view-${block.requestId}`} viewId={block.requestId} title={block.title} html={block.text} />
+        if (block.type === 'html_view') return <HtmlViewCard key={`html-view-${block.requestId}`} title={block.title} html={block.text} />
         if (block.type === 'context_compaction_summary') return null
+        if (block.type === 'session_replaced') return <InterruptedDivider key={`session-replaced-${index}`} label={block.text} />
         if (block.type === 'context_compaction' || block.type === 'context_compaction_interrupted') return <CompactionSeparator key={`compaction-${index}`} summary={block.text} tokensBefore={block.tokensBefore} tokensAfter={block.tokensAfter} interrupted={block.type === 'context_compaction_interrupted'} />
         if (block.type === 'assistant_text') {
           if (!block.text.trim()) return null
@@ -745,6 +735,31 @@ export function PersistedMessageBlocksContent({
   )
 }
 
+const NO_MESSAGE_SKILLS: readonly MarkdownStoreEntry[] = []
+const NO_INLINE_SKILL_IDS: ReadonlySet<string> = new Set()
+
+/** The library skills a sent user message carried, and which of its skill attachments it wrote inline as /command. */
+function useInlineMessageSkills(message: Message): { skills: readonly MarkdownStoreEntry[]; inlineSkillAttachmentIds: ReadonlySet<string> } {
+  const catalog = useAppStore((state) => state.markdownStoreEntries)
+  const attachments = message.attachments
+  const content = message.content
+  const isUser = message.role === 'user'
+  return useMemo(() => {
+    const skillAttachments = isUser ? (attachments ?? []).filter((attachment) => attachment.type === 'markdown-store') : []
+    if (skillAttachments.length === 0 || catalog.length === 0) return { skills: NO_MESSAGE_SKILLS, inlineSkillAttachmentIds: NO_INLINE_SKILL_IDS }
+    const pairs = skillAttachments.flatMap((attachment) => {
+      const entry = catalog.find((candidate) => sameSkillPath(candidate.filePath, attachment.path ?? attachment.id))
+      return entry ? [{ attachment, entry }] : []
+    })
+    const skills = pairs.map(({ entry }) => entry)
+    const written = new Set(findSkillTokens(content, skills).map((token) => token.entry.filePath))
+    return {
+      skills: skills.filter((entry) => written.has(entry.filePath)),
+      inlineSkillAttachmentIds: new Set(pairs.filter(({ entry }) => written.has(entry.filePath)).map(({ attachment }) => attachment.id)),
+    }
+  }, [attachments, catalog, content, isUser])
+}
+
 export function PersistedMessageContent({
   message,
   disclosureState,
@@ -800,7 +815,9 @@ export function PersistedMessageContent({
     ...(planSummary || planEntries.length ? [{ type: 'plan' as const }] : []),
   ] : blocks
   const imageAttachments = omitImages ? [] : (message.attachments ?? []).filter(isImageAttachment)
-  const attachments = (message.attachments ?? []).filter((attachment) => !isImageAttachment(attachment))
+  const { skills, inlineSkillAttachmentIds } = useInlineMessageSkills(message)
+  // A skill written inline as /command shows as a pill in the text, not again as a chip below it.
+  const attachments = (message.attachments ?? []).filter((attachment) => !isImageAttachment(attachment) && !inlineSkillAttachmentIds.has(attachment.id))
   const goalReview = goalReviewForMessage(message)
   const workedSeconds = (message.processingTimeMs ?? 0) / 1000
 
@@ -833,7 +850,7 @@ export function PersistedMessageContent({
     return (
       <div className="space-y-2">
         <AttachmentList attachments={imageAttachments} chatId={attachmentChatId} nativeMessageIndex={message.nativeMessageIndex} previews={!passive} />
-        {goalReview ? <GoalReviewBlock review={goalReview} /> : <MarkdownContent content={message.content} chips={message.role === 'assistant'} />}
+        {goalReview ? <GoalReviewBlock review={goalReview} /> : <MessageSkillTokensContext.Provider value={skills}><MarkdownContent content={message.content} chips={message.role === 'assistant'} /></MessageSkillTokensContext.Provider>}
         <AttachmentList attachments={attachments} chatId={attachmentChatId} nativeMessageIndex={message.nativeMessageIndex} previews={!passive} />
       </div>
     )
@@ -869,7 +886,7 @@ export function PersistedMessageContent({
           />
         </>
       )}
-      {message.content.trim() && (goalReview ? <GoalReviewBlock review={goalReview} /> : <MarkdownContent content={message.content} chips={message.role === 'assistant'} />)}
+      {message.content.trim() && (goalReview ? <GoalReviewBlock review={goalReview} /> : <MessageSkillTokensContext.Provider value={skills}><MarkdownContent content={message.content} chips={message.role === 'assistant'} /></MessageSkillTokensContext.Provider>)}
       <PlanBlock
         summary={planSummary}
         entries={planEntries}
@@ -1037,8 +1054,9 @@ export const TurnTimelineContent = memo(function TurnTimelineContent({
           onSelectTool={onSelectTool} renderNative={tools => <NativeSubagentTools active={active} tools={tools} sourceChatId={sourceChatId}
             onSelectTool={onSelectTool} />} />
         const event = entry.entry
-        if (event.type === 'html_view') return <HtmlViewCard key={`html-view-${event.requestId}`} viewId={event.requestId} title={event.title} html={event.text} />
+        if (event.type === 'html_view') return <HtmlViewCard key={`html-view-${event.requestId}`} title={event.title} html={event.text} />
         if (event.type === 'context_compaction_summary') return null
+        if (event.type === 'session_replaced') return <InterruptedDivider key={`session-replaced-${index}`} label={event.text} />
         if (event.type === 'context_compaction' || event.type === 'context_compaction_interrupted') return <CompactionSeparator key={`compaction-${index}`} summary={event.text} tokensBefore={event.tokensBefore} tokensAfter={event.tokensAfter} interrupted={event.type === 'context_compaction_interrupted'} />
         if (event.type === 'assistant_text') {
           if (!traceExpanded && index !== lastAssistantEventIndex) return null

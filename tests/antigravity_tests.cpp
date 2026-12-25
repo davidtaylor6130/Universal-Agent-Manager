@@ -448,7 +448,7 @@ namespace
 		chat.provider_id = session.provider_id = "gemini-cli";
 		session.protocol_kind = "gemini-acp";
 		chat.active_goal_id.clear(); chat.goals.clear();
-		chat.memory_enabled = false;
+		chat.memory_enabled = false; chat.memory_level = "off";
 		fixture.app.provider_profiles = {ProviderProfileStore::DefaultGeminiProfile()};
 		fixture.app.settings.central_provider_configuration.enabled = false;
 		fixture.app.settings.central_provider_configuration.uam_control_enabled = false;
@@ -783,7 +783,7 @@ UAM_TEST(AntigravityPrivateReviewerRepairRetainsIdentityAndAccountsUsage)
 	fixture.app.settings.central_provider_configuration.uam_control_enabled = false;
 	fixture.app.settings.computer_use_globally_enabled = false;
 	fixture.Chat().uam_control_enabled = fixture.Chat().computer_use_enabled = false;
-	fixture.Chat().memory_enabled = false;
+	fixture.Chat().memory_enabled = false; fixture.Chat().memory_level = "off";
 	fixture.Prepare();
 	ControlledNativeInput input(session);
 	session.running = session.initialized = true;

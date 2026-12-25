@@ -10,7 +10,7 @@
   height: 26px;
   padding: 0 9px 0 6px;
   border: 1px solid var(--border);
-  border-radius: 999px;
+  border-radius: var(--r-full);
   background: var(--surface-up);
   color: var(--text-2);
   font-size: var(--fs-xs);

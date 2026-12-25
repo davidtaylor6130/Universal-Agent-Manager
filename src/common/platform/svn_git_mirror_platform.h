@@ -1,11 +1,13 @@
 #pragma once
 
 // Operating-system pieces of the SVN Git mirror (#521): a synced write, an exclusive lock on a file that the system
-// releases when the process ends, and the person's Subversion configuration folder.
+// releases when the process ends, whether a process that names the mirror still runs, and the person's Subversion
+// configuration folder.
 
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <string>
 #include <string_view>
 
 #ifdef _WIN32
@@ -72,6 +74,24 @@ namespace uam::platform
 		int m_file = -1;
 #endif
 	};
+
+	/// True when a running process has `text` (plain ASCII, as `ps` escapes the rest) on its command line, or when the
+	/// process list cannot be read. Windows needs no list: a file a process still has open cannot be deleted there.
+	inline bool RunningCommandLineContains(std::string_view text)
+	{
+#ifdef _WIN32
+		(void)text;
+		return false;
+#else
+		FILE* list = popen("ps -A -ww -o args=", "r");
+		if (list == nullptr) return true;
+		std::string lines;
+		char buffer[4096];
+		for (std::size_t count = 0; (count = std::fread(buffer, 1, sizeof(buffer), list)) > 0;) lines.append(buffer, count);
+		(void)pclose(list);
+		return lines.empty() || lines.find(text) != std::string::npos;
+#endif
+	}
 
 	/// Where svn reads the person's configuration: %APPDATA%\Subversion on Windows, ~/.subversion elsewhere.
 	inline std::filesystem::path SubversionConfigDirectory()

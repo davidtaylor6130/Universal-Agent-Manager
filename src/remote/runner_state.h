@@ -28,10 +28,14 @@ namespace uam::remote
 	/// reach again to abort, or a desktop that ended) stays quiet this long.
 	inline constexpr std::int64_t kIdleUploadExpiryMs = 10 * 60 * 1000;
 
+	inline constexpr std::uintmax_t kMaxSpoolBytesPerStream = 1024ull * 1024ull * 1024ull;
+
 	class RunnerState
 	{
 	  public:
-		explicit RunnerState(std::uintmax_t max_spool_bytes_per_stream = 1024ull * 1024ull * 1024ull, std::shared_ptr<uam::usage::Collector> usage_history = {});
+		/// The spool folder is created inside `spool_root`: by default beside the executable on Windows and in the system temporary folder elsewhere.
+		explicit RunnerState(std::uintmax_t max_spool_bytes_per_stream = kMaxSpoolBytesPerStream, std::shared_ptr<uam::usage::Collector> usage_history = {},
+		                     std::filesystem::path spool_root = {});
 		~RunnerState();
 		RunnerState(const RunnerState&) = delete;
 		RunnerState& operator=(const RunnerState&) = delete;
@@ -41,7 +45,7 @@ namespace uam::remote
 		bool HasManagedProcesses();
 		/// <summary>Processes this helper started that have not exited yet, for every desktop connected to it. Retiring processes count until they exit.</summary>
 		std::uint32_t LiveProcessCount();
-		/// <summary>Removes sibling spools whose owning helper is provably gone. Call with the service endpoint lock held; failures are tolerated.</summary>
+		/// <summary>Removes spools whose owning helper is provably gone, beside this one and in the system temporary folder older helpers used. Call with the service endpoint lock held; failures are tolerated.</summary>
 		void RemoveOrphanedSpools();
 		/// <summary>Call after a response frame was written: a written exit report stops the exit counting as owed.</summary>
 		void ConfirmResponseDelivered(const nlohmann::json& request, const nlohmann::json& response);
@@ -69,7 +73,7 @@ namespace uam::remote
 			std::uintmax_t stderr_offset = 0;
 			std::uintmax_t stdout_base_cursor = 0;
 			std::uintmax_t stderr_base_cursor = 0;
-			std::uintmax_t max_spool_bytes = 1024ull * 1024ull * 1024ull;
+			std::uintmax_t max_spool_bytes = kMaxSpoolBytesPerStream;
 			std::uint64_t input_sequence = 0;
 			std::uint64_t input_digest = 0;
 			std::size_t input_size = 0;
@@ -137,6 +141,8 @@ namespace uam::remote
 		friend struct RunnerStateRetirementTestAccess;
 		void SweepExpiredTransientProcesses();
 		void SweepIdleUploads(std::int64_t now);
+		/// <summary>Creates the private spool folder with its owner lock, again if something removed it. Call with m_stateMutex held.</summary>
+		bool EnsureSpoolDirectory();
 		std::mutex m_stateMutex;
 		std::shared_ptr<uam::usage::Collector> m_usageHistory;
 		std::mutex m_memoryMutex;

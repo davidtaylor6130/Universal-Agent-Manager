@@ -43,7 +43,7 @@ namespace
 			chat.native_session_id = "data-only-saved-native-session";
 			chat.routing_mode = "automatic";
 			chat.model_id = "data-only-image-model";
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.small_model_mode = true;
 			chat.messages = {{.role = MessageRole::User, .content = "Retry the retained image.", .created_at = "2026-10-23T12:00:01Z", .interrupted = true, .acp_prompt_not_sent = true}};
 			chat.messages.back().markdown_store_files = {"captured-skill.md"};
@@ -171,7 +171,7 @@ namespace
 			chat.workspace_directory = temp.root.string();
 			chat.branch_root_chat_id = "private-source";
 			chat.approval_mode.clear();
-			chat.memory_enabled = false;
+			chat.memory_enabled = false; chat.memory_level = "off";
 			chat.svn_update_pending = true;
 			chat.messages = {
 			    {.role = MessageRole::User, .content = "Earlier delivered input", .created_at = "2026-10-15T00:00:01Z"},
@@ -1041,7 +1041,7 @@ UAM_TEST(AcpReferencedRetryExecFailureRetainsNativeHistoryAndRecoveryProjection)
 	value.execution_host_id = "local";
 	value.workspace_directory = temp.root.string();
 	value.native_session_id = "0194c9a0-1111-7111-8111-111111111111";
-	value.memory_enabled = false;
+	value.memory_enabled = false; value.memory_level = "off";
 	// A real update-only preparation/save boundary; disabled VCS performs no commands.
 	value.svn_update_pending = true;
 	value.messages = {{.role = MessageRole::User, .content = std::string(251, 'r'),

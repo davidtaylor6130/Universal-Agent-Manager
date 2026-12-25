@@ -25,8 +25,17 @@ namespace uam
 		std::size_t LastScanChatCountForTests() const { return m_lastScanChatCount; }
 		static bool SetControlState(AppState& app, const std::string& chat_id, std::string_view state,
 		    std::string* error = nullptr);
+		/// A new user message also lets the agent ask again about apps denied for the last one; an automatic turn does not.
 		static bool PersistTrustedTask(AppState& app, const std::string& chat_id,
-		    std::string_view prompt, std::string* error = nullptr);
+		    std::string_view prompt, std::string* error = nullptr, bool new_message = true);
+		/// <summary>Saves the user's answer to the chat's open app request. Allow lasts until Computer Use is stopped,
+		/// Deny until the user's next message.</summary>
+		static bool AnswerApplicationRequest(AppState& app, const std::string& chat_id, std::string_view request_id,
+		    bool allow, std::string* error = nullptr);
+		/// <summary>Lets the agent ask again about apps the user denied, because the user has sent another message.</summary>
+		static bool ForgetDeniedApplications(const AppState& app, const std::string& chat_id);
+		/// <summary>Drops the chat's open app request, so its card goes and the waiting tool call returns.</summary>
+		static void WithdrawApplicationRequest(AppState& app, const std::string& chat_id);
 	  private:
 		struct Scan;
 		std::future<std::shared_ptr<Scan>> m_scan;

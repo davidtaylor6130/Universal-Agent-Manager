@@ -170,7 +170,7 @@ describe('SSH routing repository matching', () => {
     act(() => document.body.querySelector<HTMLButtonElement>('[aria-label="Choose a different folder for Source on Server A"]')!.click())
     expect(document.body.querySelector<HTMLInputElement>('[aria-label="Select Source"]')!.checked).toBe(true)
     choose('[aria-label="Remote folder for Source on Server A"]', 'Remote checkout')
-    act(() => buttonsNamed('Map 1')[0].click())
+    act(() => buttonsNamed('Map folder')[0].click())
     expect(document.body.querySelector('.uam-rt-map-row')?.textContent).toContain('Chosen')
     expect(document.body.querySelector('.uam-rt-map-row')?.textContent).toContain('/picked')
     await act(async () => buttonsNamed('Save routing')[0].click())

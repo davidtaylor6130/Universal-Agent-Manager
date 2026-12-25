@@ -10,6 +10,7 @@ import type { CppChat, CppMessage } from '../../store/cpp/types'
 import { captureContextReference, formatContextReferences } from '../../utils/contextReferences'
 import { readChatComposerDraft, removeComposerDrafts, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { outgoingScope, readOutgoingAttempts, resetOutgoingPresentation } from '../../utils/outgoingMessagePresentation'
+import { composerInput, inputValue, setInputValue } from '../../test/composerInput'
 
 vi.mock('../chat/ManagedSubagentPanel', () => ({ ManagedSubagentPanel: () => null }))
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -59,9 +60,9 @@ describe('ChatView exact outgoing action identity', () => {
     await act(async () => button.click())
   }
   const enter = async (text: string) => {
-    const textarea = host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+    const textarea = composerInput(host)!
     await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, text)
+      setInputValue(textarea, text)
       textarea.dispatchEvent(new Event('input', { bubbles: true }))
     })
   }
@@ -202,7 +203,7 @@ describe('ChatView exact outgoing action identity', () => {
     if (departure === 'recreated-chat') {
       expect(readOutgoingAttempts(scope(newBirth))).toEqual([])
       expect(host.querySelector('[data-outgoing-message]')).toBeNull()
-      expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('New incarnation draft')
+      expect(inputValue(composerInput(host))).toBe('New incarnation draft')
     }
     expect(sends()).toHaveLength(1); noNativeReplay()
   })
@@ -235,7 +236,7 @@ describe('ChatView exact outgoing action identity', () => {
     await enter('A newer unrelated draft')
     act(() => writeChatComposerDraft(ID, { ...readChatComposerDraft(ID), text: 'A newer unrelated draft', references: [reference, later] }))
     await act(async () => callbacks[0].ack())
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('A newer unrelated draft')
+    expect(inputValue(composerInput(host))).toBe('A newer unrelated draft')
     act(() => window.dispatchEvent(new Event('pagehide')))
     expect(readChatComposerDraft(ID)).toMatchObject({ text: 'A newer unrelated draft', references: [later] })
     expect(sends()).toHaveLength(1); noNativeReplay()
@@ -260,7 +261,7 @@ describe('ChatView exact outgoing action identity', () => {
     expect(sends()[0].payload).toMatchObject({ text: 'Do not proceed with this plan. Please revise it before making changes.', attachments: [], markdownStoreFiles: [], steerNow: false })
     expect(readOutgoingAttempts(scope())[0].actionCorrelationId).toBe(sends()[0].requestId)
     await act(async () => callbacks[0].ack())
-    expect(host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('Independent composer draft')
+    expect(inputValue(composerInput(host))).toBe('Independent composer draft')
     expect(readChatComposerDraft(ID)).toEqual(independent)
     expect(sends()).toHaveLength(1); noNativeReplay()
   })

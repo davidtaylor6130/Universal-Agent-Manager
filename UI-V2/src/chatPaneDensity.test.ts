@@ -6,7 +6,7 @@ const styles = source('./index.css')
 const mainPanel = source('./components/layout/MainPanel.tsx')
 const chatView = source('./components/views/ChatView.tsx')
 // The composer input moved out of ChatView so keystrokes re-render only it (#1025).
-const composerInput = source('./components/chat/ComposerDraftTextarea.tsx')
+const composerInput = source('./components/chat/ComposerRichInput.tsx')
 const inlineQueue = source('./components/chat/InlinePromptQueue.tsx')
 
 describe('multi-pane density contract', () => {
@@ -26,11 +26,12 @@ describe('multi-pane density contract', () => {
   })
 
   it('lets the composer shrink to one line and grow natively to its cap', () => {
-    expect(composerInput).toContain('rows={1}')
-    expect(styles).toMatch(/\.uam-composer-textarea\s*\{[^}]*field-sizing:\s*content/s)
-    expect(styles).toMatch(/\.uam-composer-textarea\s*\{[^}]*min-height:\s*40px/s)
-    expect(styles).toMatch(/\.uam-composer-textarea\s*\{[^}]*max-height:\s*160px/s)
-    expect(styles).not.toMatch(/\.uam-chat-pane\[data-multi-pane="true"\] \.uam-composer-textarea\s*\{[^}]*(?:^|[;{]\s*)height\s*:/s)
+    // A contenteditable block grows with its content by itself; the cap makes it scroll.
+    expect(styles).toMatch(/\.uam-composer-input\s*\{[^}]*min-height:\s*40px/s)
+    expect(styles).toMatch(/\.uam-composer-input\s*\{[^}]*max-height:\s*160px/s)
+    expect(styles).toMatch(/\.uam-composer-input\s*\{[^}]*overflow-y:\s*auto/s)
+    expect(styles).not.toMatch(/\.uam-composer-input\s*\{[^}]*(?:^|[;{]\s*)height\s*:/s)
+    expect(styles).not.toMatch(/\.uam-chat-pane\[data-multi-pane="true"\] \.uam-composer-input\s*\{[^}]*(?:^|[;{]\s*)height\s*:/s)
   })
 
   it('keeps pane identity colour visible without requiring focus', () => {
@@ -49,7 +50,7 @@ describe('multi-pane density contract', () => {
     expect(chatView).toContain('uam-turn-starting')
     expect(chatView).toContain('<InlinePromptQueue')
     expect(inlineQueue).toContain('uam-queued-prompt')
-    expect(composerInput).toContain('uam-composer-textarea')
+    expect(composerInput).toContain('uam-composer-input')
     expect(chatView).toContain('role="status"')
     expect(inlineQueue).toContain('aria-label="Queued prompt"')
     expect(inlineQueue).toContain('role="status"')

@@ -1,5 +1,9 @@
 #include "test_harness.h"
 #include "app/execution_routing_service.h"
+#include "app/host_admission_integration.h"
+#include "common/runtime/acp/acp_session_internal.h"
+#include "common/runtime/acp/compute_pool_gate.h"
+#include "common/runtime/terminal/terminal_launch.h"
 #include "common/config/provider_availability.h"
 
 #include <atomic>
@@ -522,6 +526,104 @@ UAM_TEST(ProviderSwitchKeepsAnAutomaticAssignmentAdmissibleForTheNewProvider)
 	UAM_ASSERT_EQ(after.status, uam::ExecutionRoutingStatus::Assigned);
 	UAM_ASSERT_EQ(after.assignment.host_id, std::string("remote"));
 	UAM_ASSERT_EQ(after.assignment.provider_configuration_identity, uam::ExecutionRoutingProviderIdentity(app, claude, host.id));
+}
+
+namespace
+{
+	/// Background work holds both of this computer's background places, so the repository check may not start.
+	void FillLocalBackgroundBudget(uam::AppState& app)
+	{
+		app.host_admission = std::make_shared<uam::host_admission::HostAdmission>();
+		uam::RefreshHostAdmission(app, uam::GetAppTimeSeconds());
+		for (const std::string& key : {std::string("memory:one"), std::string("memory:two")})
+		{
+			uam::host_admission::Request job;
+			job.key = key;
+			job.host_id = "local";
+			job.work_class = uam::host_admission::WorkClass::Background;
+			job.hold = true;
+			job.now_s = uam::GetAppTimeSeconds();
+			UAM_ASSERT(app.host_admission->Admit(job).admitted);
+		}
+	}
+
+	const std::string kHeldRepositoryCheck = "The repository check before this start is held. Waiting for this computer (background 2/2).";
+}
+
+UAM_TEST(RoutedLaunchHeldByBackgroundLimitsSaysWhyAndRunAnywayStartsTheCheck)
+{
+	TempDir temp("uam-routing-held-check");
+	uam::AppState app;
+	ConfigureRoutingFixture(app, temp.root);
+	app.settings.execution_routing.hosts.front().workspace_mappings.clear();
+	ChatSession& chat = app.chats.front();
+	chat.workspace_isolation_kind.clear(); // No worktree to prepare first.
+	app.repository_route_workspaces = uam::CaptureRepositoryRouteWorkspaces(app.folders, app.settings.execution_hosts);
+	for (uam::RepositoryRouteWorkspace& workspace : app.repository_route_workspaces)
+		workspace.repository = uam::RepositoryRouteIdentity{"git", "github.com/Owner/Repo", ""};
+	app.repository_route_data_root = app.data_root;
+	app.repository_route_observed_at_s = uam::GetAppTimeSeconds();
+	UAM_ASSERT_EQ(uam::AdmitExecutionRouting(app, chat).status, uam::ExecutionRoutingStatus::Assigned);
+	UAM_ASSERT_EQ(chat.execution_host_id, std::string("remote"));
+	app.repository_route_observed_at_s -= 31.0;
+	FillLocalBackgroundBudget(app);
+
+	std::string message;
+	UAM_ASSERT_EQ(uam::PrepareRepositoryRouteLaunch(app, chat, message), uam::RepositoryRouteLaunchState::Held);
+	UAM_ASSERT_EQ(message, kHeldRepositoryCheck);
+
+	app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
+	uam::AcpSessionState& session = *app.acp_sessions.back();
+	session.chat_id = chat.id;
+	session.provider_id = chat.provider_id;
+	UAM_ASSERT(uam::acp_detail::StartAcpProcessForChat(app, session, chat));
+	UAM_ASSERT(session.reconnect_pending && !session.running);
+	const auto wait = [&app]() { return uam::StateSerializer::Serialize(app).at("chats").front().at("acpSession").at("computePoolWait"); };
+	UAM_ASSERT_EQ(wait().at("message").get<std::string>(), kHeldRepositoryCheck);
+	UAM_ASSERT(wait().at("runAnyway").get<bool>());
+
+	(void)app.host_admission->Release("turn:" + chat.id); // The computer has one place, which the structured start holds.
+	uam::CliTerminalState terminal;
+	terminal.attached_chat_id = chat.id;
+	UAM_ASSERT(uam::StartCliTerminalForChat(app, terminal, chat, 24, 80));
+	UAM_ASSERT_EQ(terminal.host_admission_wait, kHeldRepositoryCheck);
+	UAM_ASSERT(terminal.host_admission_run_anyway_offered && terminal.should_launch);
+	UAM_ASSERT(app.repository_route_refresh == nullptr);
+
+	UAM_ASSERT(uam::compute_pools::RunHeldWorkAnyway(app, chat.id));
+	// The click starts the check; it does not lift the limit of the computer the turn runs on.
+	UAM_ASSERT(!session.host_admission_run_anyway && !terminal.host_admission_run_anyway);
+	UAM_ASSERT(uam::acp_detail::StartAcpProcessForChat(app, session, chat));
+	UAM_ASSERT(app.repository_route_refresh != nullptr);
+	UAM_ASSERT_EQ(wait().at("message").get<std::string>(), std::string("Checking that the assigned checkout is still the same repository."));
+	UAM_ASSERT(!wait().at("runAnyway").get<bool>());
+}
+
+UAM_TEST(RoutingWaitForAFirstComputerNamesAHeldRepositoryCheckAndRunAnywayStartsIt)
+{
+	TempDir temp("uam-routing-held-first-check");
+	uam::AppState app;
+	ConfigureRoutingFixture(app, temp.root);
+	app.settings.execution_routing.hosts.front().workspace_mappings.clear();
+	ChatSession& chat = app.chats.front();
+	FillLocalBackgroundBudget(app);
+	uam::CliTerminalState terminal;
+	terminal.attached_chat_id = chat.id;
+	UAM_ASSERT(uam::StartCliTerminalForChat(app, terminal, chat, 24, 80));
+	UAM_ASSERT_EQ(app.execution_routing_waits.at(chat.id), kHeldRepositoryCheck);
+	UAM_ASSERT_EQ(terminal.host_admission_wait, kHeldRepositoryCheck);
+	UAM_ASSERT(terminal.host_admission_run_anyway_offered);
+	UAM_ASSERT(app.repository_route_refresh == nullptr);
+
+	terminal.attached_chat_id = chat.id;
+	app.cli_terminals.push_back(std::make_unique<uam::CliTerminalState>(std::move(terminal)));
+	uam::CliTerminalState& view = *app.cli_terminals.back();
+	UAM_ASSERT(uam::compute_pools::RunHeldWorkAnyway(app, chat.id));
+	UAM_ASSERT(!view.host_admission_run_anyway);
+	UAM_ASSERT(app.repository_route_refresh != nullptr);
+	UAM_ASSERT(uam::StartCliTerminalForChat(app, view, chat, 24, 80));
+	UAM_ASSERT(uam::RepositoryCheckHeldForRouting(app, chat.id).empty());
+	UAM_ASSERT(view.host_admission_wait.empty() && !view.host_admission_run_anyway_offered);
 }
 
 UAM_TEST(ExecutionRoutingSettingsRoundTripAndInvalidInputAreAtomic)

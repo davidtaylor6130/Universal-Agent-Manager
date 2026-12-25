@@ -1,3 +1,4 @@
+import { sessionById } from '../../utils/sessionIndex'
 import { readChatGridLayout } from '../../utils/chatGridStorage'
 import { useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { Bot, CircleDashed, Square, Users } from 'lucide-react'
@@ -65,7 +66,7 @@ function ManagedPanelContent({ sourceChatId, runId = '', catalogue = false, view
   const [stale, setStale] = useState(false)
   const [open, setOpen] = useState(true)
   const parentActive = useAppStore(state => Boolean(state.acpBindingBySessionId[sourceChatId]?.processing || state.cliBindingBySessionId[sourceChatId]?.processing))
-  const managedRevision = useAppStore(state => state.sessions.find(session => session.id === sourceChatId)?.managedSubagentRevision ?? 0)
+  const managedRevision = useAppStore(state => sessionById(state.sessions, sourceChatId)?.managedSubagentRevision ?? 0)
   const evidenceSelector = useMemo(() => managedParentEvidenceSelector(sourceChatId), [sourceChatId])
   const managedEvidence = useAppStore(evidenceSelector)
   const userEvidence = managedEvidence.split('\0')[0]

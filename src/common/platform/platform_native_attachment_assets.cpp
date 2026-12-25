@@ -298,6 +298,10 @@ namespace uam::native_assets
 				if (!ok && error.empty()) error = "Failed to write and sync native original or receipt.";
 				return ok;
 			}
+			void Remove(const std::string& name) noexcept
+			{
+				if (Current()) DeleteFileW((m_path / name).c_str());
+			}
 			bool Read(const std::string& name, std::size_t cap, std::string& bytes, std::stop_token cancel, std::string& error) const
 			{
 				if (!Current()) return Fail(error, "Native asset directory ownership changed.");
@@ -443,6 +447,10 @@ namespace uam::native_assets
 				const bool closed = close(fd) == 0;
 				file.fd = -1;
 				return synced && closed && Current() ? true : Fail(error, "Native original sync or directory validation failed.");
+			}
+			void Remove(const std::string& name) noexcept
+			{
+				if (Current()) unlinkat(m_fds.back(), name.c_str(), 0);
 			}
 			bool Read(const std::string& name, std::size_t cap, std::string& bytes, std::stop_token cancel, std::string& error) const
 			{
@@ -729,5 +737,67 @@ namespace uam::native_assets
 		}
 		catch (...) { result.bytes.clear(); Fail(result.error, "Native original read failed with an exception."); }
 		return result;
+	}
+
+	bool CopyOwned(const std::filesystem::path& source_root, const std::filesystem::path& destination_root, std::string_view owner,
+	    std::string_view key, std::string& error)
+	{
+		error.clear();
+		try
+		{
+			if (ReadOwned(destination_root, owner, key).ok) return true;
+			const ReadResult original = ReadOwned(source_root, owner, key);
+			if (!original.ok)
+			{
+				error = original.error;
+				return false;
+			}
+			Key parsed;
+			std::filesystem::path source_path, destination_path;
+			if (!ParseKey(key, parsed) || !ResolveRoot(source_root, source_path, error) || !ResolveRoot(destination_root, destination_path, error))
+				return error.empty() ? Fail(error, "Invalid native asset key.") : false;
+			const auto source = AssetFiles::Open(source_path, parsed.owner, parsed.generation, false, error);
+			std::string manifest;
+			if (!source || !source->Read("prepared.receipt", kReceiptLimit, manifest, {}, error)) return false;
+			// A generation left by an interrupted copy, or one holding another of its originals, is continued.
+			auto files = AssetFiles::Open(destination_path, parsed.owner, parsed.generation, true, error);
+			if (!files)
+			{
+				error.clear();
+				files = AssetFiles::Open(destination_path, parsed.owner, parsed.generation, false, error);
+			}
+			if (!files) return false;
+			const std::string attempted = Marker("attempted", {parsed.owner, parsed.generation, PublicationState::AttemptedUncertain});
+			std::string existing, ignored;
+			const bool admitted = files->Read("attempted.receipt", kReceiptLimit, existing, {}, ignored) && existing == attempted;
+			const bool declared = files->Read("prepared.receipt", kReceiptLimit, existing, {}, ignored) && existing == manifest;
+			if (admitted && !declared) return Fail(error, "The destination already holds a different native asset generation.");
+			// The file is named by its digest and just failed verification or is absent, so replacing it loses nothing.
+			const std::string name = parsed.digest + ".bin";
+			files->Remove(name);
+			if (!files->Write(name, [&](const Sink& append)
+			{
+				for (std::size_t offset = 0; offset < original.bytes.size(); offset += kChunk)
+					if (!append(std::string_view(original.bytes).substr(offset, kChunk))) return false;
+				return true;
+			}, error)) return false;
+			if (!declared)
+			{
+				files->Remove("prepared.receipt");
+				if (!WriteText(*files, "prepared.receipt", manifest, error)) return false;
+			}
+			if (!admitted)
+			{
+				// Last: readers accept this generation only once its attempt receipt exists.
+				if (!files->Sync(error)) return false;
+				files->Remove("attempted.receipt");
+				if (!WriteText(*files, "attempted.receipt", attempted, error)) return false;
+			}
+			if (!files->Sync(error)) return false;
+			const ReadResult copied = ReadOwned(destination_root, owner, key);
+			error = copied.error;
+			return copied.ok;
+		}
+		catch (...) { return Fail(error, "Native original copy failed with an exception."); }
 	}
 }

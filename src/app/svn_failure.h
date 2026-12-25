@@ -24,6 +24,9 @@ namespace uam
 	/// then `fallback`.</summary>
 	std::string SvnFailureMessage(const ProcessExecutionResult& result, std::string_view fallback, std::string_view workspace = {});
 
+	/// <summary>True when the server refused a commit because the working copy is older than its branch (E155011, E160028, E170004).</summary>
+	bool SvnFailureOutOfDate(const ProcessExecutionResult& result);
+
 	/// <summary>Logs a failure whose message is shown to a person. Only svn's own E/W lines (or UAM's first error line) are
 	/// written, never command output (a line counts as svn's only when it starts with svn's prefix, and output cut at the
 	/// capture limit is not read at all), with workspace and home paths shortened and URL user names removed, bounded, and

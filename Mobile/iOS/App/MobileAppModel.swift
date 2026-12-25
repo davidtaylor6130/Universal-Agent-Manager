@@ -22,6 +22,10 @@ final class MobileAppModel
     var refreshing = false
     var loadingHistory = false
     var busyActions: Set<String> = []
+    /// UAM Control answers the computer holds for confirmation on its own screen (HTTP 428), keyed by
+    /// confirmationKey, with the desktop's 5-minute deadline. Dropped at the deadline, when the pending
+    /// input disappears, or on connection change.
+    private(set) var awaitingDesktopConfirmation: [String: Date] = [:]
     var error: String?
     private(set) var managedChildReaderError: String?
     private(set) var connectionProblem: String?
@@ -52,6 +56,8 @@ final class MobileAppModel
     @ObservationIgnored private var client: CompanionClient?
     @ObservationIgnored private var generation = UUID()
     @ObservationIgnored private var messagesDigest = ""
+    /// The unread reply the loaded transcript is known to contain, until it is acknowledged.
+    @ObservationIgnored private var loadedAttentionRevision = ""
     @ObservationIgnored private var bootID = ""
     @ObservationIgnored private var stateRevision: Double?
     @ObservationIgnored private var fullRefreshCountdown = 0
@@ -238,6 +244,58 @@ final class MobileAppModel
         catch { await candidate.disconnect(); throw error }
     }
 
+    /// Edits a saved environment in place. A name-only change is saved directly; a new address or
+    /// token is checked against the computer first, keeping the environment's id, drafts and certificate.
+    func updateConnection(_ id: String, name: String, address: String, token: String) async throws
+    {
+        try Task.checkCancellation()
+        guard let index = connections.firstIndex(where: { $0.id == id }) else { throw MobileError.message("This environment is no longer saved on this phone.") }
+        var item = connections[index]
+        let newName = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(160))
+        let newAddress = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        let newToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !newName.isEmpty { item.name = newName }
+        if newAddress == item.address && newToken.isEmpty
+        {
+            connections[index] = item
+            persistConnections()
+            return
+        }
+        guard let url = URL(string: newAddress), url.scheme != nil, url.host != nil,
+              let newOrigin = MobileConnection.origin(of: newAddress) else { throw MobileError.message("Enter a valid UAM address.") }
+        let sameOrigin = MobileConnection.origin(of: item.address) == newOrigin
+        if !sameOrigin
+        {
+            // Trust and credentials belong to one origin: a new origin never inherits the scanned
+            // certificate or the saved token, and two environments never share one origin.
+            if connections.contains(where: { $0.id != id && MobileConnection.origin(of: $0.address) == newOrigin })
+            { throw MobileError.message("Another saved environment already uses this address.") }
+            guard !newToken.isEmpty else { throw MobileError.message("Enter the access token shown in Settings → Phone on the computer at this address.") }
+            item.pairingCertificate = nil
+        }
+        guard let credential = newToken.isEmpty ? credentialReader(id) : newToken, !credential.isEmpty
+        else { throw MobileError.message("Enter this computer’s access token.") }
+        let originGeneration = generation
+        let candidate = try CompanionClient(baseURL: url, token: credential, pairingCertificate: item.pairingCertificate)
+        do
+        {
+            let snapshot: WireObject
+            if let pairingRequestHandler { snapshot = try await pairingRequestHandler(candidate) }
+            else { snapshot = try wire(await candidate.request(action: "getInitialState", payload: [:])) }
+            try Task.checkCancellation()
+            guard generation == originGeneration else { throw CancellationError() }
+            guard snapshot["chats"] is [WireObject], snapshot["folders"] is [WireObject] else { throw MobileError.message("This address did not return a UAM companion response.") }
+            guard let current = connections.firstIndex(where: { $0.id == id }) else { throw MobileError.message("This environment is no longer saved on this phone.") }
+            if !newToken.isEmpty { try credentialWriter(credential, id) }
+            item.address = url.absoluteString
+            connections[current] = item
+            persistConnections()
+            if activeConnectionID == id { activateValidatedConnection(id, client: candidate, snapshot: snapshot) }
+            else { await candidate.disconnect() }
+        }
+        catch { await candidate.disconnect(); throw error }
+    }
+
     private func activateValidatedConnection(_ id: String, client candidate: CompanionClient, snapshot: WireObject)
     {
         saveDraftImmediately()
@@ -296,10 +354,10 @@ final class MobileAppModel
         historyTask?.cancel(); historyTask = nil; historyOwner = nil; historyRequestID = nil
         chats = []; folders = []; resourceCollections = []; providers = []; catalogs = []; settings = [:]; capabilities = [:]
         activeChatID = nil; messages = []; draft = ComposerDraft(); bootID = ""; stateRevision = nil
-        historyStartIndex = 0; historyTotal = 0; messagesDigest = ""; connected = false; error = nil; connectionProblem = nil; connectionRequiresPairing = false
+        historyStartIndex = 0; historyTotal = 0; messagesDigest = ""; loadedAttentionRevision = ""; connected = false; error = nil; connectionProblem = nil; connectionRequiresPairing = false
         appVersion = ""; lastUpdated = nil; turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
         refreshing = false; loadingHistory = false; loadingOlder = false; fullRefreshCountdown = 0
-        busyActions = []
+        busyActions = []; awaitingDesktopConfirmation = [:]
         // Existing requests still own their cleanup; never release refreshInFlight
         // until that request exits. Force a new snapshot when its cancellation settles.
         forcedRefreshPending = refreshInFlight && foregroundActive
@@ -376,6 +434,9 @@ final class MobileAppModel
             if let id = activeChatID
             {
                 await loadMessages(id, force: force)
+                // A reply that finished while its chat is open has been seen; a running turn has nothing to mark yet.
+                if generation == stamp, let chat, !chat.runtime.flag("processing"), !chat.raw.object("cliTerminal").flag("processing")
+                { await acknowledgeLoadedReply(id) }
                 if generation == stamp, activeChatID == id, chat?.processing == true, supports("getChatRuntimeMetrics"),
                    let metrics = try? await request("getChatRuntimeMetrics", ["chatId": id]),
                    generation == stamp, activeChatID == id,
@@ -438,20 +499,27 @@ final class MobileAppModel
         historyTask?.cancel()
         activeChatID = id; draftNavigation = UUID()
         turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
-        messages = []; messagesDigest = ""; historyStartIndex = 0; historyTotal = 0
+        messages = []; messagesDigest = ""; loadedAttentionRevision = ""; historyStartIndex = 0; historyTotal = 0
         loadDraft()
         loadingHistory = true
         let navigation = draftNavigation
-        let attentionRevision = chat?.raw.text("attentionRevision") ?? ""
         await loadMessages(id, force: true)
         guard draftNavigation == navigation else { return false }
         loadingHistory = false
-        if historyTotal > 0, !attentionRevision.isEmpty, supports("acknowledgeChatAttention")
-        {
-            // Acknowledge the exact reply that was opened, never a newer completion.
-            _ = try? await request("acknowledgeChatAttention", ["chatId": id, "attentionRevision": attentionRevision])
-        }
+        await acknowledgeLoadedReply(id)
         return draftNavigation == navigation
+    }
+
+    /// Marks the exact reply the open chat has loaded as read, never a newer completion: the computer ignores a
+    /// revision that is no longer current. A failed request is repeated after the next successful read, so read-only
+    /// chats are left out: the computer always refuses to change them.
+    private func acknowledgeLoadedReply(_ id: String) async
+    {
+        guard foregroundActive, activeChatID == id, chat?.readOnly == false, historyTotal > 0, !loadedAttentionRevision.isEmpty,
+              supports("acknowledgeChatAttention") else { return }
+        let revision = loadedAttentionRevision
+        loadedAttentionRevision = ""
+        _ = try? await request("acknowledgeChatAttention", ["chatId": id, "attentionRevision": revision])
     }
 
     /// Preserve the source-message location while loading contiguous bounded pages.
@@ -486,7 +554,7 @@ final class MobileAppModel
         historyTask?.cancel(); historyTask = nil; historyOwner = nil; historyRequestID = nil
         draftWriteTask?.cancel(); draftWriteTask = nil
         loadingHistory = false; loadingOlder = false
-        activeChatID = nil; draftNavigation = UUID(); messages = []; messagesDigest = ""; draft = ComposerDraft()
+        activeChatID = nil; draftNavigation = UUID(); messages = []; messagesDigest = ""; loadedAttentionRevision = ""; draft = ComposerDraft()
         turnElapsedMilliseconds = nil; runtimeMetricsReceivedAt = nil
     }
 
@@ -521,6 +589,8 @@ final class MobileAppModel
         guard activeChatID == id, draftNavigation == navigation, !Task.isCancelled else { return }
         if older { loadingOlder = true }
         let stamp = generation
+        // Read before the request, so the page that comes back is at least as new as this reply.
+        let attentionRevision = older ? "" : chat?.raw.text("attentionRevision") ?? ""
         defer { if draftNavigation == navigation { loadingOlder = false } }
         do
         {
@@ -529,7 +599,7 @@ final class MobileAppModel
             else if !force, !messagesDigest.isEmpty { payload["messagesDigest"] = messagesDigest }
             var page = try await request("getChatMessages", payload)
             guard activeChatID == id, generation == stamp, draftNavigation == navigation, !Task.isCancelled else { return }
-            guard !page.flag("unchanged") else { return }
+            guard !page.flag("unchanged") else { if !older { loadedAttentionRevision = attentionRevision }; return }
             var start = Int(page.number("startIndex"))
             var loaded = page.objects("messages").enumerated().map { MobileMessage(index: start + $0.offset, raw: $0.element) }
             var merge = HistoryPageMerge(existing: messages, existingDigest: messagesDigest, loaded: loaded, pageDigest: page.text("messagesDigest"), older: older)
@@ -546,6 +616,7 @@ final class MobileAppModel
             historyStartIndex = messages.first?.index ?? start
             historyTotal = Int(page.number("totalCount"))
             messagesDigest = merge.digest
+            if !older { loadedAttentionRevision = attentionRevision }
         }
         catch is CancellationError { }
         catch CompanionError.cancelled { }
@@ -600,7 +671,10 @@ final class MobileAppModel
                 guard generation == stamp else { return }
             }
             guard canWriteDraft(origin) else { return }
-            _ = try await request("sendAcpPrompt", ["chatId": id, "text": sentDraft.text, "attachments": staged, "markdownStoreFiles": [], "steerNow": steerNow], using: sendingClient)
+            // The draft revision changes on every edit, so retrying an unedited draft after a lost reply
+            // reuses this ID and the computer answers {duplicateSend:true} instead of running it twice.
+            _ = try await request("sendAcpPrompt", ["chatId": id, "text": sentDraft.text, "attachments": staged, "markdownStoreFiles": [], "steerNow": steerNow,
+                                                    "sendIdempotencyId": sentDraft.revision.uuidString], using: sendingClient)
             // A failed reload while sending must not replace the preserved disk draft.
             guard canWriteDraft(origin) else { return }
             // Acknowledgement belongs to the captured origin, even after chat navigation.
@@ -672,7 +746,7 @@ final class MobileAppModel
     @discardableResult
     func perform(_ action: String, _ payload: WireObject = [:]) async -> Bool
     {
-        guard !busyActions.contains(action) else { return false }
+        guard !busyActions.contains(action), !isAwaitingDesktopConfirmation(Self.confirmationKey(action, payload)) else { return false }
         let stamp = generation
         busyActions.insert(action)
         defer { if generation == stamp { busyActions.remove(action) } }
@@ -683,8 +757,66 @@ final class MobileAppModel
             await refresh(force: true)
             return generation == stamp
         }
-        catch { if generation == stamp { self.error = error.localizedDescription }; return false }
+        catch
+        {
+            guard generation == stamp else { return false }
+            // A held change (HTTP 428) shows the computer's confirmation notice, never a silent snap-back.
+            self.error = error.localizedDescription
+            // Only a UAM Control answer stays pending here; a resend would queue a second desktop confirmation.
+            if case CompanionError.http(428) = error, action == "resolveAcpUserInput", payload.text("requestId").hasPrefix("uam-control:")
+            { holdForDesktopConfirmation(Self.confirmationKey(action, payload)) }
+            return false
+        }
     }
+
+    /// A secret may be typed here only when this computer takes one from the phone and is reached over HTTPS, where
+    /// every request verifies the certificate against the paired root or the system's trust before anything is sent.
+    var canEnterSecrets: Bool
+    { supports("submitSecretRequest") && connection.flatMap { URL(string: $0.address)?.scheme?.lowercased() } == "https" }
+
+    /// Sends a typed secret for the request the user is looking at. The value is never stored, logged or shown in an error.
+    @discardableResult
+    func submitSecret(_ value: String, chatID: String, contextID: String, requestID: String) async -> Bool
+    {
+        guard connected, canEnterSecrets, isPendingInput(chatID: chatID, contextID: contextID, requestID: requestID) else { return false }
+        guard !value.isEmpty, value.utf8.count <= 8192, !value.utf8.contains(where: { [0, 10, 13].contains($0) }) else
+        { error = "Enter a single-line secret of at most 8192 bytes."; return false }
+        return await perform("submitSecretRequest", ["chatId": chatID, "requestId": requestID, "value": value])
+    }
+
+    /// Declines a secret request, or gives a Plan-mode request its Allow once. Neither carries a value.
+    @discardableResult
+    func answerSecretRequest(allow: Bool, chatID: String, contextID: String, requestID: String) async -> Bool
+    {
+        guard isPendingInput(chatID: chatID, contextID: contextID, requestID: requestID) else { return false }
+        return await perform("resolveAcpUserInput", ["chatId": chatID, "requestId": requestID, "answers": ["secretRequest": [allow ? "Allow" : "Deny"]]])
+    }
+
+    private func isPendingInput(chatID: String, contextID: String, requestID: String) -> Bool
+    {
+        draftContextID == contextID && !requestID.isEmpty && chat?.id == chatID &&
+            chat?.runtime.object("pendingUserInput").text("requestId") == requestID
+    }
+
+    static func confirmationKey(_ action: String, _ payload: WireObject) -> String
+    { action + ":" + payload.text("chatId") + ":" + payload.text("requestId") }
+
+    func isAwaitingDesktopConfirmation(_ key: String, now: Date = .now) -> Bool
+    { (awaitingDesktopConfirmation[key] ?? .distantPast) > now }
+
+    private func holdForDesktopConfirmation(_ key: String)
+    {
+        let deadline = Date.now.addingTimeInterval(Self.desktopConfirmationSeconds)
+        awaitingDesktopConfirmation[key] = deadline
+        let stamp = generation
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(Self.desktopConfirmationSeconds))
+            guard let self, self.generation == stamp, self.awaitingDesktopConfirmation[key] == deadline else { return }
+            self.awaitingDesktopConfirmation[key] = nil
+        }
+    }
+
+    static let desktopConfirmationSeconds: TimeInterval = 5 * 60
 
     func cancelPendingChatCreation() { creationEpoch = UUID() }
 
@@ -924,6 +1056,9 @@ final class MobileAppModel
         appVersion = state.text("appVersion")
         bootID = state.text("bootId"); stateRevision = state["stateRevision"] == nil ? nil : state.number("stateRevision")
         if let id = activeChatID, !chats.contains(where: { $0.id == id }) { closeChat() }
+        // A held answer ends with its pending input (answered, declined or replaced on the computer).
+        let pending = Set(chats.map { Self.confirmationKey("resolveAcpUserInput", ["chatId": $0.id, "requestId": $0.runtime.object("pendingUserInput").text("requestId")]) })
+        awaitingDesktopConfirmation = awaitingDesktopConfirmation.filter { pending.contains($0.key) && $0.value > .now }
     }
 }
 

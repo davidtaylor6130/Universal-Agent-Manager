@@ -1,6 +1,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { sanitizePendingPermission, sanitizePendingUserInput } from '../../store/cpp/sanitizers'
 import { SubAgentRunningPanel, MessageFrame, PermissionInlineCard, ToolCallModal, UserInputInlineCard } from './ToolCallViews'
 import type { AcpPendingPermission, AcpPendingUserInput } from '../../store/useAppStore'
 import { sanitizePendingUserInput } from '../../store/cpp/sanitizers'
@@ -301,6 +302,49 @@ describe('production sequential questions', () => {
         expect(onResolve).toHaveBeenCalledExactlyOnceWith('request-1', { scope: ['Focused', 'Broad', 'Custom check'], secret: ['secret'] })
     })
 
+    it('goes to the next question when an answer is chosen, not while the arrow keys move', async () => {
+        const question = (id: string) => ({ ...request.questions[0], id, question: `${id}?` })
+        await render(<UserInputInlineCard input={{ ...request, questions: [question('first'), question('second'), question('third')] }} onResolve={vi.fn()} />)
+        const asked = () => document.querySelector('legend')?.textContent
+        const radios = () => document.querySelectorAll<HTMLInputElement>('input[type="radio"]')
+        const press = (target: Element, key: string) => act(async () => { target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })) })
+        await press(radios()[0], 'ArrowDown')
+        expect([asked(), radios()[1].checked]).toEqual(['first?', true])
+        await press(radios()[1], 'Enter')
+        expect(asked()).toBe('second?')
+        await press(document.querySelector('fieldset')!, '1')
+        expect(asked()).toBe('third?')
+        // Choosing the same answer again still goes on, Other waits for its text, and the last question waits for Submit.
+        await click('Back')
+        await act(async () => { radios()[0].click() })
+        expect(asked()).toBe('third?')
+        await click('Back')
+        await act(async () => { radios()[2].click() })
+        expect(asked()).toBe('second?')
+        await click('Back')
+        await act(async () => { radios()[0].click() })
+        await enter('Mine')
+        await press(document.querySelector('.qr-text-answer input')!, 'Enter')
+        await act(async () => { radios()[0].click() })
+        expect(asked()).toBe('third?')
+    })
+
+    it('answers only one question with a double-click or a held number key', async () => {
+        const question = (id: string) => ({ ...request.questions[0], id, question: `${id}?` })
+        await render(<UserInputInlineCard input={{ ...request, questions: [question('first'), question('second'), question('third')] }} onResolve={vi.fn()} />)
+        const asked = () => document.querySelector('legend')?.textContent
+        const clickRow = (detail: number) => act(async () => { document.querySelector('.qr-option')!.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail })) })
+        const hold = (repeat: boolean) => act(async () => { document.querySelector('fieldset')!.dispatchEvent(new KeyboardEvent('keydown', { key: '1', repeat, bubbles: true })) })
+        await clickRow(1)
+        await clickRow(2)
+        expect(asked()).toBe('second?')
+        expect(document.querySelector('input[type="radio"]:checked')).toBeNull()
+        await hold(false)
+        await hold(true)
+        expect(asked()).toBe('third?')
+        expect(document.querySelector('input[type="radio"]:checked')).toBeNull()
+    })
+
     it('toggles multiple choices with number shortcuts and requires text when Other is selected', async () => {
         const onResolve = vi.fn().mockResolvedValue(true)
         await render(<UserInputInlineCard input={{ ...request, questions: [{ ...request.questions[0], isMultiple: true }] }} onResolve={onResolve} />)
@@ -357,8 +401,8 @@ describe('production sequential questions', () => {
         expect(button('Next').disabled).toBe(true)
         await enter('  custom scope  ')
         act(() => document.querySelector<HTMLInputElement>('input[type="radio"]')!.click())
-        await click('Next')
         expect(document.querySelector('.qr-text-answer input')?.getAttribute('type')).toBe('password')
+        expect(document.activeElement).toBe(document.querySelector('.qr-text-answer input'))
         await enter('  a secret  ')
         await click('Back')
         expect(document.querySelector<HTMLInputElement>('.qr-text-answer input')?.value).toBe('  custom scope  ')
@@ -407,6 +451,7 @@ describe('production sequential questions', () => {
         expect(button('Answer questions').getAttribute('aria-expanded')).toBe('false')
         await click('Answer questions')
         expect(panel().dataset.open).toBe('true')
+        await click('Back')
         expect(document.querySelector<HTMLInputElement>('input[type="radio"]')!.checked).toBe(true)
     })
 
@@ -715,4 +760,33 @@ describe('SVN Publish approval card', () => {
         expect(toggles()).toHaveLength(0)
         expect(allow().disabled).toBe(false)
     })
+})
+
+it('shows MCP tool arguments as rows, keeps nested ones raw, and offers no Cancel beside Deny', async () => {
+    const permission = sanitizePendingPermission({ requestId: 'mcp', title: 'MCP tool approval', kind: 'mcpToolCall', status: 'pending', content: 'Allow search?\n\nquery: blue door', summary: 'Allow search?',
+        arguments: [{ name: 'query', value: 'blue door', nested: false }, { name: 'filters', value: '{\n  "year": 2026\n}', nested: true }, { name: 'note', value: '', nested: false }],
+        options: [{ id: 'accept', name: 'Allow', kind: 'decision' }, { id: 'decline', name: 'Deny', kind: 'decision' }] })!
+    await render(<PermissionInlineCard permission={permission} onResolve={vi.fn()} />)
+    expect([...host.querySelectorAll('dt')].map(item => item.textContent)).toEqual(['query', 'filters', 'note'])
+    const values = [...host.querySelectorAll('dd')]
+    expect([values[0].textContent, values[2].textContent]).toEqual(['blue door', '(empty)'])
+    const raw = values[1].querySelector('button')!
+    expect(raw.getAttribute('aria-expanded')).toBe('false')
+    await act(async () => raw.click())
+    expect(raw.getAttribute('aria-expanded')).toBe('true')
+    expect(values[1].querySelector('pre')?.textContent).toBe('{\n  "year": 2026\n}')
+    expect(host.textContent).not.toContain('query: blue door')
+    expect([...host.querySelectorAll('button')].map(item => item.textContent)).toEqual(['Raw value', 'Allow', 'Deny'])
+    // Arguments that cannot all be shown as rows fall back to the full text.
+    expect(sanitizePendingPermission({ ...permission, arguments: [{ name: 'query' }] })?.arguments).toBeUndefined()
+})
+
+it.each(['composer', 'float'] as const)('declines a whole MCP form without answering it (%s)', async (variant) => {
+    const input = sanitizePendingUserInput({ requestId: 'form', itemId: '', status: 'pending', canDecline: true, questions: [{ id: 'mcp-field:region', header: 'docs', question: 'Region', options: [{ label: 'Europe', description: '' }] }] })!
+    const onResolve = vi.fn().mockResolvedValue(true)
+    await render(<UserInputInlineCard input={input} variant={variant} onResolve={onResolve} />)
+    await click('Decline')
+    expect(onResolve).toHaveBeenCalledExactlyOnceWith('form', { 'mcp:action': ['Decline'] })
+    await render(<UserInputInlineCard input={{ ...input, requestId: 'other', canDecline: undefined }} variant={variant} onResolve={onResolve} />)
+    expect(host.textContent).not.toContain('Decline')
 })

@@ -127,7 +127,7 @@ namespace uam::usage
 		return record;
 	}
 
-	std::optional<Record> OpenCodeRecord(const nlohmann::json& message, std::string_view session_id, std::string_view message_id, std::int64_t timestamp_ms)
+	std::optional<Record> OpenCodeRecord(const nlohmann::json& message, std::string_view session_id, std::string_view message_id, std::int64_t timestamp_ms, bool* no_tokens)
 	{
 		if ((detail::Text(message, "role") != "assistant" && detail::Text(message, "type") != "assistant") || session_id.empty() || message_id.empty() ||
 		    session_id.size() > 512 || message_id.size() > 512 || timestamp_ms < 0 || timestamp_ms > kMaxExactTokenCount) return std::nullopt;
@@ -142,11 +142,16 @@ namespace uam::usage
 		const std::optional<std::int64_t> read = detail::Count(*cache, "read"), write = detail::Count(*cache, "write");
 		if (!input || !output || !reasoning || !read || !write) return std::nullopt;
 		const TokenCounts tokens{*input, *read, *write, *output + *reasoning, *reasoning};
-		if (tokens.Total() <= 0 || tokens.Total() > kMaxExactTokenCount) return std::nullopt;
+		if (tokens.Total() > kMaxExactTokenCount) return std::nullopt;
 		const nlohmann::json* model = nlohmann_json::FindObjectField(message, "model");
 		const std::string model_id = model ? detail::Text(*model, "id") : detail::Text(message, "modelID");
 		const std::string provider = model ? detail::Text(*model, "providerID") : detail::Text(message, "providerID");
 		if (model_id.empty() || provider.empty()) return std::nullopt;
+		if (tokens.Total() <= 0)
+		{
+			if (no_tokens) *no_tokens = true;
+			return std::nullopt;
+		}
 		Record record;
 		record.provider_id = provider_ids::kOpenCodeCli; record.model_id = provider + "/" + model_id;
 		record.session_id = session_id; record.timestamp_ms = timestamp_ms; record.tokens = tokens;

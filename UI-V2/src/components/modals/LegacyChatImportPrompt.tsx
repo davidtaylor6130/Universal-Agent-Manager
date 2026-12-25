@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import { ConfirmDialog } from '../ui'
 
 interface LegacyChatSource { path: string; chatCount: number }
@@ -11,7 +11,6 @@ export function LegacyChatImportPrompt() {
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   useEffect(() => {
-    if (isCompanionContext()) return
     let active = true
     void sendToCEF<{ sources?: LegacyChatSource[] }>({ action: 'getLegacyChatImports' }).then((response) => {
       if (active && response.ok) setSources(response.data?.sources ?? [])
@@ -32,7 +31,7 @@ export function LegacyChatImportPrompt() {
     }
     const result = response.data
     if (result?.status && result.status !== 'complete') {
-      setError(result.errors?.[0] || `${result.failedCount ?? 0} chats could not be copied. Copy again to retry.`)
+      setError(result.errors?.[0] || `${result.failedCount ?? 0} chats could not be copied. Choose Copy chats to try again.`)
       return
     }
     setSources((current) => current.slice(1))

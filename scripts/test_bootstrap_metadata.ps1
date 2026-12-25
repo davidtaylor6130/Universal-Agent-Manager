@@ -278,6 +278,28 @@ try {
             Assert (-not (Test-Path -LiteralPath (Join-Path $FixtureHome 'r/install.transaction'))) 'Journal survived successful recovery.'
         } } }
     }
+    Case 'journal of a finished install is dropped silently while an unfinished one is reported' {
+        $journal=Join-Path $FixtureHome 'r/install.transaction'
+        function Read-Recovery {
+            $console=[Console]::Out; $written=[IO.StringWriter]::new(); [Console]::SetOut($written)
+            try { Invoke-FixtureScript recover } finally { [Console]::SetOut($console) }
+            $written.ToString().Trim()
+        }
+        New-Fixture; Invoke-FixtureScript prepare; Invoke-FixtureScript activate; Invoke-FixtureScript publish
+        Assert ((Read-Recovery) -ceq 'R') 'An unfinished activation was not reported.'
+        foreach ($finish in @('commit','rollback')) {
+            New-Fixture; Invoke-FixtureScript prepare; Invoke-FixtureScript activate; Invoke-FixtureScript publish
+            $saved=[IO.File]::ReadAllBytes($journal); Invoke-FixtureScript $finish
+            if ($finish -eq 'commit') { Assert (-not (Test-Path -LiteralPath $journal)) 'Commit left its journal behind.' }
+            [IO.File]::WriteAllBytes($journal,$saved)
+            $priorStops=$stops; $priorStarts=$starts
+            Assert ((Read-Recovery) -ceq '') 'A leftover journal was reported as an interrupted install.'
+            Assert (-not (Test-Path -LiteralPath $journal)) 'A leftover journal survived.'
+            Assert ($stops -eq $priorStops -and $starts -eq $priorStarts) 'A leftover journal touched the helper.'
+            if ($finish -eq 'commit') { Assert-Published } else { Assert-Prior }
+            Assert-Clean
+        }
+    }
     Case 'busy rollback and recovery retain all recovery authority for retry' {
         New-Fixture; Invoke-FixtureScript prepare; Invoke-FixtureScript activate; Invoke-FixtureScript publish
         $script:mode='rollback-busy'; Expect-Failure { Invoke-FixtureScript rollback }; Expect-Failure { Invoke-FixtureScript recover }

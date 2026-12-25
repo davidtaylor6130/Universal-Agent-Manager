@@ -89,6 +89,8 @@ it('follows the pointer within the input budget while dragging a workspace or an
     expect(activeRows).toHaveLength(600)
     activeRows.forEach((row, index) => vi.spyOn(row, 'getBoundingClientRect').mockReturnValue({ top: index * 40, bottom: index * 40 + 40, height: 40, left: 0, right: 200, width: 200, x: 0, y: index * 40, toJSON: () => ({}) }))
     expect(isSorting()).toBe(false)
+    // The pointer stays over the Active list, so the drag sorts rather than holding the order for a pane.
+    Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: () => activeRows[1] })
     act(() => move('pointerdown', 10, activeRows[0].querySelector('[data-session-id]')!))
     for (let step = 1; step <= 30; step++) {
       expectWithinBudget('active chat drag pointer move', INPUT_BUDGET_MS, () => act(() => move('pointermove', 10 + step * 400)))
@@ -99,6 +101,7 @@ it('follows the pointer within the input budget while dragging a workspace or an
     try {
       endDrag()
     } finally {
+      delete (document as { elementFromPoint?: unknown }).elementFromPoint
       act(() => root.unmount())
       host.remove()
       useAppStore.setState(initial, true)

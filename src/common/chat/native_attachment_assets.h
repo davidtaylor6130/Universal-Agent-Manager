@@ -153,4 +153,10 @@ namespace uam::native_assets
 	ReadResult ReadOwned(const std::filesystem::path& resolved_data_root,
 	    std::string_view admitted_final_owner, std::string_view key,
 	    std::size_t max_bytes = kMaxOriginalBytes, std::stop_token cancel = {});
+
+	/// Worker only. Copies one verified original into another data root under the same key, for a chat that keeps its
+	/// UAM ID there. The source is only read; an original the destination already holds is left as it is. Call before
+	/// saving the chat. False names the reason and leaves nothing a reader would accept.
+	bool CopyOwned(const std::filesystem::path& source_root, const std::filesystem::path& destination_root,
+	    std::string_view owner, std::string_view key, std::string& error);
 }

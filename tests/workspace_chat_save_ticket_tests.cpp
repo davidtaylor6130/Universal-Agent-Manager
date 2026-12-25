@@ -180,14 +180,19 @@ UAM_TEST(WorkspaceSaveTicketKeepsFirstBodyOwnershipAcrossAutomaticRecapture)
 	const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 	while (!recaptured && std::chrono::steady_clock::now() < deadline)
 	{
+		bool being_written = false;
 		for (const fs::directory_entry& entry : fs::directory_iterator(fixture.Primary().parent_path()))
 			if (entry.path().filename().string().starts_with(fixture.Primary().filename().string() + ".tmp."))
 			{
 				const nlohmann::json snapshot = nlohmann::json::parse(ReadFile(entry.path()), nullptr, false);
+				being_written = being_written || snapshot.is_discarded();
 				if (!snapshot.is_discarded() && snapshot.contains("messages") && !snapshot["messages"].empty())
 					recaptured = snapshot["messages"][0].value("content", std::string{}).starts_with("z");
 			}
-		if (!recaptured) { uam::FlushPendingChatSaves(fixture.app); std::this_thread::sleep_for(std::chrono::milliseconds(1)); }
+		if (recaptured) break;
+		// A flush publishes a finished file at once, so one still being written is waited for.
+		if (!being_written) uam::FlushPendingChatSaves(fixture.app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
 	}
 	UAM_ASSERT(recaptured);
 	UAM_ASSERT_EQ(uam::RevokeWorkspaceChatSave(fixture.app, fixture.ticket), uam::WorkspaceChatSaveRevocation::ForeignNewer);

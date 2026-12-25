@@ -40,7 +40,8 @@ namespace
 
 	ChatSession* FindChatMutable(AppState& app, const std::string& chat_id)
 	{
-		return const_cast<ChatSession*>(FindChatConst(app, chat_id));
+		const ChatSession* chat = FindChatConst(app, chat_id);
+		return chat != nullptr ? &app.chats.Edit(*chat) : nullptr;
 	}
 
 	void MarkDirty(AppState& app, const std::string& chat_id)
@@ -256,7 +257,7 @@ std::size_t GoalService::PauseActiveGoalsAfterRestart(AppState& app, std::size_t
 {
 	if (failed_out != nullptr) *failed_out = 0;
 	std::size_t paused = 0;
-	for (ChatSession& chat : app.chats)
+	for (ChatSession& chat : app.chats.EditAll())
 	{
 		if (chat.active_goal_id.empty()) continue;
 		const auto active_goal = std::ranges::find_if(chat.goals, [&](const Goal& candidate)
@@ -1093,6 +1094,7 @@ std::string GoalService::BuildReviewPrompt(const Goal& goal, const std::string& 
 	ss << "- The first progressUpdate defines the complete ordered plan, with one step for every independently verifiable requirement.\n";
 	ss << "- Once a plan exists, copy every existing step exactly and never add, remove, rename, split, merge, duplicate, or reorder steps.\n";
 	ss << "- Move a step from remaining to completed only after verifying it. Completed steps never move backward.\n";
+	ss << "- A step verified ahead of an earlier one moves to completed; the steps that stay in remaining keep their plan order.\n";
 	ss << "- Always return the full completed and remaining arrays, not only the step changed this turn.\n\n";
 	if (small_model_mode)
 	{

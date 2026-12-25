@@ -1,28 +1,28 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { focusActiveInput, FOCUS_ACTIVE_INPUT_EVENT } from './activeInputFocus'
+import { inputValue } from '../test/composerInput'
 
 afterEach(() => document.body.replaceChildren())
 describe('active input focus', () => {
-  it('focuses only the active composer and preserves its draft and caret', () => {
-    document.body.innerHTML = '<div class="uam-chat-pane" data-focused="false"><textarea class="uam-composer-textarea">Inactive</textarea></div><div class="uam-chat-pane" data-focused="true"><textarea class="uam-composer-textarea">Active draft</textarea></div>'
-    const inputs = document.querySelectorAll('textarea')
-    inputs[1].setSelectionRange(3, 5)
+  // The composer input itself returns a programmatic focus to its last caret (ComposerRichInput.test.tsx).
+  it('focuses only the active composer and preserves its draft', () => {
+    document.body.innerHTML = '<div class="uam-chat-pane" data-focused="false"><div class="uam-composer-input" contenteditable="true" tabindex="0">Inactive</div></div><div class="uam-chat-pane" data-focused="true"><div class="uam-composer-input" contenteditable="true" tabindex="0">Active draft</div></div>'
+    const inputs = document.querySelectorAll<HTMLElement>('.uam-composer-input')
     expect(focusActiveInput()).toBe(true)
     expect(document.activeElement).toBe(inputs[1])
-    expect(inputs[1].value).toBe('Active draft')
-    expect([inputs[1].selectionStart, inputs[1].selectionEnd]).toEqual([3, 5])
+    expect(inputValue(inputs[1])).toBe('Active draft')
   })
   it('refuses modal, disabled, read-only, hidden and ambiguous panes without falling back', () => {
-    document.body.innerHTML = '<button>Owner</button><div class="uam-chat-pane" data-focused="true"><textarea class="uam-composer-textarea"></textarea></div>'
+    document.body.innerHTML = '<button>Owner</button><div class="uam-chat-pane" data-focused="true"><div class="uam-composer-input" contenteditable="true" tabindex="0"></div></div>'
     const owner = document.querySelector('button')!
     const pane = document.querySelector<HTMLElement>('.uam-chat-pane')!
-    const input = pane.querySelector('textarea')!
+    const input = pane.querySelector<HTMLElement>('.uam-composer-input')!
     owner.focus()
-    input.disabled = true
+    input.setAttribute('contenteditable', 'false'); input.setAttribute('aria-disabled', 'true')
     expect(focusActiveInput()).toBe(false)
-    input.disabled = false; input.readOnly = true
+    input.removeAttribute('aria-disabled'); input.setAttribute('aria-readonly', 'true')
     expect(focusActiveInput()).toBe(false)
-    input.readOnly = false; pane.hidden = true
+    input.removeAttribute('aria-readonly'); input.setAttribute('contenteditable', 'true'); pane.hidden = true
     expect(focusActiveInput()).toBe(false)
     pane.hidden = false; pane.style.display = 'none'
     expect(focusActiveInput()).toBe(false)

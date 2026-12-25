@@ -1,5 +1,6 @@
 #include "app/shell_action_service.h"
 #include "app/data_folder_transition.h"
+#include "common/platform/app_crash_supervisor.h"
 #include "common/platform/data_folder_writer_lease.h"
 
 #include "app/chat_domain_service.h"
@@ -17,6 +18,7 @@
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/env_utils.h"
 #include "common/utils/io_utils.h"
+#include "common/utils/range_utils.h"
 #include "common/utils/string_utils.h"
 #include "common/utils/time_utils.h"
 
@@ -1061,6 +1063,8 @@ bool ShellActionService::Apply(const uam::AppState& app, const std::filesystem::
 bool ShellActionService::QueueLaunchRequest(const std::filesystem::path& data_root, const std::vector<std::string>& args, bool* recognized_out, std::string* error_out)
 {
 	if (recognized_out != nullptr) *recognized_out = false;
+	// A restart keeps the original command line. The first start already queued its action, so it is not queued again.
+	if (uam::ranges::Contains(args, uam::platform::kSupervisorRestartArgument)) return true;
 	const auto flag = std::find(args.begin(), args.end(), kLaunchFlag);
 	if (flag == args.end()) return true;
 	if (recognized_out != nullptr) *recognized_out = true;
@@ -1126,7 +1130,7 @@ bool ShellActionService::ProcessPendingRequests(uam::AppState& app)
 	std::vector<fs::path> files;
 	for (const fs::directory_entry& entry : fs::directory_iterator(requests, ec))
 	{
-		if (entry.path().extension() == ".json") files.push_back(entry.path());
+		if (entry.path().extension() == ".json" && std::ranges::find(app.leftover_shell_actions, uam::paths::Utf8PathString(entry.path().filename()), &uam::LeftoverShellAction::id) == app.leftover_shell_actions.end()) files.push_back(entry.path());
 	}
 	std::sort(files.begin(), files.end());
 	bool changed = false;
@@ -1149,4 +1153,68 @@ bool ShellActionService::ProcessPendingRequests(uam::AppState& app)
 	}
 	if (!statuses.empty()) app.shell_action_notification = uam::strings::JoinNonEmpty(statuses, "\n");
 	return changed;
+}
+
+std::vector<std::string> ShellActionService::PendingRequestNames(const std::filesystem::path& data_root)
+{
+	std::vector<std::string> names;
+	std::error_code ec;
+	for (fs::directory_iterator entry(RequestsPath(data_root), ec), end; !ec && entry != end; entry.increment(ec))
+	{
+		if (entry->path().extension() == ".json") names.push_back(uam::paths::Utf8PathString(entry->path().filename()));
+	}
+	std::sort(names.begin(), names.end());
+	return names;
+}
+
+void ShellActionService::HoldLeftoverRequests(uam::AppState& app, const std::vector<std::string>& names)
+{
+	app.leftover_shell_actions.clear();
+	for (const std::string& name : names)
+	{
+		const nlohmann::json request = nlohmann::json::parse(uam::io::ReadTextFile(RequestsPath(app.data_root) / uam::paths::PathFromUtf8(name)), nullptr, false);
+		// A request that is not readable names no action to ask about; it is reported as invalid and never runs.
+		if (!request.is_object()) continue;
+		uam::LeftoverShellAction leftover;
+		leftover.id = name;
+		if (request.contains("actionId") && request["actionId"].is_string()) leftover.action_id = SafeId(request["actionId"].get<std::string>());
+		if (request.contains("paths") && request["paths"].is_array())
+		{
+			for (const nlohmann::json& path : request["paths"])
+				if (path.is_string()) leftover.paths.push_back(path.get<std::string>());
+		}
+		app.leftover_shell_actions.push_back(std::move(leftover));
+	}
+}
+
+bool ShellActionService::ResolveLeftoverRequest(uam::AppState& app, const std::string& id, bool run, std::string* error_out)
+{
+	const auto found = std::ranges::find(app.leftover_shell_actions, id, &uam::LeftoverShellAction::id);
+	if (found == app.leftover_shell_actions.end())
+	{
+		if (error_out != nullptr) *error_out = "This shell action was already answered.";
+		return false;
+	}
+	// The file goes first, so a crash while the action starts cannot leave it to be run a second time.
+	std::error_code ec;
+	(void)uam::paths::RemoveFileNoThrow(RequestsPath(app.data_root) / uam::paths::PathFromUtf8(id), &ec);
+	if (ec)
+	{
+		if (error_out != nullptr) *error_out = "The saved request could not be removed, so nothing was changed. Try again.";
+		return false;
+	}
+	const nlohmann::json request{{"actionId", found->action_id}, {"paths", found->paths}};
+	app.leftover_shell_actions.erase(found);
+	if (!run) return true;
+	try
+	{
+		RunRequest(app, request, app.shell_action_notification);
+	}
+	catch (const std::exception& exception)
+	{
+		// The request is answered either way; failing the reply would leave its popup open with nothing left to answer.
+		uam::diagnostics::Write(std::string("[shell-actions] Unfinished action could not start: ") + exception.what());
+		app.shell_action_notification = "The shell action could not be started. Choose it again.";
+	}
+	return true;
 }

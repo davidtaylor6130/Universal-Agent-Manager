@@ -485,9 +485,10 @@ void UamCefClient::OnRenderProcessResponsive(CefRefPtr<CefBrowser> browser)
 bool UamCefClient::OnConsoleMessage(CefRefPtr<CefBrowser> browser, cef_log_severity_t level, const CefString& message, const CefString& source, int line)
 {
 	(void)browser;
-	(void)source;
-	(void)line;
-	const std::string text = message.ToString();
+	std::string text = message.ToString();
+	// Only UAM's own interface is quoted; a page an agent wrote can print its content.
+	if (!uam::cef::IsUamInterfaceScript(source.ToString()))
+		text = "Page script message at line " + std::to_string(line) + " (" + std::to_string(text.size()) + " bytes)";
 	if (level >= LOGSEVERITY_ERROR || text.starts_with("[UI recovery]") || text.starts_with("[UI startup]"))
 		uam::diagnostics::Write("[frontend] " + text);
 	static bool ui_ready_logged = false;

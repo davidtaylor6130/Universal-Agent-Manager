@@ -8,7 +8,7 @@ import { VcsAdapterSettings, parseArguments, type VcsAdapterView } from './VcsAd
 const send = vi.hoisted(() => vi.fn())
 const failure = vi.hoisted(() => vi.fn())
 const notice = vi.hoisted(() => vi.fn())
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => false, sendToCEF: send }))
+vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), sendToCEF: send }))
 vi.mock('../../utils/appFailure', () => ({ reportAppFailure: failure, reportAppNotice: notice }))
 
 const adapter = (patch: Partial<VcsAdapterView> = {}): VcsAdapterView => ({
@@ -72,7 +72,7 @@ describe('VCS adapter settings', () => {
     setValue(document.getElementById('vcs-adapter-name') as HTMLInputElement, 'Folder')
     setValue(document.getElementById('vcs-adapter-program') as HTMLInputElement, ' /usr/bin/python3 ')
     setValue(document.getElementById('vcs-adapter-arguments') as HTMLTextAreaElement, '/opt/folder-adapter/adapter.py\n\n--two words\n')
-    await click(button('Add'))
+    await click(document.querySelector('[role="dialog"] .uam-dialog__footer .uam-btn--primary'))
     expect(send).toHaveBeenCalledWith({ action: 'addVcsAdapter', payload: { name: 'Folder', executable: '/usr/bin/python3', arguments: ['/opt/folder-adapter/adapter.py', '', '--two words'] } })
     expect(document.querySelector('[role="alertdialog"]')).toBeNull()
     expect(notice).toHaveBeenCalledWith('VCS adapter added.', 'success')
@@ -95,8 +95,8 @@ describe('VCS adapter settings', () => {
     await click(button('Add adapter'))
     setValue(document.getElementById('vcs-adapter-name') as HTMLInputElement, 'Inside')
     setValue(document.getElementById('vcs-adapter-program') as HTMLInputElement, '/work/repo/adapter')
-    await click(button('Add'))
-    const dialog = document.querySelector('[role="alertdialog"]')!
+    await click(document.querySelector('[role="dialog"] .uam-dialog__footer .uam-btn--primary'))
+    const dialog = document.querySelector('[role="dialog"]')!
     expect(dialog.textContent).toContain('The adapter lies inside a workspace.')
     expect((document.getElementById('vcs-adapter-program') as HTMLInputElement).value).toBe('/work/repo/adapter')
     expect(registry).toEqual([])
@@ -145,7 +145,7 @@ describe('VCS adapter settings', () => {
     registry = [adapter({ allowed: true })]
     await render()
     await click(document.querySelector('button[aria-label="Remove Folder"]'))
-    await click(button('Remove'))
+    await click(button('Remove adapter'))
     expect(send).toHaveBeenCalledWith({ action: 'removeVcsAdapter', payload: { id: 'adapter-1' } })
     expect(document.body.textContent).toContain('No adapters yet.')
   })

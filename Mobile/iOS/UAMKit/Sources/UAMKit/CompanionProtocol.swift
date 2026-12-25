@@ -14,6 +14,8 @@ public enum CompanionError: Error, Sendable, Equatable, LocalizedError
     case invalidTransfer(String)
     case redirectForbidden
     case http(status: Int)
+    /// HTTP 409 with the computer's own explanation, such as a send that is still in progress.
+    case conflict(String)
     case serverRejected
     case network(code: Int)
     case cancelled
@@ -26,7 +28,7 @@ public enum CompanionError: Error, Sendable, Equatable, LocalizedError
         case .insecureEndpoint: return "Use HTTPS with a certificate trusted by this device. HTTP requires an explicit debug-only loopback connection."
         case .invalidPairingCertificate: return "The pairing certificate is invalid. Scan a fresh code from your computer’s Phone Access settings."
         case .invalidToken: return "Enter a nonempty access token using printable ASCII characters without spaces or line breaks."
-        case .invalidRequest(let reason), .invalidResponse(let reason), .invalidTransfer(let reason): return reason
+        case .invalidRequest(let reason), .invalidResponse(let reason), .invalidTransfer(let reason), .conflict(let reason): return reason
         case .requestTooLarge: return "The request exceeds the host or device size limit. Reduce its content."
         case .requestTransferUnavailable: return "This request needs chunked uploads. Upgrade the main UAM device or reduce the request below 60 KiB."
         case .responseTooLarge: return "The response exceeds the 32 MiB device limit. Request a smaller message page."

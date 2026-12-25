@@ -6,4 +6,6 @@ Before stopping a structured runtime for CLI View, validate any saved conversati
 
 Starting structured chat while the native CLI is open is held only by work that can finish: a running terminal turn, which the [tool call limit](../runtime-lifecycle.md#open-tool-calls) bounds (or the provider turn timeout when that is longer), or a steering prompt still being delivered or recovered, which its own restart and failure timeouts bound. A steering prompt whose delivery or recovery was reported as failed stays retained for retry and does not hold the switch; it is not restarted or re-reported under the structured chat.
 
+Leaving CLI View and coming back while its launch is still being prepared, for example while the workspace’s starting point is saved, continues that launch for the view open now, at its current size. If the preparation fails, the reason appears in the open view.
+
 [Session continuity](session-continuity.md).

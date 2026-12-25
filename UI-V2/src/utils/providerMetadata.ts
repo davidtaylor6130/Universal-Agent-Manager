@@ -358,6 +358,11 @@ export function providerDisabledOn(overrides: readonly { providerId: string; exe
   return overrides.some((entry) => entry.providerId === providerId && entry.executionHostId === executionHostId && !entry.enabled)
 }
 
+/** True unless the provider is turned off on every one of these computers. For views that cover chats on all of them. */
+export function providerEnabledOnAny(overrides: Parameters<typeof providerDisabledOn>[0], providerId: string, executionHosts: readonly { id: string }[]): boolean {
+  return !providerDisabledOn(overrides, providerId, 'local') || executionHosts.some((host) => !providerDisabledOn(overrides, providerId, host.id))
+}
+
 export function normalizeCliProviderIdAlias(providerId: string): string {
   const trimmed = providerId.trim()
   if (!trimmed) return ''
@@ -405,6 +410,12 @@ export function fallbackProviderForId(providerId: string): Provider {
     structuredProtocol: metadata.structuredProtocol,
   }
 }
+
+/**
+ * Every provider this build includes, for use until native state lists them. The opt-in Custom ACP agent is left out:
+ * only native state knows whether it is set up.
+ */
+export const BUILT_IN_PROVIDERS: Provider[] = SUPPORTED_CLI_PROVIDER_IDS.filter((id) => !PROVIDER_METADATA_BY_ID[id].bestEffort).map(fallbackProviderForId)
 
 export function providerShortName(provider?: Provider, fallbackId = ''): string {
   if (provider?.shortName?.trim()) return provider.shortName.trim()
@@ -461,6 +472,19 @@ export function providerIsBestEffort(providerId: string): boolean {
 export function providerNpmPackageName(providerId: string, provider?: Provider): string {
   if (provider?.npmPackageName?.trim()) return provider.npmPackageName.trim()
   return providerMetadataForId(providerId).npmPackage
+}
+
+/** True for a CLI that runs but came from neither npm, Homebrew nor WinGet, so UAM asks before updating it. */
+export function cliFromOwnInstaller(state?: { installMethod?: string; installedVersion: string }): boolean {
+  return state?.installMethod === 'unknown' && Boolean(state.installedVersion)
+}
+
+/** The package manager behind an install method. UAM starts one install at a time with each, so a second one is refused. */
+export const cliInstallManager = (installMethod = 'npm') => installMethod.startsWith('homebrew-') ? 'homebrew' : installMethod
+
+/** Shown wherever a confirmed-missing CLI stops a chat. */
+export function missingCliMessage(name: string): string {
+  return `${name} is not installed or not on PATH. A desktop app alone is not enough. Check Settings > CLI Version.`
 }
 
 export function buildProviderCliInstallCommand(providerId: string, version: string, provider?: Provider): string {

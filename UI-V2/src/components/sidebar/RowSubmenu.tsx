@@ -69,8 +69,8 @@ export function RowSubmenu({ label, ariaLabel, icon, children }: { label: string
           role="menu"
           aria-label={ariaLabel}
           data-state={phase}
-          className="uam-sb-submenu rounded-md py-1"
-          style={{ minWidth: 170, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}
+          className="uam-sb-submenu"
+          style={{ minWidth: 170 }}
           onRequestClose={() => close(true)}
           onKeyDown={onSubmenuKeyDown}
           onMouseEnter={clearTimer}

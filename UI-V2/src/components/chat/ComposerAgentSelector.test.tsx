@@ -18,7 +18,7 @@ it('lists a delegate-only agent with its badge but does not let the chat select 
   document.body.appendChild(host)
   const root = createRoot(host)
   const onSelect = vi.fn()
-  act(() => root.render(<div><ComposerAgentSelector agents={agents} agentId="build" nextTurn={false} onSelectUamAgent={onSelect} /><textarea /></div>))
+  act(() => root.render(<div><ComposerAgentSelector agents={agents} agentId="build" nextTurn={false} onSelectUamAgent={onSelect} /><div className="uam-composer-input" /></div>))
 
   act(() => (host.querySelector('button[role="combobox"]') as HTMLButtonElement).click())
   const options = Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="option"]'))

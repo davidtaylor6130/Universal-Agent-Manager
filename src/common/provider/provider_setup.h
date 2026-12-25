@@ -15,9 +15,11 @@
 #include <array>
 #include <fstream>
 #include <cctype>
+#include <cerrno>
 #include <map>
 #include <optional>
 #include <set>
+#include <system_error>
 
 namespace uam::provider_setup
 {
@@ -45,12 +47,11 @@ namespace uam::provider_setup
 		return name != "owner.json";
 	}
 
-	/// <summary>Refuse one existing path component that is a symbolic link or reparse point.</summary>
-	inline bool UnlinkedComponent(const std::filesystem::path& current)
+	/// <summary>Whether one path component is a symbolic link or reparse point; error says why it could not be inspected.</summary>
+	inline bool LinkedComponent(const std::filesystem::path& current, std::error_code& error)
 	{
-		std::error_code error;
+		error.clear();
 		const std::filesystem::file_status status = std::filesystem::symlink_status(current, error);
-		if (error && error != std::errc::no_such_file_or_directory) return false;
 		// One lstat per component; Windows also refuses junctions and other reparse points.
 #if defined(_WIN32)
 		const DWORD attributes = GetFileAttributesW(current.c_str());
@@ -58,27 +59,144 @@ namespace uam::provider_setup
 #else
 		const bool reparse_point = false;
 #endif
-		if (std::filesystem::is_symlink(status) || reparse_point)
-		{
+		if (!std::filesystem::is_symlink(status) && !reparse_point) return false;
 #if defined(__APPLE__)
-			// macOS exposes these system directories through fixed root aliases.
-			if ((current == "/var" || current == "/tmp" || current == "/etc") && std::filesystem::read_symlink(current, error) == std::filesystem::path("private") / current.filename()) return true;
+		// macOS exposes these system directories through fixed root aliases.
+		if ((current == "/var" || current == "/tmp" || current == "/etc") && std::filesystem::read_symlink(current, error) == std::filesystem::path("private") / current.filename()) return false;
 #endif
-			return false;
-		}
 		return true;
+	}
+
+	/// <summary>Refuse one existing path component that is a symbolic link or reparse point, or that cannot be inspected.</summary>
+	inline bool UnlinkedComponent(const std::filesystem::path& current)
+	{
+		std::error_code error;
+		return !LinkedComponent(current, error) && (!error || error == std::errc::no_such_file_or_directory);
 	}
 
 	/// <summary>Check every existing path component before reading or writing managed resources.</summary>
 	inline bool NoSymlinks(const std::filesystem::path& path)
 	{
-		std::filesystem::path current;
-		for (const std::filesystem::path& part : path)
+		// Begin with the complete root so drive-relative and incomplete UNC names are never probed.
+		std::filesystem::path current = path.root_path();
+		for (const std::filesystem::path& part : path.relative_path())
 		{
 			current /= part;
 			if (!UnlinkedComponent(current)) return false;
 		}
 		return true;
+	}
+
+	/// <summary>What a setup file is, in the user's words, and what they can do when UAM cannot use it.</summary>
+	struct ResourceUse
+	{
+		std::string_view name;
+		std::string_view remedy;
+	};
+	inline constexpr ResourceUse kInstalledSetupFile{"UAM's installed setup file", "Try again. If this repeats, delete the folder that holds it and UAM creates it again."};
+	inline constexpr ResourceUse kSharedInstructionFile{"Shared instruction file", "Restore it, or change the path in Settings > Central setup."};
+	inline constexpr ResourceUse kSharedSkillFolder{"Shared skill folder", "Restore it, or choose another folder in Settings > Central setup."};
+	inline constexpr ResourceUse kSharedSkillFile{"Shared skill file", "Restore it, or choose another skill folder in Settings > Central setup."};
+	inline constexpr ResourceUse kLibrarySkillFile{"Skill file", "Restore it, or import the skill again in Settings > Skills."};
+	inline constexpr ResourceUse kLibrarySkillFolder{"Skill folder", "Restore it, or import the skill again in Settings > Skills."};
+	inline constexpr ResourceUse kHostInstructionFile{"Host instruction file", "Restore it on that host, or change it in Settings > Remote hosts."};
+	inline constexpr ResourceUse kWorkspaceInstructions{"Workspace AGENTS.md", "Correct the file or remove it from the workspace."};
+	inline constexpr ResourceUse kClaudePromptFile{"Claude --append-system-prompt-file file", "Restore it, or change the path in the Claude command."};
+	inline constexpr ResourceUse kClaudeMcpFile{"Claude --mcp-config file", "Restore it, or change the path in the Claude command."};
+	inline constexpr ResourceUse kClaudeSettingsFile{"Claude --settings file", "Restore it, or change the path in the Claude command."};
+	inline constexpr ResourceUse kGeminiSettingsFile{"Gemini settings file", "Correct the file, then try again."};
+	inline constexpr ResourceUse kMemoryFolder{"Memory folder", "Correct the folder, then try again."};
+	inline constexpr ResourceUse kMemoryFile{"Memory file", "Correct the file or remove it."};
+
+	/// <summary>System text that is safe to send. Localised Windows text can use another code page, which would stop the whole message.</summary>
+	inline std::string ValidText(const std::string& text)
+	{
+		return nlohmann::json::parse(nlohmann::json(text).dump(-1, ' ', false, nlohmann::json::error_handler_t::replace)).get<std::string>();
+	}
+
+	/// <summary>The system's reason in brackets.</summary>
+	inline std::string SystemReason(const std::error_code& error)
+	{
+		return error ? " (" + ValidText(error.message()) + ")" : std::string{};
+	}
+
+	/// <summary>Says why a refused file or folder cannot be used: one cause, the path the user knows and what to do.
+	/// It only explains a refusal; NoSymlinks, ReadFile and their callers decide what is allowed.</summary>
+	/// <param name="shown">The configured path, when path is its resolved form.</param>
+	/// <param name="read_error">The system's reason when opening or reading the file failed.</param>
+	inline std::string PathProblem(const std::filesystem::path& path, const ResourceUse& use, const std::filesystem::path& shown = {},
+	    bool folder = false, const std::error_code& read_error = {})
+	{
+		const std::string name(use.name);
+		const std::string where = ": " + uam::paths::Utf8PathString(shown.empty() ? path : shown) + ". ";
+		const std::string remedy(use.remedy);
+		const auto denied = [&](const std::filesystem::path& at)
+		{
+			return name + " cannot be opened because this account has no permission to read " +
+			    (at == path ? std::string("it") : uam::paths::Utf8PathString(at)) + where + "Allow read access, then try again.";
+		};
+		const auto no_folder = [&](const std::filesystem::path& at)
+		{
+			return name + " was not found because the folder " + uam::paths::Utf8PathString(at) + " does not exist or is not connected" + where +
+			    "If it is on a network share or another drive, connect it and try again. " + remedy;
+		};
+		const auto is_denied = [](const std::error_code& error)
+		{
+#if defined(_WIN32)
+			// Windows also reports a file another program has locked as permission_denied.
+			if (error.category() == std::system_category()) return error.value() == ERROR_ACCESS_DENIED;
+#endif
+			return error == std::errc::permission_denied || error == std::errc::operation_not_permitted;
+		};
+		std::error_code error;
+		std::filesystem::path current = path.root_path();
+		// A disconnected drive has no root; a share's root is its first folder, which the loop reaches.
+		if (path.root_name().native().size() == 2 && !std::filesystem::exists(current, error)) return no_folder(current);
+		for (const std::filesystem::path& part : path.relative_path())
+		{
+			const std::filesystem::path parent = current;
+			current /= part;
+			if (LinkedComponent(current, error))
+#if defined(_WIN32)
+				return name + " cannot be used because " + uam::paths::Utf8PathString(current) + " is a symbolic link or junction" + where + "Use the real path instead.";
+#else
+				return name + " cannot be used because " + uam::paths::Utf8PathString(current) + " is a symbolic link" + where + "Use the real path instead.";
+#endif
+			if (is_denied(error)) return denied(parent);
+			// Windows reports a path below a file as not found.
+			std::error_code parent_error;
+			if (error == std::errc::not_a_directory || ((!error || error == std::errc::no_such_file_or_directory) && std::filesystem::is_regular_file(parent, parent_error)))
+				return name + " was not found because " + uam::paths::Utf8PathString(parent) + " is a file, not a folder" + where + remedy;
+			if (error && error != std::errc::no_such_file_or_directory)
+				return name + " could not be reached" + SystemReason(error) + where + "Check that its network share or drive is connected, then try again.";
+			if (error || !std::filesystem::exists(std::filesystem::symlink_status(current, error)))
+				return current == path ? name + " is missing" + where + remedy : no_folder(current);
+		}
+		const std::filesystem::file_status status = std::filesystem::status(path, error);
+		if (!error && std::filesystem::is_directory(status) != folder)
+			return name + (folder ? " is a file, not a folder" : " is a folder, not a file") + where + remedy;
+		if (!error && !folder && !std::filesystem::is_regular_file(status)) return name + " is not an ordinary file" + where + remedy;
+		if (!error && !folder && std::filesystem::file_size(path, error) > kMaxFileBytes && !error)
+			return name + " is larger than 2 MiB" + where + "Shorten it, then try again.";
+		if (read_error) error = read_error;
+		if (is_denied(error)) return denied(path);
+		return name + " could not be read" + SystemReason(error) + where +
+		    "Check that nothing else is using it and that its network share or drive is connected, then try again.";
+	}
+
+	/// <summary>Says why UAM could not write its own setup files or create their folder.</summary>
+	inline std::string SetupWriteProblem(const std::filesystem::path& path, const std::error_code& reason = {})
+	{
+		return "UAM could not write its setup files" + SystemReason(reason) + ": " + uam::paths::Utf8PathString(path) +
+		    ". Check that the drive has space and that this account can write there, then try again.";
+	}
+
+	/// <summary>PathProblem for a file whose parent folders may be links.</summary>
+	inline std::string PathProblemBehindLinkedParent(const std::filesystem::path& file, const ResourceUse& use)
+	{
+		std::error_code error;
+		const std::filesystem::path parent = std::filesystem::weakly_canonical(file.parent_path(), error);
+		return PathProblem(error ? file : parent / file.filename(), use, file);
 	}
 
 	/// <summary>Check only the components of path below verified_root, which the caller already proved unlinked.</summary>
@@ -121,11 +239,13 @@ namespace uam::provider_setup
 	}
 #endif
 
-	inline bool ReadFile(const std::filesystem::path& path, std::string& bytes, std::string& error, const std::filesystem::path& verified_root = {})
+	/// <summary>Reads one bounded, unlinked setup file. use and shown word the refusal; see PathProblem.</summary>
+	inline bool ReadFile(const std::filesystem::path& path, std::string& bytes, std::string& error, const std::filesystem::path& verified_root = {},
+	    const ResourceUse& use = kInstalledSetupFile, const std::filesystem::path& shown = {})
 	{
 		std::error_code ec;
 		if (!NoSymlinks(path, verified_root) || !std::filesystem::is_regular_file(path, ec) || ec || std::filesystem::file_size(path, ec) > kMaxFileBytes || ec)
-		{ error = "A central resource is missing, too large or a symbolic link: " + uam::paths::Utf8PathString(path); return false; }
+		{ error = PathProblem(path, use, shown); return false; }
 		// Bound the read itself as well as the initial stat, including files growing during launch.
 		bytes.clear();
 		std::array<char, 16384> chunk;
@@ -142,16 +262,19 @@ namespace uam::provider_setup
 		while (read && bytes.size() <= kMaxFileBytes &&
 		    (read = ::ReadFile(input, chunk.data(), static_cast<DWORD>(std::min(chunk.size(), kMaxFileBytes + 1 - bytes.size())), &count, nullptr) != FALSE) && count > 0)
 			bytes.append(chunk.data(), count);
+		if (!read) ec = std::error_code(static_cast<int>(GetLastError()), std::system_category());
 		if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
-		if (!read || bytes.size() > kMaxFileBytes) { error = "Could not read central resource: " + uam::paths::Utf8PathString(path); return false; }
+		if (!read || bytes.size() > kMaxFileBytes) { error = PathProblem(path, use, shown, false, ec); return false; }
 #else
+		errno = 0;
 		std::ifstream input(path, std::ios::binary);
+		if (!input && errno != 0) ec = std::error_code(errno, std::generic_category());
 		while (input && bytes.size() <= kMaxFileBytes)
 		{
 			input.read(chunk.data(), static_cast<std::streamsize>(std::min(chunk.size(), kMaxFileBytes + 1 - bytes.size())));
 			bytes.append(chunk.data(), static_cast<std::size_t>(input.gcount()));
 		}
-		if (input.bad() || !input.eof() || bytes.size() > kMaxFileBytes) { error = "Could not read central resource: " + uam::paths::Utf8PathString(path); return false; }
+		if (input.bad() || !input.eof() || bytes.size() > kMaxFileBytes) { error = PathProblem(path, use, shown, false, ec); return false; }
 #endif
 		return true;
 	}
@@ -160,10 +283,10 @@ namespace uam::provider_setup
 	inline bool WriteRuntimeFile(const std::filesystem::path& target, std::string_view bytes, std::string& error, bool replace_existing = true,
 	    const std::filesystem::path& verified_root = {})
 	{
-		if (!NoSymlinks(target, verified_root)) { error = "Central runtime path contains a symbolic link."; return false; }
+		if (!NoSymlinks(target, verified_root)) { error = PathProblem(target, kInstalledSetupFile); return false; }
 		std::filesystem::path temporary;
 		if (!uam::provider_native_context::WritePrivateSettings(target.parent_path(), bytes, temporary))
-		{ error = "Could not stage central runtime configuration."; return false; }
+		{ error = SetupWriteProblem(target); return false; }
 		std::error_code ec;
 #if defined(_WIN32)
 		// Immutable digest-addressed resources match POSIX exclusive publication: Prepare re-verifies them, and a
@@ -180,10 +303,9 @@ namespace uam::provider_setup
 			std::string published;
 			std::string read_error;
 			const bool already_published = ReadFile(target, published, read_error, verified_root) && published == bytes;
-			const std::string publication_error = ec.message();
+			error = already_published ? std::string{} : SetupWriteProblem(target, ec);
 			std::filesystem::remove(temporary, ec);
 			if (already_published) return true;
-			error = "Could not publish central runtime configuration: " + publication_error;
 			return false;
 		}
 		// Only the hard-link fallback leaves the staged name behind.
@@ -363,12 +485,12 @@ namespace uam::provider_setup
 	{
 		if (!ValidateManifest(manifest, error)) return false;
 		if (directory.is_absolute() && !NoSymlinks(directory))
-		{ error = "The launch resource folder's path contains a symbolic link."; return false; }
+		{ error = PathProblem(directory, kInstalledSetupFile, {}, true); return false; }
 		if (!directory.is_absolute() || directory.filename() != Digest(manifest.dump()))
 		{ error = "Central resource directory does not match its manifest."; return false; }
 		std::error_code ec;
 		std::filesystem::create_directories(directory, ec);
-		if (ec) { error = "Could not create central resource directory."; return false; }
+		if (ec) { error = SetupWriteProblem(directory, ec); return false; }
 		const std::filesystem::path owner_path = directory / "owner.json";
 		const std::string serialized = manifest.dump();
 		if (!std::filesystem::exists(owner_path, ec))
@@ -391,7 +513,8 @@ namespace uam::provider_setup
 			}
 		}
 		std::string owner;
-		if (!ReadFile(owner_path, owner, error) || owner != serialized)
+		if (!ReadFile(owner_path, owner, error)) return false;
+		if (owner != serialized)
 		{ error = "Central resource directory belongs to different data."; return false; }
 
 		missing.clear();
@@ -399,10 +522,11 @@ namespace uam::provider_setup
 		{
 			// owner.json's full ReadFile above verified directory after creation; each file checks only its own components.
 			const std::filesystem::path path = directory / uam::paths::PathFromUtf8(name);
-			if (!NoSymlinks(path, directory)) { error = "Central resource path contains a symbolic link."; return false; }
+			if (!NoSymlinks(path, directory)) { error = PathProblem(path, kInstalledSetupFile); return false; }
 			if (!std::filesystem::exists(path, ec)) { missing.push_back(name); continue; }
 			std::string bytes;
-			if (!ReadFile(path, bytes, error, directory) || bytes.size() != entry["size"].get<std::size_t>() || Digest(bytes) != entry["digest"].get<std::string>())
+			if (!ReadFile(path, bytes, error, directory)) return false;
+			if (bytes.size() != entry["size"].get<std::size_t>() || Digest(bytes) != entry["digest"].get<std::string>())
 			{ error = "Installed central resource differs from its manifest: " + name; return false; }
 		}
 		return true;
@@ -466,32 +590,39 @@ namespace uam::provider_setup
 	}
 
 	/// <summary>Resolve native-owned configuration paths, bounding bytes while permitting ordinary dotfile/mount links.</summary>
-	inline bool ReadNativeSettingsFile(const std::filesystem::path& path, std::string& bytes, std::string& error, bool workspace_file = false)
+	inline bool ReadNativeSettingsFile(const std::filesystem::path& path, std::string& bytes, std::string& error, const ResourceUse& use, bool workspace_file = false)
 	{
 		std::error_code ec;
 		if (workspace_file && (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)) || uam::paths::IsLinkOrReparsePointNoThrow(path)))
-		{ error = "Workspace settings file cannot be a symbolic link or reparse point."; return false; }
+		{ error = PathProblemBehindLinkedParent(path, use); return false; }
 		ec.clear();
 		const auto resolved = std::filesystem::canonical(path, ec);
-		if (ec) { error = "Native settings file is missing or unreadable."; return false; }
-		return ReadFile(resolved, bytes, error);
+		if (ec)
+		{
+			const bool link = uam::paths::IsLinkOrReparsePointNoThrow(path);
+			error = link ? std::string(use.name) + " is a link to a file that is missing or cannot be opened: " + uam::paths::Utf8PathString(path) + ". " + std::string(use.remedy)
+			             : PathProblemBehindLinkedParent(path, use);
+			return false;
+		}
+		return ReadFile(resolved, bytes, error, {}, use, path);
 	}
 
 #if UAM_ENABLE_RUNTIME_GEMINI_CLI
 	inline bool ReadOptionalGeminiSettings(const std::filesystem::path& path, nlohmann::json& settings, std::string& error, bool workspace_file = false)
 	{
+		const ResourceUse& use = kGeminiSettingsFile;
 		settings = nlohmann::json::object();
 		std::error_code ec;
 		if (workspace_file && !path.empty() && (std::filesystem::is_symlink(std::filesystem::symlink_status(path, ec)) || uam::paths::IsLinkOrReparsePointNoThrow(path)))
-		{ error = "Workspace settings file cannot be a symbolic link or reparse point."; return false; }
+		{ error = PathProblemBehindLinkedParent(path, use); return false; }
 		ec.clear();
 		if (path.empty() || !std::filesystem::exists(path, ec))
 		{
-			if (ec) { error = "Could not inspect Gemini settings."; return false; }
+			if (ec) { error = PathProblemBehindLinkedParent(path, use); return false; }
 			return true;
 		}
 		std::string bytes;
-		if (!ReadNativeSettingsFile(path, bytes, error, workspace_file)) return false;
+		if (!ReadNativeSettingsFile(path, bytes, error, use, workspace_file)) return false;
 		settings = nlohmann::json::parse(bytes, nullptr, false, true);
 		if (!settings.is_object()) { error = "Existing Gemini settings must contain a JSON object."; return false; }
 		return true;
@@ -666,7 +797,7 @@ namespace uam::provider_setup
 			{
 				std::filesystem::path path = uam::paths::PathFromUtf8(source);
 				if (path.is_relative()) path = workspace / path;
-				if (!ReadNativeSettingsFile(path, bytes, error)) { error = "Claude --settings file is unreadable or larger than 2 MiB. " + error; return false; }
+				if (!ReadNativeSettingsFile(path, bytes, error, kClaudeSettingsFile)) return false;
 			}
 			if (bytes.size() > kMaxFileBytes) { error = "Claude --settings exceeds 2 MiB."; return false; }
 			settings = nlohmann::json::parse(bytes, nullptr, false);
@@ -701,15 +832,18 @@ namespace uam::provider_setup
 	}
 
 	/// <summary>Reads a file whose parent folders may be links; only the file itself must not be one.</summary>
-	inline bool ReadFileBehindLinkedParent(const std::filesystem::path& file, std::string& bytes, std::string& error)
+	inline bool ReadFileBehindLinkedParent(const std::filesystem::path& file, std::string& bytes, std::string& error, const ResourceUse& use)
 	{
 		std::error_code ec;
 		const std::filesystem::path parent = std::filesystem::canonical(file.parent_path(), ec);
-		return ReadFile(ec ? file : parent / file.filename(), bytes, error);
+		if (!ec) return ReadFile(parent / file.filename(), bytes, error, {}, use, file);
+		if (ReadFile(file, bytes, error, {}, use)) return true;
+		error = PathProblemBehindLinkedParent(file, use);
+		return false;
 	}
 
 	/// <summary>Reads a file through the real workspace path: a link above the workspace is the user's own path, while a link inside it stays refused.</summary>
-	inline bool ReadWorkspaceFile(const std::filesystem::path& file, const std::filesystem::path& workspace, std::string& bytes, std::string& error)
+	inline bool ReadWorkspaceFile(const std::filesystem::path& file, const std::filesystem::path& workspace, std::string& bytes, std::string& error, const ResourceUse& use)
 	{
 		std::error_code ec;
 		const std::filesystem::path resolved = std::filesystem::canonical(workspace, ec);
@@ -717,8 +851,8 @@ namespace uam::provider_setup
 		const std::filesystem::path absolute = file.is_absolute() ? file : workspace / file;
 		const std::filesystem::path relative = absolute.lexically_normal().lexically_relative(NormalizedWorkspaceRoot(workspace));
 		const bool inside = !ec && !relative.empty() && *relative.begin() != "..";
-		if (inside) return ReadFile(resolved / relative, bytes, error);
-		return ReadFileBehindLinkedParent(absolute, bytes, error);
+		if (inside) return ReadFile(resolved / relative, bytes, error, {}, use, absolute);
+		return ReadFileBehindLinkedParent(absolute, bytes, error, use);
 	}
 
 	/// <summary>Launch resources must sit directly in the named folder of this workspace's managed .UAM directory.</summary>
@@ -771,28 +905,29 @@ namespace uam::provider_setup
 		if (!mcp_only && !host_instructions_only && !loads_agents_natively && std::filesystem::exists(workspace / "AGENTS.md", workspace_error))
 		{
 			std::string workspace_instructions;
-			if (!ReadWorkspaceFile(workspace / "AGENTS.md", workspace, workspace_instructions, error)) return false;
+			if (!ReadWorkspaceFile(workspace / "AGENTS.md", workspace, workspace_instructions, error, kWorkspaceInstructions)) return false;
 			instructions += "\n\nWorkspace AGENTS.md:\n" + workspace_instructions;
 		}
-		else if (workspace_error) { error = "Workspace instructions are unavailable."; return false; }
+		else if (workspace_error) { error = PathProblemBehindLinkedParent(workspace / "AGENTS.md", kWorkspaceInstructions); return false; }
 		if (manifest.contains("hostInstructionFile") && !manifest["hostInstructionFile"].is_string()) { error = "Host instruction path is invalid."; return false; }
 		const std::string host_file = manifest.value("hostInstructionFile", std::string{});
 		if (!host_file.empty())
 		{
 			std::string host_instructions;
-			if (!ReadFileBehindLinkedParent(uam::paths::PathFromUtf8(host_file), host_instructions, error)) return false;
+			if (!ReadFileBehindLinkedParent(uam::paths::PathFromUtf8(host_file), host_instructions, error, kHostInstructionFile)) return false;
 			instructions += "\n\n" + host_instructions;
 		}
 		// Generated files remain private and are never written to the workspace or provider home.
 		const std::filesystem::path runtime = directory / "runtime" / provider / Digest(uam::paths::Utf8PathString(workspace) + session_servers.dump() + nlohmann::json(argv).dump() + nlohmann::json(environment).dump());
-		if (!NoSymlinks(runtime)) { error = "Central runtime path contains a symbolic link."; return false; }
+		if (!NoSymlinks(runtime)) { error = PathProblem(runtime, kInstalledSetupFile, {}, true); return false; }
 		std::error_code ec;
 		std::filesystem::create_directories(runtime, ec);
 		const std::filesystem::path instruction_path = runtime / "AGENTS.md";
 		const std::filesystem::path mcp_path = runtime / "mcp.json";
 		for (const std::filesystem::path& path : {instruction_path, mcp_path, runtime / "settings.json"})
-			if (!NoSymlinks(path)) { error = "Central runtime file contains a symbolic link."; return false; }
-		if (ec || !WriteRuntimeFile(instruction_path, instructions, error)) { error = "Could not install central instructions."; return false; }
+			if (!NoSymlinks(path)) { error = PathProblem(path, kInstalledSetupFile); return false; }
+		if (ec) { error = SetupWriteProblem(runtime, ec); return false; }
+		if (!WriteRuntimeFile(instruction_path, instructions, error)) return false;
 		std::vector<McpServerConfiguration> configured = uam::mcp_server_config::Parse(manifest.value("mcpServers", nlohmann::json::array()));
 		// The manifest holds only this computer's servers, with host ids cleared: check paths by its native rule.
 		if (!uam::mcp_server_config::NormalizeAndValidate(configured, &error, nullptr, uam::execution_hosts::kLocalHostId)) return false;
@@ -817,7 +952,7 @@ namespace uam::provider_setup
 		// Only Copilot reads this file as written (Claude rewrites it below); the others get it without the signing key.
 		// Gemini and Antigravity write their own files from native_servers with the key: no verified route lets them
 		// take it from their environment (Gemini's settings expansion and its environment filtering are unverified).
-		if (!WriteRuntimeFile(mcp_path, nlohmann::json{{"mcpServers", provider == uam::provider_ids::kCopilotCli ? native_servers : WithoutUamControlKeys(native_servers)}}.dump(), error)) { error = "Could not install central MCP configuration."; return false; }
+		if (!WriteRuntimeFile(mcp_path, nlohmann::json{{"mcpServers", provider == uam::provider_ids::kCopilotCli ? native_servers : WithoutUamControlKeys(native_servers)}}.dump(), error)) return false;
 		const std::string instruction_file = uam::paths::Utf8PathString(instruction_path);
 #if UAM_ENABLE_RUNTIME_ANTIGRAVITY_CLI
 		if (provider == uam::provider_ids::kAntigravityCli)
@@ -833,7 +968,7 @@ namespace uam::provider_setup
 				server.erase("type");
 			}
 			const std::filesystem::path isolated_config = runtime / ".agents" / "mcp_config.json";
-			if (!NoSymlinks(isolated_config)) { error = "Central runtime path contains a symbolic link."; return false; }
+			if (!NoSymlinks(isolated_config)) { error = PathProblem(isolated_config, kInstalledSetupFile); return false; }
 			std::filesystem::create_directories(isolated_config.parent_path(), ec);
 			if (ec) { error = "Could not create private Antigravity configuration directory."; return false; }
 			std::filesystem::permissions(isolated_config.parent_path(), std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
@@ -852,7 +987,7 @@ namespace uam::provider_setup
 			{
 				if (mcp_only || (argv[index] != "--append-system-prompt-file" && argv[index] != "--append-system-prompt")) { ++index; continue; }
 				std::string previous = argv[index + 1];
-				if (argv[index] == "--append-system-prompt-file" && !ReadWorkspaceFile(uam::paths::PathFromUtf8(previous), workspace, previous, error)) return false;
+				if (argv[index] == "--append-system-prompt-file" && !ReadWorkspaceFile(uam::paths::PathFromUtf8(previous), workspace, previous, error, kClaudePromptFile)) return false;
 				instructions += "\n\n" + previous;
 				argv.erase(argv.begin() + index, argv.begin() + index + 2);
 			}
@@ -864,7 +999,7 @@ namespace uam::provider_setup
 				const std::string source = argv[index + 1];
 				std::string content = source;
 				if (!source.starts_with("{"))
-					if (!ReadWorkspaceFile(uam::paths::PathFromUtf8(source), workspace, content, error)) return false;
+					if (!ReadWorkspaceFile(uam::paths::PathFromUtf8(source), workspace, content, error, kClaudeMcpFile)) return false;
 				const nlohmann::json previous = nlohmann::json::parse(content, nullptr, false);
 				if (!previous.is_object() || !previous.contains("mcpServers") || !previous["mcpServers"].is_object())
 				{ error = "Existing Claude MCP configuration is invalid."; return false; }
@@ -1108,7 +1243,7 @@ namespace uam::provider_setup
 				config["context"]["loadMemoryFromIncludeDirectories"] = true;
 				// Gemini walks up from an include directory to its git root, which would also load the bundle's own AGENTS.md.
 				const std::filesystem::path memory_boundary = runtime / ".git";
-				if (!NoSymlinks(memory_boundary)) { error = "Central runtime path contains a symbolic link."; return false; }
+				if (!NoSymlinks(memory_boundary)) { error = PathProblem(memory_boundary, kInstalledSetupFile, {}, true); return false; }
 				std::filesystem::create_directories(memory_boundary, ec);
 				if (ec) { error = "Could not create the private memory boundary."; return false; }
 			}
@@ -1129,7 +1264,7 @@ namespace uam::provider_setup
 					std::error_code source_error;
 					if (!std::filesystem::exists(source, source_error)) continue;
 					std::string bytes;
-					if (!ReadNativeSettingsFile(source, bytes, error, source == workspace / ".gemini/settings.json")) return false;
+					if (!ReadNativeSettingsFile(source, bytes, error, kGeminiSettingsFile, source == workspace / ".gemini/settings.json")) return false;
 					const nlohmann::json source_settings = nlohmann::json::parse(bytes, nullptr, false, true);
 					if (!source_settings.is_object()) { error = "Existing Gemini memory settings are invalid."; return false; }
 					if (source_settings.contains("context") && source_settings["context"].is_object() && source_settings["context"].contains("fileName")) names = source_settings["context"]["fileName"];
@@ -1147,7 +1282,7 @@ namespace uam::provider_setup
 					if (std::find(names.begin(), names.end(), nlohmann::json("AGENTS.md")) == names.end())
 					{
 						const std::filesystem::path context_path = runtime / uam::paths::PathFromUtf8(context_name);
-						if (!NoSymlinks(context_path)) { error = "Central runtime file contains a symbolic link."; return false; }
+						if (!NoSymlinks(context_path)) { error = PathProblem(context_path, kInstalledSetupFile); return false; }
 						if (!WriteRuntimeFile(context_path, instructions, error)) return false;
 					}
 				}

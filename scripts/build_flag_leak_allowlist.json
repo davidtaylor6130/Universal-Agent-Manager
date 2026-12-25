@@ -16,13 +16,6 @@
       "reason": "Shared reasoning and speed bridge action used by every provider with those options (Copilot, Claude); the action name is part of the desktop, companion and iOS protocol, so renaming it is a separate protocol change."
     },
     {
-      "flag": "MOBILE_COMPANION",
-      "scope": "ui",
-      "pattern": "\\{companion:",
-      "max": 1,
-      "reason": "Optional NewChatModal prop key; builds without phone access never pass it and the companion shell that does is not bundled."
-    },
-    {
       "flag": "SSH",
       "scope": "ui",
       "pattern": "remote\\|runner\\|ssh\\|bridge",

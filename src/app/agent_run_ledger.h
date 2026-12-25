@@ -2,10 +2,14 @@
 
 #include "common/models/app_models.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <string>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace uam::io
@@ -21,7 +25,27 @@ namespace uam
 		std::vector<std::string> errors;
 		/// Startup loader only: recognizable v2 records, read but left unchanged and never admitted for execution.
 		std::vector<AgentRun> inert_managed;
+		/// Readable records whose parent is no longer in runs: its record is gone, or is inert at startup. Never admitted
+		/// for execution, but they still protect a recorded parent, name their chats and expire like other finished runs.
+		std::vector<AgentRun> orphans;
 	};
+
+	/// Applies a filter that also drops the children of what it drops. An orphan's parent can be among the inert records, so both are
+	/// filtered as one family and then put back in their own lists.
+	template <typename Filter>
+	void FilterInertAndOrphans(AgentRunLoadResult& result, Filter filter)
+	{
+		std::unordered_set<std::string> orphan_ids;
+		for (AgentRun& run : result.orphans)
+		{
+			orphan_ids.insert(run.id);
+			result.inert_managed.push_back(std::move(run));
+		}
+		filter(result.inert_managed);
+		const auto first = std::stable_partition(result.inert_managed.begin(), result.inert_managed.end(), [&](const AgentRun& run) { return !orphan_ids.contains(run.id); });
+		result.orphans.assign(std::make_move_iterator(first), std::make_move_iterator(result.inert_managed.end()));
+		result.inert_managed.erase(first, result.inert_managed.end());
+	}
 
 	struct PreparedAgentRunSave;
 

@@ -57,16 +57,20 @@ namespace uam
 		std::unique_ptr<std::jthread> worker;
 	};
 
-	enum class RepositoryRouteLaunchState { Pending, Ready, Failed };
+	enum class RepositoryRouteLaunchState { Pending, Held, Ready, Failed };
 	/// Reads every identity afresh; whatever identity was passed in is discarded. An entry whose read could not
 	/// finish (no connection, timeout, stop) comes back without an identity and with its index in unread.
 	std::vector<RepositoryRouteWorkspace> ReadRepositoryRouteInventory(std::vector<RepositoryRouteWorkspace> workspaces,
 	    const std::vector<ExecutionHost>& hosts, std::stop_token stop = {}, std::vector<std::size_t>* unread = nullptr);
 	/// How long routing eligibility may keep an identity whose later reads could not finish.
 	inline constexpr double kRepositoryRouteIdentityMaxAgeSeconds = 600.0;
-	bool RefreshRepositoryRoutes(AppState& app);
+	/// Starts the inventory read when it is stale. Background limits on this computer may hold that start: held then
+	/// says why, and run_anyway starts it regardless.
+	bool RefreshRepositoryRoutes(AppState& app, bool run_anyway = false, std::string* held = nullptr);
 	void RememberRepositoryRouteAssignment(AppState& app, const ChatSession& chat);
-	RepositoryRouteLaunchState PrepareRepositoryRouteLaunch(AppState& app, const ChatSession& chat, std::string& error);
+	/// Pending while the checkouts are read, Held while background limits keep that read from starting; message then
+	/// says what the launch waits for, and after Failed what is wrong.
+	RepositoryRouteLaunchState PrepareRepositoryRouteLaunch(AppState& app, const ChatSession& chat, std::string& message);
 	/// Executes fixed read-only VCS arguments in a captured workspace; failure leaves manual routing available.
 	using RepositoryRouteReader = std::function<bool(const std::vector<std::string>&, std::string&)>;
 	std::optional<std::string> NormalizeRepositoryRouteIdentity(const std::string& value, bool git);

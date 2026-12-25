@@ -43,6 +43,10 @@ namespace uam
 		bool snapshot_plain_folders = true;
 		bool svn_enabled = true;
 		bool svn_update_before_chat = false;
+		/// The system a local workspace is prepared from: `git`, `svn`, `svn-git`, or empty where only one system claims it.
+		std::string follows;
+		std::vector<VcsWorkspaceChoice> vcs_workspace_choices;
+		std::vector<std::string> svn_git_mirror_workspaces;
 		bool update_only = false;
 		bool explicit_create = false;
 		std::optional<ExecutionHost> remote_host;
@@ -70,6 +74,8 @@ namespace uam
 	bool WorktreeLaunchWaitsForChatSave(const AppState& app, const ChatSession& chat);
 	/// <summary>True while this chat's preparation worker or its admission save is still running; a finished result is not running.</summary>
 	bool IsWorktreeLaunchPreparationRunning(const AppState& app, const std::string& chat_id);
+	/// <summary>True when an SSH worktree made for this chat is on record, finished or not. The record names the folder it was made from.</summary>
+	bool HasRemoteWorktreeRecord(const std::filesystem::path& data_root, const ChatSession& chat);
 	bool PollWorktreeLaunchPreparations(AppState& app);
 	void CancelWorktreeLaunchPreparation(AppState& app, const std::string& chat_id, const std::shared_ptr<std::stop_source>& expected = {});
 }

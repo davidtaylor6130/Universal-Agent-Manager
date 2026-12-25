@@ -144,7 +144,7 @@ describe('chat multi-selection actions', () => {
     const read = () => ({ label: open().getAttribute('aria-label'), text: open().textContent })
     const press = async (text: string) => { await act(async () => { Array.from(open().querySelectorAll('button')).find((button) => button.textContent === text)!.click(); await flush() }) }
     act(() => host.querySelector<HTMLElement>('[data-testid="folder-header-w1"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, clientX: 20, clientY: 30 })))
-    act(() => item('Delete folder').click())
+    act(() => item('Delete').click())
     const fromMenu = read()
     await press('Delete workspace')
     const menuFailure = read()
@@ -254,6 +254,17 @@ describe('chat multi-selection actions', () => {
     expect(useAppStore.getState().isNewChatModalOpen).toBe(false)
   })
 
+  it('leaves the open subagent rows between two chats out of a Shift selection', () => {
+    act(() => useAppStore.setState((state) => ({ sessions: [...state.sessions,
+      chat('child', 'project', { subagentParentChatId: 'b', subagentParentCreatedAt: now.toISOString() })] } as never)))
+    act(() => host.querySelector<HTMLButtonElement>('button.uam-subagent-toggle')!.click())
+    expect(row('child')).not.toBeNull()
+    selectChats('a', 'c')
+    expect(selectedIds()).toEqual(['a', 'b', 'c'])
+    expect(host.querySelector('[aria-label="Delete 3 selected chats"]')).not.toBeNull()
+    expect(host.querySelector('[aria-label="Delete 4 selected chats"]')).toBeNull()
+  })
+
   it('applies the row pin and wake buttons to the whole selection', async () => {
     selectChats('b', 'c')
     await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="session-actions-b"] button[aria-label="Pin selected chats"]')!.click(); await flush() })
@@ -281,7 +292,7 @@ describe('workspace multi-selection actions', () => {
 
   it('disables single-workspace actions with an explanation and applies the rest to every workspace', async () => {
     selectWorkspaces()
-    for (const label of ['New chat', 'Review chats', 'Change host icon', 'Rename folder']) {
+    for (const label of ['New chat', 'Review chats', 'Change host icon', 'Rename']) {
       const element = item(label)
       expect(element.getAttribute('aria-disabled')).toBe('true')
       expect(document.getElementById(element.getAttribute('aria-describedby')!)?.textContent).toBe('Select one workspace to use this')

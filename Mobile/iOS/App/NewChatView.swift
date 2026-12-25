@@ -66,11 +66,11 @@ struct NewChatView: View
                             VStack(alignment: .leading, spacing: 6)
                             {
                                 Text(folder.text("title")).font(.headline).foregroundStyle(.primary)
-                                Text(folder.text("directory")).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                                Text(folder.text("directory")).font(.uamMono(12, relativeTo: .caption)).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                             }
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
-                        }.padding(22).frame(maxWidth: .infinity, alignment: .leading).background(UAMTheme.surface, in: .rect(cornerRadius: 26))
+                        }.padding(22).frame(maxWidth: .infinity, alignment: .leading).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
                     }.buttonStyle(.plain).disabled(folder.flag("missing")).accessibilityIdentifier("project-\(folder.text("id"))")
                 }
             }.padding(20)
@@ -81,7 +81,7 @@ struct NewChatView: View
             {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                 TextField("Search projects", text: $search)
-            }.padding(17).glassEffect(.regular, in: .capsule).padding(22)
+            }.padding(.horizontal, 15).frame(minHeight: 48).glassEffect(.regular, in: .rect(cornerRadius: UAMTheme.Radius.lg)).padding(22)
         }
     }
 
@@ -135,7 +135,7 @@ struct NewChatView: View
                         dismiss()
                     }
                 }
-            }, onStop: {}, onModels: { modelsOpen = true }, onDraftChanged: { scheduleDraftSave() }, onError: { model.error = $0 })
+            }, onStop: {}, onModels: { modelsOpen = true }, onDraftChanged: { scheduleDraftSave() }, onError: { model.error = $0 }, providerID: providerID)
             }
         }
     }

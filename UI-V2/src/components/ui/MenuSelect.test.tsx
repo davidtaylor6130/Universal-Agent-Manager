@@ -17,6 +17,24 @@ describe('MenuSelect id', () => {
   })
 })
 
+describe('MenuSelect trigger width', () => {
+  it('is measured for an open list and never while the picker is closed', () => {
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    const measure = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({ width: 240, height: 30, top: 0, bottom: 30, left: 0, right: 240, x: 0, y: 0, toJSON: () => ({}) })
+    const picker = (value: string) => createElement(MenuSelect, { label: 'Provider', value, options: [{ value: 'a', label: 'A' }, { value: 'b', label: 'B' }], onChange: vi.fn(), matchTriggerWidth: true })
+    try {
+      act(() => root.render(picker('a')))
+      act(() => root.render(picker('b')))
+      expect(measure).not.toHaveBeenCalled()
+      act(() => host.querySelector<HTMLButtonElement>('[role="combobox"]')!.click())
+      expect(document.querySelector<HTMLElement>('[role="listbox"]')!.style.width).toBe('240px')
+      expect(document.querySelector<HTMLElement>('[role="listbox"]')!.style.minWidth).toBe('240px')
+    } finally { act(() => root.unmount()); host.remove(); measure.mockRestore() }
+  })
+})
+
 describe('MenuSelect disabled options', () => {
   it('retries option focus after a positioned menu becomes visible and cancels deferred focus on close', () => {
     const host = document.createElement('div')
@@ -135,6 +153,27 @@ describe('MenuSelect disabled options', () => {
     } finally { act(() => root.unmount()); host.remove() }
   })
 
+})
+
+describe('MenuSelect list height', () => {
+  it.each([['ends a list that scrolls after a whole option', 7, '226px'], ['leaves a list that fits alone', 3, '240px']] as const)('%s', (_name, count, maxHeight) => {
+    // jsdom has no layout: options are 44 px tall below 4 px of padding, in a list with a 1 px border.
+    const client = Math.min(238, count * 44 + 8)
+    const size = (name: 'offsetTop' | 'offsetHeight', read: (element: HTMLElement) => number) =>
+      vi.spyOn(HTMLElement.prototype, name, 'get').mockImplementation(function (this: HTMLElement) { return read(this) })
+    size('offsetTop', (element) => 4 + 44 * [...element.parentElement!.children].indexOf(element))
+    size('offsetHeight', (element) => element.getAttribute('role') === 'option' ? 44 : client + 2)
+    vi.spyOn(Element.prototype, 'clientHeight', 'get').mockReturnValue(client)
+    vi.spyOn(Element.prototype, 'scrollHeight', 'get').mockReturnValue(count * 44 + 8)
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    try {
+      act(() => root.render(createElement(MenuSelect, { label: 'Agent', value: '0', options: Array.from({ length: count }, (_, index) => ({ value: String(index), label: `Agent ${index}` })), onChange: vi.fn() })))
+      act(() => host.querySelector<HTMLButtonElement>('[role="combobox"]')!.click())
+      expect(document.body.querySelector<HTMLElement>('[role="listbox"]')!.style.maxHeight).toBe(maxHeight)
+    } finally { act(() => root.unmount()); host.remove(); vi.restoreAllMocks() }
+  })
 })
 
 describe('MenuSelect inside a dialog', () => {

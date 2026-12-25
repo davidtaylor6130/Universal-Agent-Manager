@@ -1,3 +1,4 @@
+#include "computer_use/computer_use_input.h"
 #include "computer_use/computer_use_platform.h"
 
 #include "common/utils/string_utils.h"
@@ -9,13 +10,18 @@
 #include <wincodec.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdint>
+#include <cwchar>
 #include <filesystem>
+#include <future>
+#include <iterator>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -170,9 +176,10 @@ namespace uam::computer_use
 			};
 		}
 
-		std::wstring virtual_cursor_label;
+		std::wstring virtual_cursor_label = L"Chat";
 		COLORREF virtual_cursor_accent = RGB(20, 184, 166);
-		bool virtual_cursor_clicked = false;
+		std::atomic<bool> virtual_cursor_clicked = false;
+		std::atomic<HWND> virtual_cursor_window = nullptr;
 
 		void ConfigureVirtualCursorIdentityImpl(const std::string& label, const std::string& chat_id)
 		{
@@ -227,26 +234,42 @@ namespace uam::computer_use
 			return 0;
 		}
 
-		void ShowVirtualCursor(const Action& action, const Capture& reference)
+		/// <summary>The cursor window on its own thread, which answers its messages while the companion waits for the next call.
+		/// Without that Windows treats the window as hung.</summary>
+		HWND EnsureVirtualCursorWindow()
 		{
-			if (action.kind != "move" && action.kind != "click" && action.kind != "drag" && action.kind != "scroll")
-				return;
-			static HWND window = nullptr;
-			if (window == nullptr)
-			{
+			if (virtual_cursor_window != nullptr)
+				return virtual_cursor_window;
+			std::promise<HWND> created;
+			std::future<HWND> result = created.get_future();
+			std::thread([created = std::move(created)]() mutable {
 				const wchar_t* class_name = L"UAMComputerUseVirtualCursor";
 				WNDCLASSW window_class{};
 				window_class.lpfnWndProc = VirtualCursorWindowProcedure;
 				window_class.hInstance = GetModuleHandleW(nullptr);
 				window_class.lpszClassName = class_name;
 				RegisterClassW(&window_class);
-				window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, L"", WS_POPUP, 0, 0, 260, 56, nullptr, nullptr, window_class.hInstance, nullptr);
+				const HWND window = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, class_name, L"", WS_POPUP, 0, 0, 260, 56, nullptr, nullptr, window_class.hInstance, nullptr);
+				if (window != nullptr)
+					SetLayeredWindowAttributes(window, RGB(255, 0, 255), 0, LWA_COLORKEY);
+				created.set_value(window);
 				if (window == nullptr)
 					return;
-				SetLayeredWindowAttributes(window, RGB(255, 0, 255), 0, LWA_COLORKEY);
-			}
-			if (virtual_cursor_label.empty())
-				virtual_cursor_label = L"Chat";
+				MSG message{};
+				while (GetMessageW(&message, nullptr, 0, 0) > 0)
+					DispatchMessageW(&message);
+			}).detach();
+			virtual_cursor_window = result.get();
+			return virtual_cursor_window;
+		}
+
+		void ShowVirtualCursor(const Action& action, const Capture& reference)
+		{
+			if (action.kind != "move" && action.kind != "click" && action.kind != "drag" && action.kind != "scroll")
+				return;
+			const HWND window = EnsureVirtualCursorWindow();
+			if (window == nullptr)
+				return;
 			virtual_cursor_clicked = action.kind == "click";
 			const POINT point = DesktopPoint(action, reference);
 			SetWindowPos(window, HWND_TOPMOST, point.x - 8, point.y - 8, 260, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -292,6 +315,7 @@ namespace uam::computer_use
 			return value;
 		}
 
+		/// <summary>The virtual key, with the modifiers a character needs in the high byte as VkKeyScanW reports them.</summary>
 		std::optional<WORD> VirtualKey(const std::string& raw_key)
 		{
 			const std::string key = Lower(raw_key);
@@ -305,11 +329,76 @@ namespace uam::computer_use
 			{
 				const SHORT mapped = VkKeyScanW(character.front());
 				if (mapped != -1)
-					return static_cast<WORD>(mapped & 0xFF);
+					return static_cast<WORD>(mapped);
 			}
 			return std::nullopt;
 		}
 
+		std::wstring ProcessExecutable(DWORD process_id)
+		{
+			const HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
+			if (process == nullptr)
+				return {};
+			std::wstring executable(32768, L'\0');
+			DWORD size = static_cast<DWORD>(executable.size());
+			const BOOL found = QueryFullProcessImageNameW(process, 0, executable.data(), &size);
+			CloseHandle(process);
+			executable.resize(found ? size : 0);
+			return executable;
+		}
+
+		/// <summary>The name an application gives itself in its version resource, else its executable's file name.</summary>
+		std::string ExecutableDisplayName(const std::wstring& executable)
+		{
+			struct Translation
+			{
+				WORD language;
+				WORD code_page;
+			};
+			DWORD ignored = 0;
+			std::vector<unsigned char> version(GetFileVersionInfoSizeW(executable.c_str(), &ignored));
+			void* translations = nullptr;
+			UINT translation_bytes = 0;
+			if (!version.empty() && GetFileVersionInfoW(executable.c_str(), 0, static_cast<DWORD>(version.size()), version.data()) &&
+			    VerQueryValueW(version.data(), L"\\VarFileInfo\\Translation", &translations, &translation_bytes) && translation_bytes >= sizeof(Translation))
+			{
+				const Translation* translation = static_cast<const Translation*>(translations);
+				wchar_t block[32]{};
+				(void)swprintf(block, std::size(block), L"\\StringFileInfo\\%04x%04x\\", static_cast<unsigned>(translation->language), static_cast<unsigned>(translation->code_page));
+				for (const wchar_t* field : {L"FileDescription", L"ProductName"})
+				{
+					void* value = nullptr;
+					UINT length = 0;
+					if (!VerQueryValueW(version.data(), (std::wstring(block) + field).c_str(), &value, &length) || length == 0)
+						continue;
+					std::wstring_view text(static_cast<const wchar_t*>(value), length);
+					text = text.substr(0, text.find(L'\0'));
+					const std::string name = uam::strings::SafeLine(uam::strings::Trim(Utf8(text)), 160, true);
+					if (!name.empty())
+						return name;
+				}
+			}
+			return Utf8(std::filesystem::path(executable).stem().wstring());
+		}
+
+		struct FrameContent
+		{
+			DWORD frame_process_id = 0;
+			DWORD process_id = 0;
+		};
+
+		BOOL CALLBACK FindFrameContent(HWND window, LPARAM context)
+		{
+			FrameContent& content = *reinterpret_cast<FrameContent*>(context);
+			DWORD process_id = 0;
+			GetWindowThreadProcessId(window, &process_id);
+			if (process_id == 0 || process_id == content.frame_process_id)
+				return TRUE;
+			content.process_id = process_id;
+			return FALSE;
+		}
+
+		/// <summary>Identity is the executable path, so it stays the same when the application restarts. Empty when unknown.</summary>
 		ApplicationIdentity ApplicationForWindow(HWND window, std::uint64_t* process_id_out = nullptr)
 		{
 			if (window == nullptr)
@@ -318,19 +407,29 @@ namespace uam::computer_use
 			GetWindowThreadProcessId(window, &process_id);
 			if (process_id_out != nullptr)
 				*process_id_out = process_id;
-			std::wstring executable(32768, L'\0');
-			DWORD size = static_cast<DWORD>(executable.size());
-			HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process_id);
-			if (process != nullptr)
+			// One Windows process hosts the frame of every packaged app; the app itself owns the window inside it.
+			wchar_t class_name[64]{};
+			(void)GetClassNameW(window, class_name, static_cast<int>(std::size(class_name)));
+			const bool framed = std::wstring_view(class_name) == L"ApplicationFrameWindow";
+			if (framed)
 			{
-				if (QueryFullProcessImageNameW(process, 0, executable.data(), &size))
-					executable.resize(size);
-				else
-					executable.clear();
-				CloseHandle(process);
+				FrameContent content{process_id, 0};
+				(void)EnumChildWindows(window, FindFrameContent, reinterpret_cast<LPARAM>(&content));
+				process_id = content.process_id;
 			}
-			const std::string title = WindowTitle(window);
-			return {"pid:" + std::to_string(process_id) + "|" + Utf8(executable), title.empty() ? "Application" : title};
+			const std::wstring executable = process_id == 0 ? std::wstring{} : ProcessExecutable(process_id);
+			if (executable.empty())
+				return {};
+			if (framed)
+			{
+				// Windows ends a frame title with the packaged app's own display name.
+				const std::string title = WindowTitle(window);
+				const std::size_t separator = title.rfind(" - ");
+				const std::string name = uam::strings::Trim(separator == std::string::npos ? title : title.substr(separator + 3));
+				if (!name.empty())
+					return {Utf8(executable), name};
+			}
+			return {Utf8(executable), ExecutableDisplayName(executable)};
 		}
 
 		std::string BstrText(BSTR value)
@@ -342,10 +441,16 @@ namespace uam::computer_use
 			return result;
 		}
 
-		void AppendAutomationElements(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, const RECT& window_bounds, std::vector<Element>& result, int depth)
+		/// <summary>Sets truncated whenever part of the window was left out, so the agent is not told the list is complete.</summary>
+		void AppendAutomationElements(IUIAutomationTreeWalker* walker, IUIAutomationElement* element, const RECT& window_bounds, std::vector<Element>& result, int depth, bool& truncated)
 		{
-			if (walker == nullptr || element == nullptr || depth > 12 || result.size() >= 200)
+			if (walker == nullptr || element == nullptr)
 				return;
+			if (depth > 12)
+			{
+				truncated = true;
+				return;
+			}
 			BOOL offscreen = TRUE;
 			BOOL enabled = TRUE;
 			RECT bounds{};
@@ -366,18 +471,28 @@ namespace uam::computer_use
 
 			IUIAutomationElement* child = nullptr;
 			if (FAILED(walker->GetFirstChildElement(element, &child)))
-				return;
-			while (child != nullptr && result.size() < 200)
 			{
-				AppendAutomationElements(walker, child, window_bounds, result, depth + 1);
+				truncated = true;
+				return;
+			}
+			while (child != nullptr)
+			{
+				if (result.size() >= 200)
+				{
+					truncated = true;
+					child->Release();
+					break;
+				}
+				AppendAutomationElements(walker, child, window_bounds, result, depth + 1, truncated);
 				IUIAutomationElement* next = nullptr;
-				(void)walker->GetNextSiblingElement(child, &next);
+				if (FAILED(walker->GetNextSiblingElement(child, &next)))
+					truncated = true;
 				child->Release();
 				child = next;
 			}
 		}
 
-		std::vector<Element> AccessibilityElements(HWND window, const RECT& window_bounds)
+		std::vector<Element> AccessibilityElements(HWND window, const RECT& window_bounds, bool& truncated)
 		{
 			std::vector<Element> result;
 			const HRESULT initialized = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -387,8 +502,10 @@ namespace uam::computer_use
 			IUIAutomationTreeWalker* walker = nullptr;
 			if (SUCCEEDED(CoCreateInstance(CLSID_CUIAutomation, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&automation))) && SUCCEEDED(automation->ElementFromHandle(window, &root)) && SUCCEEDED(automation->get_ControlViewWalker(&walker)))
 			{
-				AppendAutomationElements(walker, root, window_bounds, result, 0);
+				AppendAutomationElements(walker, root, window_bounds, result, 0, truncated);
 			}
+			else
+				truncated = true;
 			if (walker != nullptr)
 				walker->Release();
 			if (root != nullptr)
@@ -406,15 +523,21 @@ namespace uam::computer_use
 		ConfigureVirtualCursorIdentityImpl(label, chat_id);
 	}
 
+	void HideVirtualCursor()
+	{
+		if (virtual_cursor_window != nullptr)
+			ShowWindow(virtual_cursor_window, SW_HIDE);
+	}
+
 	std::optional<ApplicationIdentity> ResolveApplication(std::string_view, std::string* error_out)
 	{
-		if (error_out != nullptr) *error_out = "Application registry resolution is not available on Windows yet.";
+		if (error_out != nullptr) *error_out = "UAM cannot open applications on Windows. Ask the user to open it, then observe again.";
 		return std::nullopt;
 	}
 
 	bool LaunchApplication(const ApplicationIdentity&, std::string* error_out)
 	{
-		if (error_out != nullptr) *error_out = "Application launching is not available on Windows yet.";
+		if (error_out != nullptr) *error_out = "UAM cannot open applications on Windows. Ask the user to open it, then observe again.";
 		return false;
 	}
 
@@ -567,7 +690,7 @@ namespace uam::computer_use
 		result.desktop_height = source_height;
 		if (kind == "window")
 		{
-			result.elements = AccessibilityElements(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(result.target_id)), bounds);
+			result.elements = AccessibilityElements(reinterpret_cast<HWND>(static_cast<std::uintptr_t>(result.target_id)), bounds, result.elements_truncated);
 			for (Element& element : result.elements)
 			{
 				element.x = (element.x - bounds.left) * result.width / source_width;
@@ -805,14 +928,14 @@ namespace uam::computer_use
 			}
 			if (interrupted())
 				return false;
-			if (action.delta_y != 0 && !send_one(MouseInput(MOUSEEVENTF_WHEEL, static_cast<LONG>(std::llround(action.delta_y))), false, true))
+			if (action.delta_y != 0 && !send_one(MouseInput(MOUSEEVENTF_WHEEL, WindowsVerticalWheel(action.delta_y)), false, true))
 			{
 				set_action_error("Windows rejected the vertical scroll action.");
 				return false;
 			}
 			if (interrupted())
 				return false;
-			if (action.delta_x != 0 && !send_one(MouseInput(MOUSEEVENTF_HWHEEL, static_cast<LONG>(std::llround(action.delta_x))), false, true))
+			if (action.delta_x != 0 && !send_one(MouseInput(MOUSEEVENTF_HWHEEL, WindowsHorizontalWheel(action.delta_x)), false, true))
 			{
 				set_action_error("Windows rejected the horizontal scroll action.");
 				return false;
@@ -867,11 +990,11 @@ namespace uam::computer_use
 		}
 		if (action.kind == "hotkey")
 		{
-			std::vector<WORD> keys;
+			std::vector<std::uint16_t> keys;
 			for (const std::string& key : action.keys)
 			{
 				const auto resolved = VirtualKey(key);
-				if (!resolved)
+				if (!resolved || !WindowsChord({*resolved}))
 				{
 					if (error_out != nullptr)
 						*error_out = "Unsupported hotkey key: " + key;
@@ -879,15 +1002,18 @@ namespace uam::computer_use
 				}
 				keys.push_back(*resolved);
 			}
-			std::vector<WORD> pressed;
+			PressShortcutDigitsWithoutShift(action.keys, keys);
+			const std::vector<WindowsChordKey> chord = WindowsChord(keys).value_or(std::vector<WindowsChordKey>{});
+			std::vector<WindowsChordKey> pressed;
 			bool post_failed = false;
-			for (WORD key : keys)
+			for (const WindowsChordKey& key : chord)
 			{
 				if (interrupted())
 					break;
 				INPUT input{};
 				input.type = INPUT_KEYBOARD;
-				input.ki.wVk = key;
+				input.ki.wVk = key.virtual_key;
+				input.ki.dwFlags = key.extended ? KEYEVENTF_EXTENDEDKEY : 0;
 				if (!send_one(input, false, true))
 				{
 					post_failed = true;
@@ -905,8 +1031,8 @@ namespace uam::computer_use
 				(void)interrupted();
 				INPUT input{};
 				input.type = INPUT_KEYBOARD;
-				input.ki.wVk = *it;
-				input.ki.dwFlags = KEYEVENTF_KEYUP;
+				input.ki.wVk = it->virtual_key;
+				input.ki.dwFlags = KEYEVENTF_KEYUP | (it->extended ? KEYEVENTF_EXTENDEDKEY : 0);
 				bool released = false;
 				for (int attempt = 0; attempt < 3 && !released; ++attempt)
 					released = send_one(input, true, false);
@@ -922,7 +1048,7 @@ namespace uam::computer_use
 				return false;
 			if (foreground_lost)
 				return false;
-			if (post_failed || release_failed || pressed.size() != keys.size())
+			if (post_failed || release_failed || pressed.size() != chord.size())
 			{
 				set_action_error("Windows rejected the hotkey; all pressed keys were released.");
 				return false;

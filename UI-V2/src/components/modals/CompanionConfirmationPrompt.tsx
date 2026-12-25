@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { sendToCEF } from '../../ipc/cefBridge'
 import type { CompanionConfirmation } from '../../store/cpp/types'
 import { reportAppFailure } from '../../utils/appFailure'
 import { ConfirmDialog } from '../ui'
@@ -12,7 +12,6 @@ export function CompanionConfirmationPrompt() {
   const [now, setNow] = useState(() => Date.now())
   const [busy, setBusy] = useState(false)
   useEffect(() => {
-    if (isCompanionContext()) return
     const onItems = (event: Event) => setItems((event as CustomEvent<{ items: CompanionConfirmation[] }>).detail.items)
     window.addEventListener(COMPANION_CONFIRMATIONS_EVENT, onItems)
     return () => window.removeEventListener(COMPANION_CONFIRMATIONS_EVENT, onItems)

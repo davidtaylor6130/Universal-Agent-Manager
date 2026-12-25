@@ -21,7 +21,8 @@ namespace uam::provider_setup
 		if (!home || ec || !resolved.is_absolute()) { error = "The helper's home folder is unavailable."; return false; }
 		root = resolved / parent / name;
 		std::filesystem::create_directories(root, ec);
-		if (ec || !NoSymlinks(root)) { error = "The helper's private setup folder is unavailable."; return false; }
+		if (ec) { error = SetupWriteProblem(root, ec); return false; }
+		if (!NoSymlinks(root)) { error = PathProblem(root, kInstalledSetupFile, {}, true); return false; }
 		std::filesystem::permissions(root, std::filesystem::perms::owner_all, std::filesystem::perm_options::replace, ec);
 		if (ec) { error = "The helper's private setup folder could not be secured."; return false; }
 		return true;

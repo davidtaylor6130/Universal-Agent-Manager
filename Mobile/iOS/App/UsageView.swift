@@ -121,7 +121,7 @@ struct UsageView: View
                     { Label(history.text("collectionError"), systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(.orange) }
                     if !history.flag("complete") || history.flag("collecting")
                     { Label(history.flag("collecting") ? "Still collecting history" : "Partial history coverage", systemImage: "clock").font(.caption).foregroundStyle(.secondary) }
-                }.padding(20).background(UAMTheme.surface, in: .rect(cornerRadius: 27))
+                }.padding(20).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
                 Text("Providers").font(.subheadline).foregroundStyle(.secondary)
                 VStack(spacing: 22)
                 {
@@ -143,7 +143,7 @@ struct UsageView: View
                                 .font(.caption).foregroundStyle(.secondary)
                         }
                     }
-                }.padding(20).background(UAMTheme.surface, in: .rect(cornerRadius: 27))
+                }.padding(20).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
             }
             else if !loading { EmptyContent(title: "Usage is unavailable", message: "Connect to a main UAM instance that supports shared usage history.", symbol: "chart.bar") }
         }
@@ -171,7 +171,7 @@ struct UsageView: View
                         {
                             Text(provider.text("status") == "loading" ? "Checking allowance…" : provider.text("status") == "ready" ? "No allowance window reported" : "Allowance unavailable").font(.subheadline)
                             Text(provider.text("error").isEmpty ? "This provider has not reported an account limit." : provider.text("error")).font(.caption).foregroundStyle(.secondary)
-                        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(UAMTheme.surface, in: .rect(cornerRadius: 25))
+                        }.padding(18).frame(maxWidth: .infinity, alignment: .leading).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
                     }
                     ForEach(Array(windows.enumerated()), id: \.offset) { _, window in
                         let remaining = validNumber(window, "usedPercent").flatMap { (0...100).contains($0) ? 100 - $0 : nil }
@@ -203,7 +203,7 @@ struct UsageView: View
                             { Text("\(provider.text("error")) Showing cached allowance.").font(.caption).foregroundStyle(.orange) }
                             if provider.object("limits").number("updatedAt") > 0
                             { Text("As of \(Date(timeIntervalSince1970: provider.object("limits").number("updatedAt") / 1000).formatted(date: .abbreviated, time: .shortened))").font(.caption2).foregroundStyle(.secondary) }
-                        }.padding(20).frame(maxWidth: .infinity, alignment: .leading).background(UAMTheme.surface, in: .rect(cornerRadius: 27))
+                        }.padding(20).frame(maxWidth: .infinity, alignment: .leading).background(UAMTheme.surface, in: .rect(cornerRadius: UAMTheme.Radius.xl))
                     }
                 }
             }

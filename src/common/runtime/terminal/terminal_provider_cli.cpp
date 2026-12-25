@@ -3,6 +3,7 @@
 #include "common/chat/staged_attachment_folder.h"
 #include "common/config/host_scoped_settings.h"
 #include "common/config/provider_availability.h"
+#include "common/memory/memory_policy.h"
 #include "app/uam_control_service.h"
 #include "app/provider_configuration_service.h"
 #include "common/config/central_provider_configuration.h"
@@ -505,9 +506,44 @@ static bool IsLocalHostId(const std::string& host_id)
 	return host_id.empty() || host_id == uam::execution_hosts::kLocalHostId;
 }
 
+StagedAttachmentReferences CollectStagedAttachmentReferences(const AppState& app, const std::vector<ChatSession>& survivors)
+{
+	namespace discard = uam::staged_attachment_discard;
+	constexpr std::string_view root = ".UAM/attachments/";
+	StagedAttachmentReferences references;
+	const auto note = [&](const std::string& path, const std::string& referring_chat_id)
+	{
+		const std::string portable = discard::Portable(path);
+		if (!portable.starts_with(root)) return;
+		const std::string owner = portable.substr(root.size(), portable.find('/', root.size()) - root.size());
+		if (owner != referring_chat_id && discard::IsStagedCopyPath(portable, owner)) references.names_by_chat_id[owner].insert(portable.substr(root.size() + owner.size() + 1));
+	};
+	const auto note_prompts = [&](const auto& prompts, const std::string& chat_id)
+	{
+		for (const auto& prompt : prompts)
+			for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path, chat_id);
+	};
+	for (const std::vector<ChatSession>* chats : {&survivors, &app.excluded_provider_chats})
+		for (const ChatSession& chat : *chats)
+		{
+			for (const std::string& linked : chat.linked_files)
+			{
+				references.linked_files.insert(linked);
+				note(linked, chat.id);
+			}
+			for (const Message& message : std::as_const(chat.messages))
+				for (const MessageAttachment& attachment : message.attachments) note(attachment.path, chat.id);
+			note_prompts(chat.acp_queued_prompts, chat.id);
+		}
+	// Input still queued in another running session counts, as it does when a chip is removed.
+	for (const auto& session : app.acp_sessions)
+		if (session != nullptr) note_prompts(session->queued_user_prompts, session->chat_id);
+	return references;
+}
+
 // Staged copies live at <workspace>/.UAM/attachments/<chat id>/<file>. A branch inherits its
 // parent's paths, so any such copy stays while a surviving chat still references it.
-static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors)
+static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept)
 {
 	std::vector<std::string> copies;
 	const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
@@ -522,8 +558,7 @@ static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, co
 		const std::size_t folder_end = portable.find('/', root.size());
 		if (!portable.starts_with(root) || folder_end == std::string::npos || portable.find('/', folder_end + 1) != std::string::npos ||
 		    portable.find("/../") != std::string::npos || portable.ends_with("/..")) continue;
-		const auto references = [&](const ChatSession& other) { return other.id != chat.id && uam::ranges::Contains(other.linked_files, linked); };
-		if (std::ranges::any_of(survivors, references) || std::ranges::any_of(app.excluded_provider_chats, references)) continue;
+		if (kept.linked_files.contains(linked)) continue;
 		// An image attached before the first send also has its original copy in the source checkout.
 		for (const std::string& root : {workspace, uam::paths::PreIsolationWorkspaceDirectory(app, chat)})
 			if (!root.empty())
@@ -536,38 +571,22 @@ static std::vector<std::string> AttachmentCopiesToRemove(const AppState& app, co
 
 // The chat's own staging folder is swept whole, unsent copies included, except names a surviving chat still references.
 // A sweep is one intent entry, {"sweep": absolute folder, "keep": [names]}, beside the listed copies.
-static void AppendAttachmentFolderSweeps(const AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors, std::vector<std::string>& entries)
+static void AppendAttachmentFolderSweeps(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept, std::vector<std::string>& entries)
 {
 	namespace discard = uam::staged_attachment_discard;
 	const bool local = IsLocalHostId(chat.execution_host_id);
 	const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
 	if (chat.id.empty() || (!local && host == nullptr)) return;
 	const std::string prefix = ".UAM/attachments/" + chat.id + "/";
-	std::set<std::string> keep;
+	const auto names = kept.names_by_chat_id.find(chat.id);
+	const std::set<std::string> keep = names == kept.names_by_chat_id.end() ? std::set<std::string>{} : names->second;
 	bool named = discard::ExchangeUnsent(chat.id, discard::Unsent::AnyForChat);
-	const auto note = [&](const std::string& path, bool survivor)
-	{
-		const std::string portable = discard::Portable(path);
-		if (!discard::IsStagedCopyPath(portable, chat.id)) return;
-		if (survivor) keep.insert(portable.substr(prefix.size()));
-		else named = true;
-	};
-	const auto visit = [&](const ChatSession& other, bool survivor)
-	{
-		for (const std::string& linked : other.linked_files) note(linked, survivor);
-		for (const Message& message : other.messages)
-			for (const MessageAttachment& attachment : message.attachments) note(attachment.path, survivor);
-		for (const auto& prompt : other.acp_queued_prompts)
-			for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path, survivor);
-	};
-	visit(chat, false);
-	for (const ChatSession& other : survivors) if (other.id != chat.id) visit(other, true);
-	for (const ChatSession& other : app.excluded_provider_chats) if (other.id != chat.id) visit(other, true);
-	// Input still queued in another running session counts, as it does when a chip is removed.
-	for (const auto& session : app.acp_sessions)
-		if (session != nullptr && session->chat_id != chat.id)
-			for (const auto& prompt : session->queued_user_prompts)
-				for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path, true);
+	const auto note = [&](const std::string& path) { named = named || discard::IsStagedCopyPath(discard::Portable(path), chat.id); };
+	for (const std::string& linked : chat.linked_files) note(linked);
+	for (const Message& message : std::as_const(chat.messages))
+		for (const MessageAttachment& attachment : message.attachments) note(attachment.path);
+	for (const auto& prompt : chat.acp_queued_prompts)
+		for (const MessageAttachment& attachment : prompt.attachments) note(attachment.path);
 	for (const std::string& root : {uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), uam::paths::PreIsolationWorkspaceDirectory(app, chat)})
 	{
 		if (root.empty()) continue;
@@ -591,16 +610,24 @@ static std::optional<std::pair<std::string, std::set<std::string>>> FolderSweep(
 	return std::pair{sweep["sweep"].get<std::string>(), std::move(keep)};
 }
 
+bool CliProviderContextInUse(AppState& app, const ChatSession& chat)
+{
+	if (chat.provider_handoff_cli_contexts.empty()) return false;
+	if (AcpStopInProgress(app, chat.id)) return true;
+	const CliTerminalState* terminal = FindCliTerminalForChat(app, chat.id);
+	return terminal != nullptr && terminal->running;
+}
+
 bool StageCliProviderContextCleanup(AppState& app, const ChatSession& chat, const std::vector<ChatSession>& survivors)
 {
-	std::vector<std::string> copies = AttachmentCopiesToRemove(app, chat, survivors);
-	AppendAttachmentFolderSweeps(app, chat, survivors, copies);
+	return !CliProviderContextInUse(app, chat) && StageDeletedChatContextCleanup(app, chat, CollectStagedAttachmentReferences(app, survivors));
+}
+
+bool StageDeletedChatContextCleanup(const AppState& app, const ChatSession& chat, const StagedAttachmentReferences& kept)
+{
+	std::vector<std::string> copies = AttachmentCopiesToRemove(app, chat, kept);
+	AppendAttachmentFolderSweeps(app, chat, kept, copies);
 	if (chat.provider_handoff_cli_contexts.empty() && copies.empty()) return true;
-	if (!chat.provider_handoff_cli_contexts.empty())
-	{
-		if (AcpStopInProgress(app, chat.id)) return false;
-		if (const CliTerminalState* terminal = FindCliTerminalForChat(app, chat.id); terminal != nullptr && terminal->running) return false;
-	}
 	ChatSession intent;
 	intent.id = chat.id;
 	intent.provider_id = chat.provider_id;
@@ -796,7 +823,7 @@ static bool ValidateAntigravityTerminalConfiguration(const ChatSession& chat, st
 bool PrepareConfiguredCliProviderHandoff(AppState& app, ChatSession& chat, const ExecutionHost& host,
     std::vector<std::string>& argv, std::vector<std::pair<std::string, std::string>>& environment,
     std::string& launch_channel, std::string& error, std::stop_token stop_token, const nlohmann::json& native_servers,
-    const CliViewAgent& agent, std::filesystem::path* installed_directory = nullptr)
+    const CliViewAgent& agent, const std::string& memory_level, std::filesystem::path* installed_directory = nullptr)
 {
 	if (!ValidateAntigravityTerminalConfiguration(chat, error)) return false;
 	if (!PrepareUnboundCodexHistory(app, chat, argv, error, stop_token)) return false;
@@ -816,8 +843,15 @@ bool PrepareConfiguredCliProviderHandoff(AppState& app, ChatSession& chat, const
 	// itself or CLI View is refused; they are never dropped. Codex's argv route precedes setup's fold below.
 	std::string agent_context;
 	if (!StageCliViewAgent(settings, chat, host, false, agent, argv, agent_context, error)) return false;
-	if (!PrepareProviderConfiguration(app.data_root, settings, chat, host, workspace, bundle, error, agent.instructions.empty() ? nullptr : &agent.instructions,
-	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host))) return false;
+	// Setup sees this chat alone, so a copy carries the level in force; the chat itself is saved and keeps its choice.
+	ChatSession launch_chat = chat;
+	launch_chat.memory_level = memory_level;
+	launch_chat.memory_enabled = uam::memory_levels::IsEnabled(memory_level);
+	std::shared_lock<std::shared_mutex> setup_copy;
+	if (!PrepareProviderConfiguration(app.data_root, settings, launch_chat, host, workspace, bundle, error, agent.instructions.empty() ? nullptr : &agent.instructions,
+	                                 CheckedProviderConfigurationVersion(app, chat.provider_id, host), false, false, &setup_copy)) return false;
+	// Installing on an SSH host can take minutes; its copy was just used, so upkeep leaves it alone without the lock.
+	if (host.id != uam::execution_hosts::kLocalHostId) setup_copy = {};
 	if (installed_directory) *installed_directory = bundle.local_directory;
 	std::filesystem::path target;
 	std::unique_ptr<uam::remote::RunnerClient> client;
@@ -855,7 +889,7 @@ bool PrepareCliProviderHandoff(AppState& app, ChatSession& chat, const Execution
 {
 	CliViewAgent agent;
 	if (!ResolveCliViewAgent(app, chat, agent, error)) return false;
-	return PrepareConfiguredCliProviderHandoff(app, chat, host, argv, environment, launch_channel, error, stop_token, nlohmann::json::array(), agent);
+	return PrepareConfiguredCliProviderHandoff(app, chat, host, argv, environment, launch_channel, error, stop_token, nlohmann::json::array(), agent, uam::memory_policy::Resolve(app, chat));
 }
 
 // The worker uses a private snapshot. Only the UI owner registers durable cleanup metadata.
@@ -898,7 +932,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 	    !uam::ranges::Contains(chat.provider_handoff_cli_contexts, location);
 	if (!launch_option_override && !uam::execution_hosts::HasInstructions(host) && terminal.context_preparation == nullptr && (host.id == uam::execution_hosts::kLocalHostId || environment.empty()) && (!prepare_history || history_prepared) && !uam::central_configuration::McpEnabled(app.settings.central_provider_configuration, chat.provider_id, host.id, "shared-setup", app.settings.central_provider_configuration.enabled) && uam::mcp_server_config::SelectForWorkspace(uam::host_scoped_settings::McpServers(app.settings, host.id), uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), host.id).empty() && (chat.workspace_source_directory.empty() || uam::mcp_server_config::SelectForWorkspace(uam::host_scoped_settings::McpServers(app.settings, host.id), chat.workspace_source_directory, host.id).empty()) && !chat.uam_control_enabled && agent.instructions.empty() && (chat.provider_handoff_context.empty() || ReusesCodexHandoffSession(chat)))
 		return true;
-	const std::function<std::string()> capture_baseline = [&]() { return nlohmann::json::array({chat.id, chat.provider_id, uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), ContextConnectionIdentity(host), host.instruction_file, host.instruction_text ? nlohmann::json(*host.instruction_text) : nlohmann::json(nullptr), chat.uam_control_enabled, chat.uam_agent_id, chat.provider_handoff_context, chat.native_session_id, chat.provider_handoff_session_id, ChatRepository::ChatMetadataFingerprint(app.data_root, chat), chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit, CheckedProviderConfigurationVersion(app, chat.provider_id, host), argv, environment, uam::central_configuration::Serialize(app.settings.central_provider_configuration), uam::mcp_server_config::Serialize(uam::host_scoped_settings::McpServers(app.settings, host.id))}).dump(); };
+	const std::function<std::string()> capture_baseline = [&]() { return nlohmann::json::array({chat.id, chat.provider_id, uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(app, chat)), ContextConnectionIdentity(host), host.instruction_file, host.instruction_text ? nlohmann::json(*host.instruction_text) : nlohmann::json(nullptr), chat.uam_control_enabled, chat.uam_agent_id, chat.provider_handoff_context, chat.native_session_id, chat.provider_handoff_session_id, ChatRepository::ChatMetadataFingerprint(app.data_root, chat), uam::memory_policy::Resolve(app, chat), chat.model_id, chat.reasoning_effort, chat.service_tier, chat.service_tier_explicit, CheckedProviderConfigurationVersion(app, chat.provider_id, host), argv, environment, uam::central_configuration::Serialize(app.settings.central_provider_configuration), uam::mcp_server_config::Serialize(uam::host_scoped_settings::McpServers(app.settings, host.id))}).dump(); };
 	const std::string baseline = capture_baseline();
 	if (terminal.context_preparation != nullptr)
 	{
@@ -941,6 +975,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 			}
 			return PrepareCliProviderHandoffAsyncImpl(app, terminal, chat, host, argv, environment, launch_channel, error, true);
 		}
+		terminal.provider_configuration_directory = state->provider_configuration_directory;
 		if (terminal.uam_control_session != nullptr)
 		{
 			terminal.uam_control_session->provider_configuration_directory = state->provider_configuration_directory;
@@ -1021,7 +1056,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 	CliContextPreparationTask task;
 	task.state = state;
 	task.worker = std::make_unique<std::jthread>(
-		[state, data_root = app.data_root, settings = app.settings, folders = app.folders, snapshot = chat, host, native_servers, agent, stages_agent_context, checked_versions = app.runtime_cli_versions_by_provider_id](std::stop_token stop) mutable
+		[state, data_root = app.data_root, settings = app.settings, folders = app.folders, snapshot = chat, host, native_servers, agent, memory_level = uam::memory_policy::Resolve(app, chat), stages_agent_context, checked_versions = app.runtime_cli_versions_by_provider_id](std::stop_token stop) mutable
 		{
 			std::stop_callback cancel(stop, [state]() { state->cancellation.request_stop(); });
 			AppState isolated;
@@ -1048,7 +1083,7 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 					}
 				}
 				else
-					state->succeeded = PrepareConfiguredCliProviderHandoff(isolated, snapshot, host, state->argv, state->environment, state->channel, state->error, state->cancellation.get_token(), native_servers, agent, &state->provider_configuration_directory);
+					state->succeeded = PrepareConfiguredCliProviderHandoff(isolated, snapshot, host, state->argv, state->environment, state->channel, state->error, state->cancellation.get_token(), native_servers, agent, memory_level, &state->provider_configuration_directory);
 				if (state->succeeded && !state->history_preparation && snapshot.provider_id == uam::provider_ids::kCodexCli && host.id == uam::execution_hosts::kLocalHostId && !snapshot.provider_handoff_context.empty() && !ReusesCodexHandoffSession(snapshot))
 				{
 					const std::vector<std::string>::const_iterator resume = std::find(state->argv.cbegin() + 1, state->argv.cend(), "resume");
@@ -1064,6 +1099,10 @@ static bool PrepareCliProviderHandoffAsyncImpl(AppState& app, CliTerminalState& 
 				}
 				if (state->cancellation.stop_requested())
 					state->succeeded = false;
+			}
+			catch (const std::exception& exception)
+			{
+				state->error = std::string("Provider context preparation failed; retry opening the terminal. ") + uam::provider_setup::ValidText(exception.what());
 			}
 			catch (...)
 			{

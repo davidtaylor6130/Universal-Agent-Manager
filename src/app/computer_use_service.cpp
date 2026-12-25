@@ -2,6 +2,7 @@
 #include "common/platform/background_thread_priority.h"
 
 #include "computer_use/computer_use_mcp_config.h"
+#include "common/config/build_features.h"
 #include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/utils/io_utils.h"
@@ -31,7 +32,7 @@ namespace uam
 	namespace
 	{
 		constexpr std::size_t kMaximumHistoryEntries = 50;
-		constexpr std::size_t kMaximumControlBytes = 4096;
+		constexpr std::size_t kMaximumControlBytes = uam::computer_use::kMaxControlBytes;
 		constexpr std::size_t kMaximumHistoryBytes = 512 * 1024;
 		constexpr std::size_t kMaximumTrustedTaskPromptBytes = 1 * 1024 * 1024;
 		constexpr std::size_t kMaximumTrustedTaskFileBytes = 8 * 1024 * 1024;
@@ -78,7 +79,8 @@ namespace uam
 		{
 			const std::filesystem::path directory = SessionDirectory(app, chat.id);
 			return FileSignature(directory / "control.json") + ":" +
-			    FileSignature(directory / "history.jsonl");
+			    FileSignature(directory / "history.jsonl") + ":" +
+			    FileSignature(directory / uam::computer_use::kApplicationRequestFile);
 		}
 
 		std::optional<std::unordered_set<std::string>> ExistingSessionIds(const AppState& app)
@@ -122,6 +124,19 @@ namespace uam
 				}
 			}
 
+			std::string request_text;
+			(void)uam::io::TryReadTextFile(directory / uam::computer_use::kApplicationRequestFile, request_text, kMaximumControlBytes);
+			const nlohmann::json request = nlohmann::json::parse(request_text, nullptr, false);
+			const std::int64_t expires_at = request.is_object() && request.contains("expiresAt") && request["expiresAt"].is_number_integer()
+			    ? request["expiresAt"].get<std::int64_t>() : 0;
+			if (expires_at > uam::time::SystemEpochMillisecondsNow())
+			{
+				result.application_request_id = std::string(uam::nlohmann_json::StringViewOrEmpty(request, "id"));
+				result.application_request_identity = std::string(uam::nlohmann_json::StringViewOrEmpty(request, "applicationId"));
+				result.application_request_title = std::string(uam::nlohmann_json::StringViewOrEmpty(request, "applicationTitle"));
+				result.application_request_expires_at_ms = expires_at;
+			}
+
 			std::string history_text;
 			(void)uam::io::TryReadTextFile(directory / "history.jsonl", history_text, kMaximumHistoryBytes);
 			std::istringstream history(history_text);
@@ -154,6 +169,8 @@ namespace uam
 			    {"targetKind", result.target_kind},
 			    {"targetId", result.target_id}, {"targetProcessId", result.target_process_id},
 			    {"targetTitle", result.target_title}, {"targetInputMode", result.target_input_mode},
+			    {"applicationRequest", {result.application_request_id, result.application_request_identity,
+			        result.application_request_title, result.application_request_expires_at_ms}},
 			    {"history", nlohmann::json::array()}};
 			for (const ComputerUseHistoryEntry& entry : result.history)
 			{
@@ -216,22 +233,22 @@ namespace uam
 			catch (const std::exception& error) { diagnostics::Write(std::string("Computer-use background scan failed: ") + error.what()); m_nextScanTime = GetAppTimeSeconds() + 1.0; }
 			if (scan && app.settings.computer_use_globally_enabled && !scan->changed_indices.empty() && scan->state.data_root == app.data_root)
 			{
-				std::unordered_map<std::string, ChatSession*> current_by_id;
+				std::unordered_map<std::string, const ChatSession*> current_by_id;
 				current_by_id.reserve(app.chats.size());
-				for (ChatSession& chat : app.chats) current_by_id.emplace(chat.id, &chat);
+				for (const ChatSession& chat : app.chats) current_by_id.emplace(chat.id, &chat);
 				for (const std::size_t index : scan->changed_indices)
 				{
 					const ChatSession& baseline = scan->baseline[index];
-					const std::unordered_map<std::string, ChatSession*>::const_iterator found = current_by_id.find(baseline.id);
+					const std::unordered_map<std::string, const ChatSession*>::const_iterator found = current_by_id.find(baseline.id);
 					if (found == current_by_id.end() || app.computer_use_revocation_pending_chat_ids.contains(baseline.id)) continue;
-					ChatSession* const current = found->second;
-					if (!SameControlIdentity(*current, baseline)) continue;
+					if (!SameControlIdentity(*found->second, baseline)) continue;
 					const auto prior = app.computer_use_by_chat_id.find(baseline.id);
 					const std::string signature = prior == app.computer_use_by_chat_id.end() ? "" : prior->second.source_signature;
 					if (signature != scan->signatures[baseline.id]) continue;
 					const ChatSession& next = scan->state.chats[index];
-					if (!SameControlIdentity(*current, next))
+					if (!SameControlIdentity(*found->second, next))
 					{
+						ChatSession* const current = &app.chats.Edit(*found->second);
 						current->computer_use_enabled = next.computer_use_enabled;
 						current->computer_use_target_kind = next.computer_use_target_kind;
 						current->computer_use_target_id = next.computer_use_target_id;
@@ -326,7 +343,7 @@ namespace uam
 	bool ComputerUseService::ResetControlsForStartup(AppState& app)
 	{
 		bool reset = true;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 		{
 			chat.computer_use_enabled = false;
 			if (!uam::computer_use::AvailableForChat(chat)) continue;
@@ -351,13 +368,16 @@ namespace uam
 		bool changed = false;
 		const std::optional<std::unordered_set<std::string>> existing_session_ids =
 		    chat_id.empty() ? ExistingSessionIds(app) : std::optional<std::unordered_set<std::string>>{{std::string(chat_id)}};
-		for (ChatSession& chat : app.chats)
+		for (const ChatSession& chat : app.chats)
 		{
 			if (!chat_id.empty() && chat.id != chat_id) continue;
 			if (!app.settings.computer_use_globally_enabled || app.computer_use_revocation_pending_chat_ids.contains(chat.id) || !uam::computer_use::AvailableForChat(chat))
 			{
-				changed = chat.computer_use_enabled || changed;
-				chat.computer_use_enabled = false;
+				if (chat.computer_use_enabled)
+				{
+					app.chats.Edit(chat).computer_use_enabled = false;
+					changed = true;
+				}
 				changed = app.computer_use_by_chat_id.erase(chat.id) > 0 || changed;
 				continue;
 			}
@@ -378,11 +398,15 @@ namespace uam
 				continue;
 			const std::string source_signature = SourceSignature(app, chat);
 			const auto current = app.computer_use_by_chat_id.find(chat.id);
-			if (current != app.computer_use_by_chat_id.end() &&
+			// An app request nobody is waiting on any more expires without its file changing.
+			const bool request_expired = current != app.computer_use_by_chat_id.end() && !current->second.application_request_id.empty() &&
+			    uam::time::SystemEpochMillisecondsNow() >= current->second.application_request_expires_at_ms;
+			if (current != app.computer_use_by_chat_id.end() && !request_expired &&
 			    current->second.source_signature == source_signature) continue;
 			ComputerUseRuntimeState next = ReadState(app, chat);
 			next.source_signature = source_signature;
-			const bool enabled = next.state == "armed" || (next.state != "stopped" && !next.target_id.empty());
+			// Control can be paused before the agent has selected a window; only running needs one.
+			const bool enabled = next.state == "armed" || next.state == "paused" || (next.state == "running" && !next.target_id.empty());
 			const bool target_approved = next.state != "stopped" && !next.target_id.empty();
 			if (chat.computer_use_enabled != enabled ||
 			    chat.computer_use_target_kind != (target_approved ? next.target_kind : "window") ||
@@ -391,12 +415,13 @@ namespace uam
 			    chat.computer_use_target_title != (target_approved ? next.target_title : "") ||
 			    chat.computer_use_target_input_mode != (target_approved ? next.target_input_mode : ""))
 			{
-				chat.computer_use_enabled = enabled;
-				chat.computer_use_target_kind = target_approved ? next.target_kind : "window";
-				chat.computer_use_target_id = target_approved ? next.target_id : "";
-				chat.computer_use_target_process_id = target_approved ? next.target_process_id : "";
-				chat.computer_use_target_title = target_approved ? next.target_title : "";
-				chat.computer_use_target_input_mode = target_approved ? next.target_input_mode : "";
+				ChatSession& updated = app.chats.Edit(chat);
+				updated.computer_use_enabled = enabled;
+				updated.computer_use_target_kind = target_approved ? next.target_kind : "window";
+				updated.computer_use_target_id = target_approved ? next.target_id : "";
+				updated.computer_use_target_process_id = target_approved ? next.target_process_id : "";
+				updated.computer_use_target_title = target_approved ? next.target_title : "";
+				updated.computer_use_target_input_mode = target_approved ? next.target_input_mode : "";
 				changed = true;
 			}
 			auto found = app.computer_use_by_chat_id.find(chat.id);
@@ -451,23 +476,43 @@ namespace uam
 		    kMaximumControlBytes);
 		nlohmann::json control = nlohmann::json::parse(control_text, nullptr, false);
 		if (!control.is_object()) control = nlohmann::json::object();
+		if (state == "paused" || state == "running")
+		{
+			// The companion may have ended control just before this pause or resume arrived; neither turns it on again.
+			if (NormalizeState(std::string(uam::nlohmann_json::StringViewOrEmpty(control, "state")), "stopped") == "stopped")
+			{
+				if (error != nullptr) *error = "Computer Use has already ended for this chat. Turn it on again to continue.";
+				return false;
+			}
+			if (state == "running" && uam::nlohmann_json::StringViewOrEmpty(control, "targetId").empty()) state = "armed";
+		}
 		if (state == "stopped")
 			control = nlohmann::json{{"state", "stopped"}};
 		else
+		{
 			control["state"] = state;
+			// The companion refuses a screenshot taken before the latest pause, also when no tool call came in between.
+			if (state == "paused")
+			{
+				nlohmann::json& count = control[uam::computer_use::kPauseCountField];
+				count = count.is_number_integer() ? count.get<std::int64_t>() + 1 : std::int64_t{1};
+			}
+			control.erase(uam::computer_use::kStopReasonField);
+		}
 		if (path_error || !uam::io::WriteTextFile(directory / "control.json",
 		                      control.dump() + "\n"))
 		{
 			if (state == "stopped") app.computer_use_revocation_pending_chat_ids.insert(chat_id);
-			if (error != nullptr) *error = "Failed to update computer-use controls.";
+			if (error != nullptr) *error = "The change could not be saved.";
 			return false;
 		}
+		if (state == "stopped") (void)uam::paths::RemoveFileNoThrow(directory / uam::computer_use::kApplicationRequestFile);
 		(void)Poll(app, chat_id);
 		return true;
 	}
 
 	bool ComputerUseService::PersistTrustedTask(AppState& app, const std::string& chat_id,
-	    std::string_view prompt, std::string* error)
+	    std::string_view prompt, std::string* error, bool new_message)
 	{
 		if (prompt.empty() || prompt.size() > kMaximumTrustedTaskPromptBytes)
 		{
@@ -521,6 +566,76 @@ namespace uam
 			if (error != nullptr) *error = "Computer-use trusted task could not be saved.";
 			return false;
 		}
+#if UAM_ENABLE_COMPUTER_USE
+		if (new_message && !ForgetDeniedApplications(app, chat_id))
+		{
+			if (error != nullptr) *error = "Computer-use controls could not be saved. Send the message again.";
+			return false;
+		}
+		// A card left open by the previous turn has no tool call waiting on it.
+		WithdrawApplicationRequest(app, chat_id);
+#else
+		(void)new_message;
+#endif
 		return true;
 	}
+
+#if UAM_ENABLE_COMPUTER_USE
+	bool ComputerUseService::AnswerApplicationRequest(AppState& app, const std::string& chat_id, std::string_view request_id,
+	    bool allow, std::string* error)
+	{
+		const auto fail = [error](const char* message) {
+			if (error != nullptr) *error = message;
+			return false;
+		};
+		(void)Poll(app, chat_id);
+		const auto found = app.computer_use_by_chat_id.find(chat_id);
+		if (found == app.computer_use_by_chat_id.end() || found->second.application_request_id.empty() ||
+		    found->second.application_request_id != request_id || found->second.application_request_identity.empty())
+			return fail("This app request is no longer pending.");
+		const std::string application = found->second.application_request_identity;
+		const std::filesystem::path control_file = SessionDirectory(app, chat_id) / "control.json";
+		std::string control_text;
+		(void)uam::io::TryReadTextFile(control_file, control_text, kMaximumControlBytes);
+		nlohmann::json control = nlohmann::json::parse(control_text, nullptr, false);
+		const std::string_view state = control.is_object() ? uam::nlohmann_json::StringViewOrEmpty(control, "state") : std::string_view{};
+		if (state != "armed" && state != "running") return fail("Computer Use is not running in this chat.");
+		for (const char* field : {uam::computer_use::kApprovedApplicationsField, uam::computer_use::kDeniedApplicationsField})
+		{
+			nlohmann::json applications = nlohmann::json::array();
+			if (const auto saved = control.find(field); saved != control.end() && saved->is_array())
+				for (const nlohmann::json& entry : *saved)
+					if (entry.is_string() && entry != application) applications.push_back(entry);
+			if (allow == (std::string_view(field) == uam::computer_use::kApprovedApplicationsField)) applications.push_back(application);
+			// Past the size limit the file would read as stopped, so the oldest answers go first and are simply asked again.
+			while (applications.dump().size() > kMaximumControlBytes / 4) applications.erase(applications.begin());
+			if (applications.empty()) control.erase(field);
+			else control[field] = std::move(applications);
+		}
+		if (!uam::io::WriteTextFile(control_file, control.dump() + "\n"))
+			return fail("UAM decision could not be delivered. Try again.");
+		WithdrawApplicationRequest(app, chat_id);
+		return true;
+	}
+
+	bool ComputerUseService::ForgetDeniedApplications(const AppState& app, const std::string& chat_id)
+	{
+		if (app.data_root.empty() || !uam::computer_use::IsPortableMcpChatId(chat_id)) return true;
+		const std::filesystem::path control_file = SessionDirectory(app, chat_id) / "control.json";
+		std::string control_text;
+		(void)uam::io::TryReadTextFile(control_file, control_text, kMaximumControlBytes);
+		nlohmann::json control = nlohmann::json::parse(control_text, nullptr, false);
+		if (!control.is_object() || control.erase(uam::computer_use::kDeniedApplicationsField) == 0) return true;
+		return uam::io::WriteTextFile(control_file, control.dump() + "\n");
+	}
+
+	void ComputerUseService::WithdrawApplicationRequest(AppState& app, const std::string& chat_id)
+	{
+		if (app.data_root.empty() || !uam::computer_use::IsPortableMcpChatId(chat_id)) return;
+		const std::filesystem::path request = SessionDirectory(app, chat_id) / uam::computer_use::kApplicationRequestFile;
+		if (!uam::paths::PathExistsNoThrow(request)) return;
+		(void)uam::paths::RemoveFileNoThrow(request);
+		(void)Poll(app, chat_id);
+	}
+#endif
 } // namespace uam

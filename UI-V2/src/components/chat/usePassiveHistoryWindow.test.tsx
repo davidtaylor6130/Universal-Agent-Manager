@@ -144,7 +144,7 @@ describe('owned passive target windows, source-shaped controls UNRUN', () => {
     expect(requests).toHaveLength(1)
     expect(requests[0].payload).toMatchObject({ chatId: 'passive-owned', limit: 50, before: 26, expectedMessagesDigest: 'owned-v1', targetMessageIndex: 0 })
     await complete(); expect(row(0)?.textContent).toContain('Owned raw row 0'); expect(relative(row(0)!)).toBe(0)
-    expect(useAppStore.getState()).toBe(store); expect(host.querySelector('textarea, input, form')).toBeNull()
+    expect(useAppStore.getState()).toBe(store); expect(host.querySelector('textarea, input, form, .uam-composer-input')).toBeNull()
   })
   it('reads onward across the 300-row cap and back with the SAME visible raw row, text and relative offset', async () => {
     await mount(); await clickMark(); await complete()
@@ -295,7 +295,7 @@ describe('passive local reading recovery', () => {
     expect([...host.querySelectorAll('button')].find(item => item.textContent === 'Retry history')).toBeUndefined()
     expect(requests).toHaveLength(1)
     expect(useAppStore.getState()).toBe(shared)
-    expect(host.querySelector('textarea, input, form')).toBeNull()
+    expect(host.querySelector('textarea, input, form, .uam-composer-input')).toBeNull()
   })
 
   it('retains explicit anchor recovery when an adjacent page actually exists', async () => {

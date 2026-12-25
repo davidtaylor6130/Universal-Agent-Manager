@@ -11,9 +11,6 @@ import { acpBindingFromCppChat } from '../../store/cpp/reconcile'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
-const companion = vi.hoisted(() => ({ on: false }))
-vi.mock('../../ipc/cefBridge', async importOriginal => ({ ...await importOriginal<typeof import('../../ipc/cefBridge')>(), isCompanionContext: () => companion.on }))
-
 const UNCONFIRMED = 'Remote stop could not be confirmed; reconnecting to preserve the active turn.'
 const remote: Session = {
   id: 'remote-chat', name: 'Remote job', providerId: 'codex-cli', viewMode: 'chat', folderId: null, messageCount: 1,
@@ -30,7 +27,6 @@ const dialog = () => document.body.querySelector('[role="alertdialog"]')
 
 beforeEach(() => {
   previous = useAppStore.getState()
-  companion.on = false
   force.mockReset().mockResolvedValue(true)
   const values = new Map<string, string>()
   vi.stubGlobal('localStorage', { getItem: (key: string) => values.get(key) ?? null, setItem: (key: string, value: string) => values.set(key, value), removeItem: (key: string) => values.delete(key) })
@@ -106,11 +102,5 @@ describe('Treat as stopped', () => {
     expect(dialog()).not.toBeNull()
     show({ lastError: '' })
     expect(dialog()).toBeNull()
-  })
-
-  it('is never offered on the phone', () => {
-    companion.on = true
-    show({ lastError: UNCONFIRMED, remoteStopForceAvailable: true })
-    expect(button('Treat as stopped')).toBeUndefined()
   })
 })

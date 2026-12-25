@@ -30,7 +30,7 @@ struct ChatSettingsView: View
                                 VStack(alignment: .leading, spacing: 4)
                                 {
                                     Text(providerName(chat.providerID)).foregroundStyle(.primary)
-                                    Text(shortModelName(chat.runtime.text("currentModelId", chat.modelID))).font(.footnote).foregroundStyle(.secondary)
+                                    Text(shortModelName(chat.runtime.text("currentModelId", chat.modelID))).font(.uamMono(13, relativeTo: .footnote)).foregroundStyle(.secondary)
                                 }
                                 Spacer(); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary)
                             }.padding(.vertical, 5)
@@ -57,14 +57,14 @@ struct ChatSettingsView: View
                         NativeAutoRoutingSection(chat: chat, option: option, contextID: model.draftContextID)
                             .id([model.draftContextID, option.ownership?.lifetime ?? "unavailable"])
                     }
-                    if chat.providerID.contains("codex") || chat.providerID.contains("copilot") || !reasoningChoices(chat).isEmpty
+                    if model.showsReasoning(chat)
                     {
                         Section("Options")
                         {
                             Menu
                             {
                                 Button("Provider default") { setReasoning("", chat: chat) }
-                                ForEach(reasoningChoices(chat), id: \.self) { value in
+                                ForEach(model.reasoningChoices(chat), id: \.self) { value in
                                     Button(value.capitalized) { setReasoning(value, chat: chat) }
                                 }
                             } label: { settingValue("Reasoning", value: chat.raw.text("reasoningEffort", "Provider default")) }
@@ -75,7 +75,7 @@ struct ChatSettingsView: View
                                 {
                                     Button("Inherit") { setTier("", chat: chat, explicit: false) }
                                     Button("Standard") { setTier("", chat: chat) }
-                                    ForEach(modelMetadata(chat)["additionalSpeedTiers"] as? [String] ?? [], id: \.self) { tier in
+                                    ForEach(model.modelMetadata(chat)["additionalSpeedTiers"] as? [String] ?? [], id: \.self) { tier in
                                         Button(tier.capitalized) { setTier(tier, chat: chat) }
                                     }
                                 } label: { settingValue("Service tier", value: chat.raw.text("serviceTier", "Standard")) }
@@ -117,8 +117,9 @@ struct ChatSettingsView: View
                     {
                         LabeledContent("Project", value: model.folderName(chat.folderID))
                         LabeledContent("Computer", value: model.hostName(chat.hostID))
-                        if !chat.raw.text("workspaceBranchName").isEmpty { LabeledContent("Branch", value: chat.raw.text("workspaceBranchName")) }
-                        Text(chat.raw.text("workspaceDirectory")).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+                        if !chat.raw.text("workspaceBranchName").isEmpty
+                        { LabeledContent("Branch") { Text(chat.raw.text("workspaceBranchName")).font(.uamMono(15, relativeTo: .body)) } }
+                        Text(chat.raw.text("workspaceDirectory")).font(.uamMono(12, relativeTo: .caption)).foregroundStyle(.secondary).textSelection(.enabled)
                     }
                 }
             }
@@ -142,16 +143,6 @@ struct ChatSettingsView: View
     {
         HStack { Text(name).foregroundStyle(.primary); Spacer(); Text(value).foregroundStyle(.secondary).lineLimit(1); Image(systemName: "chevron.right").font(.caption).foregroundStyle(.tertiary) }
             .frame(minHeight: 28)
-    }
-    private func modelMetadata(_ chat: MobileChat) -> WireObject
-    {
-        let id = chat.modelID.isEmpty ? chat.runtime.text("currentModelId") : chat.modelID
-        return chat.runtime.objects("availableModels").first { $0.text("id") == id }
-            ?? model.catalogModels(providerID: chat.providerID, hostID: chat.hostID, workspace: chat.raw.text("workspaceDirectory")).first { $0.text("id") == id } ?? [:]
-    }
-    private func reasoningChoices(_ chat: MobileChat) -> [String]
-    {
-        modelMetadata(chat)["supportedReasoningEfforts"] as? [String] ?? []
     }
     private func setModelSetting(_ action: String, chat: MobileChat, values: WireObject)
     {

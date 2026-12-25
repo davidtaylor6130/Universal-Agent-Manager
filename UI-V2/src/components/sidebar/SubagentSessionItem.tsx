@@ -7,6 +7,8 @@ import { nativeSubagentChildren, subscribeSubagentNavigation, subagentNavigation
 import { ManagedSubagentPanel } from '../chat/ManagedSubagentPanel'
 import { RowButton } from '../ui'
 import { SessionItem } from './SessionItem'
+import { listedSessions } from '../../utils/listedSessions'
+import { sessionById } from '../../utils/sessionIndex'
 
 const hasManagedChildren = (session: Session) => (session.managedSubagentCount ?? 0) > 0 || (session.managedSubagentRevision ?? 0) > 0
 
@@ -46,7 +48,7 @@ function hasDescendant(ownerId: string, sessions: Session[], test: (id: string) 
 
 /** Each family member keeps its own native lineage and managed control authority. */
 function OwnerChildren({ owner }: { owner: Session }) {
-  const sessions = useAppStore(state => state.sessions)
+  const sessions = useAppStore(state => listedSessions(state.sessions))
   const activeId = useAppStore(state => state.activeSessionId)
   const children = useMemo(() => nativeSubagentChildren(owner.id, sessions), [owner.id, sessions])
   const matches = useContext(SubagentSearchMatches)
@@ -83,14 +85,15 @@ function OwnerChildren({ owner }: { owner: Session }) {
 export const SubagentSessionItem = memo(function SubagentSessionItem({ orphan = false, subagentChild = false, ...props }: ComponentProps<typeof SessionItem> & { orphan?: boolean; subagentChild?: boolean }) {
   useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
   const owners = useAppStore(useShallow(state => {
-    const root = props.session ?? state.sessions.find(session => session.id === props.sessionId)
+    const sessions = listedSessions(state.sessions)
+    const root = props.session ?? sessionById(sessions, props.sessionId)
     const family = root ? [root] : []
     for (const id of props.familySessionIds ?? []) {
       if (id === props.sessionId) continue
-      const member = state.sessions.find(session => session.id === id)
+      const member = sessionById(sessions, id)
       if (member) family.push(member)
     }
-    return family.filter(owner => hasManagedChildren(owner) || nativeSubagentChildren(owner.id, state.sessions).length > 0)
+    return family.filter(owner => hasManagedChildren(owner) || nativeSubagentChildren(owner.id, sessions).length > 0)
   }))
   const row = orphan && props.session ? <OrphanSessionRow child={props.session} /> : <SessionItem {...props} subagentRow={subagentChild} />
   if (!owners.length) return row

@@ -180,7 +180,7 @@ window.__perf = window.__perf || (() => {
       const r = element.getBoundingClientRect()
       return [r.x + r.width / 2, r.y + r.height / 2]
     },
-    composer: () => document.querySelector('textarea.uam-composer-textarea'),
+    composer: () => document.querySelector('.uam-composer-input'),
     dialog: () => document.querySelector('[role="dialog"][aria-label="New chat"]'),
     create: () => [...document.querySelectorAll('[role="dialog"][aria-label="New chat"] button')].find((b) => b.textContent.trim() === 'Create chat'),
     assistantWith: (text) => [...document.querySelectorAll('article.conversation-turn--assistant')].some((a) => a.textContent.includes(text)),
@@ -195,13 +195,15 @@ window.__perf = window.__perf || (() => {
     return (await perf.afterPaint()) - perf.down
   }
   // Since the trigger: the new chat's composer is ready to type into (another element, enabled, dialog closed).
-  perf.newComposer = (old) => afterTrigger(() => { const c = perf.composer(); return c && c !== old && !c.disabled && !perf.dialog() }, 'the new chat composer')
+  perf.newComposer = (old) => afterTrigger(() => { const c = perf.composer(); return c && c !== old && c.getAttribute('aria-disabled') !== 'true' && !perf.dialog() }, 'the new chat composer')
   perf.textPainted = afterTrigger
-  // Typing probe: keydown timeStamps queue up; each echoed character pops the oldest and resolves at the next frame.
+  // Typing probe: keydown timeStamps queue up; each change the editor makes to its own content pops the oldest and resolves
+  // at the next frame. The rich input cancels beforeinput and repaints itself, so no input event follows a typed letter.
   perf.typing = (composer) => {
     const state = { queue: [], lags: [] }
     composer.addEventListener('keydown', (e) => { if (e.key.length === 1) state.queue.push(e.timeStamp) }, true)
-    composer.addEventListener('input', () => { const t0 = state.queue.shift(); if (t0 !== undefined) perf.afterPaint().then((t1) => state.lags.push(t1 - t0)) })
+    new MutationObserver(() => { const t0 = state.queue.shift(); if (t0 !== undefined) perf.afterPaint().then((t1) => state.lags.push(t1 - t0)) })
+      .observe(composer, { childList: true, subtree: true, characterData: true })
     perf.typingState = state
     return true
   }
@@ -380,7 +382,7 @@ class App:
 
     def send(self, text):
         """Types the prompt into the focused chat's composer and presses Enter; the Enter keydown is the trigger."""
-        self.cdp.click('textarea.uam-composer-textarea')
+        self.cdp.click('.uam-composer-input')
         self.cdp.call('Input.insertText', text=text)
         self.cdp.key(enter=True)
 
@@ -474,7 +476,7 @@ def scenario_long_thread(app, options):
 def scenario_typing(app, options):
     """Five new chats each streaming at about 80 tokens/s, started 2 s apart, the last kept in front. The app group's footprint
     is sampled for the load window (p95 and peak), and 60 letters are typed into the front chat's composer, one every 250 ms
-    ±20 %, each timed from its keydown to the frame after its echo; no echo within 2 s is a miss."""
+    ±20 %, each timed from its keydown to the frame after the composer shows it; none shown within 2 s is a miss."""
     for index in range(5):
         app.create_chat()
         app.send('stream check')
@@ -487,7 +489,7 @@ def scenario_typing(app, options):
     window_end = time.time() + options.load
     sampler.start()
     time.sleep(3)
-    app.cdp.click('textarea.uam-composer-textarea')
+    app.cdp.click('.uam-composer-input')
     app.cdp.js('__perf.typing(__perf.composer())')
     sampler.paused.set()
     letters = 'abcdefghijklmnopqrstuvwxyz'

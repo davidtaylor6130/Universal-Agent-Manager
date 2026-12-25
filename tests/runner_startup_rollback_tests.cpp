@@ -3,7 +3,7 @@
 
 using namespace uam_test;
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(__linux__)
 namespace
 {
 	void VerifyStartupRollback(bool previously_enabled, bool enabling = true, const std::string& prior_state = "", bool failed_restore = false, bool failed_file_restore = false)

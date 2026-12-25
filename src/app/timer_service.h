@@ -27,8 +27,9 @@ namespace uam
 	class TimerService
 	{
 	  public:
-		/// Delivers a wake's text into its chat; a busy chat queues it for after the current turn.
-		using WakeSender = std::function<bool(AppState& app, const std::string& chat_id, const std::string& text, std::string* error)>;
+		/// Delivers a wake's or schedule's text into its chat; a busy chat queues it for after the current turn. When it was
+		/// accepted, input_id receives the native input ID that identifies it in the chat's queue.
+		using WakeSender = std::function<bool(AppState& app, const std::string& chat_id, const std::string& text, std::string* error, std::string* input_id)>;
 		/// Creates one scheduled run's chat (tests replace it). Defaults to AutomationApiService::CreateScheduledChat.
 		using ChatCreator = std::function<AutomationApiResponse(AppState& app, const AutomationScheduleCredential& credential, const nlohmann::json& request)>;
 		/// Starts a trusted run's chat, which was created waiting; the outcome comes back through RecordLaunchResult.
@@ -111,6 +112,10 @@ namespace uam
 			std::string last_chat_id;
 			/// Missed slots the last decision did not run.
 			int last_skipped = 0;
+			/// The native input ID of the last prompt sent to the existing chat; no run sends another while it is still queued.
+			std::string sent_input_id;
+			/// Timed runs skipped since that prompt was sent because it was still queued.
+			int waiting_skipped = 0;
 			/// Webhook: the most recent delivery IDs, oldest first, and the outcome of the last request that named this schedule.
 			std::vector<std::string> recent_deliveries;
 			std::int64_t last_delivery_ms = 0;

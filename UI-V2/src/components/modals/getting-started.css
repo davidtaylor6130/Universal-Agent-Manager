@@ -1,0 +1,18 @@
+/* First-time setup. The dialog's fixed height keeps Back and Next in place from step to step. */
+.uam-dialog__header:has(.uam-setup-steps) { align-items: flex-start; }
+.uam-setup-steps { display: flex; gap: var(--sp-2); margin-top: var(--sp-3); }
+.uam-setup-steps > span { flex: 1; min-width: 0; padding-top: var(--sp-1); border-top: 3px solid var(--border); font-size: var(--fs-xs); color: var(--text-3); transition: border-color var(--dur-base) var(--ease); }
+.uam-setup-steps > [data-state='done'], .uam-setup-steps > [data-state='current'] { border-top-color: var(--accent); }
+.uam-setup-steps > [data-state='current'] { font-weight: var(--fw-semibold); color: var(--text); }
+.uam-setup-title:focus { outline: none; }
+.uam-setup-step { display: grid; align-content: start; gap: var(--sp-3); font-size: var(--fs-base); }
+.uam-setup-step .uam-set-section { margin-bottom: 0; }
+.uam-setup-step .uam-notice { margin-bottom: 0; }
+@media (forced-colors: active) {
+  .uam-setup-steps > [data-state='done'], .uam-setup-steps > [data-state='current'] { border-top-color: Highlight; }
+  .uam-setup-steps > [data-state='todo'] { border-top-color: GrayText; }
+}
+/* Ticks and dots differ in width; the words after them line up. */
+.uam-setup-mark { display: inline-flex; justify-content: center; flex-shrink: 0; width: 12px; }
+.uam-setup-confirm { padding-left: calc(18px + var(--sp-3)); } /* under the tool's name, past its logo */
+.uam-setup-output { max-height: 120px; margin: 0; padding: var(--sp-2) var(--sp-3); overflow: auto; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface-up); color: var(--text-2); font-family: var(--font-mono); font-size: var(--fs-xs); white-space: pre-wrap; word-break: break-word; }

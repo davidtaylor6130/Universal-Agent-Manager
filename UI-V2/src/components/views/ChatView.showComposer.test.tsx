@@ -17,6 +17,7 @@ import { resetOutgoingPresentation } from '../../utils/outgoingMessagePresentati
 import { focusActiveInput } from '../../utils/activeInputFocus'
 import { canExecuteNativeSubagent, clearSubagentView, openSubagentView, rememberSubagentParent, subagentRouteFor } from '../../utils/subagentNavigation'
 import { chatGridLeaves, defaultChatGridLayout, readChatGridLayout, setChatInLeaf, writeChatGridLayout } from '../../utils/chatGridStorage'
+import { composerInput, inputValue, setInputValue } from '../../test/composerInput'
 
 // Private authored controls only. Requires the c408 ChatView proposal plus frozen R2
 // and its separate MainPanel dependent hunk. None of these cases has been executed.
@@ -35,7 +36,7 @@ const history = (session: Session): Message[] => [
 let host: HTMLDivElement, root: Root, previous: ReturnType<typeof useAppStore.getState>, previousCef: Window['cefQuery']
 let frames: Map<number, FrameRequestCallback>, frameSerial: number
 const flushFrame = () => { const pending = [...frames.values()]; frames.clear(); pending.forEach(callback => callback(16)) }
-const field = () => host.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')
+const field = () => composerInput(host)
 const button = (name: string) => [...host.querySelectorAll<HTMLButtonElement>('button')]
     .find(item => (item.getAttribute('aria-label') || item.textContent?.trim()) === name)
 
@@ -94,7 +95,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         await act(async () => root.render(<ChatView session={parent} showComposer />))
         expect(host.innerHTML).toBe(before)
         expect(field()).toBe(textarea)
-        expect(field()?.value).toBe('Normal parent draft')
+        expect(inputValue(field())).toBe('Normal parent draft')
     })
 
     it('removes the standing dock and Send without replacing the canonical transcript, code or rail', async () => {
@@ -152,7 +153,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         expect(transcript.scrollTop).toBe(240)
         await act(async () => root.render(<ChatView session={child} navigationKey="same-child-pane" showComposer />))
         expect(transcript.scrollTop).toBe(240)
-        expect(field()?.value).toBe('Still my child draft')
+        expect(inputValue(field())).toBe('Still my child draft')
     })
 
     it.each([false, true])('keeps explicit unsent recovery and its existing permissions (importedReadOnly=%s)', async readOnly => {
@@ -174,8 +175,8 @@ describe('showComposer presentation contract, authored UNRUN', () => {
             expect(retry).toHaveBeenCalledWith(child.id, 0)
             expect(host.textContent).toContain('Delivery remains unconfirmed.')
             await act(async () => button('Edit unsent message')!.click())
-            const editor = host.querySelector<HTMLTextAreaElement>('[aria-label="Edit message"]')!
-            expect(editor.value).toBe('Unconfirmed child input')
+            const editor = composerInput(host, 'Edit message')
+            expect(inputValue(editor)).toBe('Unconfirmed child input')
             expect(document.activeElement).toBe(editor)
             expect(button('Save edit')).toBeDefined()
             expect(button('Send prompt')).toBeUndefined()
@@ -213,7 +214,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         const childPane = host.querySelector<HTMLElement>(`[data-testid="subagent-pane-${parent.id}"]`)!
         expect(childPane.querySelector('.uam-message-list')?.textContent).toContain('Child task answer')
         expect(childPane.querySelector('.uam-message-list')?.textContent).not.toContain('Parent task answer')
-        expect(childPane.querySelector('.uam-composer-textarea')).toBeNull()
+        expect(composerInput(childPane)).toBeNull()
         expect(childPane.querySelector('[aria-label="Send prompt"]')).toBeNull()
         const back = button('Back to parent')!
         back.focus()
@@ -226,8 +227,8 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         expect(readChatComposerDraft(child.id).text).toBe('Independent native child draft')
         await act(async () => { back.click(); flushFrame() })
         const returned = host.querySelector<HTMLElement>(`[data-testid="chat-pane-${parent.id}"]`)!
-        const restored = returned.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-        expect(restored.value).toBe('Parent draft before Open')
+        const restored = composerInput(returned)!
+        expect(inputValue(restored)).toBe('Parent draft before Open')
         expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(220)
         expect(document.activeElement).toBe(restored)
         expect(readChatComposerDraft(child.id).text).toBe('Independent native child draft')
@@ -259,7 +260,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         const editor = field()!
         expect(editor).not.toBeNull()
         act(() => {
-            Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, 'Explicit child fixture follow-up')
+            setInputValue(editor, 'Explicit child fixture follow-up')
             editor.dispatchEvent(new Event('input', { bubbles: true }))
         })
         await act(async () => host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
@@ -307,7 +308,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
             window.dispatchEvent(new CustomEvent('uam-dictation', { detail: { type: 'dictation', event: 'interim', text: 'Spoken fragment', dictationId } }))
         })
         // Commit the interim React state before testing persistence and then hiding the dock.
-        expect(field()!.value).toBe('Keep my draft Spoken fragment')
+        expect(inputValue(field())).toBe('Keep my draft Spoken fragment')
         act(() => window.dispatchEvent(new Event('pagehide')))
         const staged = readChatComposerDraft(child.id)
         expect(staged.text).toBe('Keep my draft Spoken fragment')
@@ -360,16 +361,16 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         return action!
     }
     function enterNative(pane: Element, value: string) {
-        const editor = pane.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+        const editor = composerInput(pane)!
         expect(editor).not.toBeNull()
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(editor, value)
+        setInputValue(editor, value)
         editor.dispatchEvent(new Event('input', { bubbles: true }))
     }
 
     it.each(['codex-cli', 'opencode-cli', 'antigravity-cli'])('actual native route opens its own follow-up from one header and sends once with the exact observer (%s)', async providerId => {
         const { target } = await nativeProductRoute(providerId)
         const pane = actualNativePane()
-        expect(pane.querySelector('.uam-composer-textarea')).toBeNull()
+        expect(composerInput(pane)).toBeNull()
         expect(pane.querySelector('[aria-label="Send prompt"]')).toBeNull()
         expect(pane.querySelectorAll('nav[aria-label="Subagent lineage"]')).toHaveLength(1)
         const open = scopedAction(pane, 'Follow up')
@@ -380,14 +381,14 @@ describe('showComposer presentation contract, authored UNRUN', () => {
             // jsdom does not synthesize native button keyboard default action; model that click explicitly.
             open.click()
         })
-        const editor = pane.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
+        const editor = composerInput(pane)!
         expect(document.activeElement).toBe(editor)
         expect(pane.querySelector('[aria-label="Terminal fallback"], [aria-label="Chat view"], [aria-label^="Close "]')).toBeNull()
         act(() => enterNative(pane, 'Explicit actual native follow-up'))
         const back = scopedAction(pane, 'Back to parent'); back.focus()
         act(() => useAppStore.setState(state => ({ sessions: state.sessions.map(session => session.id === target.id ? { ...session, name: 'Renamed while reading' } : session) })))
-        expect(pane.querySelector('.uam-composer-textarea')).toBe(editor)
-        expect(editor.value).toBe('Explicit actual native follow-up')
+        expect(composerInput(pane)).toBe(editor)
+        expect(inputValue(editor)).toBe('Explicit actual native follow-up')
         expect(document.activeElement).toBe(back)
         const send = useAppStore.getState().sendAcpPrompt
         await act(async () => pane.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
@@ -411,10 +412,10 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         const hide = scopedAction(pane, 'Hide follow-up input')
         await act(async () => hide.click())
         expect(document.activeElement).toBe(hide)
-        expect(pane.querySelector('.uam-composer-textarea')).toBeNull()
+        expect(composerInput(pane)).toBeNull()
         expect(readChatComposerDraft(target.id)).toEqual(saved)
         await act(async () => scopedAction(pane, 'Follow up').click())
-        expect(pane.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe(saved.text)
+        expect(inputValue(composerInput(pane))).toBe(saved.text)
         expect(pane.textContent).toContain('child-owned.txt')
         expect(readChatComposerDraft(target.id)).toEqual(saved)
         expect(useAppStore.getState().sendAcpPrompt).not.toHaveBeenCalled()
@@ -422,8 +423,8 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         expect(useAppStore.getState().retryFailedMessage).not.toHaveBeenCalled()
         await act(async () => { scopedAction(pane, 'Back to parent').click(); flushFrame() })
         const returned = host.querySelector<HTMLElement>(`[data-testid="chat-pane-${source.id}"]`)!
-        const parentInput = returned.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!
-        expect(parentInput.value).toBe('Independent parent native-access draft')
+        const parentInput = composerInput(returned)!
+        expect(inputValue(parentInput)).toBe('Independent parent native-access draft')
         expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')!.scrollTop).toBe(220)
         expect(document.activeElement).toBe(parentInput)
         expect(readChatComposerDraft(target.id)).toEqual(saved)
@@ -433,15 +434,15 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         writeChatComposerDraft(child.id, { text: 'A owned draft', attachments: [] })
         const { source, target } = await nativeProductRoute()
         await act(async () => scopedAction(actualNativePane(), 'Follow up').click())
-        expect(actualNativePane().querySelector('.uam-composer-textarea')).not.toBeNull()
+        expect(composerInput(actualNativePane())).not.toBeNull()
         if (change === 'sibling') {
             const sibling = { ...target, id: 'native-access-sibling', name: 'B child', createdAt: new Date(target.createdAt.getTime() + 1) }
             writeChatComposerDraft(sibling.id, { text: 'B owned draft', attachments: [] })
             act(() => useAppStore.setState(state => ({ sessions: [...state.sessions, sibling], messages: { ...state.messages, [sibling.id]: history(sibling) } })))
             await act(async () => openSubagentView(source, { kind: 'native', chatId: sibling.id }))
-            expect(actualNativePane().querySelector('.uam-composer-textarea')).toBeNull()
+            expect(composerInput(actualNativePane())).toBeNull()
             await act(async () => scopedAction(actualNativePane(), 'Follow up').click())
-            expect(actualNativePane().querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('B owned draft')
+            expect(inputValue(composerInput(actualNativePane()))).toBe('B owned draft')
             await act(async () => openSubagentView(source, { kind: 'native', chatId: target.id }))
         } else if (change === 'remount') {
             await act(async () => root.render(<div />))
@@ -450,7 +451,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
             act(() => useAppStore.setState(state => ({ sessions: state.sessions.map(session => session.id === target.id
                 ? { ...session, createdAt: new Date(session.createdAt.getTime() + 1) } : session) })))
         }
-        expect(actualNativePane().querySelector('.uam-composer-textarea')).toBeNull()
+        expect(composerInput(actualNativePane())).toBeNull()
         expect(scopedAction(actualNativePane(), 'Follow up').getAttribute('aria-expanded')).toBe('false')
         expect(useAppStore.getState().sendAcpPrompt).not.toHaveBeenCalled()
         expect(readChatComposerDraft(target.id).text).toBe('A owned draft')
@@ -472,10 +473,10 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         const panes = host.querySelectorAll<HTMLElement>(`[data-testid="subagent-pane-${source.id}"]`)
         expect(panes).toHaveLength(2)
         await act(async () => scopedAction(panes[0], 'Follow up').click())
-        expect(panes[0].querySelector('.uam-composer-textarea')).not.toBeNull()
-        expect(panes[1].querySelector('.uam-composer-textarea')).toBeNull()
+        expect(panes[0].querySelector('.uam-composer-input')).not.toBeNull()
+        expect(panes[1].querySelector('.uam-composer-input')).toBeNull()
         await act(async () => scopedAction(panes[1], 'Follow up').click())
-        expect(document.activeElement).toBe(panes[1].querySelector('.uam-composer-textarea'))
+        expect(document.activeElement).toBe(panes[1].querySelector('.uam-composer-input'))
         expect(scopedAction(panes[0], 'Hide follow-up input').getAttribute('aria-expanded')).toBe('true')
         expect(useAppStore.getState().sendAcpPrompt).not.toHaveBeenCalled()
     })
@@ -499,7 +500,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
             expect(button('Follow up')).toBeUndefined()
         }
         expect(button('Hide follow-up input')).toBeUndefined()
-        expect(host.querySelector('.uam-composer-textarea')).toBeNull()
+        expect(composerInput(host)).toBeNull()
         expect(useAppStore.getState().sendAcpPrompt).not.toHaveBeenCalled()
         expect(useAppStore.getState().startAcpSession).not.toHaveBeenCalled()
         expect(useAppStore.getState().stopAcpSession).not.toHaveBeenCalled()
@@ -534,10 +535,10 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         await act(async () => { scopedAction(pane, 'Back to parent').click(); flushFrame() })
         await act(async () => openSubagentView(source, { kind: 'native', chatId: target.id }))
         pane = actualNativePane()
-        expect(pane.querySelector('.uam-composer-textarea')).toBeNull()
+        expect(composerInput(pane)).toBeNull()
         expect(pane.querySelector('[data-outgoing-message] article')!.getAttribute('data-delivery')).toBe('unconfirmed')
         await act(async () => scopedAction(pane, 'Follow up').click())
-        expect(pane.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')!.value).toBe('Keep exact uncertain native input')
+        expect(inputValue(composerInput(pane))).toBe('Keep exact uncertain native input')
         expect(send).toHaveBeenCalledTimes(1)
         expect(useAppStore.getState().retryFailedMessage).not.toHaveBeenCalled()
         expect(useAppStore.getState().resumeQueuedAcpPrompts).not.toHaveBeenCalled()
@@ -621,27 +622,27 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         })
         const pane = () => host.querySelector<HTMLElement>(`[data-testid="orphan-subagent-pane-${own.id}"]`)!
         expect(pane()).not.toBeNull()
-        expect(pane().querySelector('textarea')).toBeNull()
+        expect(composerInput(pane())).toBeNull()
         expect(scopedAction(pane(), 'Back to chats').disabled).toBe(false)
         expect(pane().querySelector('[aria-label="Close subagent view"]')).toBeNull()
         expect(pane().textContent).toContain('Parent unavailable')
         await act(async () => scopedAction(pane(), 'Follow up').click())
-        expect(pane().querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('Own orphan draft')
-        expect(document.activeElement).toBe(pane().querySelector('textarea'))
+        expect(inputValue(composerInput(pane()))).toBe('Own orphan draft')
+        expect(document.activeElement).toBe(composerInput(pane()))
         act(() => enterNative(pane(), 'Own orphan revised draft'))
         await act(async () => scopedAction(pane(), 'Hide follow-up input').click())
-        expect(pane().querySelector('textarea')).toBeNull()
+        expect(composerInput(pane())).toBeNull()
         expect(useAppStore.getState().sendAcpPrompt).not.toHaveBeenCalled()
         await act(async () => scopedAction(pane(), 'Follow up').click())
-        expect(pane().querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('Own orphan revised draft')
+        expect(inputValue(composerInput(pane()))).toBe('Own orphan revised draft')
         await act(async () => root.render(<div>Another pane is shown.</div>))
         await act(async () => root.render(<MainPanel />))
-        expect(pane().querySelector('textarea')).toBeNull()
+        expect(composerInput(pane())).toBeNull()
         await act(async () => scopedAction(pane(), 'Follow up').click())
-        expect(pane().querySelector<HTMLTextAreaElement>('textarea')!.value).toBe('Own orphan revised draft')
+        expect(inputValue(composerInput(pane()))).toBe('Own orphan revised draft')
         act(() => useAppStore.setState(state => ({ sessions: state.sessions.map(session => session.id === own.id
             ? { ...session, createdAt: new Date(session.createdAt.getTime() + 1) } : session) })))
-        expect(pane().querySelector('textarea')).toBeNull()
+        expect(composerInput(pane())).toBeNull()
         expect(scopedAction(pane(), 'Follow up').getAttribute('aria-expanded')).toBe('false')
         await act(async () => scopedAction(pane(), 'Follow up').click())
         act(() => enterNative(pane(), 'Explicit current orphan send'))
@@ -663,7 +664,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         })
         expect(button('Follow up')).toBeUndefined()
         expect(button('Hide follow-up input')).toBeUndefined()
-        expect(host.querySelector('textarea')).toBeNull()
+        expect(composerInput(host)).toBeNull()
         expect(useAppStore.getState().sendAcpPrompt).not.toHaveBeenCalled()
         expect(useAppStore.getState().startAcpSession).not.toHaveBeenCalled()
         expect(useAppStore.getState().sessions.some(session => session.id === 'unavailable-own-ancestor')).toBe(false)
@@ -673,7 +674,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         const { source, target } = await nativeProductRoute()
         const requestedPane = actualNativePane()
         await act(async () => scopedAction(requestedPane, 'Follow up').click())
-        const oldField = requestedPane.querySelector<HTMLTextAreaElement>('textarea')!
+        const oldField = composerInput(requestedPane)!
         expect(oldField).not.toBeNull()
         const parentDraft = readChatComposerDraft(source.id)
         const nextParentId = condition === 'orphan' ? 'missing-parent' : 'foreign-parent'
@@ -685,7 +686,7 @@ describe('showComposer presentation contract, authored UNRUN', () => {
         const current = host.querySelector<HTMLElement>(`[data-testid="orphan-subagent-pane-${target.id}"]`)
         expect(current).not.toBeNull()
         expect(current!.querySelector(`[data-testid="chat-pane-${target.id}"]`)).not.toBeNull()
-        expect(current!.querySelector('textarea')).toBeNull()
+        expect(composerInput(current!)).toBeNull()
         expect(scopedAction(current!, 'Follow up').getAttribute('aria-expanded')).toBe('false')
         expect(scopedAction(current!, 'Back to chats').disabled).toBe(false)
         expect(current!.querySelector('[aria-label="Close subagent view"]')).toBeNull()
@@ -867,7 +868,7 @@ describe('passive child rail through MainPanel and real store', () => {
             expect(rail).not.toBeNull()
             expect(rail.getAttribute('aria-valuemax')).toBe('600')
             expect(rail.getAttribute('aria-disabled')).toBe('false')
-            expect(native.querySelector('textarea, input, form')).toBeNull()
+            expect(native.querySelector('textarea, input, form, .uam-composer-input')).toBeNull()
             const route = subagentRouteFor(leafId, source)
             expect(route).toMatchObject({ kind: 'native', chatId: target.id, parentId: source.id })
             unsubscribe = useAppStore.subscribe(state => projection.push({ active: state.activeSessionId, search: state.chatSearchNavigation }))
@@ -911,7 +912,7 @@ describe('passive child rail through MainPanel and real store', () => {
             expect(useAppStore.getState().messages[source.id]).toBe(parentMessages)
             expect(envelopes.slice(railBoundary).filter(item => item.action === 'selectSession' || item.payload?.refreshNative === true)).toEqual([])
             expect(envelopes.slice(railBoundary).filter(item => item.action === 'getChatMessages' && item.payload?.chatId !== target.id)).toEqual([])
-            expect(native.querySelector('textarea, input, form')).toBeNull()
+            expect(native.querySelector('textarea, input, form, .uam-composer-input')).toBeNull()
             expect([...native.querySelectorAll('button')].some(item => /^(Follow up|Stop|Retry message|Resume)/i.test(item.getAttribute('aria-label') || item.textContent?.trim() || ''))).toBe(false)
             const state = useAppStore.getState()
             expect(state.sendAcpPrompt).not.toHaveBeenCalled()
@@ -1051,7 +1052,7 @@ describe('executable child rail with real store and fake CEF', () => {
             expect(pane).not.toBeNull()
             const ownPane = pane.querySelector<HTMLElement>(`[data-testid="chat-pane-${target.id}"]`)!
             expect(ownPane).not.toBeNull()
-            expect(ownPane.querySelector('.uam-composer-textarea')).toBeNull()
+            expect(composerInput(ownPane)).toBeNull()
             expect(ownPane.querySelector('[data-message-index="0"]')).toBeNull()
             expect(useAppStore.getState().historyStartIndexBySessionId[target.id]).toBe(50)
             const route = subagentRouteFor(leafId, source)
@@ -1086,7 +1087,7 @@ describe('executable child rail with real store and fake CEF', () => {
             expect(readChatGridLayout().activeLeafId).toBe(leafId)
             expect(chatGridLeaves(readChatGridLayout().root).find(item => item.id === leafId)?.sessionId).toBe(source.id)
             expect(ownPane.querySelector('[data-message-index="0"]')?.textContent).toContain('Actual child rail row 0')
-            expect(ownPane.querySelector('.uam-composer-textarea')).toBeNull()
+            expect(composerInput(ownPane)).toBeNull()
             expect(readChatComposerDraft(source.id)).toEqual(parentDraft)
             expect(useAppStore.getState().messages[source.id]).toBe(parentMessages)
             expect(envelopes.slice(railBoundary).filter(item => item.action === 'getChatMessages' && item.payload?.chatId === source.id)).toEqual([])
@@ -1100,7 +1101,7 @@ describe('executable child rail with real store and fake CEF', () => {
             expect(subagentRouteFor(leafId, source)).toBeUndefined()
             expect(readChatGridLayout().activeLeafId).toBe(leafId)
             expect(chatGridLeaves(readChatGridLayout().root).find(item => item.id === leafId)?.sessionId).toBe(source.id)
-            expect(returned.querySelector<HTMLTextAreaElement>('.uam-composer-textarea')?.value).toBe(parentDraft.text)
+            expect(inputValue(composerInput(returned))).toBe(parentDraft.text)
             expect(returned.querySelector<HTMLElement>('.uam-chat-transcript')?.scrollTop).toBe(220)
             expect(readChatComposerDraft(source.id)).toEqual(parentDraft)
             expect(useAppStore.getState().messages[source.id]).toBe(parentMessages)

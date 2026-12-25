@@ -17,7 +17,7 @@ const KINDS: Record<ContextChipKind, { label: string; icon: ReactNode }> = {
 }
 
 /** Shared pill for referenced context (attachments, skills) in the composer and sent messages. */
-export function ContextChip({ kind, name, detail, path, reference, meta, error, partial, onInspect, onRemove, removeLabel }: {
+export function ContextChip({ kind, name, detail, path, reference, meta, command, error, partial, onInspect, onRemove, removeLabel }: {
   kind: ContextChipKind
   name: string
   /** Full path or detail, shown mono in the tooltip. */
@@ -28,6 +28,8 @@ export function ContextChip({ kind, name, detail, path, reference, meta, error, 
   reference?: FileReference
   /** Overrides the default kind label (e.g. "copying"). */
   meta?: string
+  /** An inline `/command` skill in prose: the name is the command, set mono, with no kind label. */
+  command?: boolean
   error?: boolean
   partial?: boolean
   /** Inspect captured context without treating its display path as read authority. */
@@ -51,11 +53,11 @@ export function ContextChip({ kind, name, detail, path, reference, meta, error, 
     <>
       <span className="uam-context-chip__icon">{KINDS[kind].icon}</span>
       <span className="uam-context-chip__name">{name}</span>
-      <span className="uam-context-chip__meta">{meta ?? KINDS[kind].label}</span>
+      {!command && <span className="uam-context-chip__meta">{meta ?? KINDS[kind].label}</span>}
     </>
   )
   return (
-    <span className={cx('uam-context-chip animate-fade-in', error && 'is-error', partial && 'is-partial', leaving && 'is-leaving')} data-detail={detail}>
+    <span className={cx('uam-context-chip animate-fade-in', command && 'is-command', error && 'is-error', partial && 'is-partial', leaving && 'is-leaving')} data-detail={detail}>
       <Tooltip label={detail && <span style={{ fontFamily: 'var(--font-mono)', whiteSpace: 'pre-line' }}>{detail}</span>}>
         {openable ? (
           <RowButton className="uam-context-chip__body" onClick={() => onInspect ? onInspect() : inspect?.(reference ?? { path: path as string })}>{body}</RowButton>

@@ -4,6 +4,7 @@
 #include "common/models/app_models.h"
 #include "common/config/approval_modes.h"
 #include "common/config/central_provider_configuration.h"
+#include "common/config/execution_host_config.h"
 #include "common/config/provider_chat_defaults.h"
 #include "common/memory/memory_levels.h"
 #include "common/provider/provider_ids.h"
@@ -15,6 +16,7 @@
 #include "app/provider_resolution_service.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/runtime/acp/acp_session_state_helpers.h"
+#include "common/state/app_state.h"
 #include "common/utils/nlohmann_json_utils.h"
 
 #include "common/config/editor_file_associations.h"
@@ -23,13 +25,43 @@
 
 #include <nlohmann/json.hpp>
 #include <array>
+#include <chrono>
 #include <filesystem>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
 
 namespace uam::query_handler_internal
 {
+
+inline constexpr const char* kRemoteHelperSetupRunning = "This host's helper is being set up; try again shortly.";
+
+/// Queued remote repository work. Reads count as running on their host only while they run, so a queue behind an
+/// unreachable host does not block helper setup; a commit, merge or branch switch counts from the moment it is queued. Work that
+/// would start during helper setup is refused instead.
+struct RemoteVcsQueuedWork
+{
+	std::optional<uam::RemoteVcsActivity> activity;
+	std::shared_ptr<void> queued;
+	std::chrono::steady_clock::time_point queued_at = std::chrono::steady_clock::now();
+
+	/// False while helper setup has the host fenced.
+	bool Hold(std::shared_ptr<void>& lease) const
+	{
+		if (!activity) return true;
+		lease = activity->Hold();
+		return lease != nullptr;
+	}
+};
+
+inline RemoteVcsQueuedWork QueueRemoteVcsWork(uam::AppState& app, const std::string& host_id)
+{
+	if (host_id.empty() || host_id == uam::execution_hosts::kLocalHostId) return {};
+	const uam::RemoteVcsActivity& activity = app.remote_vcs_operation_leases_by_host_id[host_id];
+	return {activity, activity.Queue()};
+}
 
 // ---- Pure utility functions (no domain service dependencies) ----------
 

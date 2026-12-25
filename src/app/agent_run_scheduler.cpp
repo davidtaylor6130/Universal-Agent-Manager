@@ -27,12 +27,14 @@
 
 #include "app/managed_subagent_control_service.h"
 #include "app/chat_domain_service.h"
+#include "app/chat_lifecycle_service.h"
 #include "app/runtime_orchestration_services.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/chat_transcript_snapshot.h"
 #include "common/config/approval_modes.h"
 #include "common/config/mcp_server_config.h"
 #include "common/paths/workspace_root.h"
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "common/runtime/acp/acp_session_runtime.h"
@@ -341,6 +343,7 @@ namespace uam
 		// Every live run a chat owns at any depth: four top-level runs with four children each.
 		constexpr std::size_t kMaxLiveRunsPerChat = kMaxDirectChildren + kMaxDirectChildren * kMaxDirectChildren;
 		constexpr std::size_t kMaxResultExcerptBytes = 16U * 1024U;
+		constexpr std::size_t kMaxDiagnosticBytes = 4096U; // AgentRunLedger refuses a longer one
 		constexpr int64_t kMaxRunElapsedMs = 30LL * 60LL * 1000LL;
 		constexpr int64_t kProviderCrashWindowMs = 60LL * 1000LL;
 		constexpr int64_t kProviderCircuitCooldownMs = 5LL * 60LL * 1000LL;
@@ -420,7 +423,7 @@ namespace uam
 			if (const ChatSession* chat = ChatDomainService().FindChatById(app, std::string(chat_id)))
 				ChatHistorySyncService().RetainHiddenAgentChatOwnership(app, *chat);
 			std::erase_if(app.acp_sessions, [&](const auto& session) { return session != nullptr && session->chat_id == chat_id; });
-			std::erase_if(app.chats, [&](const ChatSession& chat) { return chat.id == chat_id; });
+			app.chats.erase_if([&](const ChatSession& chat) { return chat.id == chat_id; });
 			app.chats_with_unseen_updates.erase(std::string(chat_id));
 			app.resolved_native_sessions_by_chat_id.erase(std::string(chat_id));
 		}
@@ -432,20 +435,30 @@ namespace uam
 			return true;
 		}
 
+		/// <summary>Provider text bounded and cleaned to what the run ledger accepts, so a long or damaged error cannot stop a run from being saved as finished.</summary>
+		std::string LedgerText(std::string_view text, std::size_t max_bytes)
+		{
+			text = uam::strings::Utf8Prefix(text, max_bytes);
+			std::string result;
+			result.reserve(text.size());
+			for (std::size_t at = 0; at < text.size();)
+			{
+				const std::size_t size = uam::strings::Utf8Scalar(text, at);
+				if (size == 0) result += "\xEF\xBF\xBD"; // U+FFFD
+				else if (text[at] != '\0') result += text.substr(at, size);
+				at += size == 0 ? 1 : size;
+			}
+			result.resize(uam::strings::Utf8Prefix(result, max_bytes).size());
+			return result;
+		}
+
 		std::string ResultExcerpt(const ChatSession& chat, std::size_t first = 0)
 		{
 			for (auto message = chat.messages.rbegin(); message != chat.messages.rend(); ++message)
 			{
 				if (static_cast<std::size_t>(std::distance(message, chat.messages.rend()) - 1) < first) break;
 				if (message->role != MessageRole::Assistant) continue;
-				std::string result = uam::strings::Trim(message->content);
-				if (result.size() > kMaxResultExcerptBytes)
-				{
-					std::size_t end = kMaxResultExcerptBytes;
-					while (end > 0 && (static_cast<unsigned char>(result[end]) & 0xc0U) == 0x80U) --end;
-					result.resize(end);
-				}
-				return result;
+				return LedgerText(uam::strings::Trim(message->content), kMaxResultExcerptBytes);
 			}
 			return {};
 		}
@@ -465,7 +478,7 @@ namespace uam
 				if (updated.result_delivery_id.empty()) updated.result_delivery_id = updated.id;
 			}
 			updated.diagnostic_code = std::move(diagnostic_code);
-			updated.diagnostic = std::move(diagnostic);
+			updated.diagnostic = LedgerText(diagnostic, kMaxDiagnosticBytes);
 			if (!AgentRunLedger::Save(app.data_root, updated)) return false;
 			run = std::move(updated);
 			if (ChatSession* root = ChatDomainService().FindChatById(app, run.root_chat_id))
@@ -720,7 +733,7 @@ namespace uam
 			for (const auto& rule : settings.computer_use_allowed_applications)
 				application_rules.push_back({rule.identity_kind, rule.identity});
 			// Execution policy is independent of presentation, update observations and other UI preferences.
-			const auto execution_settings = nlohmann::json::array({provider_availability::IsEnabled(settings, provider->id, host->id), settings.provider_extra_flags, provider_ids::NormalizeCliProviderAliasOrSelf(settings.permission_reviewer_provider_id), strings::Trim(settings.permission_reviewer_model_id), permission_command_rules::Serialize(settings.permission_command_rules), settings.permission_ai_review_enabled, settings.permission_remote_commits_without_approval, settings_frontend_json::SerializeMarkdownStoreDirectory(settings), central_configuration::Serialize(settings.central_provider_configuration), mcp_server_config::Serialize(host_scoped_settings::McpServers(settings, host->id)), nlohmann::json::array({defaults.model_id, defaults.approval_mode, defaults.command_safety_tier, defaults.reasoning_effort, defaults.service_tier, defaults.small_model_mode, defaults.memory_enabled, defaults.memory_level, defaults.feature_preference}), settings.git_enabled, settings.git_auto_worktree, settings.git_snapshot_svn, settings.git_snapshot_plain_folders, settings.git_pull_before_chat, settings.git_default_base_branch, settings.svn_enabled, settings.svn_update_before_chat, memory_policy::Resolve(settings, chat), settings.memory_recall_budget_bytes, settings.computer_use_globally_enabled, settings.computer_use_allowlist_enabled, application_rules, settings.acp_turn_output_limit_mib, settings.active_turn_inactivity_timeout_seconds, settings.acp_setup_inactivity_timeout_seconds});
+			const auto execution_settings = nlohmann::json::array({provider_availability::IsEnabled(settings, provider->id, host->id), settings.provider_extra_flags, provider_ids::NormalizeCliProviderAliasOrSelf(settings.permission_reviewer_provider_id), strings::Trim(settings.permission_reviewer_model_id), permission_command_rules::Serialize(settings.permission_command_rules), settings.permission_ai_review_enabled, settings.permission_ai_review_outside_reads, settings.permission_remote_commits_without_approval, settings_frontend_json::SerializeMarkdownStoreDirectory(settings), central_configuration::Serialize(settings.central_provider_configuration), mcp_server_config::Serialize(host_scoped_settings::McpServers(settings, host->id)), nlohmann::json::array({defaults.model_id, defaults.approval_mode, defaults.command_safety_tier, defaults.reasoning_effort, defaults.service_tier, defaults.small_model_mode, defaults.memory_enabled, defaults.memory_level, defaults.feature_preference}), settings.git_enabled, settings.git_auto_worktree, settings.git_snapshot_svn, settings.git_snapshot_plain_folders, settings.git_pull_before_chat, settings.git_default_base_branch, settings.svn_enabled, settings.svn_update_before_chat, memory_policy::Resolve(settings, chat), settings.memory_recall_budget_bytes, settings.computer_use_globally_enabled, settings.computer_use_allowlist_enabled, application_rules, settings.acp_turn_output_limit_mib, settings.active_turn_inactivity_timeout_seconds, settings.acp_setup_inactivity_timeout_seconds});
 			return nlohmann::json::array({execution_settings, host->id, host->transport, host->ssh_alias, host->platform, host->architecture, host->runner_version, host->runner_protocol_version, host->runner_directory, host->instruction_file, host->instruction_text ? nlohmann::json(*host->instruction_text) : nlohmann::json(nullptr), provider->id, provider->interactive_command, provider->runtime_flags, provider->resume_argument, provider->supports_structured, provider->structured_protocol, provider->execution_mode, provider->output_mode, provider->prompt_bootstrap, provider->prompt_bootstrap_path}).dump();
 		}
 		std::string InitialChildPolicy(const ChatSession& chat, const std::string* comparison_model = nullptr)
@@ -749,7 +762,7 @@ namespace uam
 		bool InitialRootIdle(const AppState& app, const ChatSession& chat, bool require_loaded = true, const BranchPreparationOwnership* allowed = nullptr, bool allow_deferred_save = false)
 		{
 			const bool save_worker = allow_deferred_save ? acp_detail::HasActiveChatSaveWorker(app, chat.id) : app.pending_chat_save_tasks.contains(chat.id);
-			if (ChatHasBusyCliTerminal(app, chat.id) || app.deletion_progress || (require_loaded && !chat.messages_loaded) || !chat.metadata_incarnation || chat.imported_read_only || chat.side_cleanup_requested || !chat.agent_run_id.empty() || !chat.temporary_parent_chat_id.empty() || !chat.goal_owner_chat_id.empty() || chat.managed_followup_input_unavailable || chat.acp_queue_storage_error || !chat.acp_queued_prompts.empty() || !chat.remote_pending_requests.empty() || chat.remote_turn_reconnect_pending || chat.remote_stop_cleanup_pending || chat.remote_restart_pending || save_worker || (!allow_deferred_save && app.pending_chat_save_at_by_chat_id.contains(chat.id)) || app.worktree_operation_chat_ids.contains(chat.id) || app.worktree_launch_preparations.contains(chat.id) || app.execution_routing_restored_unresolved_chat_ids.contains(chat.id))
+			if (ChatHasBusyCliTerminal(app, chat.id) || (require_loaded && !chat.messages_loaded) || !chat.metadata_incarnation || chat.imported_read_only || chat.side_cleanup_requested || !chat.agent_run_id.empty() || !chat.temporary_parent_chat_id.empty() || !chat.goal_owner_chat_id.empty() || chat.managed_followup_input_unavailable || chat.acp_queue_storage_error || !chat.acp_queued_prompts.empty() || !chat.remote_pending_requests.empty() || chat.remote_turn_reconnect_pending || chat.remote_stop_cleanup_pending || chat.remote_restart_pending || save_worker || (!allow_deferred_save && app.pending_chat_save_at_by_chat_id.contains(chat.id)) || app.worktree_operation_chat_ids.contains(chat.id) || app.worktree_launch_preparations.contains(chat.id) || app.execution_routing_restored_unresolved_chat_ids.contains(chat.id))
 				return false;
 			const auto branch = app.branch_preparations.find(chat.id);
 			if (branch != app.branch_preparations.end() && !branch->second.expired() && branch->second.lock().get() != allowed)
@@ -1136,8 +1149,10 @@ namespace uam
 				transcript.workspace_directory = transcript.routing_source_directory;
 			}
 		}
+		custom_acp::InheritChatAgent(transcript, *root, *root);
 		transcript.model_id = root->model_id;
 		transcript.reasoning_effort = root->reasoning_effort;
+		transcript.provider_option_choices = root->provider_option_choices;
 		transcript.service_tier = root->service_tier;
 		transcript.service_tier_explicit = root->service_tier_explicit;
 		// A user mention is new input from an idle root. Its selection may differ from the previous turn.
@@ -1148,6 +1163,8 @@ namespace uam
 		    approval_modes::AppApprovalModeOrEmpty(root->approval_mode) == approval_modes::kPlanApprovalMode;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root->approval_mode;
 		transcript.command_safety_tier = root->command_safety_tier;
+		transcript.memory_level = root->memory_level;
+		transcript.memory_enabled = root->memory_enabled;
 		transcript.uam_agent_id = definition->id;
 		transcript.uam_control_enabled = root->uam_control_enabled;
 		transcript.uam_control_explicitly_disabled = root->uam_control_explicitly_disabled;
@@ -2061,7 +2078,7 @@ namespace uam
 			const auto modified = std::filesystem::last_write_time(path, error);
 			if (error)
 				return {};
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(path, input))
 				return {};
 			platform::IncrementalSha256 digest;
@@ -2242,9 +2259,10 @@ namespace uam
 			if (!transcript || !transcript->messages_loaded) return fail("transcript");
 			transcript->approval_mode = approval_modes::kPlanApprovalMode;
 			if (!ChatRepository::SaveChat(app.data_root, *transcript)) return fail("transcript save");
-			for (auto* chats : {&app.chats, &app.hidden_agent_chat_ownership.chats})
-				for (ChatSession& chat : *chats)
-					if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
+			for (const ChatSession& chat : app.chats)
+				if (chat.id == run.transcript_chat_id) app.chats.Edit(chat).approval_mode = approval_modes::kPlanApprovalMode;
+			for (ChatSession& chat : app.hidden_agent_chat_ownership.chats)
+				if (chat.id == run.transcript_chat_id) chat.approval_mode = approval_modes::kPlanApprovalMode;
 			if (!witnessed) return true;
 			auto proof = std::make_shared<ManagedFollowupCompletedOwnerWitness>(*previous);
 			proof->workspace_access = run.effective_workspace_access;
@@ -2337,7 +2355,7 @@ namespace uam
 			if (!replay && run->managed_continuation->followup_retired) return ManagedFollowupCode::WorkspaceRetired;
 			if (!run->managed_continuation->execution || run->managed_continuation->execution->model_identity_source.empty()) return ManagedFollowupCode::ModelIdentityUnverified;
 			if (!FollowupShape(*run)) return ManagedFollowupCode::NativeResumeUnavailable;
-			if (app.managed_initial_shutdown || app.deletion_progress || app.managed_initial_mentions.contains(root_id) || app.managed_followups.contains(run_id)) return ManagedFollowupCode::Busy;
+			if (app.managed_initial_shutdown || app.worktree_operation_chat_ids.contains(root_id) || app.managed_initial_mentions.contains(root_id) || app.managed_followups.contains(run_id)) return ManagedFollowupCode::Busy;
 			if (replay) return ManagedFollowupCode::None; // Canonical immutable receipt replay is not a new execution admission.
 			// D19 safety net: admission narrows a write child to Plan first (TightenManagedChildren), so this refuses only
 			// when that narrowing could not be written; a child is never resumed wider than its root's Plan.
@@ -2976,7 +2994,7 @@ namespace uam
 				++failed.managed_continuation->state_revision;
 				failed.status = "failed";
 				failed.diagnostic_code = "initial_ownership_changed";
-				failed.diagnostic = strings::NonEmptyOrFallback(owner->diagnostic, "Managed initial ownership changed.");
+				failed.diagnostic = LedgerText(strings::NonEmptyOrFallback(owner->diagnostic, "Managed initial ownership changed."), kMaxDiagnosticBytes);
 				failed.finished_at = failed.updated_at = time::TimestampNow();
 				failed.finished_at_epoch_ms = time::SystemEpochMillisecondsNow();
 				auto& turn = failed.managed_continuation->turns.back();
@@ -3171,7 +3189,7 @@ namespace uam
 					candidate.finished_at_epoch_ms = now_epoch_ms;
 					candidate.result_excerpt = owner->output;
 					candidate.diagnostic_code = owner->diagnostic_code;
-					candidate.diagnostic = owner->diagnostic;
+					candidate.diagnostic = LedgerText(owner->diagnostic, kMaxDiagnosticBytes);
 					auto& turn = candidate.managed_continuation->turns.back();
 					turn.status = candidate.status == "completed" ? ManagedRunTurnStatus::Completed : candidate.status == "cancelled" ? ManagedRunTurnStatus::Cancelled : candidate.status == "interrupted" ? ManagedRunTurnStatus::Interrupted : ManagedRunTurnStatus::Failed;
 					turn.finished_at_epoch_ms = candidate.finished_at_epoch_ms;
@@ -3702,6 +3720,7 @@ namespace uam
 			}
 		}
 
+		custom_acp::InheritChatAgent(transcript, *root_chat, *root_chat);
 		const bool same_provider = selected_provider == provider_ids::NormalizeCliProviderAliasOrSelf(root_chat->provider_id);
 		transcript.model_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(model_id), same_provider ? root_chat->model_id : std::string{});
 		if (same_provider)
@@ -3709,11 +3728,15 @@ namespace uam
 			// Launch-only model options belong to the concrete model they were selected for.
 			if (!ProviderRuntimeRegistry::ResolveById(selected_provider).ModelOptionsRequireRestart() || transcript.model_id == root_chat->model_id)
 				transcript.reasoning_effort = root_chat->reasoning_effort;
+			if (transcript.model_id == root_chat->model_id)
+				transcript.provider_option_choices = root_chat->provider_option_choices;
 			transcript.service_tier = root_chat->service_tier;
 			transcript.service_tier_explicit = root_chat->service_tier_explicit;
 		}
 		if (reasoning_effort)
 		{
+			// The requested effort, or the provider's own default, replaces the one saved with the parent.
+			transcript.provider_option_choices.erase("effort");
 			const std::string requested = strings::Trim(*reasoning_effort);
 			const std::string normalized = provider_chat_defaults::NormalizeReasoningEffort(selected_provider, requested);
 			if (!requested.empty())
@@ -3728,6 +3751,8 @@ namespace uam
 			transcript.reasoning_effort = normalized;
 		}
 		transcript.command_safety_tier = root_chat->command_safety_tier;
+		transcript.memory_level = root_chat->memory_level;
+		transcript.memory_enabled = root_chat->memory_enabled;
 		transcript.approval_mode = read_only ? approval_modes::kPlanApprovalMode : root_chat->approval_mode;
 		transcript.uam_agent_id = requested_agent;
 		transcript.uam_control_enabled = root_chat->uam_control_enabled;
@@ -3953,6 +3978,8 @@ namespace uam
 		transcript.folder_id = root_chat->folder_id;
 		transcript.execution_host_id = root_chat->execution_host_id;
 		transcript.workspace_directory = root_chat->workspace_directory;
+		transcript.memory_level = root_chat->memory_level;
+		transcript.memory_enabled = root_chat->memory_enabled;
 		transcript.native_session_id.clear();
 		transcript.routing_mode = root_chat->routing_mode;
 		transcript.routing_source_folder_id = root_chat->routing_source_folder_id;
@@ -4134,11 +4161,13 @@ namespace uam
 	std::size_t AgentRunScheduler::RequestStartupStops(AppState& app, const std::vector<std::string>& interrupted_run_ids)
 	{
 		std::size_t requested = 0;
+		const PendingDeletionItems pending_deletion = ReadPendingDeletionItems(app.data_root);
 		for (const std::string& id : interrupted_run_ids)
 		{
 			const AgentRun* run = FindRun(app, id);
 			// A version-2 record has no runtime owner after a restart, so the ordinary Stop path cannot be asked for it.
 			if (!run || run->managed_continuation || run->status != "interrupted" || ChatDomainService().FindChatById(app, run->transcript_chat_id)) continue;
+			if (pending_deletion.chat_ids.contains(run->transcript_chat_id)) continue; // Already deleted; only its files are left.
 			auto chat = ChatRepository::LoadLocalChat(app.data_root, run->transcript_chat_id, false, nullptr, false);
 			// A local child has no saved identity that proves a surviving process is the same one, so none is killed.
 			if (!chat || chat->agent_run_id != id || chat->imported_read_only || chat->execution_host_id.empty() || chat->execution_host_id == execution_hosts::kLocalHostId ||
@@ -4277,7 +4306,8 @@ namespace uam
 				acp_detail::AppendAcpDiagnostic(*session, "process_launch", "managed_launch_failed", "", "", false, 0,
 				    session->last_error, "agentRunId=" + run.id);
 				FinishRun(app, run, "failed", "managed_launch_failed",
-				          "The managed provider launch failed before it started; managed runs are not relaunched.");
+				          "The managed provider launch failed before it started; managed runs are not relaunched." +
+				              (session->last_error.empty() ? std::string{} : " " + session->last_error));
 				changed = true;
 				continue;
 			}

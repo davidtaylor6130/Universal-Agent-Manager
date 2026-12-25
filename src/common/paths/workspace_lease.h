@@ -63,7 +63,7 @@ namespace uam
 		static constexpr std::string_view actions[] = {
 		    "createSession", "createSideChat", "branchFromMessage", "openNativeSessionChat", "moveChatWorkspace",
 		    "importLocalChats", "resolveLegacyChatImport", "resolveStartupNativeImports", "createFolder", "renameFolder", "deleteFolder", "deleteFolders",
-		    "deleteSession", "deleteSessions", "rescanFolderChats", "rebuildUnsortedWorkspaceFolders", "applyOrganizationAction",
+		    "deleteSession", "deleteSessions", "retryPendingDeletion", "rescanFolderChats", "rebuildUnsortedWorkspaceFolders", "applyOrganizationAction",
 		    "createChatWorktree", "discardChatWorktreeChanges", "portChatWorktreeChanges", "rollbackChatTurn",
 		    "addResourceReference", "setMarkdownStoreDirectory"};
 		for (const std::string_view candidate : actions) if (action == candidate) return true;

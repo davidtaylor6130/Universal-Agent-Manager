@@ -30,7 +30,7 @@ int main(int argc, char** argv)
 		{
 			test.fn();
 			++passed;
-			std::cout << "[PASS] " << test.name << '\n';
+			std::cout << "[PASS] " << test.name << '\n' << std::flush;
 		}
 		catch (const std::exception& error) { std::cerr << "[FAIL] " << test.name << ": " << error.what() << '\n'; }
 	}

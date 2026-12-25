@@ -5,9 +5,9 @@
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "common/utils/launch_argv_redaction.h"
+#include "common/utils/string_utils.h"
 
 #include <filesystem>
-#include <sstream>
 #include <string>
 #include <vector>
 
@@ -23,18 +23,7 @@ std::string JoinAcpArgvForDiagnostics(const std::vector<std::string>& argv, bool
 {
 	if (private_arguments && !argv.empty())
 		return argv.front() + (argv.size() > 1 ? " [" + std::to_string(argv.size() - 1) + " private arguments]" : std::string{});
-	std::ostringstream out;
-	for (std::size_t i = 0; i < argv.size(); ++i)
-	{
-		if (i > 0)
-		{
-			out << ' ';
-		}
-		if (uam::launch_argv::IsPrivate(argv, i))
-			out << uam::launch_argv::kRedacted;
-		else out << argv[i];
-	}
-	return out.str();
+	return uam::strings::Join(uam::launch_argv::Redacted(argv), " ");
 }
 
 std::string AcpWorkingDirectoryString(const std::filesystem::path& workspace_root)

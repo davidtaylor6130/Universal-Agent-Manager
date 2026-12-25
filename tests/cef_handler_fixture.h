@@ -23,7 +23,7 @@ struct UamQueryHandlerTestAccess
 	static bool MemoryLibraryAction(UamQueryHandler& handler, std::string_view action,
 	    const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
-		UAM_ASSERT(action == "readMemoryEntry");
+		UAM_ASSERT(action == "readMemoryEntry" || action == "listMemoryEntries" || action == "deleteMemoryEntry" || action == "importMarkdownStoreEntries");
 		return handler.DispatchAction(action, nullptr, payload, callback);
 	}
 	static bool ParkDuringStartup(UamQueryHandler& handler, int64_t query_id, const std::string& request, CefRefPtr<UamQueryHandler::Callback> callback)

@@ -26,7 +26,11 @@ for bundle in "${bundle_candidates[@]}"; do
 done
 
 echo "No macOS UAM app bundle was found."
-echo "Build the desktop app first with:"
-echo "  cmake -S . -B Builds -DUAM_FETCH_DEPS=ON"
-echo "  cmake --build Builds --config Release"
+echo "Build the complete app first. The script checks for the tools it needs, which include Zig and MinGW-w64"
+echo "for the SSH helpers, and says how to install any that are missing:"
+echo "  ./build.sh"
+echo "Or build for local development, without the SSH helpers for other computers:"
+echo "  npm --prefix UI-V2 ci"
+echo "  cmake -S . -B Builds/dev -DUAM_PACKAGE_REMOTE_RUNNERS=OFF"
+echo "  cmake --build Builds/dev --config Release"
 exit 1

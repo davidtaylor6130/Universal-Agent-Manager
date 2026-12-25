@@ -1,6 +1,9 @@
 #include "cef_handler_fixture.h"
 #include "app/persistence_coordinator.h"
 #include "app/memory_library_service.h"
+#include "app/memory_service.h"
+#include "include/cef_task.h"
+#include <future>
 #include <stdexcept>
 
 using namespace uam_test;
@@ -26,6 +29,16 @@ namespace
 		void Failure(int status, const CefString& detail) override { ++failures; failure_status = status; failure = detail.ToString(); }
 	private:
 		IMPLEMENT_REFCOUNTING(MemorySettingsCallback);
+	};
+
+	class BackgroundQueueHold final : public CefTask
+	{
+	public:
+		explicit BackgroundQueueHold(std::shared_future<void> release) : m_release(std::move(release)) {}
+		void Execute() override { m_release.wait(); }
+	private:
+		std::shared_future<void> m_release;
+		IMPLEMENT_REFCOUNTING(BackgroundQueueHold);
 	};
 
 	struct MemorySettingsHandlerFixture
@@ -83,6 +96,33 @@ UAM_TEST(ReadMemoryEntryHandlerRejectsMissingEntryAndUnresolvableScope)
 	UAM_ASSERT_EQ(unresolved->failures, 1);
 	UAM_ASSERT_EQ(unresolved->failure_status, 400);
 	UAM_ASSERT(unresolved->failure.find("Folder not found") != std::string::npos);
+}
+
+UAM_TEST(SkillImportAndMemoryDeletionLeaveTheWindowThread)
+{
+	MemorySettingsHandlerFixture fixture;
+	const fs::path root = fixture.app.data_root / "skills";
+	const fs::path source = fixture.app.data_root / "source.md";
+	const fs::path memory = MemoryService::GlobalMemoryRoot(fixture.app.data_root) / "Lessons/User_Lessons" / "keep.md";
+	fs::create_directories(root);
+	fs::create_directories(memory.parent_path());
+	UAM_ASSERT(uam::io::WriteTextFile(source, "# Skill\n\nBody\n"));
+	UAM_ASSERT(uam::io::WriteTextFile(memory, "# Keep\n\nCategory: Lessons/User_Lessons\n\n## Memory\nBody\n"));
+	fixture.app.settings.markdown_store_directory = uam::paths::Utf8PathString(root);
+	// With the background queue held, a request that did its work before returning would already have changed the files.
+	std::promise<void> release;
+	UAM_ASSERT(CefPostTask(TID_FILE_USER_BLOCKING, new BackgroundQueueHold(release.get_future().share())));
+	CefRefPtr<MemorySettingsCallback> imported = new MemorySettingsCallback;
+	UAM_ASSERT(UamQueryHandlerTestAccess::MemoryLibraryAction(*fixture.handler, "importMarkdownStoreEntries",
+	    {{"imports", nlohmann::json::array({{{"sourceProvider", "manual"}, {"sourcePath", uam::paths::Utf8PathString(source)}, {"conflictAction", "separate"}}})}}, imported));
+	UAM_ASSERT(fs::is_empty(root));
+	CefRefPtr<MemorySettingsCallback> deleted = new MemorySettingsCallback;
+	UAM_ASSERT(UamQueryHandlerTestAccess::MemoryLibraryAction(*fixture.handler, "deleteMemoryEntry",
+	    {{"scopeType", "global"}, {"entryId", "Lessons/User_Lessons/keep.md"}}, deleted));
+	UAM_ASSERT(fs::exists(memory));
+	UAM_ASSERT_EQ(imported->successes + imported->failures + deleted->successes + deleted->failures, 0);
+	fixture.handler.reset();
+	release.set_value();
 }
 
 UAM_TEST(MemorySettingsHandlerGetPrimaryOnlyAdvancesFenceWithoutSaving)

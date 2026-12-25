@@ -134,7 +134,7 @@ namespace uam::usage
 		m_wake.notify_all();
 	}
 
-	nlohmann::json AccountAllowanceService::Query(std::string_view host, bool refresh, bool allow_prompt)
+	nlohmann::json AccountAllowanceService::Query(std::string_view host, bool refresh, bool allow_prompt, std::string_view turn_finished_provider)
 	{
 		nlohmann::json rows = nlohmann::json::array(); bool refreshing = false;
 		std::int64_t refresh_after_ms = 30000; bool has_targets = false;
@@ -143,7 +143,7 @@ namespace uam::usage
 		for (auto& provider : m_providers)
 		{
 			if (host != "local") { auto row = EmptyRow(provider->config.provider_id); row["scope"] = "remote-unavailable"; row["error"] = "Independent account allowances are not available on this remote connection."; rows.push_back(std::move(row)); continue; }
-			if (!provider->config.command.empty() && !provider->requested && !provider->in_flight && (refresh || !provider->account_unavailable) &&
+			if (!provider->config.command.empty() && !provider->requested && !provider->in_flight && (refresh || !provider->account_unavailable || provider->config.provider_id == turn_finished_provider) &&
 			    (!provider->last_attempt || (prompting && !provider->last_manual) || now - *provider->last_attempt >= (refresh ? std::chrono::seconds(30) : std::chrono::seconds(300))))
 			{ provider->requested = true; provider->manual = prompting; provider->row["status"] = "loading"; provider->row["error"] = ""; }
 			// A prompting refresh is not held back by automatic reads: it takes over a queued one, follows an in-flight one,

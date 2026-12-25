@@ -295,7 +295,7 @@ UAM_TEST(SvnRealTreeConflictsAreReportedAndKeptOutOfCommits)
 	{
 		const uam::VcsCommitResult refused = copies.vcs.Commit(copies.app, copies.chat, uam::VcsType::Svn, "publish conflicted", {selected});
 		UAM_ASSERT(!refused.ok);
-		UAM_ASSERT_EQ(refused.error, std::string("Resolve SVN conflicts, obstructions or external paths before committing."));
+		UAM_ASSERT_EQ(refused.error, "'" + selected.substr(0, selected.find("/g.txt")) + "' is in conflict. Resolve it before committing.");
 	}
 	UAM_ASSERT_EQ(copies.HeadRevision(), std::string("2"));
 	// A path outside the conflicts still publishes.

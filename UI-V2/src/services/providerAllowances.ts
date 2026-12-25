@@ -107,8 +107,11 @@ export function parseProviderAllowances(value: unknown, host: string): ProviderA
   return value as unknown as ProviderAllowanceSnapshot
 }
 
-/** Read the native account cache, optionally starting a coalesced independent refresh. No chat is created. */
-export function preloadProviderAllowances(host = 'local', refresh = false): Promise<void> {
+/**
+ * Read the native account cache, optionally starting a coalesced independent refresh. No chat is created.
+ * A provider that just finished a turn may be read again after a failed sign-in, which otherwise waits for a refresh.
+ */
+export function preloadProviderAllowances(host = 'local', refresh = false, turnFinishedProviderId?: string): Promise<void> {
   const value = entry(host)
   if (refresh && value.state.cooldownUntil > Date.now()) return value.pending ?? Promise.resolve()
   if (value.pending) {
@@ -127,7 +130,7 @@ export function preloadProviderAllowances(host = 'local', refresh = false): Prom
     try {
       if (!isCefContext()) throw new Error('Account allowances are available in the desktop app.')
       const reply = await Promise.race([
-        sendToCEF({ action: 'getProviderAllowances', payload: { executionHostId: host, allowKeychainPrompt: true, ...(refresh ? { refresh: true } : {}) } }, false),
+        sendToCEF({ action: 'getProviderAllowances', payload: { executionHostId: host, allowKeychainPrompt: true, ...(refresh ? { refresh: true } : {}), ...(turnFinishedProviderId ? { turnFinishedProviderId } : {}) } }, false),
         new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error('Account allowances took too long to load. Try refreshing.')), 15000) }),
       ])
       if (!reply.ok) throw new Error(reply.error || 'Could not read account allowances.')

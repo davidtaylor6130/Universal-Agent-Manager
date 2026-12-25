@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useId, useImperativeHandle, useRef, useState, type ReactNode } from 'react'
-import { BookOpen, Save, X, ChevronRight, File, Files, Folder, FolderOpen, FolderTree, Plus, Sparkles } from 'lucide-react'
+import { BookOpen, X, ChevronRight, File, Files, Folder, FolderOpen, FolderTree, Plus, Sparkles } from 'lucide-react'
 import { useAppStore, type ShellAction } from '../../store/useAppStore'
 import { reportAppFailure } from '../../utils/appFailure'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
@@ -214,7 +214,7 @@ export const ShellActionsSettings = forwardRef<ShellActionsHandle>(function Shel
       <RowButton type="button" aria-label={label} aria-expanded={!collapsed} aria-controls={id} onClick={() => setCollapsedGroups((current) => ({ ...current, [entry.key]: !collapsed }))}
         className="flex w-full items-center gap-1.5 text-left" style={{ height: 32, background: 'transparent', border: 0, color: 'var(--text-3)', cursor: 'pointer' }}>
         <ChevronRight size={12} aria-hidden className="shrink-0 transition-transform duration-base motion-reduce:transition-none" style={{ transform: collapsed ? 'none' : 'rotate(90deg)' }} />
-        <span className="uam-set-section__title min-w-0 truncate">{entry.path.length ? entry.path[entry.path.length - 1] : 'Ungrouped'}</span>
+        <span className="uam-label uam-set-section__title min-w-0 truncate">{entry.path.length ? entry.path[entry.path.length - 1] : 'Ungrouped'}</span>
         <span className="ml-auto text-xs tabular-nums">{entry.count}</span>
       </RowButton>
       <div className="grid transition-[grid-template-rows,visibility] duration-base motion-reduce:transition-none" style={{ gridTemplateRows: collapsed ? '0fr' : '1fr', visibility: collapsed ? 'hidden' : 'visible' }}>
@@ -246,7 +246,7 @@ export const ShellActionsSettings = forwardRef<ShellActionsHandle>(function Shel
         actions={<>
           <Reveal open={dirty}><StatusIndicator issues={['Unsaved shell action changes']} /></Reveal>
           <Button size="sm" leadingIcon={<Plus size={14} />} disabled={applying} onClick={() => { const action = newAction(); setExpandedActions(current => ({ ...current, [action.id]: true })); revealGroup(action.groupPath); setActions(current => [action, ...current]) }}>Add action</Button>
-          <SaveButton saving={applying} leadingIcon={<Save size={14} />} aria-label="Save shell actions" disabled={applying || !dirty || Boolean(invalidAction)} onClick={() => void apply()}>Save</SaveButton>
+          <SaveButton saving={applying} aria-label="Save shell actions" disabled={applying || !dirty || Boolean(invalidAction)} onClick={() => void apply()}>Save</SaveButton>
         </>}>
         <Reveal open={actions.length === 0}><p className="uam-prov-sub">No shell actions yet. Add one to start chats from Finder or Explorer.</p></Reveal>
         <fieldset disabled={applying} style={{ display: 'contents', border: 0, padding: 0, margin: 0, minWidth: 0 }}>

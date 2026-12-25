@@ -1,6 +1,7 @@
 #include "app/pr_watch_service.h"
 #include "app/timer_service.h"
 #include "app/agent_run_scheduler.h"
+#include "app/git_worktree_service.h"
 #include "cef/uam_query_handler.h"
 #include "cef/uam_query_handler_async.h"
 #include "cef/uam_query_handler_internal.h"
@@ -99,7 +100,8 @@ namespace
 #if defined(__APPLE__)
 		auto& process_service = PlatformServicesFactory::Instance().process_service;
 		uam::platform::StdioProcessPlatformFields process;
-		if (!process_service.StartStdioProcessWithInput(process, {}, {"/usr/bin/pbcopy"}, text, error_out))
+		// Started from Finder or the Dock, UAM has no locale, and pbcopy then does not read its input as UTF-8.
+		if (!process_service.StartStdioProcessWithInput(process, {}, {"/usr/bin/pbcopy"}, text, error_out, {{"LC_ALL", "en_US.UTF-8"}}))
 		{
 			return false;
 		}
@@ -1299,6 +1301,11 @@ void UamQueryHandler::HandleStageChatAttachments(CefRefPtr<CefBrowser> browser, 
 	if (workspace_root.empty())
 	{
 		cb->Failure(400, "Chat has no workspace directory.");
+		return;
+	}
+	if (uam::SavedChangesInPlaceOfWorktree(m_app.data_root, *chat))
+	{
+		cb->Failure(409, std::string(uam::kWorktreeReducedMessage));
 		return;
 	}
 	const ExecutionHost* execution_host = uam::execution_hosts::Find(

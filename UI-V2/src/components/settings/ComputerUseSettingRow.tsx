@@ -91,7 +91,7 @@ export function ComputerUseSettingRow({ disabled = false }: { disabled?: boolean
     : pending && enabled === true ? "A chat's controls are still stopping. Turn off for all chats to retry cleanup."
     : pending ? known ? 'Cleanup pending. Retry disabling before enabling.' : 'Cleanup pending. Status not confirmed.'
     : !known ? 'Status not confirmed.'
-    : enabled ? 'Each chat still needs you to choose the window it can control.' : 'Chat access cleared.'
+    : enabled ? 'Each chat asks before it uses a new app.' : 'Chat access cleared.'
 
   // One description line: the consent copy and the live state share it, so the row stays one line tall plus its description.
   return <SettingRow title="UAM Computer Use" description={<>{COMPUTER_USE_ENABLED ? 'Allow Computer Use on this computer. Saves immediately.' : 'Computer Use is unavailable in this build.'} <span id={statusId} role="status" aria-live="polite">{status}</span></>}

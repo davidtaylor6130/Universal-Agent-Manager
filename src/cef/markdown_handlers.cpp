@@ -231,22 +231,20 @@ void UamQueryHandler::HandleImportMarkdownStoreEntries(CefRefPtr<CefBrowser> bro
 			requests.push_back({value.value("sourceProvider", "manual"), uam::paths::PathFromUtf8(value.value("sourcePath", "")), ParseConflictAction(value.value("conflictAction", "skip"))});
 		}
 	}
-	std::string error;
-	const auto results = MarkdownStoreService::ImportEntries(root, requests, &error);
-	if (!error.empty())
+	RunAsyncCefQuery(m_asyncLifetime, cb, [root, requests = std::move(requests)]()
 	{
-		cb->Failure(400, error);
-		return;
-	}
-	nlohmann::json values = nlohmann::json::array();
-	for (const auto& result : results)
-	{
-		nlohmann::json value{{"sourcePath", uam::paths::Utf8PathString(result.source_path)}, {"status", result.status}, {"message", result.message}};
-		if (!result.entry.id.empty()) value["entry"] = SerializeMarkdownStoreEntry(result.entry);
-		values.push_back(std::move(value));
-	}
-	uam::PushStateUpdateIfChanged(browser, m_app);
-	cb->Success(nlohmann::json{{"results", values}}.dump());
+		std::string error;
+		const auto results = MarkdownStoreService::ImportEntries(root, requests, &error);
+		if (!error.empty()) return AsyncFailure(400, error);
+		nlohmann::json values = nlohmann::json::array();
+		for (const auto& result : results)
+		{
+			nlohmann::json value{{"sourcePath", uam::paths::Utf8PathString(result.source_path)}, {"status", result.status}, {"message", result.message}};
+			if (!result.entry.id.empty()) value["entry"] = SerializeMarkdownStoreEntry(result.entry);
+			values.push_back(std::move(value));
+		}
+		return AsyncSuccess(nlohmann::json{{"results", values}});
+	}, [this, browser](AsyncCefResult&) { uam::PushStateUpdateIfChanged(browser, m_app); });
 }
 
 void UamQueryHandler::HandleRevealMarkdownStoreEntry(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)

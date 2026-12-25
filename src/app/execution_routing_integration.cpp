@@ -295,7 +295,7 @@ namespace uam
 		// Saved now, because a later helper update would make the earlier-format identity unprovable. The saves go
 		// through the scheduled background path, a few each second, so a large chat list does not hold up startup.
 		double delay = 0.0;
-		for (ChatSession& chat : app.chats)
+		for (ChatSession& chat : app.chats.EditAll())
 			if (AdoptCurrentIdentityFormat(app, chat)) acp_detail::ScheduleChatSave(app, chat, delay += 0.05);
 		return settings_changed;
 	}
@@ -326,6 +326,15 @@ namespace uam
 		for (const AgentRun& run : app.agent_runs)
 			if (run.transcript_chat_id == chat.id && run.status == "running") return true;
 		return false;
+	}
+
+	std::string RepositoryCheckHeldForRouting(const AppState& app, const std::string& chat_id)
+	{
+		const std::unordered_map<std::string, std::string>::const_iterator wait = app.execution_routing_waits.find(chat_id);
+		const std::unordered_map<std::string, ExecutionRoutingWaitHosts>::const_iterator detail = app.execution_routing_wait_hosts.find(chat_id);
+		const bool held = wait != app.execution_routing_waits.end() && detail != app.execution_routing_wait_hosts.end() &&
+		    detail->second.repository_check_held && detail->second.text == wait->second;
+		return held ? wait->second : std::string{};
 	}
 
 	bool ExecutionRoutingStartHeld(const AppState& app, const ChatSession& chat)
@@ -369,7 +378,8 @@ namespace uam
 			return {ExecutionRoutingStatus::Waiting, ExecutionRoutingReason::NoEligibleHost, {}};
 		const ProviderProfile* provider = ProviderResolutionService().ProviderForChat(app, chat);
 		if (provider == nullptr) return {ExecutionRoutingStatus::Invalid, ExecutionRoutingReason::InconsistentSnapshot, {}};
-		const bool repository_matches_current = automatic ? RefreshRepositoryRoutes(app) : false;
+		std::string repository_check_held;
+		const bool repository_matches_current = automatic ? RefreshRepositoryRoutes(app, false, &repository_check_held) : false;
 		// Unstarted work is not running anywhere: it may move instead of retrying a computer that failed its health
 		// check, and its own pending reservation is bookkeeping, not occupancy, or it could never leave a full,
 		// down or overloaded computer.
@@ -541,10 +551,14 @@ namespace uam
 		}
 		if (decision.status == ExecutionRoutingStatus::Waiting || decision.status == ExecutionRoutingStatus::Invalid)
 		{
-			const std::string& text = app.execution_routing_waits[chat.id] = decision.reason != ExecutionRoutingReason::OwnershipChanged || !connection_held ? WaitReason(decision)
+			// A computer without a mapped folder may still match once the held repository check has run.
+			const bool check_held = !repository_check_held.empty() && decision.assignment.host_id.empty() && decision.reason == ExecutionRoutingReason::NoEligibleHost &&
+			    std::ranges::any_of(decision.skipped, [](const ExecutionRoutingSkippedHost& skipped) { return skipped.reason == ExecutionRoutingHostSkip::NoMapping; });
+			const std::string& text = app.execution_routing_waits[chat.id] = check_held ? repository_check_held
+			    : decision.reason != ExecutionRoutingReason::OwnershipChanged || !connection_held ? WaitReason(decision)
 			    : saved_before_format_change ? "Stop the turn from before this chat's computer changed, then confirm the provider in Routing settings."
 			    : "Stop the turn and let its kept provider process close on the host's previous connection, or restore the old SSH settings.";
-			app.execution_routing_wait_hosts[chat.id] = {text, decision.skipped};
+			app.execution_routing_wait_hosts[chat.id] = {text, decision.skipped, check_held};
 			app.execution_routing_retry_at_by_chat_id[chat.id] = now + 1.0;
 			return decision;
 		}
@@ -647,7 +661,7 @@ namespace uam
 		app.execution_routing_next_poll_s = now + 1.0;
 		bool changed = false;
 		std::vector<std::string> retry_ids;
-		for (ChatSession& chat : app.chats)
+		for (const ChatSession& chat : app.chats)
 		{
 			const AcpSessionState* attached = FindAcpSessionForChat(app, chat.id);
 			const ExecutionHost* owning_host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
@@ -676,10 +690,11 @@ namespace uam
 			if (terminal_pending) continue;
 			if (chat.routing_reservation_pending)
 			{
-				chat.routing_reservation_pending = false;
-				if (!ChatRepository::SaveChat(app.data_root, chat))
+				ChatSession& settled = app.chats.Edit(chat);
+				settled.routing_reservation_pending = false;
+				if (!ChatRepository::SaveChat(app.data_root, settled))
 				{
-					chat.routing_reservation_pending = true;
+					settled.routing_reservation_pending = true;
 					continue;
 				}
 				changed = true;

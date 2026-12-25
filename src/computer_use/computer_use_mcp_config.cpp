@@ -2,6 +2,7 @@
 #include "computer_use/computer_use_mcp_config.h"
 
 #include "common/config/approval_modes.h"
+#include "common/paths/path_utils.h"
 #include "common/platform/platform_services.h"
 #include "common/provider/provider_ids.h"
 #include "common/utils/string_utils.h"
@@ -107,9 +108,10 @@ namespace uam::computer_use
 #if defined(__APPLE__)
 		const std::filesystem::path companion = executable.parent_path().parent_path() / "Frameworks" / "UAM Computer Use.app" / "Contents" / "MacOS" / "UAM Computer Use";
 		if (std::filesystem::exists(companion))
-			return companion.string();
+			return uam::paths::Utf8PathString(companion);
 #endif
-		return executable.string();
+		// This text goes into JSON, which rejects the Windows code page of narrow path text.
+		return uam::paths::Utf8PathString(executable);
 	}
 
 	std::string McpExecutablePath()
@@ -190,7 +192,7 @@ namespace uam::computer_use
 		if (AttachableForLaunch(chat) && UsesUamBackend(chat) && IsPortableMcpChatId(chat.id))
 		{
 			argv.push_back("--policy");
-			argv.push_back(GeminiPolicyPath().string());
+			argv.push_back(uam::paths::Utf8PathString(GeminiPolicyPath()));
 		}
 	}
 } // namespace uam::computer_use

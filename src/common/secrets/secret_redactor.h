@@ -23,6 +23,8 @@ namespace uam::secrets
 	std::string Scrub(std::string_view text);
 	/// Scrubs only the last `window` bytes, for text that grew at its end; window must cover the new bytes plus MaxPatternBytes().
 	bool ScrubTail(std::string& text, std::size_t window);
+	/// Whether ScrubTail would change the text, for a caller that must not open its list for writing just to look.
+	bool TailHoldsSecret(const std::string& text, std::size_t window);
 	std::size_t MaxPatternBytes();
 	/// Scrubs every string value of parsed JSON, so structure, numbers and escapes stay valid.
 	bool ScrubJsonStrings(nlohmann::json& value);

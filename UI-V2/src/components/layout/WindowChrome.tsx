@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { Copy, Minus, Square, X } from 'lucide-react'
-import { isCefContext, isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure } from '../../utils/appFailure'
 import { IconButton } from '../ui'
 import './WindowChrome.css'
@@ -13,7 +13,7 @@ type WindowState = {
 type WindowCommand = 'minimize' | 'toggleMaximize' | 'close'
 
 function initialWindowState(): WindowState | null {
-  if (!isCefContext() || isCompanionContext()) return null
+  if (!isCefContext()) return null
   const platform = /Mac/i.test(navigator.platform) ? 'macos' : /Win/i.test(navigator.platform) ? 'windows' : null
   return platform ? { platform, maximized: false, fullscreen: false } : null
 }

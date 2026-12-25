@@ -25,6 +25,7 @@
 #include "common/memory/memory_levels.h"
 #include "common/memory/memory_policy.h"
 #include "common/paths/path_utils.h"
+#include "app/git_worktree_service.h"
 #include "common/paths/workspace_root.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_text_worker.h"
@@ -46,11 +47,14 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -127,7 +131,7 @@ namespace
 
 	std::string MemoryLevel(const uam::AppState& app, const ChatSession& chat)
 	{
-		return uam::memory_policy::Resolve(app.settings, chat);
+		return uam::memory_policy::Resolve(app, chat);
 	}
 
 	bool MemoryEnabled(const uam::AppState& app, const ChatSession& chat)
@@ -413,10 +417,14 @@ namespace
 		return uam::paths::IsControllerLocalWorkspace(chat) || uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id) != nullptr;
 	}
 
+	bool MemoryScanEligible(const ChatSession& chat, std::string_view level)
+	{
+		return !chat.imported_read_only && uam::memory_levels::AllowsCreation(level) && MessageCount(chat) > 0;
+	}
+
 	bool MemoryScanEligible(const uam::AppState& app, const ChatSession& chat)
 	{
-		return !chat.imported_read_only &&
-		       uam::memory_levels::AllowsCreation(MemoryLevel(app, chat)) && MessageCount(chat) > 0;
+		return MemoryScanEligible(chat, MemoryLevel(app, chat));
 	}
 
 	bool HasUnprocessedMessages(const ChatSession& chat)
@@ -466,37 +474,98 @@ namespace
 		return true;
 	}
 
-	/// Scan canonical delta text with bounded scratch storage and complete boundary matches.
-	template <typename Predicate>
-	bool TranscriptDeltaMatches(const ChatSession& chat, Predicate predicate, std::size_t byte_limit = std::numeric_limits<std::size_t>::max())
+	/// <summary>
+	/// Every signal phrase, looked for in one pass over the text. A long unread history is read on the UI thread, so its
+	/// cost must not grow with the number of phrases: a place in the text is compared with a phrase only when its first
+	/// three characters can start one.
+	/// </summary>
+	class SignalPhrases
 	{
-		static const std::size_t overlap = []()
+	  public:
+		static constexpr unsigned kDurable = 1;
+		static constexpr unsigned kExplicitInstruction = 2;
+		static constexpr unsigned kProgressOnly = 4;
+
+		SignalPhrases()
 		{
-			std::size_t longest = 1;
-			for (const std::span<const std::string_view> phrases : {
-			         std::span<const std::string_view>(kExplicitMemoryInstructionPhrases),
-			         std::span<const std::string_view>(kPreferenceSignalPhrases),
-			         std::span<const std::string_view>(kUserDistressSignalPhrases),
-			         std::span<const std::string_view>(kFailureSignalPhrases),
-			         std::span<const std::string_view>(kCriticalLessonSignalPhrases),
-			         std::span<const std::string_view>(kProgressOnlySignalPhrases)})
+			Add(kPreferenceSignalPhrases, kDurable);
+			Add(kUserDistressSignalPhrases, kDurable);
+			Add(kFailureSignalPhrases, kDurable);
+			Add(kCriticalLessonSignalPhrases, kDurable);
+			Add(kExplicitMemoryInstructionPhrases, kExplicitInstruction);
+			Add(kProgressOnlySignalPhrases, kProgressOnly);
+			std::ranges::sort(m_phrases, {}, &Phrase::start);
+		}
+
+		std::size_t LongestPhrase() const { return m_longest; }
+
+		/// <summary>The kinds of phrase in the lowercase text; it stops at the first durable one, which decides on its own.</summary>
+		unsigned KindsIn(std::string_view lowered) const
+		{
+			unsigned kinds = 0;
+			std::uint32_t start = 0;
+			for (std::size_t read = 0; read < lowered.size();)
 			{
-				for (const std::string_view phrase : phrases)
-				{
-					longest = std::max(longest, phrase.size());
-				}
+				start = Next(start, lowered[read++]);
+				if (!m_starts[start] || read < kStartLength) continue;
+				const std::string_view rest = lowered.substr(read - kStartLength);
+				for (const Phrase& phrase : std::ranges::equal_range(m_phrases, start, {}, &Phrase::start))
+					if ((kinds & phrase.kind) == 0 && rest.starts_with(phrase.text)) kinds |= phrase.kind;
+				if ((kinds & kDurable) != 0) return kinds;
 			}
-			return longest - 1;
-		}();
+			return kinds;
+		}
+
+	  private:
+		static constexpr std::size_t kStartLength = 3;
+		static constexpr unsigned kCharacterBits = 6;
+
+		struct Phrase
+		{
+			std::uint32_t start = 0;
+			unsigned kind = 0;
+			std::string_view text;
+		};
+
+		/// The last three characters read. Different ones may share a value; that only costs a comparison.
+		static std::uint32_t Next(std::uint32_t start, char character)
+		{
+			constexpr std::uint32_t kept = (1U << ((kStartLength - 1) * kCharacterBits)) - 1U;
+			return ((start & kept) << kCharacterBits) | (static_cast<unsigned char>(character) & ((1U << kCharacterBits) - 1U));
+		}
+
+		void Add(std::span<const std::string_view> phrases, unsigned kind)
+		{
+			for (const std::string_view text : phrases)
+			{
+				if (text.size() < kStartLength) throw std::logic_error("A memory signal phrase is too short to look for.");
+				std::uint32_t start = 0;
+				for (const char character : text.substr(0, kStartLength)) start = Next(start, character);
+				m_phrases.push_back(Phrase{start, kind, text});
+				m_starts.set(start);
+				m_longest = std::max(m_longest, text.size());
+			}
+		}
+
+		std::bitset<(1U << (kStartLength * kCharacterBits))> m_starts;
+		std::vector<Phrase> m_phrases;
+		std::size_t m_longest = 1;
+	};
+
+	/// <summary>The kinds of signal phrase in the unprocessed text, read with bounded scratch storage and complete boundary matches.</summary>
+	unsigned SignalKindsInTranscriptDelta(const ChatSession& chat)
+	{
+		static const std::unique_ptr<const SignalPhrases> phrases = std::make_unique<const SignalPhrases>();
+		const std::size_t overlap = phrases->LongestPhrase() - 1;
 		constexpr std::size_t chunk_bytes = 64 * 1024;
 		std::string chunk;
 		chunk.reserve(chunk_bytes + overlap);
-		bool matched = false;
+		unsigned kinds = 0;
 		const auto feed = [&](std::string_view text)
 		{
-			while (!text.empty() && !matched && byte_limit > 0)
+			while (!text.empty() && (kinds & SignalPhrases::kDurable) == 0)
 			{
-				const std::size_t count = std::min({text.size(), chunk_bytes + overlap - chunk.size(), byte_limit});
+				const std::size_t count = std::min(text.size(), chunk_bytes + overlap - chunk.size());
 				const std::size_t previous_size = chunk.size();
 				chunk.resize(previous_size + count);
 				std::transform(text.begin(), text.begin() + count, chunk.begin() + previous_size, [](unsigned char ch)
@@ -504,16 +573,15 @@ namespace
 					return uam::strings::ToLowerAsciiChar(ch);
 				});
 				text.remove_prefix(count);
-				byte_limit -= count;
 				if (chunk.size() == chunk_bytes + overlap)
 				{
-					matched = predicate(chunk);
+					kinds |= phrases->KindsIn(chunk);
 					chunk.erase(0, chunk.size() - overlap);
 				}
 			}
 		};
 		const std::size_t start = static_cast<std::size_t>(std::max(0, chat.memory_last_processed_message_count));
-		for (std::size_t index = start; index < chat.messages.size() && !matched && byte_limit > 0; ++index)
+		for (std::size_t index = start; index < chat.messages.size() && (kinds & SignalPhrases::kDurable) == 0; ++index)
 		{
 			const Message& message = chat.messages[index];
 			if (message.acp_prompt_discarded) continue;
@@ -522,7 +590,7 @@ namespace
 			feed(uam::strings::TrimAsciiView(message.content));
 			feed("\n");
 		}
-		return matched || predicate(chunk);
+		return kinds | phrases->KindsIn(chunk);
 	}
 
 	bool ShouldQueueAutomaticMemoryScan(const ChatSession& chat, std::string_view resolved_level = {})
@@ -536,16 +604,11 @@ namespace
 		{
 			return true;
 		}
-		// A durable preference/failure wins even if later text describes unfinished work.
-		if (TranscriptDeltaMatches(chat, HasDurableNonProgressSignal, 64 * 1024))
-		{
-			return true;
-		}
-		if (TranscriptDeltaMatches(chat, ContainsProgressOnlySignal))
-		{
-			return TranscriptDeltaMatches(chat, HasDurableNonProgressSignal);
-		}
-		return level == uam::memory_levels::kBalanced || TranscriptDeltaMatches(chat, HasDurableMemorySignal);
+		const unsigned kinds = SignalKindsInTranscriptDelta(chat);
+		// A durable preference/failure wins even if other text describes unfinished work.
+		if ((kinds & SignalPhrases::kDurable) != 0) return true;
+		if ((kinds & SignalPhrases::kProgressOnly) != 0) return false;
+		return level == uam::memory_levels::kBalanced || (kinds & SignalPhrases::kExplicitInstruction) != 0;
 	}
 
 	std::optional<bool> TryClassifyAutomaticMemoryScan(const uam::AppState& app, const ChatSession& chat)
@@ -1008,9 +1071,9 @@ namespace
 		return true;
 	}
 
-	bool QueuedMemoryWorkNoLongerEligible(const uam::AppState& app, const uam::QueuedMemoryExtractionTask& queued, const ChatSession& chat)
+	bool QueuedMemoryWorkNoLongerEligible(const uam::QueuedMemoryExtractionTask& queued, const ChatSession& chat, std::string_view level)
 	{
-		return !MemoryScanEligible(app, chat) || (!queued.manual && !HasUnprocessedMessages(chat));
+		return !MemoryScanEligible(chat, level) || (!queued.manual && !HasUnprocessedMessages(chat));
 	}
 
 	void RequeueMemoryWork(uam::AppState& app, uam::QueuedMemoryExtractionTask queued)
@@ -1038,12 +1101,14 @@ namespace
 
 	// Pure checks, cheapest first: a chat waiting out a failed scan's retry must not pay for the busy check.
 	// Every poll asks this for each chat, so queued ids come from a set built once per sweep, not a queue scan, and a
-	// queued or running chat is skipped before policy resolution, which allocates (a backlog queues every chat).
-	bool AutomaticMemoryScanBlocked(const uam::AppState& app, const ChatSession& chat, double now, const std::unordered_set<std::string_view>& queued_ids)
+	// queued or running chat is skipped before policy resolution, which allocates (a backlog queues every chat). A
+	// sub-agent chat's parent is found through the sweep's own lookup for the same reason.
+	bool AutomaticMemoryScanBlocked(const uam::AppState& app, const ChatSession& chat, double now, const std::unordered_set<std::string_view>& queued_ids,
+	    const uam::memory_policy::ChatLookup& find_chat)
 	{
 		return !HasUnprocessedMessages(chat) || queued_ids.contains(chat.id) || HasRunningTaskForChat(app, chat.id) ||
 		       app.pending_chat_save_at_by_chat_id.contains(chat.id) || !MemoryRetryDue(app, chat.id, now) ||
-		       !MemoryScanEligible(app, chat) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat);
+		       !MemoryScanEligible(chat, uam::memory_policy::Resolve(app.settings, chat, find_chat)) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat);
 	}
 
 	bool QueuedMemoryWorkTemporarilyBlocked(const uam::AppState& app, const ChatSession& chat)
@@ -1607,6 +1672,11 @@ namespace
 			if (host == nullptr || remote_workspace.empty()) { app.memory_last_status = "The memory scan's SSH workspace is unavailable."; return false; }
 			remote_host = *host;
 		}
+		if (uam::SavedChangesInPlaceOfWorktree(app.data_root, chat))
+		{
+			app.memory_last_status = std::string(uam::kWorktreeReducedMessage);
+			return false;
+		}
 		if (chat.imported_read_only)
 		{
 			app.memory_last_status = "Imported transcripts are read-only and cannot run memory workers.";
@@ -1686,6 +1756,12 @@ namespace
 					    extraction_state->low_signal_skip = true;
 					    return;
 				    }
+				    // Memory may have been turned off while the history was read: then no text reaches the worker.
+				    if (stop_token.stop_requested())
+				    {
+					    state->result.canceled = true;
+					    return;
+				    }
 				    invocation.standard_input = BuildWorkerPrompt(worker_chat, start_message_index);
 				    if (remote_host)
 				    {
@@ -1719,7 +1795,7 @@ namespace
 
 	std::string MemoryFilePreview(const fs::path& path)
 	{
-		std::ifstream file;
+		uam::io::ReadFileStream file;
 		if (!uam::io::OpenReadFile(path, file)) return {};
 		return uam::memory::ReadFactPreview(file);
 	}
@@ -1806,7 +1882,7 @@ namespace
 
 	std::string ReadLastObserved(const fs::path& path)
 	{
-		std::ifstream in;
+		uam::io::ReadFileStream in;
 		if (!uam::io::OpenReadFile(path, in)) return "";
 		std::string line;
 		while (std::getline(in, line))
@@ -1939,26 +2015,27 @@ bool MemoryService::BuildRecallResources(const fs::path& data_root, const AppSet
 	{
 		std::error_code ec;
 		if (!fs::exists(root, ec) && !ec) continue;
-		if (ec || !uam::provider_setup::NoSymlinks(root)) { error = "Memory resources require an accessible unlinked root."; return false; }
+		if (ec || !uam::provider_setup::NoSymlinks(root)) { error = uam::provider_setup::PathProblem(root, uam::provider_setup::kMemoryFolder, {}, true, ec); return false; }
 		for (const std::string& category : uam::memory::SupportedCategories())
 		{
 			const fs::path directory = root / category;
 			if (!fs::exists(directory, ec) && !ec) continue;
-			if (ec || !uam::provider_setup::NoSymlinks(directory)) { error = "Memory resource categories cannot be linked."; return false; }
+			if (ec || !uam::provider_setup::NoSymlinks(directory)) { error = uam::provider_setup::PathProblem(directory, uam::provider_setup::kMemoryFolder, {}, true, ec); return false; }
 			std::vector<fs::path> entries;
 			fs::directory_iterator iterator(directory, ec);
 			for (; !ec && iterator != fs::directory_iterator{}; iterator.increment(ec))
 				if (iterator->path().extension() == ".md") entries.push_back(iterator->path());
-			if (ec) { error = "Memory resources could not be listed."; return false; }
+			if (ec) { error = uam::provider_setup::PathProblem(directory, uam::provider_setup::kMemoryFolder, {}, true, ec); return false; }
 			std::ranges::sort(entries);
 			for (const fs::path& entry : entries)
 			{
+				if (!uam::paths::ValidUtf8PathString(entry.filename())) continue; // Left out of the library and recall too: nothing could open it by name.
 				const std::string relative = scope + "/" + category + "/" + uam::paths::Utf8PathString(entry.filename());
 				const std::string name = "memory/" + relative;
 				std::string bytes;
 				if (!uam::provider_setup::SafeRelativePath(name) || !uam::memory::IsSafeDetailReference(relative))
 				{ error = "Memory resource paths must be safe single-line references."; return false; }
-				if (!uam::provider_setup::ReadFile(entry, bytes, error)) return false;
+				if (!uam::provider_setup::ReadFile(entry, bytes, error, {}, uam::provider_setup::kMemoryFile)) return false;
 				if (files.contains(name) || files.size() + pending.size() + 2 > uam::provider_setup::kMaxFiles ||
 				    bytes.size() > uam::provider_setup::kMaxBundleBytes - std::min(total_bytes, uam::provider_setup::kMaxBundleBytes))
 				{ error = "Memory resources exceed the approved setup bundle."; return false; }
@@ -2307,10 +2384,12 @@ std::vector<MemoryService::ManualScanCandidate> MemoryService::ListManualScanCan
 	std::vector<ManualScanCandidate> candidates;
 	candidates.reserve(app.chats.size());
 	const ChatDomainService chat_domain;
+	const uam::memory_policy::ChatLookup find_chat(app.chats);
 
 	for (const ChatSession& chat : app.chats)
 	{
-		if (!MemoryScanEligible(app, chat) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat) || HasRunningTaskForChat(app, chat.id) ||
+		const std::string level = uam::memory_policy::Resolve(app.settings, chat, find_chat);
+		if (!MemoryScanEligible(chat, level) || !MemoryHostAvailable(app, chat) || ChatIsBusy(app, chat) || HasRunningTaskForChat(app, chat.id) ||
 		    HasQueuedTaskForChat(app, chat.id))
 		{
 			continue;
@@ -2322,8 +2401,8 @@ std::vector<MemoryService::ManualScanCandidate> MemoryService::ListManualScanCan
 		candidate.folder_id = chat.folder_id;
 		candidate.provider_id = chat.provider_id;
 		candidate.message_count = MessageCount(chat);
-		candidate.memory_level = MemoryLevel(app, chat);
-		candidate.memory_enabled = MemoryEnabled(app, chat);
+		candidate.memory_level = level;
+		candidate.memory_enabled = uam::memory_levels::IsEnabled(level);
 		candidate.memory_last_processed_at = chat.memory_last_processed_at;
 		candidate.already_fully_processed = !HasUnprocessedMessages(chat);
 		if (const ChatFolder* folder = chat_domain.FindFolderById(app, chat.folder_id); folder != nullptr)
@@ -2396,7 +2475,7 @@ bool MemoryService::QueueManualScan(uam::AppState& app, const std::vector<std::s
 	return true;
 }
 
-bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
+bool MemoryService::ProcessDueMemoryWork(uam::AppState& app, bool look_for_idle_chats)
 {
 	bool changed = PollMemoryActivity(app);
 	bool memory_entries_may_have_changed = false;
@@ -2405,9 +2484,9 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 		uam::AsyncMemoryExtractionTask& task = *it;
 		if (!task.state || !task.state->completed.load(std::memory_order_acquire))
 		{
+			const ChatSession* owner = task.worker ? ChatDomainService().FindChatById(app, task.chat_id) : nullptr;
 			if (task.remote_host && task.worker)
 			{
-				const ChatSession* owner = ChatDomainService().FindChatById(app, task.chat_id);
 				if (task.worker->get_stop_token().stop_requested() || task.data_root != app.data_root || !owner || !MemoryScanEligible(app, *owner) ||
 				    !MemoryTaskStillOwnsWorkspace(app, *owner, task) || owner->provider_id != task.owner_provider_id ||
 				    MemoryLevel(app, *owner) != task.memory_level)
@@ -2421,6 +2500,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 					task.extraction_state->remote_publication_condition.notify_all();
 				}
 			}
+			// A worker on this computer is stopped as soon as its chat may no longer create memories.
+			else if (owner != nullptr && !MemoryScanEligible(app, *owner)) task.worker->request_stop();
 			++it;
 			continue;
 		}
@@ -2439,6 +2520,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			}
 		}
 
+		// Off and on again before the worker ended: the scan starts over instead of counting as failed.
+		const bool stopped_while_off = !task.remote_host && task.worker && task.worker->get_stop_token().stop_requested();
 		if (task.worker)
 		{
 			if (task.worker->joinable()) task.worker->join();
@@ -2465,7 +2548,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 		if (chat_ptr != nullptr)
 		{
 			ChatSession& chat = *chat_ptr;
-			const bool memory_policy_stale = MemoryLevel(app, chat) != task.memory_level ||
+			const bool memory_policy_stale = stopped_while_off || MemoryLevel(app, chat) != task.memory_level ||
 			                                 (task.remote_host && chat.provider_id != task.owner_provider_id);
 			const bool workspace_stale = memory_policy_stale || ((task.prepared_from_cold || task.state->result.ok) && !MemoryTaskStillOwnsWorkspace(app, chat, task));
 			const bool preparation_stale = task.prepared_from_cold &&
@@ -2532,14 +2615,13 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 	}
 
 	// A blocked queue is revisited on every poll; one lookup table keeps that linear in chats rather than queue x chats.
-	std::unordered_map<std::string_view, ChatSession*> chats_by_id;
-	const auto find_queued_chat = [&app, &chats_by_id](const std::string& chat_id) -> ChatSession*
+	const uam::memory_policy::ChatLookup find_chat(app.chats);
+	// Reads only: a poll that starts nothing must not count as a write to the chats it asked about.
+	const auto find_queued_chat = [&app, &find_chat](const std::string& chat_id) -> const ChatSession*
 	{
-		if (chats_by_id.empty())
-			for (ChatSession& chat : app.chats) chats_by_id.emplace(chat.id, &chat);
-		const auto found = chats_by_id.find(chat_id);
+		const ChatSession* found = find_chat(chat_id);
 		// A padded or missing id takes the ordinary trimmed search.
-		return found != chats_by_id.end() ? found->second : ChatDomainService().FindChatById(app, chat_id);
+		return found != nullptr ? found : ChatDomainService().FindChatById(std::as_const(app), chat_id);
 	};
 	changed = RecheckMemoryFailureStreaks(app, uam::GetAppTimeSeconds(), find_queued_chat) || changed;
 	while (RunningMemoryTaskCount(app) < kMaxConcurrentMemoryWorkers && !app.memory_extraction_queue.empty())
@@ -2551,15 +2633,16 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			uam::QueuedMemoryExtractionTask queued = std::move(app.memory_extraction_queue.front());
 			app.memory_extraction_queue.pop_front();
 
-			ChatSession* chat_ptr = find_queued_chat(queued.chat_id);
+			const ChatSession* chat_ptr = find_queued_chat(queued.chat_id);
 			if (chat_ptr == nullptr)
 			{
 				changed = true;
 				continue;
 			}
 
-			ChatSession& chat = *chat_ptr;
-			if (QueuedMemoryWorkNoLongerEligible(app, queued, chat) || !MemoryHostAvailable(app, chat))
+			const ChatSession& chat = *chat_ptr;
+			const std::string level = uam::memory_policy::Resolve(app.settings, chat, find_chat);
+			if (QueuedMemoryWorkNoLongerEligible(queued, chat, level) || !MemoryHostAvailable(app, chat))
 			{
 				RecordMemorySuccess(app, chat.id);
 				app.memory_last_status = kMemoryScanStoppedStatus;
@@ -2589,7 +2672,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 				continue;
 			}
 
-			if (QueuedMemoryWorkNoLongerEligible(app, queued, chat))
+			if (QueuedMemoryWorkNoLongerEligible(queued, chat, level))
 			{
 				RecordMemorySuccess(app, chat.id);
 				app.memory_last_status = "No messages need memory extraction.";
@@ -2612,7 +2695,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 			}
 			if (!automatic_scan_needed)
 			{
-				if (MarkLowSignalMemoryDeltaSkipped(app, chat))
+				if (MarkLowSignalMemoryDeltaSkipped(app, app.chats.Edit(chat)))
 				{
 					RecordMemorySuccess(app, chat.id);
 				}
@@ -2674,7 +2757,8 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 	// Views stay valid: the sweep only adds at either end of the queue, which moves no deque element.
 	std::unordered_set<std::string_view> queued_ids;
 	for (const uam::QueuedMemoryExtractionTask& task : app.memory_extraction_queue) queued_ids.insert(task.chat_id);
-	for (ChatSession& chat : app.chats)
+	const std::span<const ChatSession> idle_candidates = look_for_idle_chats ? std::span<const ChatSession>(app.chats.items()) : std::span<const ChatSession>();
+	for (const ChatSession& chat : idle_candidates)
 	{
 		if (!app.memory_failure_streak_by_chat_id.empty())
 		{
@@ -2685,7 +2769,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 				changed = true;
 			}
 		}
-		if (AutomaticMemoryScanBlocked(app, chat, now, queued_ids))
+		if (AutomaticMemoryScanBlocked(app, chat, now, queued_ids, find_chat))
 		{
 			app.memory_idle_started_at_by_chat_id.erase(chat.id);
 			continue;
@@ -2716,7 +2800,7 @@ bool MemoryService::ProcessDueMemoryWork(uam::AppState& app)
 		}
 		if (!automatic_scan_needed)
 		{
-			if (MarkLowSignalMemoryDeltaSkipped(app, chat))
+			if (MarkLowSignalMemoryDeltaSkipped(app, app.chats.Edit(chat)))
 			{
 				RecordMemorySuccess(app, chat.id);
 			}

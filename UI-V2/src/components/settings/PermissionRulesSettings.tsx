@@ -1,9 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
 import { Ban, CircleCheck, CircleHelp, Lock, Pencil, Plus, X } from 'lucide-react'
+import { CODEX_ENABLED } from '../../config/buildFeatures'
 import { useAppStore } from '../../store/useAppStore'
-import { permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
+import { COMMAND_GROUPS, commandGroupRule, commandPatternLabel, isCommandGroupSwitch, permissionRuleError, type PermissionCommandRule, type PermissionRuleAction, type PermissionRuleTestResult, type PermissionRuleTool } from '../../types/permissionRules'
 import { providerShortName } from '../../utils/providerMetadata'
 import { ProviderLogo } from '../shared/ProviderLogo'
+import { SavedCodexRulesText } from '../shared/SavedCodexRulesText'
 import { Button, ConfirmDialog, Dialog, EXIT_MS, IconButton, MenuSelect, Presence, Reveal, Switch, motionAllowed, scaledMs, FieldError } from '../ui'
 import { SaveButton, SettingRow, SettingsField, SettingsSection } from './SettingsPrimitives'
 import './provider-settings.css'
@@ -40,13 +42,14 @@ function newRule(): PermissionCommandRule {
 }
 
 export function ruleTitle(rule: PermissionCommandRule) {
-  return rule.tool === 'command' ? rule.pattern : TOOL_LABELS[rule.tool]
+  return rule.tool === 'command' ? commandPatternLabel(rule.pattern) : TOOL_LABELS[rule.tool]
 }
 
 function testSummary(result: PermissionRuleTestResult, rules: PermissionCommandRule[], aiReviewEnabled: boolean, providerName: (id: string) => string) {
   const rule = rules.find((candidate) => candidate.id === result.ruleId)
   const name = rule ? `“${ruleTitle(rule)}”` : ''
   const scope = rule && (rule.providerId || rule.workspace) ? ` It applies only to ${[rule.providerId ? providerName(rule.providerId) : '', rule.workspace].filter(Boolean).join(' in ')}.` : ''
+  if (result.outcome === 'deny' && rule && isCommandGroupSwitch(rule)) return `Denied: ${ruleTitle(rule)} are turned off.`
   if (result.outcome === 'deny') return `Denied by ${name}.${scope}`
   if (result.outcome === 'ask') return rule ? `Always asks you: ${name}.${scope}` : result.reason
   if (result.outcome === 'allow') return `Allowed by ${name} under AI Review; no model review runs.${scope}`
@@ -56,6 +59,7 @@ function testSummary(result: PermissionRuleTestResult, rules: PermissionCommandR
 export function PermissionRulesSettings() {
   const rules = useAppStore((s) => s.permissionCommandRules)
   const aiReviewEnabled = useAppStore((s) => s.permissionAiReviewEnabled)
+  const outsideReads = useAppStore((s) => s.permissionAiReviewOutsideReads)
   const providers = useAppStore((s) => s.providers)
   const save = useAppStore((s) => s.setPermissionCommandRules)
   const testRules = useAppStore((s) => s.testPermissionCommandRules)
@@ -66,6 +70,8 @@ export function PermissionRulesSettings() {
   const [saveError, setSaveError] = useState('')
   const [listError, setListError] = useState('')
   const [switchError, setSwitchError] = useState('')
+  const [outsideError, setOutsideError] = useState('')
+  const [groupError, setGroupError] = useState('')
   const [removingIds, setRemovingIds] = useState<Set<string>>(() => new Set())
   const [testCommand, setTestCommand] = useState('')
   const [testResult, setTestResult] = useState<PermissionRuleTestResult | { error: string } | null>(null)
@@ -75,7 +81,7 @@ export function PermissionRulesSettings() {
   useEffect(() => {
     if (!editorOpen) return
     const opener = document.activeElement as HTMLElement | null
-    dialogRef.current?.querySelector<HTMLElement>('button, input')?.focus()
+    dialogRef.current?.querySelector<HTMLElement>('.uam-set-field button, .uam-set-field input')?.focus()
     return () => opener?.focus()
   }, [editorOpen])
 
@@ -153,11 +159,26 @@ export function PermissionRulesSettings() {
     } finally { setBusy(false) }
   }
 
+  const toggleOutsideReads = async (enabled: boolean) => {
+    setBusy(true)
+    try {
+      const result = await save({ aiReviewOutsideReads: enabled })
+      setOutsideError(result.ok ? '' : result.error ?? 'Could not save reads outside the workspace.')
+    } finally { setBusy(false) }
+  }
+  // An off switch is a saved deny rule for the whole group, so every chat follows it like any other rule.
+  const toggleGroup = async (group: (typeof COMMAND_GROUPS)[number], enabled: boolean) => {
+    const others = rules.filter((rule) => rule.id !== group.id)
+    const result = await persist(enabled ? others : [...others, commandGroupRule(group)])
+    setGroupError(result.ok ? '' : result.error ?? 'Could not save the command group.')
+  }
+  const ownRules = rules.filter((rule) => !isCommandGroupSwitch(rule))
+
   const toolOptions = TOOL_OPTIONS.filter((option) => draft?.action !== 'allow' || option.allow)
   const testError = testResult && 'error' in testResult ? testResult.error : ''
 
   return <div className="grid gap-0">
-    <ConfirmDialog open={pendingDelete !== null} title="Delete permission rule?" confirmLabel="Delete" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deleteRule()}>
+    <ConfirmDialog open={pendingDelete !== null} title="Delete permission rule?" confirmLabel="Delete rule" busy={busy} onCancel={() => setPendingDelete(null)} onConfirm={() => void deleteRule()}>
       Requests this rule matched go back to the normal permission flow.
     </ConfirmDialog>
 
@@ -165,17 +186,30 @@ export function PermissionRulesSettings() {
       <SettingRow title="Ask the AI reviewer" description="Only for requests no rule decides, under AI Review."
         status={switchError ? <FieldError>{switchError}</FieldError> : undefined}
         control={<Switch hideLabel label="Ask the AI reviewer" checked={aiReviewEnabled} disabled={busy} onChange={(event) => void toggleAiReview(event.target.checked)} />} />
+      <SettingRow title="Review reads outside the workspace" description="Off asks you. UAM’s own data always asks you."
+        status={outsideError ? <FieldError>{outsideError}</FieldError> : undefined}
+        control={<Switch hideLabel label="Review reads outside the workspace" checked={outsideReads} disabled={busy || !aiReviewEnabled} onChange={(event) => void toggleOutsideReads(event.target.checked)} />} />
     </SettingsSection>
+
+    <SettingsSection title="Command groups" description="Turn a group off to refuse its commands in every chat below YOLO.">
+      {COMMAND_GROUPS.map((group) => <SettingRow key={group.id} title={group.label} description={group.examples}
+        control={<Switch hideLabel label={group.label} checked={!rules.some((rule) => rule.id === group.id && isCommandGroupSwitch(rule))} disabled={busy} onChange={(event) => void toggleGroup(group, event.target.checked)} />} />)}
+      <Reveal open={Boolean(groupError)}><FieldError>{groupError}</FieldError></Reveal>
+    </SettingsSection>
+
+    {CODEX_ENABLED && <SettingsSection title="Saved Codex rules">
+      <SavedCodexRulesText />
+    </SettingsSection>}
 
     <SettingsSection title="Rules"
       actions={<Button size="sm" leadingIcon={<Plus size={14} />} disabled={busy} onClick={() => startEditing(newRule(), true)}>Add rule</Button>}>
       <SettingRow icon={<Lock size={15} aria-hidden />} title="Pushes, merges and other remote commits" description="Ask · Built in, except under YOLO" />
-      <Reveal open={rules.length === 0}><p className="uam-prov-sub">No rules of your own. Other requests follow the chat’s permission level.</p></Reveal>
-      {rules.map((rule) => {
+      <Reveal open={ownRules.length === 0}><p className="uam-prov-sub">No rules of your own. Other requests follow the chat’s permission level.</p></Reveal>
+      {ownRules.map((rule) => {
         const Icon = ACTION_ICONS[rule.action]
         const title = ruleTitle(rule)
         return <Reveal key={rule.id} open={!removingIds.has(rule.id)}><SettingRow icon={<Icon size={15} aria-hidden />}
-          title={<span className={rule.tool === 'command' ? 'font-mono' : undefined}>{title}</span>} description={describe(rule)}
+          title={<span className={rule.tool === 'command' && title === rule.pattern ? 'font-mono' : undefined}>{title}</span>} description={describe(rule)}
           control={<>
             <Switch hideLabel label={`Enable rule ${title}`} checked={rule.enabled} disabled={busy} onChange={(event) => void toggleRule(rule, event.target.checked)} />
             <IconButton size="sm" icon={<Pencil size={14} />} label={`Edit rule ${title}`} disabled={busy} onClick={() => startEditing(rule, false)} />

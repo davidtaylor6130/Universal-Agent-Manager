@@ -34,7 +34,7 @@ describe('MemoryScanModal', () => {
     }
   })
 
-  it('bounds a silent eligible-chat read, offers Try again and ignores a reply for a closed chooser', async () => {
+  it('bounds a silent eligible-chat read, offers Retry and ignores a reply for a closed chooser', async () => {
     vi.useFakeTimers()
     const container = document.createElement('div')
     document.body.appendChild(container)
@@ -52,7 +52,7 @@ describe('MemoryScanModal', () => {
 
       const candidate = { chatId: 'a', title: 'Chat A', folderTitle: '', providerId: 'codex-cli', messageCount: 2, memoryLastProcessedAt: '', alreadyFullyProcessed: false }
       vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, data: { candidates: [candidate] }, requestId: 'r' })
-      await act(async () => { Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Try again')!.click(); await Promise.resolve() })
+      await act(async () => { Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Retry')!.click(); await Promise.resolve() })
       expect(document.body.textContent).toContain('Chat A')
 
       // The first read answers after its deadline and a retry; it must not replace the newer list.

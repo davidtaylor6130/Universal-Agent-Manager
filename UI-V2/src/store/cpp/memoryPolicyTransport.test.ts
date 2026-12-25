@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { normalizeMemoryLevel, providerChatDefaultsForNewChat, sanitizeCppChat, sanitizeCppSettings, sanitizeProviderChatDefaults } from './sanitizers'
 import { sessionFromCppChat } from './reconcile'
+import { memoryLevelInForce } from '../../types/memory'
 
 describe('native memory policy transport', () => {
   it('preserves Read Only while keeping legacy disabled concrete policies off', () => {
@@ -27,6 +28,23 @@ describe('native memory policy transport', () => {
     expect(first).toMatchObject({ memoryLevel: 'default', memoryEnabled: false })
     const on = sanitizeCppChat({ id: 'chat', providerId: 'codex-cli', memoryLevel: 'default', memoryEnabled: true })!
     expect(sessionFromCppChat(on, first, [])).toMatchObject({ memoryLevel: 'default', memoryEnabled: true })
+  })
+
+  it('carries the level in force separately from the choice, and a change to it reaches the chat', () => {
+    const strict = sanitizeCppChat({ id: 'chat', providerId: 'codex-cli', memoryLevel: 'default', memoryEnabled: true, memoryLevelInForce: 'strict' })!
+    const first = sessionFromCppChat(strict, undefined, [])
+    expect(first).toMatchObject({ memoryLevel: 'default', memoryLevelInForce: 'strict' })
+    const readOnly = sanitizeCppChat({ id: 'chat', providerId: 'codex-cli', memoryLevel: 'default', memoryEnabled: true, memoryLevelInForce: 'readOnly' })!
+    expect(sessionFromCppChat(readOnly, first, [])).toMatchObject({ memoryLevel: 'default', memoryLevelInForce: 'readOnly' })
+    expect(sanitizeCppChat({ id: 'chat', memoryLevel: 'default' })!.memoryLevelInForce).toBeUndefined()
+  })
+
+  it('names the level in force, using the app default only until the app reports one', () => {
+    expect(memoryLevelInForce({ memoryLevel: 'default', memoryEnabled: true, memoryLevelInForce: 'readOnly' }, 'open')).toBe('readOnly')
+    expect(memoryLevelInForce({ memoryLevel: 'default', memoryEnabled: true }, 'open')).toBe('open')
+    expect(memoryLevelInForce({ memoryLevel: 'default', memoryEnabled: false }, 'open')).toBe('off')
+    expect(memoryLevelInForce({ memoryLevel: 'balanced' }, 'off')).toBe('balanced')
+    expect(memoryLevelInForce({}, 'off')).toBe('strict')
   })
 
   it('keeps app defaults concrete and provider Default selections intact for new chats', () => {

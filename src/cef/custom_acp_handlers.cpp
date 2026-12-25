@@ -3,6 +3,7 @@
 #include "app/runtime_orchestration_services.h"
 #include "cef/cef_push.h"
 #include "cef/uam_query_handler_internal.h"
+#include "common/provider/custom_acp_chat.h"
 #include "common/provider/custom_acp_config.h"
 #include "common/provider/custom_acp/custom_acp_provider_runtime.h"
 #include "common/provider/provider_ids.h"
@@ -160,7 +161,7 @@ void UamQueryHandler::HandleSetChatCustomAcpAgent(CefRefPtr<CefBrowser> browser,
 	}
 	// The agent is chosen before the chat starts: another agent cannot continue this one's session. Saved history that
 	// is not loaded, a queued first message or a starting process all count as started.
-	const bool started = CustomAcpChatStarted(*chat) || !chat->messages.empty() || chat->persisted_message_count > 0 ||
+	const bool started = uam::custom_acp::ChatStarted(*chat) || !chat->messages.empty() || chat->persisted_message_count > 0 ||
 	    uam::FindAcpSessionForChat(m_app, chat_id) != nullptr;
 	if (const std::string refusal = uam::custom_acp::ChatAgentChangeRefusal(uam::custom_acp::ActiveAgents(), agent_id, started); !refusal.empty())
 	{

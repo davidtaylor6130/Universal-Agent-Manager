@@ -40,13 +40,54 @@ describe('recorded chat edit scope', () => {
     expect(host.textContent).toContain('Message 3')
     expect(host.querySelector('[aria-label="Commit summary"]')).toBeNull()
     expect(host.querySelector('[role="checkbox"]')).toBeNull()
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Review recorded edit 1: old.ts"]')!.click())
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Review recorded edit 1: old.ts, renamed to new.ts"]')!.click())
     expect(document.querySelector('[aria-label="Changes in Recorded edit: old.ts"]')?.textContent).toContain('historical new')
     expect(useAppStore.getState().getVcsFileDiff).not.toHaveBeenCalled()
     expect(useAppStore.getState().commitVcsChanges).not.toHaveBeenCalled()
     await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent === 'Workspace')!.click())
     expect(host.querySelector('[aria-label="Commit summary"]')).not.toBeNull()
     expect(document.querySelector('[aria-label="Changes in Recorded edit: old.ts"]')).toBeNull()
+  })
+  it.each([
+    ['a patch with file headers', '--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,3 @@\n--- old comment\n+++ counter\n+select 1\n keep', 2, 1],
+    ['a patch without hunks', '--- old comment\n+++ counter\n+select 1', 2, 1],
+  ])('counts changed lines that start with -- or ++ in %s', async (_name, patch, additions, deletions) => {
+    getReceipts.mockResolvedValue(response([{ ...receipt, patch }]))
+    await openRecorded()
+    expect(host.querySelector('.uam-rv-stat__add')?.textContent).toBe(`+${additions}`)
+    expect(host.querySelector('.uam-rv-stat__del')?.textContent).toBe(`-${deletions}`)
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Review recorded edit 1: old.ts, renamed to new.ts"]')!.click())
+    const dialog = document.querySelector('[role="dialog"]')!
+    expect(dialog.textContent).toContain(`+${additions}`)
+    expect(dialog.textContent).toContain(`-${deletions}`)
+  })
+  it.each([['add', 4, 0], ['delete', 0, 4]])('counts every line of the text recorded for a file %s', async (type, additions, deletions) => {
+    getReceipts.mockResolvedValue(response([{ ...receipt, destinationPath: '', kind: { type }, patch: '---\ntitle: x\n---\n- item\n' }]))
+    await openRecorded()
+    expect(host.querySelector('.uam-rv-stat__add')?.textContent).toBe(`+${additions}`)
+    expect(host.querySelector('.uam-rv-stat__del')?.textContent).toBe(`-${deletions}`)
+  })
+  it('shows both folders of a moved file, with the full paths in the title and accessible name', async () => {
+    const path = 'packages/alpha/src/parse.ts'
+    getReceipts.mockResolvedValue(response([
+      { ...receipt, path, destinationPath: 'packages/beta/src/parse.ts' },
+      { ...receipt, path, destinationPath: 'packages/alpha/src/read.ts' },
+      { ...receipt, path, destinationPath: 'read.ts' },
+    ]))
+    await openRecorded()
+    const rows = Array.from(host.querySelectorAll<HTMLElement>('.uam-rv-file'))
+    const move = rows[0].querySelector('.uam-rv-file__move')!
+    expect(rows[0].querySelector('.uam-rv-file__name')?.textContent).toBe('parse.ts')
+    expect(move.textContent).toBe('packages/alpha/src→packages/beta/src')
+    // Only what both folders share is shortened first, so the folder that changed stays.
+    expect(Array.from(move.querySelectorAll('[data-part="start"]'), (part) => part.textContent)).toEqual(['packages/', 'packages/'])
+    const button = rows[0].querySelector('button')!
+    expect(button.title).toBe(`${path} → packages/beta/src/parse.ts`)
+    expect(button.getAttribute('aria-label')).toBe(`Review recorded edit 1: ${path}, renamed to packages/beta/src/parse.ts`)
+    expect(rows[1].querySelector('.uam-rv-file__move')).toBeNull()
+    expect(rows[1].querySelector('.uam-rv-file__name')?.textContent).toBe('parse.ts → read.ts')
+    expect(rows[1].querySelector('.uam-rv-file__dir')?.textContent).toBe('packages/alpha/src')
+    expect(rows[2].querySelector('.uam-rv-file__move')?.textContent).toBe('packages/alpha/src→Top folder')
   })
   it('shows honest empty and omitted receipt states', async () => {
     getReceipts.mockResolvedValue(response([], 3))
@@ -104,7 +145,7 @@ describe('recorded chat edit scope', () => {
   })
   it.each(['host', 'worktree'] as const)('closes an open historical patch when its %s changes', async (change) => {
     await openRecorded()
-    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Review recorded edit 1: old.ts"]')!.click())
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Review recorded edit 1: old.ts, renamed to new.ts"]')!.click())
     expect(document.querySelector('[aria-label="Changes in Recorded edit: old.ts"]')).not.toBeNull()
     await act(async () => useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => ({ ...session, ...(change === 'host' ? { executionHostId: 'remote' } : { workspaceWorktreeDirectory: '/tmp/other-worktree' }) })) })))
     expect(document.querySelector('[aria-label="Changes in Recorded edit: old.ts"]')).toBeNull()

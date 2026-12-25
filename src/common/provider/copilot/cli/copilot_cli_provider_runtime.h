@@ -42,7 +42,7 @@ class CopilotCliProviderRuntime final : public IProviderRuntime
 	std::size_t AcpBackgroundTaskCount(const uam::AcpSessionState& session) const override;
 	void RestoreAcpTurnIdentity(uam::AcpSessionState& session, const std::string& identity) const override;
 	const char* GetAcpDisplayName() const override { return "GitHub Copilot SDK server"; }
-	void PrepareStructuredMessage(nlohmann::json& message) const override;
+	void PrepareStructuredMessage(const uam::AcpSessionState& session, nlohmann::json& message) const override;
 	nlohmann::json OnAcpBuildInitialize(uam::AcpSessionState& session, int request_id) const override;
 	void OnAcpInitializeResult(uam::AcpSessionState& session, const nlohmann::json& result) const override;
 	nlohmann::json OnAcpBuildSetupRequest(int request_id, const ChatSession& chat,
@@ -74,6 +74,7 @@ class CopilotCliProviderRuntime final : public IProviderRuntime
 	    const std::map<std::string, std::vector<std::string>>& answers, nlohmann::json& response, std::string* error) const override;
 	void NoteAcpUserInputResponse(uam::AcpSessionState& session, const nlohmann::json& response) const override;
 	void NoteAcpPermissionResponse(uam::AcpSessionState& session, const nlohmann::json& response) const override;
+	bool AcpPermissionIsUnderstood(const uam::AcpPendingPermissionState& pending) const override;
 	bool AcpPermissionRequiresUserDecision(const uam::AcpPendingPermissionState& pending) const override;
 	ProviderAcpSettingChangeAction AcpModeChangeAction(const uam::AcpSessionState&) const override { return ProviderAcpSettingChangeAction::RestartSession; }
 	ProviderAcpSettingChangeAction AcpModelChangeAction() const override { return ProviderAcpSettingChangeAction::RestartSession; }

@@ -3,6 +3,7 @@ import { sanitizeCppAppState, sanitizeCppStatePatch } from './cpp/sanitizers'
 import { sanitizeCppChat } from './cpp/sanitizers'
 import { sessionFromCppChat } from './cpp/reconcile'
 import { useAppStore } from './useAppStore'
+import { APP_FAILURE_EVENT, type AppFailure } from '../utils/appFailure'
 import { moveResourceToCollection } from '../components/sidebar/CollectionMenuItems'
 
 describe('resource collection state', () => {
@@ -168,6 +169,27 @@ describe('resource collection state', () => {
     complete[0]()
     await first
     expect(useAppStore.getState().resourceCollections[0].name).toBe('First')
+  })
+
+  it('says when a collection was not renamed, and stays quiet for a rename a newer one replaced', async () => {
+    const failures: string[] = []
+    const collect = (event: Event) => failures.push((event as CustomEvent<AppFailure>).detail.message)
+    window.addEventListener(APP_FAILURE_EVENT, collect)
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const refuse: Array<() => void> = []
+    useAppStore.setState({ resourceCollections: [{ id: 'work', name: 'Original', collapsed: false, references: [] }] })
+    window.cefQuery = vi.fn(({ onFailure }) => { refuse.push(() => onFailure(500, 'Save failed.')) })
+    try {
+      const older = useAppStore.getState().renameResourceCollection('work', 'First')
+      const newest = useAppStore.getState().renameResourceCollection('work', 'Second')
+      refuse[0]()
+      expect(await older).toBe(false)
+      expect(failures).toEqual([])
+      refuse[1]()
+      expect(await newest).toBe(false)
+      expect(failures).toEqual(['The collection “Original” was not renamed. Save failed.'])
+      expect(useAppStore.getState().resourceCollections[0].name).toBe('Original')
+    } finally { window.removeEventListener(APP_FAILURE_EVENT, collect) }
   })
 
   it('keeps both collections collapsed when native pushes outrun delayed toggle responses', async () => {

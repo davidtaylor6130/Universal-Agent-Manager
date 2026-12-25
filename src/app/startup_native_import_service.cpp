@@ -162,6 +162,11 @@ namespace uam
 					continue;
 				}
 				reached = true;
+				if (scope.unread && !scope_stop.stop_requested())
+				{
+					std::lock_guard lock(scope.gate->mutex);
+					*scope.unread = std::move(result.remote_unread);
+				}
 				// One host reports a repeated refusal (for example an unverified OpenCode version) once, not once per folder.
 				ChatHistorySyncService::ImportResult merged = std::move(result.result);
 				std::erase_if(merged.errors, [&reported](const std::string& error) { return !reported.insert(error).second; });
@@ -202,6 +207,23 @@ namespace uam
 		}
 	}
 
+	ChatHistorySyncService::LocalHistoryDiscovery StartupNativeImportService::ReadRemoteWorkspace(const StartupNativeImportRemoteScope& scope, const ProviderProfile* profile,
+	    ChatHistorySyncService::RemoteHistoryScanContext& host_scan, std::stop_token stop)
+	{
+		std::vector<ChatSession> unread;
+		if (scope.only_unread && scope.unread)
+		{
+			std::lock_guard lock(scope.gate->mutex);
+			unread = *scope.unread;
+		}
+		ChatHistorySyncService::RemoteHistoryReadPlan reads;
+		reads.unread_before = scope.unread_before;
+		reads.only = scope.only_unread ? &unread : nullptr;
+		reads.reread_saved_children = scope.user_started;
+		reads.saved_native_keys = scope.saved_native_keys.get();
+		return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(scope.folder, scope.host, profile, stop, &host_scan, scope.known_native_keys.get(), &reads);
+	}
+
 	StartupNativeImportService::StartupNativeImportService(Scanner scanner, RemoteScanner remote_scanner, StartupNativeImportRemoteRetry retry)
 	    : m_scanner(std::move(scanner))
 	{
@@ -210,19 +232,21 @@ namespace uam
 		const Scanner local = m_scanner ? std::move(m_scanner) : Scanner([](const StartupNativeImportScanRequest& request, std::stop_token stop)
 		{
 			return ChatHistorySyncService().DiscoverProviderChatsForFolder({}, request.open_code_profile && request.open_code_local_enabled ? &*request.open_code_profile : nullptr,
-			    stop, request.open_code_offset, request.open_code_only, request.open_code_remaining, request.open_code_list_fingerprint, {}, {}, {}, request.known_native_keys.get());
+			    stop, request.open_code_offset, request.open_code_only, request.open_code_remaining, request.open_code_list_fingerprint, {}, {}, {}, request.known_native_keys.get(),
+			    request.user_started ? request.saved_native_keys.get() : nullptr);
 		});
-		if (!remote_scanner) remote_scanner = [](const StartupNativeImportRemoteScope& scope, const ProviderProfile* profile, ChatHistorySyncService::RemoteHistoryScanContext& host_scan, std::stop_token stop)
-		{
-			return ChatHistorySyncService().DiscoverRemoteProviderChatsForFolder(scope.folder, scope.host, profile, stop, &host_scan, scope.known_native_keys.get());
-		};
+		if (!remote_scanner) remote_scanner = ReadRemoteWorkspace;
 		m_scanner = [local, remote = std::move(remote_scanner), retry](const StartupNativeImportScanRequest& launched, std::stop_token stop)
 		{
 			// Deletion and decline records are read here, off the app thread, once per scan.
 			StartupNativeImportScanRequest request = launched;
 			if (request.saved_native_keys)
 				request.known_native_keys = std::make_shared<const std::unordered_set<std::string>>(ChatHistorySyncService().KnownNativeImportKeys(*request.saved_native_keys, request.data_root));
-			for (StartupNativeImportRemoteScope& scope : request.remote_scopes) scope.known_native_keys = request.known_native_keys;
+			for (StartupNativeImportRemoteScope& scope : request.remote_scopes)
+			{
+				scope.known_native_keys = request.known_native_keys;
+				scope.saved_native_keys = request.saved_native_keys;
+			}
 			ChatHistorySyncService::LocalHistoryDiscovery discovery = request.remote_only ? ChatHistorySyncService::LocalHistoryDiscovery{} : local(request, stop);
 			std::vector<std::vector<const StartupNativeImportRemoteScope*>> hosts;
 			for (const StartupNativeImportRemoteScope& scope : request.remote_scopes)
@@ -451,6 +475,12 @@ namespace uam
 	std::future<StartupNativeImportService::ScanOutcome> StartupNativeImportService::LaunchScan(const AppState& app, StartupNativeImportScanRequest request)
 	{
 		auto snapshot = std::make_shared<const StartupNativeImportPlanningSnapshot>(CapturePlanningSnapshot(app));
+		request.user_started = m_include_unregistered_local;
+		for (StartupNativeImportRemoteScope& scope : request.remote_scopes)
+		{
+			scope.user_started = request.user_started;
+			scope.unread_before = request.user_started ? 0 : static_cast<std::int64_t>(chat_import::NativeImportStartupCutoff(app.settings, snapshot->now));
+		}
 		return std::async(std::launch::async, [scanner = m_scanner, request = std::move(request), stop = m_stop.get_token(), snapshot = std::move(snapshot)]() mutable
 		{
 			uam::platform::LowerCurrentThreadToBackgroundPriority();
@@ -531,14 +561,44 @@ namespace uam
 		m_imported_count = 0;
 		m_import.CancelPending();
 		m_import = {};
+		ResumeUnreadRemoteHistories();
 		StartScan(app, false);
 		return true;
+	}
+
+	void StartupNativeImportService::ResumeUnreadRemoteHistories()
+	{
+		// No scan is running here. The scopes join this scan after its local part, through the same admission as a rescan.
+		for (StartupNativeImportRemoteScope& scope : m_remote_scopes)
+		{
+			std::lock_guard lock(scope.gate->mutex);
+			if (!scope.unread || scope.unread->empty() || !scope.complete->load()) continue;
+			scope.only_unread = true;
+			scope.complete->store(false);
+		}
+	}
+
+	void StartupNativeImportService::ReturnUnreadRemoteHistories(const ChatHistorySyncService::LocalHistoryDiscovery& discovery, const std::vector<StartupNativeImportPlan::History>& offered)
+	{
+		for (std::size_t source = 0; source < discovery.chats.size(); ++source)
+		{
+			const ChatSession& chat = discovery.chats[source];
+			// An OpenCode root stays on the list by itself while it has sub-chats.
+			if (!chat.native_parent_session_id.empty() || chat.provider_id == provider_ids::kOpenCodeCli || std::ranges::find(offered, source, &StartupNativeImportPlan::History::source) != offered.end()) continue;
+			const auto scope = std::ranges::find_if(m_scan_request.remote_scopes, [&](const StartupNativeImportRemoteScope& value)
+			{
+				return value.only_unread && value.unread && value.host.id == chat.execution_host_id && value.folder.id == chat.folder_id;
+			});
+			if (scope == m_scan_request.remote_scopes.end()) continue;
+			std::lock_guard lock(scope->gate->mutex);
+			scope->unread->push_back(chat);
+		}
 	}
 
 	void StartupNativeImportService::StartScan(const AppState& app, bool include_remote)
 	{
 		m_initialized = true;
-		if (include_remote) m_unavailable_hosts_reported.clear();
+		m_unavailable_hosts_reported.clear();
 		m_include_unregistered_local = !include_remote;
 		m_backfill_due = !include_remote;
 		m_generation = time::SteadyEpochNanosecondsTokenNow();
@@ -568,6 +628,7 @@ namespace uam
 			const std::shared_ptr<StartupNativeImportRemoteScanGate> gate = existing == request.remote_scopes.end()
 			    ? std::make_shared<StartupNativeImportRemoteScanGate>() : existing->gate;
 			request.remote_scopes.push_back({folder, *host, gate, std::make_shared<std::atomic<bool>>(false), 0, provider_availability::IsEnabled(app.settings, provider_ids::kOpenCodeCli, host->id), {}});
+			request.remote_scopes.back().unread = std::make_shared<std::vector<ChatSession>>();
 		}
 		if (include_remote) m_remote_scopes = request.remote_scopes;
 		m_scan_request = request;
@@ -651,6 +712,8 @@ namespace uam
 			{
 				scope.complete->store(true);
 				AddError("Remote history was not scanned because its workspace host changed: " + scope.folder.title);
+				std::lock_guard changed(scope.gate->mutex);
+				if (scope.unread) scope.unread->clear(); // They belong to the old connection; a restart scans the new one.
 				continue;
 			}
 			std::lock_guard lock(scope.gate->mutex);
@@ -719,6 +782,14 @@ namespace uam
 	{
 		return m_phase == "importing" && std::ranges::any_of(m_selected,
 		    [&](const Candidate& candidate) { return candidate.summary.execution_host_id == host_id; });
+	}
+
+	bool StartupNativeImportService::StopSelectedImport(AppState& app)
+	{
+		if (m_phase != "importing") return false;
+		m_import.CancelPending();
+		FinishImport(app);
+		return true;
 	}
 
 	bool StartupNativeImportService::Poll(AppState& app)
@@ -817,6 +888,7 @@ namespace uam
 			}
 			StartupNativeImportPlan& plan = *outcome.plan;
 			const std::size_t chat_count = discovery.chats.size();
+			ReturnUnreadRemoteHistories(discovery, plan.histories); // A failed plan offers none.
 			// Sub-chats leave the review list here: each waits for its parent's decision, and a fresh scan replaces an earlier sighting.
 			for (StartupNativeImportPlan::Child& found : plan.children)
 			{
@@ -921,7 +993,8 @@ namespace uam
 			return std::ranges::find(result.confirmed_empty_native_keys, chat_identity::NativeIdentityKeyForHistoryImport(candidate.chat)) != result.confirmed_empty_native_keys.end();
 		});
 		m_omitted_error_count += result.omitted_error_count;
-		for (const std::string& error : result.errors) AddError(error);
+		// A sub-chat's title can be its first prompt, so that failure is already logged by its session id instead.
+		for (const std::string& error : result.errors) AddError(error, !error.starts_with("Sub-chat \""));
 		if (!m_import.Pending()) FinishImport(app);
 		return result.imported_count > 0 || !result.errors.empty() || result.omitted_error_count > 0 || m_phase != "importing";
 	}
@@ -1083,6 +1156,8 @@ namespace uam
 			return false;
 		};
 		if (m_phase != "ready" || generation != m_generation) return reject("The history list changed; review the current list.");
+		// Imports wait for fenced chats, and another try at the deletion waits for imports: neither would ever finish.
+		if (app.pending_deletion && !app.pending_deletion->open_chat_ids.empty()) return reject("Finish the earlier deletion first: choose Try again in its notification.");
 		if (import_all && (!selected_ids.empty() || !declined_ids.empty())) return reject("Import all cannot be combined with selected decisions.");
 		std::vector<std::string> selected_candidates = selected_ids;
 		if (import_all)
@@ -1219,6 +1294,7 @@ namespace uam
 	{
 		// Only a scan the user started brings in sub-chats of chats already in UAM, once, when that scan settles. Startup
 		// never adds chats nobody asked for, and neither does a background remote retry that follows a manual scan.
+		if (app.pending_deletion && !app.pending_deletion->open_chat_ids.empty()) return false; // It would hold up another try at the deletion.
 		if (!std::exchange(m_backfill_due, false) || m_children.empty() || !m_selected.empty() || m_import.Pending()) return false;
 		const bool planned = PlannedKeysCurrent(app);
 		const std::unordered_map<std::string, ChatSession*> saved = SavedChatsNamedByChildren(app, planned);

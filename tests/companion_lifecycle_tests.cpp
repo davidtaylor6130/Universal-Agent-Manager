@@ -37,7 +37,7 @@ namespace
 			UAM_ASSERT(staged);
 			if (after_stage) after_stage();
 			uam::CommitWorkspaceDeletion(app, task);
-			UAM_ASSERT(!task.commit_rejected && task.metadata_saved && task.settings_saved);
+			UAM_ASSERT(!task.commit_rejected && task.metadata_saved);
 			UAM_ASSERT(uam::CleanupWorkspaceDeletion(task));
 		}
 	};

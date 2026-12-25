@@ -388,7 +388,15 @@ namespace uam::usage
 				}
 				const Json* id = Field(*message, "id");
 				if (id == nullptr || *id != (initialized ? 2 : 1)) continue;
-				if (message->contains("error")) return Failure("The provider could not return account allowances; check its existing sign-in and CLI compatibility.", true);
+				if (const Json* error = Field(*message, "error"))
+				{
+					// For Codex, only a refused request (no usable sign-in) or a missing method means there is no allowance to read.
+					// Every other code, such as -32603 for a server the CLI could not reach, may succeed on the next read.
+					const Json* code = error->is_object() ? Field(*error, "code") : nullptr;
+					if (copilot || (code != nullptr && (*code == -32600 || *code == -32601)))
+						return Failure("The provider could not return account allowances; check its existing sign-in and CLI compatibility.", true);
+					return Failure("The provider could not read account allowances just now; UAM will try again.");
+				}
 				const Json* result = Field(*message, "result");
 				if (result == nullptr || !result->is_object()) return Failure("The provider account reader returned an invalid response.");
 				if (initialized)

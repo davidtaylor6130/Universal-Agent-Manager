@@ -1,13 +1,13 @@
 import { OrphanSubagentItem, SubagentSearchMatches, SubagentSessionItem } from './SubagentSessionItem'
 import { hasNativeSubagentLineage, subscribeSubagentNavigation, subagentNavigationRevision } from '../../utils/subagentNavigation'
 import { useSnoozeClock } from './useSnoozeClock'
+import { listedSessions } from '../../utils/listedSessions'
 import { CustomIcon, useCustomIconPicker } from '../shared/CustomIcon'
-import { isCompanionContext } from '../../ipc/cefBridge'
 import { reportAppFailure } from '../../utils/appFailure'
 import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState, useMemo, useSyncExternalStore } from 'react'
 import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent, ReactNode, RefObject } from 'react'
 import { automationStartPending, subscribeOutgoingAttempts } from '../../utils/outgoingMessagePresentation'
-import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, X, MoreHorizontal, MessageSquarePlus, Pencil, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server } from 'lucide-react'
+import { Check, Plus, Folder as FolderIcon, FolderOpen as FolderOpenIcon, FolderSync, MoreHorizontal, MessageSquarePlus, Pencil, SmilePlus, Trash2, TriangleAlert, ChevronRight, Library, SearchX, RefreshCw, Monitor, Server, SlidersHorizontal } from 'lucide-react'
 import type { LucideIcon } from 'lucide-react'
 import { useAppStore, type AcpAttentionKind } from '../../store/useAppStore'
 import type { AppState } from '../../store/storeTypes'
@@ -17,8 +17,9 @@ import { SessionItem } from './SessionItem'
 import { chatRowStatusText } from './chatRowStatus'
 import { sidebarIconPaint } from './sidebarIconPaint'
 import { DeleteConfirmDialog, chatDeleteFailure, countLabel, relatedBranchContents } from './DeleteConfirmDialog'
+import { DeletionProgressBar } from './DeletionProgress'
 import './sidebar.css'
-import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, ProgressFill, RowButton, Tooltip, ViewportMenu } from '../ui'
+import { Button, ConfirmDialog, Dialog, IconButton, MenuItem, MenuSelect, Notice, RowButton, Tooltip, ViewportMenu } from '../ui'
 import {
   type ChatSearchFilters,
   type ChatSearchFilterContext,
@@ -31,12 +32,14 @@ import type { Folder, Session, WorkspaceFolderRecoveryPreview } from '../../type
 import { chatGridLeaves, chatPaneColors, readChatGridLayout, setChatInLeaf, subscribeChatGridLayout, writeChatGridLayout } from '../../utils/chatGridStorage'
 import { CollectionMenuItems, moveFolderToCollection } from './CollectionMenuItems'
 import { RowSubmenu } from './RowSubmenu'
+import { startNewChatInFolder } from './startNewChatInFolder'
 import { applyManualOrder, ChatSortContext, glideAfter, isSorting, MAX_SORTED_CHATS, startSortableDrag, type ChatSortList } from './sortableDrag'
 import { ChatSelectionContext, MenuDivider, SingleOnlyMenuItem, type ChatSelection } from './bulkActions'
 import { runForEach, type BulkTarget } from '../../utils/runForEach'
 import type { ResourceCollection } from '../../types/resourceCollection'
 import { canNestCollection, collectionPath, collectionSubtreeIds } from '../../utils/collectionTree'
 import { fromViewportMenu } from '../../utils/modalFocus'
+import { changedKeys } from '../../utils/draftRecord'
 import { isAbsoluteRemoteWorkspace, isRemoteDirectoryBrowseAvailable, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
 import { usePresence } from '../ui/Overlay'
@@ -51,7 +54,6 @@ interface FolderTreeProps {
 
 const VISIBLE_SESSION_LIMIT = 5
 const EMPTY_SEARCH_INDEX: Record<string, string> = {}
-const EMPTY_SELECTION_IDS = new Set<string>()
 type FolderDropEdge = 'before' | 'after'
 type CompactRuntimeStatus = '' | 'processing' | 'done' | `attention:${AcpAttentionKind}`
 
@@ -152,7 +154,7 @@ function SidebarSectionHeader({ label, listId, expanded, onToggle, trailing, act
         style={{ flexShrink: 0, transform: expanded ? 'rotate(90deg)' : 'rotate(0deg)' }}
         aria-hidden
       />
-      <span className="text-xs font-medium tracking-wider uppercase" style={{ letterSpacing: '0.08em', fontSize: 10 }}>
+      <span className="uam-label">
         {label}
       </span>
       {trailing}
@@ -161,38 +163,66 @@ function SidebarSectionHeader({ label, listId, expanded, onToggle, trailing, act
   return action ? <div className="group/section relative flex items-center">{toggle}<div className="absolute right-2 hidden group-hover/section:flex group-focus-within/section:flex">{action}</div></div> : toggle
 }
 
-const countAutomationStarts = (state: AppState) => state.sessions.filter((chat) => automationStartPending(chat, state.acpBindingBySessionId[chat.id]?.pendingDirectPrompts)).length
+const automationChats = new WeakMap<Session[], Session[]>()
+/** Chats an automation started, separated by newlines, while their first message is still being sent. */
+function startingAutomations(state: AppState, sessions: Session[]): string {
+  let chats = automationChats.get(sessions)
+  if (!chats) automationChats.set(sessions, chats = sessions.filter((chat) => chat.automationTokenName))
+  return chats.filter((chat) => automationStartPending(chat, state.acpBindingBySessionId[chat.id]?.pendingDirectPrompts)).map((chat) => chat.id).join('\n')
+}
+
+let runtimeStatuses: { cli: AppState['cliBindingBySessionId']; acp: AppState['acpBindingBySessionId']; byId: Map<string, CompactRuntimeStatus> } = { cli: {}, acp: {}, byId: new Map() }
+let displayedStatuses: { byId: Map<string, CompactRuntimeStatus> | null; starting: string; result: Map<string, CompactRuntimeStatus> } = { byId: null, starting: '', result: new Map() }
+/** The status of every chat that has one; the same map until a status changes, whatever else its bindings stream. */
+function runtimeStatusById(state: AppState, sessions: Session[]): Map<string, CompactRuntimeStatus> {
+  const [cli, acp] = [state.cliBindingBySessionId, state.acpBindingBySessionId]
+  if (runtimeStatuses.cli !== cli || runtimeStatuses.acp !== acp) {
+    const changedCli = changedKeys(runtimeStatuses.cli, cli)
+    const changedAcp = changedKeys(runtimeStatuses.acp, acp)
+    const previous = runtimeStatuses.byId
+    const known = changedCli && changedAcp
+    const byId = new Map(known ? previous : [])
+    for (const id of known ? [...changedCli, ...changedAcp] : [...Object.keys(acp), ...Object.keys(cli)]) {
+      const status = combinedRuntimeStatus(cli[id], acp[id])
+      if (status) byId.set(id, status)
+      else byId.delete(id)
+    }
+    const same = byId.size === previous.size && [...byId].every(([id, status]) => previous.get(id) === status)
+    runtimeStatuses = { cli, acp, byId: same ? previous : byId }
+  }
+  const starting = startingAutomations(state, sessions)
+  if (displayedStatuses.byId !== runtimeStatuses.byId || displayedStatuses.starting !== starting) {
+    let result = runtimeStatuses.byId
+    if (starting) {
+      result = new Map(result)
+      for (const id of starting.split('\n')) if ((result.get(id) ?? 'done') === 'done') result.set(id, 'processing')
+    }
+    displayedStatuses = { byId: runtimeStatuses.byId, starting, result }
+  }
+  return displayedStatuses.result
+}
 
 export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessionOpen }: FolderTreeProps) {
   const navigationRevision = useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
-  const companionContext = isCompanionContext()
   const folders = useAppStore(useShallow((s) => s.folders))
-  const sessions = useAppStore(useShallow((s) => s.sessions))
+  const sessions = useAppStore((s) => listedSessions(s.sessions))
   const executionHosts = useAppStore(useShallow((s) => s.executionHosts))
   const resourceCollections = useAppStore(useShallow((s) => s.resourceCollections))
   // Attempts live outside the app store, so their changes need their own re-render; the selector then reads them.
-  useSyncExternalStore(subscribeOutgoingAttempts, () => countAutomationStarts(useAppStore.getState()))
-  const runtimeStatuses = useAppStore(useShallow((s) => sessions.map((chat) => {
-    const status = combinedRuntimeStatus(s.cliBindingBySessionId[chat.id], s.acpBindingBySessionId[chat.id])
-    return (!status || status === 'done') && automationStartPending(chat, s.acpBindingBySessionId[chat.id]?.pendingDirectPrompts) ? 'processing' : status
-  })))
-  const runtimeStatusBySessionId = useMemo(
-    () => new Map(sessions.map((session, index) => [session.id, runtimeStatuses[index]])),
-    [runtimeStatuses, sessions],
-  )
+  useSyncExternalStore(subscribeOutgoingAttempts, () => startingAutomations(useAppStore.getState(), sessions))
+  const runtimeStatusBySessionId = useAppStore((s) => runtimeStatusById(s, sessions))
   const snoozeNowMs = useSnoozeClock(sessions)
   const prWatches = useAppStore((s) => s.prWatches)
   const watchingSessionIds = useMemo(() => new Set(prWatches.filter((watch) => watch.watching).map((watch) => watch.chatId)), [prWatches])
   const runtimeBindings = useMemo<ChatSearchFilterContext>(() => {
     const acpBindingBySessionId: NonNullable<ChatSearchFilterContext['acpBindingBySessionId']> = {}
-    sessions.forEach((session, index) => {
-      const status = runtimeStatuses[index]
-      if (status === 'processing') acpBindingBySessionId[session.id] = { processing: true }
-      else if (status === 'done') acpBindingBySessionId[session.id] = { readySinceLastSelect: true }
-      else if (status) acpBindingBySessionId[session.id] = { attentionKind: status.slice('attention:'.length) as AcpAttentionKind }
-    })
+    for (const [sessionId, status] of runtimeStatusBySessionId) {
+      if (status === 'processing') acpBindingBySessionId[sessionId] = { processing: true }
+      else if (status === 'done') acpBindingBySessionId[sessionId] = { readySinceLastSelect: true }
+      else if (status) acpBindingBySessionId[sessionId] = { attentionKind: status.slice('attention:'.length) as AcpAttentionKind }
+    }
     return { acpBindingBySessionId, nowMs: snoozeNowMs, watchingSessionIds }
-  }, [runtimeStatuses, sessions, snoozeNowMs, watchingSessionIds])
+  }, [runtimeStatusBySessionId, snoozeNowMs, watchingSessionIds])
   const toggleFolder        = useAppStore((s) => s.toggleFolder)
   const addFolder           = useAppStore((s) => s.addFolder)
   const renameFolder        = useAppStore((s) => s.renameFolder)
@@ -200,7 +230,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const deleteFolder        = useAppStore((s) => s.deleteFolder)
   const rescanFolderChats    = useAppStore((s) => s.rescanFolderChats)
   const browseFolderDirectory = useAppStore((s) => s.browseFolderDirectory)
-  const setNewChatModalOpen = useAppStore((s) => s.setNewChatModalOpen)
   const reorderFolders = useAppStore((s) => s.reorderFolders)
   const reorderResourceReferences = useAppStore((s) => s.reorderResourceReferences)
   const createResourceCollection = useAppStore((s) => s.createResourceCollection)
@@ -224,7 +253,20 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const [editFolderDirectory, setEditFolderDirectory] = useState('')
   const [pendingDeleteFolderId, setPendingDeleteFolderId] = useState<string | null>(null)
   const [deleteFolderError, setDeleteFolderError] = useState('')
-  const [deletingFolder, setDeletingFolder] = useState(false)
+  // A delete goes on after its confirmation closes, so each confirmation is busy only with its own items. The ref
+  // refuses a second confirm before the busy state has rendered.
+  const [deletingIds, setDeletingIds] = useState<ReadonlySet<string>>(() => new Set())
+  const deletingIdsRef = useRef(new Set<string>())
+  const beginDelete = (ids: readonly string[]) => {
+    if (ids.some((id) => deletingIdsRef.current.has(id))) return false
+    ids.forEach((id) => deletingIdsRef.current.add(id))
+    setDeletingIds(new Set(deletingIdsRef.current))
+    return true
+  }
+  const endDelete = (ids: readonly string[]) => {
+    ids.forEach((id) => deletingIdsRef.current.delete(id))
+    setDeletingIds(new Set(deletingIdsRef.current))
+  }
   const [activeCollapsed, setActiveCollapsed] = useState(false)
   const [snoozedCollapsed, setSnoozedCollapsed] = useState(false)
   const [pinnedCollapsed, setPinnedCollapsed] = useState(false)
@@ -232,7 +274,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const [unsortedCollapsed, setUnsortedCollapsed] = useState(false)
   const [selectedFolderIds, setSelectedFolderIds] = useState<Set<string>>(() => new Set())
   const folderSelectionAnchorRef = useRef<HTMLElement | null>(null)
-  const workspaceDeleteInFlightRef = useRef(false)
   const [pendingDeleteFolderIds, setPendingDeleteFolderIds] = useState<string[] | null>(null)
   const [selectedSessionIds, setSelectedSessionIds] = useState<Set<string>>(() => new Set())
   const [selectedCollectionIds, setSelectedCollectionIds] = useState<Set<string>>(() => new Set())
@@ -241,8 +282,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const selectionAnchorRowRef = useRef<HTMLElement | null>(null)
   const [pendingBulkDeleteIds, setPendingBulkDeleteIds] = useState<string[] | null>(null)
   const [bulkDeleteFailed, setBulkDeleteFailed] = useState(false)
-  const [bulkDeleting, setBulkDeleting] = useState(false)
-  const bulkDeleteInFlightRef = useRef(false)
   const [unsortedMenuPoint, setUnsortedMenuPoint] = useState<{ x: number; y: number } | null>(null)
   const [recoveryDialogOpen, setRecoveryDialogOpen] = useState(false)
   const [recoveryPreview, setRecoveryPreview] = useState<WorkspaceFolderRecoveryPreview | null>(null)
@@ -304,7 +343,22 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   useEffect(() => {
     if (addingFolder || addingCollection) {
-      addControlsRef.current?.scrollIntoView?.({ block: 'nearest' })
+      const controls = addControlsRef.current
+      const reveal = () => controls?.scrollIntoView?.({ block: 'nearest' })
+      reveal()
+      // Sub-agent rows load once they come near the view, so this scroll can make the list grow and push the buttons
+      // out again. Follow the list while it settles, and leave it alone as soon as the person scrolls.
+      const list = controls?.parentElement
+      if (!list || typeof ResizeObserver === 'undefined') return
+      const observer = new ResizeObserver(reveal)
+      const stop = () => observer.disconnect()
+      observer.observe(list)
+      const stopOnKey = (event: KeyboardEvent) => { if (/^(Page|Arrow|Home|End|Tab)/.test(event.key)) stop() }
+      const gestures = ['wheel', 'pointerdown', 'touchmove'] as const
+      gestures.forEach((name) => window.addEventListener(name, stop, { passive: true }))
+      window.addEventListener('keydown', stopOnKey)
+      const timer = window.setTimeout(stop, 1000)
+      return () => { stop(); window.clearTimeout(timer); gestures.forEach((name) => window.removeEventListener(name, stop)); window.removeEventListener('keydown', stopOnKey) }
     }
   }, [addingCollection, addingFolder])
 
@@ -344,21 +398,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     () => new Map(sessions.map((session) => [session.id, session])),
     [sessions]
   )
-  const activeStatusCounts = useMemo(() => {
-    const counts = { running: 0, attention: 0, done: 0 }
-    for (const sessionId of searchModel.activeSessionIds) {
-      const status = sessionsById.get(sessionId)?.automationPendingPrompt ? 'attention:automation' : runtimeStatusBySessionId.get(sessionId)
-      if (status === 'processing') counts.running += 1
-      else if (status?.startsWith('attention:')) counts.attention += 1
-      else if (status === 'done') counts.done += 1
-    }
-    return counts
-  }, [runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
-  const activeStatusSummary = [
-    activeStatusCounts.running ? `${activeStatusCounts.running} running` : '',
-    activeStatusCounts.attention ? `${activeStatusCounts.attention} attention` : '',
-    activeStatusCounts.done ? `${activeStatusCounts.done} done` : '',
-  ].filter(Boolean).join(' · ')
   const snoozedExpanded = searchModel.isSearching || !snoozedCollapsed
   const activeExpanded = searchModel.isSearching || !activeCollapsed
   const pinnedExpanded = searchModel.isSearching || !pinnedCollapsed
@@ -391,6 +430,28 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return families
   }, [sessions, nativeChildIds])
   useLayoutEffect(() => { previousFamiliesRef.current = familySessionIdsByRootId }, [familySessionIdsByRootId])
+  // An Active row stands for its branch family, so the counts of the open list and Clear all read the family's
+  // status in the row's own order: attention, then running, then done. A closed list counts each chat alone.
+  const activeStatusById = useMemo(() => new Map(searchModel.activeSessionIds.map((id): [string, CompactRuntimeStatus | 'attention:automation'] => {
+    if (sessionsById.get(id)?.automationPendingPrompt) return [id, 'attention:automation']
+    if (!activeExpanded) return [id, runtimeStatusBySessionId.get(id) ?? '']
+    const statuses = (familySessionIdsByRootId.get(id) ?? [id]).map((member) => runtimeStatusBySessionId.get(member) ?? '')
+    return [id, statuses.find((status) => status.startsWith('attention:')) ?? statuses.find((status) => status === 'processing') ?? statuses.find((status) => status === 'done') ?? '']
+  })), [activeExpanded, familySessionIdsByRootId, runtimeStatusBySessionId, searchModel.activeSessionIds, sessionsById])
+  const activeStatusCounts = useMemo(() => {
+    const counts = { running: 0, attention: 0, done: 0 }
+    for (const status of activeStatusById.values()) {
+      if (status === 'processing') counts.running += 1
+      else if (status.startsWith('attention:')) counts.attention += 1
+      else if (status === 'done') counts.done += 1
+    }
+    return counts
+  }, [activeStatusById])
+  const activeStatusSummary = [
+    activeStatusCounts.running ? `${activeStatusCounts.running} running` : '',
+    activeStatusCounts.attention ? `${activeStatusCounts.attention} attention` : '',
+    activeStatusCounts.done ? `${activeStatusCounts.done} done` : '',
+  ].filter(Boolean).join(' · ')
   // Rows carry their status in their names, not in a live region each; the sidebar's one polite region
   // announces an Active row whose spoken status changes to waiting or done. Each row's status is worked out
   // as SessionItem does for its name (branch family bindings, held automation, pull request watch). Running
@@ -447,12 +508,18 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const singleWorkspaceDelete = pendingDeleteFolderIds
     ? (pendingDeleteFolderIds.length === 1 ? folders.find((folder) => folder.id === pendingDeleteFolderIds[0]) : undefined)
     : pendingDeleteFolder ?? undefined
+  const workspaceDeleteIds = useMemo(() => pendingDeleteFolderIds ?? (pendingDeleteFolderId === null ? [] : [pendingDeleteFolderId]), [pendingDeleteFolderIds, pendingDeleteFolderId])
+  const deletingFolder = workspaceDeleteIds.some((id) => deletingIds.has(id))
+  const bulkDeleting = pendingBulkDeleteIds?.some((id) => deletingIds.has(id)) ?? false
+  const openDeleteRef = useRef({ workspaces: workspaceDeleteIds, chats: pendingBulkDeleteIds })
+  openDeleteRef.current = { workspaces: workspaceDeleteIds, chats: pendingBulkDeleteIds }
   const workspaceDeleteChatCount = pendingDeleteFolderIds ? pendingDeleteWorkspaceChatCount : pendingDeleteChatCount
   const unsortedExpanded = searchModel.isSearching || !unsortedCollapsed
 
+  // Subagent rows open their chat but are never part of a bulk selection: they show no selected state and follow their parent.
   const visibleSessionRows = useCallback(() => Array.from(
     treeRef.current?.querySelectorAll<HTMLElement>('[data-session-id]') ?? []
-  ).filter((row) => !row.closest('[inert]')), [])
+  ).filter((row) => !row.closest('[inert], .uam-subagent-catalogue__children')), [])
   const visibleSessionIds = useCallback(() => visibleSessionRows()
     .map((row) => row.dataset.sessionId ?? '').filter(Boolean), [visibleSessionRows])
 
@@ -465,7 +532,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     setSelectedCollectionIds((current) => current.size ? new Set<string>() : current)
     collectionSelectionAnchorRef.current = null
     folderSelectionAnchorRef.current = null
-    if (isCompanionContext() || !event.shiftKey) {
+    if (!event.shiftKey) {
       selectionAnchorRowRef.current = clickedRow
       setSelectedSessionIds((current) => current.size ? new Set<string>() : current)
       return false
@@ -505,7 +572,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const chatSelection = useMemo<ChatSelection>(() => ({ selectedIds: visibleSelectedSessionIds, deleteSelected: requestBulkDelete }), [visibleSelectedSessionIds, requestBulkDelete])
 
   // Rows in a multi-selection are told so, letting their hover actions name the whole selection.
-  const rowSelection = (id: string) => !companionContext && selectedSessionIds.has(id) && (selectedSessionIds.size > 1 ? 'multi' as const : true)
+  const rowSelection = (id: string) => selectedSessionIds.has(id) && (selectedSessionIds.size > 1 ? 'multi' as const : true)
 
   const clearBulkSelection = useCallback(() => {
     setSelectedSessionIds(new Set())
@@ -516,6 +583,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
 
   const visibleFolderRows = useCallback(() => Array.from(treeRef.current?.querySelectorAll<HTMLElement>('[data-workspace-id]') ?? []).filter((row) => !row.closest('[hidden], [inert], [aria-hidden="true"]')), [])
 
+  const closeWorkspaceDelete = useCallback(() => {
+    setPendingDeleteFolderIds(null)
+    setPendingDeleteFolderId(null)
+    setDeleteFolderError('')
+  }, [])
   const clearWorkspaceSelection = useCallback(() => {
     setSelectedFolderIds(new Set())
     folderSelectionAnchorRef.current = null
@@ -527,7 +599,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     clearBulkSelection()
     setSelectedCollectionIds((current) => current.size ? new Set<string>() : current)
     collectionSelectionAnchorRef.current = null
-    if (isCompanionContext() || !event.shiftKey) {
+    if (!event.shiftKey) {
       folderSelectionAnchorRef.current = event.currentTarget
       setSelectedFolderIds(new Set())
       toggleFolder(folderId)
@@ -548,7 +620,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   // Shift-click selects a range of collection headers, mirroring workspaces; a plain click expands or collapses.
   const handleCollectionClick = (collectionId: string, event: ReactMouseEvent<HTMLElement>) => {
     const header = event.currentTarget.closest<HTMLElement>('[data-collection-id]')
-    if (isCompanionContext() || !event.shiftKey || !header) {
+    if (!event.shiftKey || !header) {
       collectionSelectionAnchorRef.current = header
       setSelectedCollectionIds((current) => current.size ? new Set<string>() : current)
       void useAppStore.getState().toggleResourceCollection(collectionId)
@@ -618,23 +690,29 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     return () => document.removeEventListener('keydown', clear)
   }, [selectedFolderIds.size, pendingDeleteFolderIds, clearWorkspaceSelection])
 
-  const confirmDeleteWorkspaces = async () => {
-    if (!pendingDeleteFolderIds || workspaceDeleteInFlightRef.current) return
-    workspaceDeleteInFlightRef.current = true
-    setDeletingFolder(true)
+  const confirmWorkspaceDelete = async () => {
+    const ids = workspaceDeleteIds
+    if (ids.length === 0 || !beginDelete(ids)) return
     setDeleteFolderError('')
-    const failure = pendingDeleteFolderIds.length === 1 ? 'The workspace could not be deleted. Try again.' : 'The workspaces could not be deleted. Try again.'
+    const failure = ids.length === 1 ? 'The workspace could not be deleted.' : 'The workspaces could not be deleted.'
+    let deleted = false
+    let error = ''
     try {
-      const ids = pendingDeleteFolderIds
-      if (await deleteFolders(ids)) clearWorkspaceSelection()
+      deleted = pendingDeleteFolderIds ? await deleteFolders(ids) : await deleteFolder(ids[0])
+      const state = useAppStore.getState()
       // Partial deletion: refused workspaces were reported by name and stay selected for another try.
-      else if (ids.some((id) => !useAppStore.getState().folders.some((folder) => folder.id === id))) setPendingDeleteFolderIds(null)
-      else setDeleteFolderError(useAppStore.getState().workspaceDeletionError || failure)
-    } catch (error) {
-      setDeleteFolderError(error instanceof Error && error.message.trim() ? error.message : failure)
-    } finally {
-      workspaceDeleteInFlightRef.current = false
-      setDeletingFolder(false)
+      if (!deleted && ids.every((id) => state.folders.some((folder) => folder.id === id))) error = state.workspaceDeletionError || `${failure} Try again.`
+    } catch (cause) {
+      error = cause instanceof Error && cause.message.trim() ? cause.message : `${failure} Try again.`
+    }
+    endDelete(ids)
+    const open = openDeleteRef.current.workspaces.join('\n') === ids.join('\n')
+    if (error) {
+      if (open) setDeleteFolderError(error)
+      else reportAppFailure(failure, error)
+    } else if (open) {
+      if (deleted && pendingDeleteFolderIds) clearWorkspaceSelection()
+      closeWorkspaceDelete()
     }
   }
 
@@ -700,7 +778,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     if (pendingDeleteFolderId !== null && !pendingDeleteFolder) {
       setPendingDeleteFolderId(null)
       setDeleteFolderError('')
-      setDeletingFolder(false)
     }
   }, [pendingDeleteFolder, pendingDeleteFolderId])
 
@@ -768,23 +845,6 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     }
   }
 
-  const confirmDeleteFolder = async () => {
-    if (!pendingDeleteFolder || deletingFolder) return
-    setDeletingFolder(true)
-    setDeleteFolderError('')
-    try {
-      if (await deleteFolder(pendingDeleteFolder.id)) {
-        setPendingDeleteFolderId(null)
-      } else {
-        setDeleteFolderError(useAppStore.getState().workspaceDeletionError || 'The workspace could not be deleted. Try again.')
-      }
-    } catch (error) {
-      setDeleteFolderError(error instanceof Error && error.message.trim() ? error.message : 'The workspace could not be deleted. Try again.')
-    } finally {
-      setDeletingFolder(false)
-    }
-  }
-
   const cancelAddFolder = () => {
     setNewFolderName('')
     setNewFolderDirectory('')
@@ -838,8 +898,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         collection={collection}
         folderCount={folderRows.length}
         hiddenPaneColors={paneColorsForFolders(new Set(collectionGroups.flatMap((group) => subtree.has(group.collection.id) ? group.folderRows.map(({ folder }) => folder.id) : [])))}
-        selected={!companionContext && selectedCollectionIds.has(collection.id)}
-        selectionTargets={!companionContext && selectedCollectionIds.has(collection.id) ? selectedCollectionTargets : null}
+        selected={selectedCollectionIds.has(collection.id)}
+        selectionTargets={selectedCollectionIds.has(collection.id) ? selectedCollectionTargets : null}
         onHeaderClick={(event) => handleCollectionClick(collection.id, event)}
         onDeleteSelected={requestCollectionDelete}
       >
@@ -930,7 +990,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   // ponytail: a refused prune is not retried in this session; the next reorder saves the visible list anyway.
   const triedPrunesRef = useRef(new Set<string>())
   useEffect(() => {
-    if (searchModel.isSearching || companionContext) return
+    if (searchModel.isSearching) return
     const active = new Set(searchModel.activeSessionIds)
     const prune = (list: ChatSortList, saved: readonly string[], gone: (id: string) => boolean) => {
       const kept = saved.filter((id) => !gone(id))
@@ -942,7 +1002,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     // Only chats that still exist are judged, so a chat list that has not loaded yet prunes nothing.
     prune('active', activeChatOrder, (id) => sessionsById.has(id) && !active.has(id))
     prune('pinned', pinnedChatOrder, (id) => sessionsById.get(id)?.isPinned === false)
-  }, [activeChatOrder, companionContext, pinnedChatOrder, searchModel.activeSessionIds, searchModel.isSearching, sessionsById])
+  }, [activeChatOrder, pinnedChatOrder, searchModel.activeSessionIds, searchModel.isSearching, sessionsById])
   const chatListElement = (list: ChatSortList) => document.getElementById(list === 'pinned' ? 'pinned-chat-list' : 'active-chat-list')
   const chatName = (sessionId: string) => sessionsById.get(sessionId)?.name || 'Chat'
   const announceChatPosition = (sessionId: string, ids: readonly string[]) =>
@@ -955,27 +1015,36 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
   const saveChatOrder = (list: ChatSortList, ids: string[]) => useAppStore.getState().setSidebarChatOrder(list,
     list === 'pinned' ? [...ids, ...pinnedChatOrder.filter((id) => !ids.includes(id))] : ids)
   chatSortRef.current = {
-    start: (list, sessionId, event) => startSortableDrag(event, {
-      // Dragging a Pinned or Active chat onto a chat pane still opens it there, as dragging any chat row does.
-      targetAt: (x, y) => {
-        const leafId = document.elementFromPoint?.(x, y)?.closest<HTMLElement>('[data-leaf-id]')?.dataset.leafId
-        return leafId ? `pane:${leafId}` : null
-      },
-      onTargetChange: (target) => showPaneDropTarget(target?.slice('pane:'.length) ?? null),
-      onStart: () => setMoveAnnouncement(`Moving ${chatName(sessionId)}. Press Escape to cancel.`),
-      onCancel: () => setMoveAnnouncement(`Move of ${chatName(sessionId)} cancelled`),
-      onDrop: async ({ order, target }) => {
-        if (target !== null) {
-          writeChatGridLayout(setChatInLeaf(readChatGridLayout(), sessionId, target.slice('pane:'.length)))
-          useAppStore.getState().setActiveSession(sessionId)
-          setMoveAnnouncement(`${chatName(sessionId)} opened in the pane`)
-          return true
-        }
-        const saved = await saveChatOrder(list, order)
-        if (saved) announceChatPosition(sessionId, order)
-        return saved
-      },
-    }),
+    start: (list, sessionId, event) => {
+      const announceCancel = () => setMoveAnnouncement(`Move of ${chatName(sessionId)} cancelled`)
+      startSortableDrag(event, {
+        // Dragging a Pinned or Active chat onto a chat pane still opens it there, as dragging any chat row does.
+        // Only its own section (header and list) sorts, along with the gaps between sections; anywhere else
+        // ('outside') holds the order, and dropping there changes nothing.
+        targetAt: (x, y) => {
+          const under = document.elementFromPoint?.(x, y)
+          const leafId = under?.closest<HTMLElement>('[data-leaf-id]')?.dataset.leafId
+          if (leafId) return `pane:${leafId}`
+          return under && (under === treeRef.current || chatListElement(list)?.parentElement?.contains(under)) ? null : 'outside'
+        },
+        label: chatName(sessionId),
+        onTargetChange: (target) => showPaneDropTarget(target?.startsWith('pane:') ? target.slice('pane:'.length) : null),
+        onStart: () => setMoveAnnouncement(`Moving ${chatName(sessionId)}. Press Escape to cancel.`),
+        onCancel: announceCancel,
+        onDrop: async ({ order, target }) => {
+          if (target === 'outside') { announceCancel(); return false }
+          if (target !== null) {
+            writeChatGridLayout(setChatInLeaf(readChatGridLayout(), sessionId, target.slice('pane:'.length)))
+            useAppStore.getState().setActiveSession(sessionId)
+            setMoveAnnouncement(`${chatName(sessionId)} opened in the pane`)
+            return true
+          }
+          const saved = await saveChatOrder(list, order)
+          if (saved) announceChatPosition(sessionId, order)
+          return saved
+        },
+      })
+    },
     move: (list, sessionId, direction) => {
       if (isSorting()) return
       const ids = [...chatSortIds[list]]
@@ -992,8 +1061,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       })
     },
   }
-  // Sorting is for the plain lists: search shows a filtered view, and the phone companion only browses.
-  const chatSortList = (list: ChatSortList) => searchModel.isSearching || companionContext || chatSortIds[list].length > MAX_SORTED_CHATS ? undefined : list
+  // Sorting is for the plain lists: search shows a filtered view.
+  const chatSortList = (list: ChatSortList) => searchModel.isSearching || chatSortIds[list].length > MAX_SORTED_CHATS ? undefined : list
 
   const renderActivitySessionItem = (id: string) => {
     const activitySession = sessionsById.get(id)
@@ -1031,11 +1100,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       shouldShowSessions={shouldShowSessions}
       hiddenPaneColors={shouldShowSessions ? [] : paneColorsForFolder(folder.id)}
       isSearching={searchModel.isSearching}
-      isEditing={!companionContext && editingFolderId === folder.id}
+      isEditing={editingFolderId === folder.id}
       editFolderName={editFolderName}
       editFolderDirectory={editFolderDirectory}
-      selected={!companionContext && selectedFolderIds.has(folder.id)}
-      selectionTargets={!companionContext && selectedFolderIds.has(folder.id) ? selectedFolderTargets : null}
+      selected={selectedFolderIds.has(folder.id)}
+      selectionTargets={selectedFolderIds.has(folder.id) ? selectedFolderTargets : null}
       onToggle={(event) => handleFolderClick(folder.id, event)}
       onStartRename={() => startRenameFolder(folder)}
       onDelete={() => {
@@ -1059,12 +1128,12 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       onCommitRename={() => commitRenameFolder(folder.id)}
       onCancelEdit={() => setEditingFolderId(null)}
       onChooseDirectory={() => void chooseEditFolderDirectory()}
-      onCreateChat={() => setNewChatModalOpen(true, folder.id)}
+      onCreateChat={() => void startNewChatInFolder(folder.id)}
       sessionsById={sessionsById}
       familySessionIdsByRootId={familySessionIdsByRootId}
-      selectedSessionIds={companionContext ? EMPTY_SELECTION_IDS : selectedSessionIds}
+      selectedSessionIds={selectedSessionIds}
       onSessionClick={handleSessionClick} onSessionOpen={onSessionOpen}
-      draggable={!searchModel.isSearching && !isCompanionContext()}
+      draggable={!searchModel.isSearching}
       onDragPointerDown={(event) => startFolderDrag(folder, event)}
       onMove={(direction) => moveFolderWithKeyboard(folder.id, direction)}
     />
@@ -1074,12 +1143,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
     <SubagentSearchMatches.Provider value={searchModel.matchedSubagentChildIds}>
     <ChatSelectionContext.Provider value={chatSelection}>
     <ChatSortContext.Provider value={chatSort}>
-    <div ref={treeRef} className="select-none"
-      onContextMenuCapture={(event) => { if (isCompanionContext()) { event.preventDefault(); event.stopPropagation() } }}
-      onDragStartCapture={(event) => { if (isCompanionContext()) { event.preventDefault(); event.stopPropagation() } }}
-      onKeyDownCapture={(event) => { if (isCompanionContext() && (event.shiftKey || ['F2', 'ContextMenu', 'ArrowUp', 'ArrowDown'].includes(event.key))) event.stopPropagation() }}
-    >
-      {!companionContext && selectedFolderIds.size > 0 && (
+    <div ref={treeRef} className="select-none">
+      {selectedFolderIds.size > 0 && (
         <div className="mx-1 mb-1 flex items-center gap-2 px-2.5 py-1" style={{ background: 'var(--surface-up)', borderBottom: '1px solid var(--border)' }}>
           <span className="min-w-0 flex-1 text-xs font-medium">{selectedFolderIds.size} {selectedFolderIds.size === 1 ? 'workspace' : 'workspaces'} selected</span>
           <Button size="sm" variant="ghost" disabled={deletingFolder} onClick={clearWorkspaceSelection}>Clear</Button>
@@ -1093,14 +1158,14 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
           }}>Delete</Button>
         </div>
       )}
-      {!companionContext && selectedCollectionIds.size > 0 && (
+      {selectedCollectionIds.size > 0 && (
         <div className="mx-1 mb-1 flex items-center gap-2 px-2.5 py-1" style={{ background: 'var(--surface-up)', borderBottom: '1px solid var(--border)' }}>
           <span className="min-w-0 flex-1 text-xs font-medium">{selectedCollectionIds.size} {selectedCollectionIds.size === 1 ? 'collection' : 'collections'} selected</span>
           <Button size="sm" variant="ghost" onClick={() => setSelectedCollectionIds(new Set())}>Clear</Button>
           <Button size="sm" variant="danger" aria-label={`Delete ${countLabel(selectedCollectionIds.size, 'selected collection')}`} onClick={requestCollectionDelete}>Delete</Button>
         </div>
       )}
-      {!companionContext && selectedSessionIds.size > 0 && (
+      {selectedSessionIds.size > 0 && (
         <div className="mx-1 mb-1 flex items-center gap-2 rounded-md px-2.5 py-1" style={{ background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
           <span className="min-w-0 flex-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>{selectedSessionIds.size} {selectedSessionIds.size === 1 ? 'chat' : 'chats'} selected</span>
           <Button size="sm" variant="ghost" onClick={clearBulkSelection}>Clear</Button>
@@ -1121,19 +1186,18 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
             listId="active-chat-list"
             expanded={activeExpanded}
             onToggle={() => setActiveCollapsed((collapsed) => !collapsed)}
-            action={!isCompanionContext() && (
-              
+            action={(
               // ui: raw button kept — compact 10px chip styled inline in the section header; uam-sb-target gives it a 24px hit area
               <button
                 type="button"
                 aria-label="Clear all active chats"
-                className="uam-sb-target rounded px-1.5 text-[10px] hover:bg-[var(--sidebar-item-hover)]"
+                className="uam-sb-target rounded-sm px-1.5 text-xs hover:bg-[var(--sidebar-item-hover)]"
                 style={{ background: 'var(--surface)', border: 'none', color: 'var(--text-2)', cursor: 'pointer' }}
                 onClick={() => {
                   const { setChatSettled } = useAppStore.getState()
                   // Questions and approvals stay: they need an answer, not a dismissal.
                   for (const id of searchModel.activeSessionIds) {
-                    if (!runtimeStatusBySessionId.get(id)?.startsWith('attention:')) void setChatSettled(id, true)
+                    if (!activeStatusById.get(id)?.startsWith('attention:')) void setChatSettled(id, true)
                   }
                 }}
               >
@@ -1141,7 +1205,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               </button>
             )}
             trailing={activeStatusSummary && (
-              <span aria-label="Active chat status counts" className="ml-auto text-[10px]" title={activeStatusSummary}>
+              <span aria-label="Active chat status counts" className="ml-auto text-xs" title={activeStatusSummary}>
                 {activeStatusSummary}
               </span>
             )}
@@ -1162,7 +1226,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
             <RowButton
               type="button"
               data-testid="active-attention-strip"
-              className="uam-sb-attention-strip mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded-md px-2 py-1 text-left text-[11px]"
+              className="uam-sb-attention-strip mx-1 flex w-[calc(100%-0.5rem)] items-center gap-2 rounded-md px-2 py-1 text-left text-xs"
                             onClick={() => setActiveCollapsed(false)}
             >
               <TriangleAlert size={12} aria-hidden />
@@ -1177,7 +1241,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       {searchModel.snoozedSessionIds.length > 0 && (
         <div className="mb-0.5" data-testid="snoozed-chats">
           <SidebarSectionHeader label="Snoozed" listId="snoozed-chat-list" expanded={snoozedExpanded} onToggle={() => setSnoozedCollapsed((value) => !value)}
-            trailing={<span className="ml-auto text-[10px]">{searchModel.snoozedSessionIds.length}</span>} />
+            trailing={<span className="ml-auto text-xs">{searchModel.snoozedSessionIds.length}</span>} />
           <div id="snoozed-chat-list" className="uam-sb-collapse" data-state={snoozedList.closing ? 'closed' : 'open'} hidden={!snoozedList.mounted} aria-hidden={!snoozedExpanded} {...(!snoozedExpanded ? { inert: '' } : {})}>
             <div className="uam-sb-collapse__inner">
               {snoozedList.mounted && searchModel.snoozedSessionIds.map((id) => (
@@ -1195,7 +1259,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
             listId="pinned-chat-list"
             expanded={pinnedExpanded}
             onToggle={() => setPinnedCollapsed((collapsed) => !collapsed)}
-            trailing={<span className="ml-auto text-[10px]">{searchModel.pinnedSessionIds.length}</span>}
+            trailing={<span className="ml-auto text-xs">{searchModel.pinnedSessionIds.length}</span>}
           />
           <div
             id="pinned-chat-list"
@@ -1278,12 +1342,12 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               {unsortedExpanded
                 ? <FolderOpenIcon size={14} style={{ flexShrink: 0, color: 'var(--text-3)', opacity: 0.85 }} aria-hidden />
                 : <FolderIcon size={14} style={{ flexShrink: 0, color: 'var(--text-3)', opacity: 0.85 }} aria-hidden />}
-              <span className="min-w-0 flex-1 truncate text-[13px] font-semibold">Unsorted</span>
-              <span className="rounded px-1 text-[10px]" style={{ background: 'var(--surface-high)', color: 'var(--text-3)' }}>
+              <span className="min-w-0 flex-1 truncate text-base font-semibold">Unsorted</span>
+              <span className="rounded-sm px-1 text-xs" style={{ background: 'var(--surface-high)', color: 'var(--text-3)' }}>
                 {searchModel.unfolderedSessionIds.length}
               </span>
             </RowButton>
-            {!isCompanionContext() && <IconButton
+            <IconButton
                 ref={unsortedMenuTriggerRef}
                 size="sm"
                 label="Actions for Unsorted"
@@ -1302,7 +1366,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
                   const rect = event.currentTarget.getBoundingClientRect()
                   setUnsortedMenuPoint({ x: rect.right - 1, y: rect.bottom + 3 })
                 }}
-              />}
+              />
           </div>
           {unsortedMenuPoint && (
             <ViewportMenu
@@ -1311,8 +1375,8 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               role="menu"
               aria-label="Unsorted actions"
               align="end"
-              className="rounded-md py-1 animate-fade-in"
-              style={{ minWidth: 220, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}
+              
+              style={{ minWidth: 220 }}
             >
               
               <MenuItem
@@ -1351,7 +1415,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         <div className="mx-3 my-6 flex flex-col items-center gap-1 text-center animate-fade-in" style={{ color: 'var(--text-3)' }}>
           <SearchX size={22} strokeWidth={1.5} aria-hidden />
           <div className="text-xs font-medium" style={{ color: 'var(--text-2)' }}>No chats match this search</div>
-          <div className="text-[11px]">Try another term or clear the filters.</div>
+          <div className="text-xs">Try another term or clear the filters.</div>
         </div>
       )}
 
@@ -1364,25 +1428,26 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         returnFocusTo={() => rowFocusTarget('data-session-id', pendingBulkDeleteIds?.[0])}
         error={bulkDeleteFailed ? chatDeleteFailure(pendingBulkDeleteIds?.length ?? 0) : ''}
         busy={bulkDeleting}
-        onCancel={() => { if (!bulkDeleteInFlightRef.current) setPendingBulkDeleteIds(null) }}
+        onCancel={() => setPendingBulkDeleteIds(null)}
         onConfirm={() => {
-          if (!pendingBulkDeleteFamilyIds || bulkDeleteInFlightRef.current) return
+          if (!pendingBulkDeleteFamilyIds || !beginDelete(pendingBulkDeleteFamilyIds)) return
           const ids = pendingBulkDeleteFamilyIds
-          bulkDeleteInFlightRef.current = true
-          setBulkDeleting(true)
+          const selected = pendingBulkDeleteIds
           setBulkDeleteFailed(false)
           void (async () => {
             try {
-              if (await deleteSessions(ids)) clearBulkSelection()
+              const deleted = await deleteSessions(ids)
+              // Refusals are also reported as notifications, which is all a closed dialog leaves.
+              if (openDeleteRef.current.chats !== selected) return
+              if (deleted) clearBulkSelection()
               // Partial deletion: refused chats were reported by name and stay selected for another try.
               else if (ids.some((id) => !useAppStore.getState().sessions.some((session) => session.id === id))) setPendingBulkDeleteIds(null)
               else setBulkDeleteFailed(true)
             } catch (cause) {
-              setBulkDeleteFailed(true)
+              if (openDeleteRef.current.chats === selected) setBulkDeleteFailed(true)
               reportAppFailure('Could not confirm chat deletion.', cause instanceof Error ? cause.message : 'Check the chat state before trying again.')
             } finally {
-              bulkDeleteInFlightRef.current = false
-              setBulkDeleting(false)
+              endDelete(ids)
             }
           })()
         }}
@@ -1425,7 +1490,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       )}
 
       {/* Add folder */}
-      <div ref={addControlsRef} className="mt-1 px-2.5" style={isCompanionContext() ? { display: 'none' } : undefined}>
+      <div ref={addControlsRef} className="mt-1 px-2.5">
         {actionError && (
           <Notice tone="error" dismissLabel="Dismiss folder action error" onDismiss={() => setActionError('')}>
             {actionError}
@@ -1493,28 +1558,13 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               />
             </div>
             {newFolderIsRemote && (
-              <p className="text-[11px]" style={{ color: 'var(--text-3)' }}>
+              <p className="text-xs" style={{ color: 'var(--text-3)' }}>
                 The path is interpreted only by {newFolderExecutionHost?.label}. Browse is read-only and requires a ready helper.
               </p>
             )}
             <div className="uam-inline-form__actions">
-              <span className="uam-inline-form__hint">↵ create · esc cancel</span>
-              <IconButton
-                icon={<X size={14} />}
-                label="Cancel new workspace"
-                variant="danger"
-                size="sm"
-                style={{ color: 'var(--error)' }}
-                onClick={cancelAddFolder}
-              />
-              <IconButton
-                icon={<Check size={14} />}
-                label="Create workspace"
-                size="sm"
-                style={{ background: 'var(--accent)', borderColor: 'var(--accent)', color: 'var(--on-accent)' }}
-                disabled={!newFolderName.trim() || !newFolderDirectory.trim()}
-                onClick={commitAddFolder}
-              />
+              <Button variant="secondary" size="sm" aria-label="Cancel new workspace" onClick={cancelAddFolder}>Cancel</Button>
+              <Button variant="primary" size="sm" aria-label="Create workspace" disabled={!newFolderName.trim() || !newFolderDirectory.trim()} onClick={commitAddFolder}>Create</Button>
             </div>
           </div>
         ) : addingCollection ? (
@@ -1533,7 +1583,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               className="uam-field w-full"
             />
             <div className="uam-inline-form__actions">
-              <Button variant="ghost" size="sm" aria-label="Cancel new collection" onClick={() => { setNewCollectionName(''); setAddingCollection(false) }}>Cancel</Button>
+              <Button variant="secondary" size="sm" aria-label="Cancel new collection" onClick={() => { setNewCollectionName(''); setAddingCollection(false) }}>Cancel</Button>
               <Button variant="primary" size="sm" aria-label="Create collection" disabled={!newCollectionName.trim()} onClick={commitAddCollection}>Create</Button>
             </div>
           </div>
@@ -1558,7 +1608,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
       )}
 
       <DeleteConfirmDialog
-        open={!companionContext && workspaceDeleteCount > 0}
+        open={workspaceDeleteCount > 0}
         kind="workspace"
         count={workspaceDeleteCount}
         name={singleWorkspaceDelete?.name}
@@ -1567,17 +1617,11 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
         busy={deletingFolder}
         error={deleteFolderError || undefined}
         returnFocusTo={() => rowFocusTarget('data-workspace-id', pendingDeleteFolderIds?.[0] ?? pendingDeleteFolderId)}
-        onCancel={() => {
-          if (deletingFolder) return
-          setPendingDeleteFolderIds(null)
-          setPendingDeleteFolderId(null)
-          setDeleteFolderError('')
-        }}
-        onConfirm={() => { void (pendingDeleteFolderIds ? confirmDeleteWorkspaces() : confirmDeleteFolder()) }}
+        onCancel={closeWorkspaceDelete}
+        onConfirm={() => { void confirmWorkspaceDelete() }}
       >
         <p className="mt-2">{singleWorkspaceDelete ? 'The folder on disk is kept.' : 'Workspace directories stay on disk.'}</p>
         {singleWorkspaceDelete?.directory && <p className="mt-1 text-xs" style={{ color: 'var(--text-3)' }}>{singleWorkspaceDelete.directory}</p>}
-        {workspaceDeleteChatCount > 0 && <p className="mt-2 text-xs" style={{ color: 'var(--error)' }}>Deleted chats cannot be restored from this app.</p>}
         {deletingFolder && <DeletionProgressBar label={workspaceDeleteCount === 1 ? 'Deleting workspace' : 'Deleting workspaces'} className="mt-2" />}
       </DeleteConfirmDialog>
       {/* The sidebar's one polite live region: reorder results and Active chat status changes. */}
@@ -1638,7 +1682,7 @@ function CollectionDeleteDialog({ collection, open, onClose }: { collection: Res
   if (!offerMoveUp) {
     return (
       <DeleteConfirmDialog open={open} kind="collection" count={1} name={collection.name} onCancel={onClose} onConfirm={() => removeCollection(false)}>
-        <p className="mt-2">Workspaces remain, but this collection cannot be restored.{hasOtherLinks(collection) ? ' Its other links are removed.' : ''}</p>
+        <p className="mt-2">Its workspaces are kept.{hasOtherLinks(collection) ? ' Its other links are removed.' : ''}</p>
       </DeleteConfirmDialog>
     )
   }
@@ -1715,10 +1759,12 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
     }
   }, [menuOpen])
 
+  // The field starts from the saved name each time, so a refused rename is not offered or sent again.
+  const nameAtStartRef = useRef(collection.name)
+  const beginRename = () => { nameAtStartRef.current = collection.name; setName(collection.name); setEditing(true) }
   const commitName = () => {
     const trimmed = name.trim()
-    if (trimmed && trimmed !== collection.name) void rename(collection.id, trimmed)
-    else setName(collection.name)
+    if (trimmed && trimmed !== nameAtStartRef.current && trimmed !== collection.name) void rename(collection.id, trimmed)
     setEditing(false)
   }
   const cancelChild = () => { setChildName(''); setAddingChild(false) }
@@ -1762,11 +1808,11 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
         if (canNestCollection(collections, nestedId, collection.id)) void moveCollection(nestedId, collection.id)
       }}
     >
-      <Tooltip label={isCompanionContext() ? undefined : 'Shift-click to select collections'}>
+      <Tooltip label="Shift-click to select collections">
       <div
         data-testid={`collection-header-${collection.id}`}
         data-collection-id={collection.id}
-        draggable={!isCompanionContext() && !editing}
+        draggable={!editing}
         onDragStart={(event) => {
           event.stopPropagation()
           draggedCollectionId = collection.id
@@ -1807,35 +1853,35 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
               if (event.key === 'Enter') commitName()
               if (event.key === 'Escape') { setName(collection.name); setEditing(false) }
             }}
-            className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+            className="min-w-0 flex-1 bg-transparent text-base outline-none"
             style={{ color: 'var(--text)', borderBottom: '1px solid var(--accent)' }}
           />
         ) : (
           <Tooltip label={collection.name}>
-            <RowButton type="button" aria-expanded={!collection.collapsed} aria-controls={`collection-children-${collection.id}`} aria-label={`${collection.name}${selected ? ', selected for bulk actions' : ''}`} className="min-w-0 flex-1 truncate text-left text-[13px] font-semibold" onClick={onHeaderClick} style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer' }}>
+            <RowButton type="button" aria-expanded={!collection.collapsed} aria-controls={`collection-children-${collection.id}`} aria-label={`${collection.name}${selected ? ', selected for bulk actions' : ''}`} className="min-w-0 flex-1 truncate text-left text-base font-semibold" onClick={onHeaderClick} style={{ background: 'transparent', border: 'none', color: 'inherit', cursor: 'pointer' }}>
               {collection.name}
             </RowButton>
           </Tooltip>
         )}
-        <span data-testid={`collection-count-${collection.id}`} className="text-[10px]" style={{ color: 'var(--text-3)' }}>{folderCount + childCount}</span>
-        {!isCompanionContext() && <IconButton ref={menuTriggerRef} size="sm" label={`Actions for ${collection.name}`} tooltip="Collection actions" icon={<MoreHorizontal size={14} aria-hidden />}
+        <span data-testid={`collection-count-${collection.id}`} className="text-xs" style={{ color: 'var(--text-3)' }}>{folderCount + childCount}</span>
+        <IconButton ref={menuTriggerRef} size="sm" label={`Actions for ${collection.name}`} tooltip="Collection actions" icon={<MoreHorizontal size={14} aria-hidden />}
           aria-haspopup="menu" aria-expanded={menuOpen} className="uam-sb-iconbtn uam-sb-iconbtn--inline" style={sidebarIconPaint(14)}
-          onClick={() => { setMenuPoint(null); setMenuOpen((open) => !open) }} />}
+          onClick={() => { setMenuPoint(null); setMenuOpen((open) => !open) }} />
       </div>
       </Tooltip>
       {menuOpen && (
-        <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()} className="fixed z-50 rounded-md py-1 animate-fade-in" style={{ minWidth: 168, background: 'var(--surface-up)', border: '1px solid var(--border-bright)', boxShadow: 'var(--elev-2)' }}>
+        <ViewportMenu ref={menuRef} {...(menuPoint ? { point: menuPoint } : { anchorRef: menuTriggerRef, align: 'end' as const })} role="menu" aria-label={`${collection.name} actions`} onRequestClose={() => { setMenuOpen(false); setMenuPoint(null) }} onClick={(e) => e.stopPropagation()}  style={{ minWidth: 168 }}>
           {selectionTargets ? <>
             <SingleOnlyMenuItem noun="collection" icon={<Pencil size={14} aria-hidden />} label="Rename" />
-            <FolderMenuItem icon={<Library size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
+            <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} collections`} onClick={() => { setMenuOpen(false); iconPicker.open('collection', selectionTargets, `${selectionTargets.length} collections`) }} />
             <SingleOnlyMenuItem noun="collection" icon={<Plus size={14} aria-hidden />} label="New collection inside" />
             <SingleOnlyMenuItem noun="collection" icon={<Library size={14} aria-hidden />} label="Move to collection" />
             <SingleOnlyMenuItem noun="collection" icon={<Library size={14} aria-hidden />} label="Move to top level" />
             <MenuDivider />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} collections…`} danger onClick={() => { setMenuOpen(false); onDeleteSelected() }} />
           </> : <>
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); setEditing(true) }} />
-          <FolderMenuItem icon={<Library size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
+          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuOpen(false); beginRename() }} />
+          <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuOpen(false); iconPicker.open('collection', collection.id, collection.name) }} />
           {canNestInside && <FolderMenuItem icon={<Plus size={14} aria-hidden />} label="New collection inside" onClick={startChild} />}
           {moveTargets.length > 0 && (
             <RowSubmenu label="Move to collection" ariaLabel={`Move ${collection.name} to collection`} icon={<Library size={14} aria-hidden />}>
@@ -1883,7 +1929,7 @@ function FolderCollection({ collection, folderCount, hiddenPaneColors, selected,
                   className="uam-field w-full"
                 />
                 <div className="uam-inline-form__actions">
-                  <Button variant="ghost" size="sm" aria-label="Cancel new collection" onClick={cancelChild}>Cancel</Button>
+                  <Button variant="secondary" size="sm" aria-label="Cancel new collection" onClick={cancelChild}>Cancel</Button>
                   <Button variant="primary" size="sm" aria-label="Create collection" disabled={!childName.trim()} onClick={commitChild}>Create</Button>
                 </div>
               </div>
@@ -1936,19 +1982,6 @@ function PaneColorIcon({ Icon, colors, testId }: { Icon: LucideIcon; colors: str
 function rowFocusTarget(attribute: 'data-session-id' | 'data-workspace-id', id: string | null | undefined): HTMLElement | null {
   if (!id) return null
   return Array.from(document.querySelectorAll<HTMLElement>(`[${attribute}]`)).find((row) => row.getAttribute(attribute) === id) ?? null
-}
-
-// Determinate only when the backend reports per-item progress; otherwise the indeterminate sweep (no fake percentage).
-function DeletionProgressBar({ label, className }: { label: string; className?: string }) {
-  const progress = useAppStore((s) => s.deletionProgress)
-  const row = `flex h-6 min-w-0 items-center justify-between gap-2 rounded-md px-2 text-xs${className ? ` ${className}` : ''}`
-  if (!progress || progress.total <= 0) {
-    return <ProgressFill label={label} indeterminate className={row} />
-  }
-  return <ProgressFill label={label} value={progress.completed} max={progress.total} className={row}>
-    <span className="shrink-0 tabular-nums">{progress.completed} of {progress.total} removed</span>
-    {progress.currentLabel && <span className="truncate" style={{ color: 'var(--text-3)' }}>{progress.currentLabel}</span>}
-  </ProgressFill>
 }
 
 interface WorkspaceFolderRecoveryModalProps {
@@ -2022,7 +2055,7 @@ function WorkspaceFolderRecoveryModal({
                           <strong className="truncate" style={{ color: 'var(--text)' }}>{group.title}</strong>
                           <span className="shrink-0" style={{ color: 'var(--text-3)' }}>{group.existingFolderId ? 'Use existing' : 'Create'} · {group.chatIds.length}</span>
                         </div>
-						<div className="mt-1 truncate text-[11px]" title={group.directory} style={{ color: 'var(--text-3)' }}>
+						<div className="mt-1 truncate text-xs" title={group.directory} style={{ color: 'var(--text-3)' }}>
 						  {group.directory} · {executionHosts.find((host) => host.id === (group.executionHostId || 'local'))?.label || group.executionHostId || 'This computer'}
 						</div>
                       </div>
@@ -2042,7 +2075,7 @@ function WorkspaceFolderRecoveryModal({
                       <div key={section.title} className="rounded-md px-3 py-2" style={{ background: 'var(--surface-up)', border: '1px solid var(--border)' }}>
                         <div className="text-xs font-medium" style={{ color: 'var(--text-2)' }}>{section.title} · {section.chats.length}</div>
                         {section.chats.map((chat) => (
-                          <div key={chat.id} className="mt-1 min-w-0 text-[11px]" style={{ color: 'var(--text-3)' }}>
+                          <div key={chat.id} className="mt-1 min-w-0 text-xs" style={{ color: 'var(--text-3)' }}>
                             <span style={{ color: 'var(--text-2)' }}>{chat.title}</span>
                             {chat.directory && <span className="block truncate" title={chat.directory}>{chat.directory}</span>}
                             <span className="block">{chat.reason}</span>
@@ -2150,7 +2183,7 @@ const FolderRow = memo(function FolderRow({
   const [menuPos, setMenuPos] = useState<{ x: number; y: number } | null>(null)
   const menuRef = useRef<HTMLDivElement>(null)
   const menuTriggerRef = useRef<HTMLButtonElement>(null)
-  const shouldLimitSessions = !isCompanionContext() && !isSearching && sessionIds.length > VISIBLE_SESSION_LIMIT
+  const shouldLimitSessions = !isSearching && sessionIds.length > VISIBLE_SESSION_LIMIT
   const visibleSessionIds = shouldLimitSessions && !showAllSessions
     ? sessionIds.slice(0, VISIBLE_SESSION_LIMIT)
     : sessionIds
@@ -2188,13 +2221,12 @@ const FolderRow = memo(function FolderRow({
       <div
         className="relative group"
         onContextMenu={(event) => {
-          if (isCompanionContext()) { event.preventDefault(); event.stopPropagation(); return }
           event.preventDefault()
           event.stopPropagation()
           setMenuPos({ x: event.clientX, y: event.clientY })
         }}
       >
-      <Tooltip label={isCompanionContext() ? undefined : 'Shift-click to select workspaces'}>
+      <Tooltip label="Shift-click to select workspaces">
       <div
         data-testid={`folder-header-${folder.id}`}
         data-workspace-id={folder.id}
@@ -2229,11 +2261,11 @@ const FolderRow = memo(function FolderRow({
         ) : (
           <PaneColorIcon Icon={FolderIcon} colors={hiddenPaneColors} testId={`folder-icon-${folder.id}`} />
         )} />}
-        <span className="font-semibold truncate flex-1" style={{ fontSize: 13 }}>
+        <span className="flex-1 truncate text-base font-semibold">
           {folder.name}
         </span>
         <Tooltip label={machineLabel}>
-          <span data-testid={`workspace-machine-${folder.id}`} role="img" aria-label={machineLabel} className="inline-flex shrink-0 items-center justify-center" style={{ width: 16, height: 16, color: 'var(--text-3)', fontSize: 13 }}>
+          <span data-testid={`workspace-machine-${folder.id}`} role="img" aria-label={machineLabel} className="inline-flex shrink-0 items-center justify-center" style={{ width: 16, height: 16, color: 'var(--text-3)' }}>
             {machineKind === 'remote'
               ? <Server size={13} aria-hidden />
               : <Monitor size={13} aria-hidden />}
@@ -2252,8 +2284,8 @@ const FolderRow = memo(function FolderRow({
         )}
         {/* Count */}
         <span
-          className="text-xs flex-shrink-0 rounded px-1 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 transition-opacity duration-100"
-          style={{ fontSize: 10, background: 'var(--surface-high)', color: 'var(--text-3)' }}
+          className="text-xs flex-shrink-0 rounded-sm px-1 group-hover:opacity-0 group-has-[:focus-visible]:opacity-0 transition-opacity duration-100"
+          style={{ background: 'var(--surface-high)', color: 'var(--text-3)' }}
         >
           {sessionIds.length}
         </span>
@@ -2263,7 +2295,7 @@ const FolderRow = memo(function FolderRow({
         <div
           className={`absolute inset-y-0 right-3 flex items-center transition-opacity duration-100 ${menuPos ? 'opacity-100' : 'opacity-0 group-hover:opacity-100 group-has-[:focus-visible]:opacity-100'}`}
         >
-          {!isCompanionContext() && <IconButton
+          <IconButton
               ref={menuTriggerRef}
               size="sm"
               label={`Actions for ${folder.name}`}
@@ -2279,7 +2311,7 @@ const FolderRow = memo(function FolderRow({
                 const r = e.currentTarget.getBoundingClientRect()
                 setMenuPos({ x: r.right - 1 - 168, y: r.bottom + 3 })
               }}
-            />}
+            />
         </div>
       </div>
 
@@ -2292,12 +2324,9 @@ const FolderRow = memo(function FolderRow({
           role="menu"
           aria-label={`${folder.name} actions`}
           onRequestClose={() => setMenuPos(null)}
-          className="fixed z-50 rounded-md py-1 animate-fade-in"
           style={{
             minWidth: 168,
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border-bright)',
-            boxShadow: 'var(--elev-2)',
+            maxWidth: 280
           }}
           onClick={(e) => e.stopPropagation()}
         >
@@ -2305,58 +2334,41 @@ const FolderRow = memo(function FolderRow({
             <SingleOnlyMenuItem noun="workspace" icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" />
             <CollectionMenuItems target={folder.id} label={folder.name} targets={selectionTargets} onAdded={() => setMenuPos(null)} />
             <SingleOnlyMenuItem noun="workspace" icon={<RefreshCw size={14} aria-hidden />} label="Review chats" />
-            <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} workspaces`} onClick={() => { setMenuPos(null); iconPicker.open('workspace', selectionTargets, `${selectionTargets.length} workspaces`) }} />
+            <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label={`Change icon for ${selectionTargets.length} workspaces`} onClick={() => { setMenuPos(null); iconPicker.open('workspace', selectionTargets, `${selectionTargets.length} workspaces`) }} />
             <SingleOnlyMenuItem noun="workspace" icon={<Monitor size={14} aria-hidden />} label="Change host icon" />
-            <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename folder" />
+            <SingleOnlyMenuItem noun="workspace" icon={<Pencil size={14} aria-hidden />} label="Rename" />
+            <MenuDivider />
             <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={`Delete ${selectionTargets.length} workspaces…`} danger onClick={() => { setMenuPos(null); onDelete() }} />
           </> : <>
-          <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label="New chat" onClick={() => { setMenuPos(null); onCreateChat() }} />
+          <FolderMenuItem icon={<MessageSquarePlus size={14} aria-hidden />} label={`New chat in ${folder.name}`} onClick={() => { setMenuPos(null); onCreateChat() }} />
+          {(folder.executionHostId || 'local') === 'local' && <FolderMenuItem icon={<SlidersHorizontal size={14} aria-hidden />} label="New chat with options…" onClick={() => { setMenuPos(null); useAppStore.getState().setNewChatModalOpen(true, folder.id) }} />}
           <CollectionMenuItems target={folder.id} label={folder.name} onAdded={() => setMenuPos(null)} />
-          {!isCompanionContext() && <FolderMenuItem icon={<RefreshCw size={14} aria-hidden />} label="Review chats" onClick={() => { setMenuPos(null); onRescan() }} />}
-          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Change workspace icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
+          <FolderMenuItem icon={<RefreshCw size={14} aria-hidden />} label="Review chats" onClick={() => { setMenuPos(null); onRescan() }} />
+          <FolderMenuItem icon={<SmilePlus size={14} aria-hidden />} label="Change icon" onClick={() => { setMenuPos(null); iconPicker.open('workspace', folder.id, folder.name) }} />
           <FolderMenuItem icon={<Monitor size={14} aria-hidden />} label="Change host icon" onClick={() => { setMenuPos(null); iconPicker.open('host', host?.id || 'local', host?.label || 'This computer') }} />
-          {!isCompanionContext() && <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename folder" onClick={() => { setMenuPos(null); onStartRename() }} />}
-          {!isCompanionContext() && <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label={selected ? 'Delete selected workspace' : 'Delete folder'} danger onClick={() => { setMenuPos(null); onDelete() }} />}
+          <FolderMenuItem icon={<Pencil size={14} aria-hidden />} label="Rename" onClick={() => { setMenuPos(null); onStartRename() }} />
+          <MenuDivider />
+          <FolderMenuItem icon={<Trash2 size={14} aria-hidden />} label="Delete" danger onClick={() => { setMenuPos(null); onDelete() }} />
           </>}
         </ViewportMenu>
       )}
 
       {isEditing && (
         <div
-          className="mx-3 mb-2 rounded-md p-2 space-y-2"
-          style={{
-            background: 'var(--surface-up)',
-            border: '1px solid var(--border)',
-          }}
+          className="uam-inline-form uam-reveal mx-3 mb-2"
         >
-          <label className="grid gap-1 text-[11px] font-medium" style={{ color: 'var(--text-2)' }}>
+          <div className="uam-inline-form__title">Edit workspace</div>
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
             Runs on
             <input
               aria-label="Workspace computer"
               value={machineLabel.replace(/^Runs on /, '')}
               readOnly
-              className="w-full rounded px-2 py-1 text-xs outline-none"
-              style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', fontFamily: 'inherit' }}
+              className="uam-field w-full"
             />
           </label>
-          <label className="grid gap-1 text-[11px] font-medium" style={{ color: 'var(--text-2)' }}>
-            Name
-            <input
-              autoFocus
-              aria-label="Workspace name"
-              value={editFolderName}
-              onChange={(e) => onEditNameChange(e.target.value)}
-              onKeyDown={(e) => {
-                if (e.key === 'Enter') onCommitRename()
-                if (e.key === 'Escape') onCancelEdit()
-              }}
-              placeholder="Folder name"
-              className="w-full rounded px-2 py-1 text-xs outline-none"
-              style={{ background: 'var(--surface)', border: '1px solid var(--border)', color: 'var(--text)', fontFamily: 'inherit' }}
-            />
-          </label>
-          <label className="grid gap-1 text-[11px] font-medium" style={{ color: 'var(--text-2)' }}>
-            Directory
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
+            Folder
           <div className="flex items-center gap-2">
             <input
               aria-label="Workspace directory"
@@ -2368,22 +2380,31 @@ const FolderRow = memo(function FolderRow({
                 if (e.key === 'Escape') onCancelEdit()
               }}
               placeholder="Workspace directory"
-              className="w-full flex-1 rounded px-2 py-1 text-xs outline-none"
-              style={{
-                background: 'var(--surface)',
-                border: '1px solid var(--border)',
-                color: 'var(--text)',
-                fontFamily: 'inherit',
-              }}
+              className="uam-field min-w-0 flex-1"
             />
 			{machineKind === 'local' && <Button variant="secondary" size="sm" onClick={onChooseDirectory}>
 			  Browse
 			</Button>}
           </div>
           </label>
-          <div className="flex items-center justify-end gap-2">
+          <label className="grid gap-1 text-xs font-medium" style={{ color: 'var(--text-2)' }}>
+            Name
+            <input
+              autoFocus
+              aria-label="Workspace name"
+              value={editFolderName}
+              onChange={(e) => onEditNameChange(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') onCommitRename()
+                if (e.key === 'Escape') onCancelEdit()
+              }}
+              placeholder="Folder name"
+              className="uam-field w-full"
+            />
+          </label>
+          <div className="uam-inline-form__actions">
             <Button
-              variant="ghost"
+              variant="secondary"
               size="sm"
               onClick={onCancelEdit}
             >
@@ -2412,7 +2433,7 @@ const FolderRow = memo(function FolderRow({
           {shouldShowSessions && (
             <div className="uam-folder-expand-glide pl-3.5">
               {sessionIds.length === 0 ? (
-                <div className="px-4 py-0.5 text-xs" style={{ color: 'var(--text-3)', opacity: 0.5, fontSize: 11 }}>
+                <div className="px-4 py-0.5 text-xs" style={{ color: 'var(--text-3)' }}>
                   Empty
                 </div>
               ) : (

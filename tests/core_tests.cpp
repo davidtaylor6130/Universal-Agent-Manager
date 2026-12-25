@@ -1727,7 +1727,8 @@ int main(int argc, char** argv)
 			if (divergences != expected)
 				throw uam_test::TestFailure("state pushes reused " + std::to_string(divergences) +
 				    " cached value(s) that no longer matched their source; expected " + std::to_string(expected));
-			std::cout << "[PASS] " << test.name << '\n';
+			// Flushed so a later crash cannot lose the result: scripts/run_native_tests.py then knows the crash came after it.
+			std::cout << "[PASS] " << test.name << '\n' << std::flush;
 		}
 		catch (const std::exception& ex)
 		{

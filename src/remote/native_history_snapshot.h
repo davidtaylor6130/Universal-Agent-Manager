@@ -10,6 +10,7 @@
 #include "common/utils/string_utils.h"
 
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -78,6 +79,24 @@ namespace uam::remote::native_history
 		const auto field = value.find(key);
 		return field != value.end() && field->is_string() ? field->get<std::string>() : std::string{};
 	}
+	// Claude Code files a session under its workspace path with every character but ASCII letters and digits replaced by
+	// a dash. It counts UTF-16 code units, so an accented letter is one dash and an emoji is two, whatever their UTF-8 size.
+	inline std::string ClaudeProjectName(std::string_view workspace)
+	{
+		std::string name;
+		for (std::size_t index = 0; index < workspace.size();)
+		{
+			const unsigned char lead = static_cast<unsigned char>(workspace[index++]);
+			if (strings::IsAsciiAlnum(lead)) { name.push_back(static_cast<char>(lead)); continue; }
+			name.push_back('-');
+			std::size_t trailing = lead >= 0xF0 && lead < 0xF8 ? 3 : lead >= 0xE0 && lead < 0xF0 ? 2 : lead >= 0xC2 && lead < 0xE0 ? 1 : 0;
+			if (trailing == 3) name.push_back('-');
+			for (; trailing > 0 && index < workspace.size() && (static_cast<unsigned char>(workspace[index]) & 0xC0) == 0x80; --trailing) ++index;
+		}
+		return name;
+	}
+	// Claude records its current folder on every row and keeps the session where it began, even after a later cd.
+	// The first conversation row naming a folder therefore proves the workspace; every row must still name this session.
 	inline bool ClaudeIdentity(const std::string& text, const std::string& id, const std::string& workspace, std::string& recorded)
 	{
 		std::istringstream input(text);
@@ -94,7 +113,7 @@ namespace uam::remote::native_history
 			if (type != "user" && type != "assistant") continue;
 			conversation = true;
 			const std::string cwd = String(row, "cwd");
-			if (!cwd.empty())
+			if (!cwd.empty() && recorded.empty())
 			{
 				if (!SameWorkspace(cwd, workspace)) return false;
 				recorded = cwd;
@@ -121,6 +140,7 @@ namespace uam::remote::native_history
 		}
 		return false;
 	}
+	// As ClaudeIdentity: a sub-agent that starts in the parent's workspace stays its child after a later cd.
 	inline bool ClaudeChildIdentity(const std::string& text, const std::string& parent, const std::string& agent, const std::string& workspace)
 	{
 		std::istringstream input(text);
@@ -138,7 +158,7 @@ namespace uam::remote::native_history
 			    !row.contains("isSidechain") || !row["isSidechain"].is_boolean() || !row["isSidechain"].get<bool>()) return false;
 			conversation = true;
 			const std::string cwd = String(row, "cwd");
-			if (!cwd.empty()) { if (!SameWorkspace(cwd, workspace)) return false; owned_workspace = true; }
+			if (!cwd.empty() && !owned_workspace) { if (!SameWorkspace(cwd, workspace)) return false; owned_workspace = true; }
 		}
 		return conversation && owned_workspace;
 	}
@@ -329,6 +349,7 @@ namespace uam::remote::native_history
 	struct SessionListing
 	{
 		std::vector<std::string> session_ids;
+		std::vector<std::int64_t> changed_at; // Each session file's last write in epoch seconds; 0 when it is unknown.
 		bool truncated = false;
 	};
 	// Reads one line of at most `limit` bytes; a longer line is consumed to its end and reported as too long.
@@ -395,11 +416,7 @@ namespace uam::remote::native_history
 		if (provider == uam::provider_ids::kClaudeCli)
 		{
 			if (!home || !home->is_absolute()) return false;
-			// Claude Code files a session under its workspace path with every non-alphanumeric character replaced.
-			std::string encoded = workspace;
-			for (char& character : encoded)
-				if (!strings::IsAsciiAlnum(static_cast<unsigned char>(character))) character = '-';
-			const auto directory = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects" / encoded;
+			const auto directory = env::GetTrimmedPath("CLAUDE_CONFIG_DIR").value_or(*home / ".claude") / "projects" / ClaudeProjectName(workspace);
 			std::error_code scan_error;
 			for (std::filesystem::directory_iterator file(directory, scan_error), end; !scan_error && file != end && !result.truncated; file.increment(scan_error))
 			{
@@ -490,7 +507,14 @@ namespace uam::remote::native_history
 		if (stop_token.stop_requested()) return false;
 		std::ranges::sort(found, [](const Found& left, const Found& right) { return left.changed != right.changed ? left.changed > right.changed : left.id < right.id; });
 		if (found.size() > kMaxListedSessions) { found.resize(kMaxListedSessions); result.truncated = true; }
-		for (Found& row : found) result.session_ids.push_back(std::move(row.id));
+		// Every supported compiler can take the age of a file; not all convert a file time to a calendar time.
+		const auto file_now = std::filesystem::file_time_type::clock::now();
+		const auto now = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch());
+		for (Found& row : found)
+		{
+			result.session_ids.push_back(std::move(row.id));
+			result.changed_at.push_back(row.changed == std::filesystem::file_time_type{} ? 0 : (now - std::chrono::floor<std::chrono::seconds>(file_now - row.changed)).count());
+		}
 		error.clear();
 		return true;
 	}

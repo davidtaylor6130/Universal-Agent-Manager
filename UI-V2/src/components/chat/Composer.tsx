@@ -1,9 +1,8 @@
 import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
-import { isCompanionContext } from '../../ipc/cefBridge'
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
 import { KeyboardEvent as ReactKeyboardEvent, RefObject, type ReactNode, type CSSProperties, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
-import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Target, ClipboardList, Cpu, Brain, ShieldAlert, ShieldCheck, Sparkles, Mic, MousePointer2, Square, Paperclip, ChevronRight, CornerUpRight, ListPlus } from 'lucide-react'
+import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Target, ClipboardList, Cpu, Brain, ShieldAlert, ShieldCheck, Sparkles, Mic, MousePointer2, Square, Paperclip, ChevronRight, CornerUpRight, History, ListPlus } from 'lucide-react'
 import { useAppStore, type AcpBinding, type AcpConfigOption } from '../../store/useAppStore'
 import type { Provider } from '../../types/provider'
 import {
@@ -26,7 +25,7 @@ import {
 } from './modelOptions'
 import { Button, IconButton, MenuSelect, Switch, Tooltip, ViewportMenu } from '../ui'
 import { ProviderAllowanceIndicator } from './ProviderAllowanceIndicator'
-import { MEMORY_LEVEL_OPTIONS, type MemoryLevel } from '../../types/memory'
+import { MEMORY_LEVEL_OPTIONS, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { ModelPickerContent } from './ModelPickerContent'
 import { CopilotAutoRoutingControl } from './CopilotAutoRoutingControl'
@@ -40,7 +39,7 @@ export const PERMISSION_MODES = [
   { id: 'default', name: 'Default', description: 'Ask before commands and file changes.' },
   { id: 'acceptEdits', name: 'Accept edits', description: 'Automatically approve workspace file edits.' },
   { id: 'yolo', name: 'YOLO', description: 'Automatically approve commands and file changes.' },
-  { id: 'aiReview', name: 'AI review', description: 'Ask a configured isolated reviewer; failures and uncertainty come back to you.' },
+  { id: 'aiReview', name: 'AI review', description: 'Ask an isolated reviewer; failures and uncertainty come back to you.' },
 ] as const
 
 export type CommandSafetyTier = 'off' | 'acceptEdits' | 'aiReview' | 'yolo'
@@ -59,11 +58,12 @@ export function acpRuntimeBlocksControlChanges(acp?: AcpBinding | null): boolean
   )
 }
 
-export function providerConfigVariantOptions(acp: AcpBinding | undefined, providerId: string): AcpConfigOption[] {
+/** The chat's own choice reads as current even before its session starts; a value this model does not offer leaves the provider's. */
+export function providerConfigVariantOptions(acp: AcpBinding | undefined, providerId: string, chosen?: Record<string, string>): AcpConfigOption[] {
   if (providerId !== OPENCODE_CLI_PROVIDER_ID) return []
   return (acp?.configOptions ?? []).filter((option) =>
     ['effort', 'thought_level'].includes(option.id.toLowerCase()) && option.options.length > 0
-  )
+  ).map((option) => option.options.some((choice) => choice.value === chosen?.[option.id]) ? { ...option, currentValue: chosen![option.id] } : option)
 }
 
 export function ComposerIcon({ name, size = 14 }: { name: ComposerIconName; size?: number }) {
@@ -151,17 +151,17 @@ export function ComposerAgentSelector({ agents, agentId, nextTurn, onSelectUamAg
     const element = agentRef.current
     const row = element?.parentElement
     if (!element || !row) return
-    const textarea = row.querySelector('textarea')
-    const followScroll = () => { element.style.transform = `translateY(${-(textarea?.scrollTop ?? 0)}px)` }
+    const input = row.querySelector('.uam-composer-input')
+    const followScroll = () => { element.style.transform = `translateY(${-(input?.scrollTop ?? 0)}px)` }
     followScroll()
-    textarea?.addEventListener('scroll', followScroll, { passive: true })
+    input?.addEventListener('scroll', followScroll, { passive: true })
     const measure = () => row.style.setProperty('--agent-prefix-width', `${element.getBoundingClientRect().width}px`)
     measure()
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure)
     observer?.observe(element)
     return () => {
       observer?.disconnect()
-      textarea?.removeEventListener('scroll', followScroll)
+      input?.removeEventListener('scroll', followScroll)
       row.style.removeProperty('--agent-prefix-width')
     }
   }, [agentId, agents])
@@ -199,6 +199,7 @@ export function ComposerToolbar({
   reviewerModelId,
   includeDefaultModel,
   reasoningEffort,
+  optionChoices,
   serviceTier,
   serviceTierExplicit,
   providerModeId,
@@ -213,6 +214,7 @@ export function ComposerToolbar({
   computerUseMode,
   computerUseAwaitingTarget,
   memoryLevel,
+  memoryLevelInForce,
   defaultMemoryLevel,
   smallModelMode,
   modelOpen,
@@ -231,6 +233,7 @@ export function ComposerToolbar({
   onSelectUamAgent,
   onSelectPermissionMode,
   onToggleComputerUseMode,
+  onOpenComputerUseHistory,
   onSelectMemoryLevel,
   onToggleSmallModelMode,
   goalArmed,
@@ -271,6 +274,8 @@ export function ComposerToolbar({
   reviewerModelId?: string
   includeDefaultModel?: boolean
   reasoningEffort?: string
+  /** Provider options the chat chose, such as OpenCode effort. */
+  optionChoices?: Record<string, string>
   serviceTier?: string
   serviceTierExplicit?: boolean
   providerModeId?: string
@@ -285,6 +290,8 @@ export function ComposerToolbar({
   computerUseMode: boolean
   computerUseAwaitingTarget: boolean
   memoryLevel: MemoryLevel
+  /** What the chosen level gives this chat now; only Default can differ. */
+  memoryLevelInForce: MemoryLevel
   defaultMemoryLevel: MemoryLevel
   smallModelMode: boolean
   modelOpen: boolean
@@ -303,6 +310,8 @@ export function ComposerToolbar({
   onSelectUamAgent: (agentId: string) => void
   onSelectPermissionMode: (modeId: string) => void
   onToggleComputerUseMode: () => void
+  /** Absent when this chat has no Computer Use history. */
+  onOpenComputerUseHistory?: () => void
   onSelectMemoryLevel: (level: MemoryLevel) => void
   onToggleSmallModelMode: () => void
   goalArmed: boolean
@@ -320,6 +329,7 @@ export function ComposerToolbar({
   dictationAvailable: boolean
   onToggleDictation: () => void
 }) {
+  const goalToggleId = useId()
   const modelVisibility = useAppStore((state) => state.providerChatDefaults[providerId])
   const caps = providerCapabilities(providerId, provider)
   const modelOptions = buildModelOptions(acp, modelId ?? '', provider, providerId, includeDefaultModel, modelVisibility)
@@ -337,9 +347,18 @@ export function ComposerToolbar({
     canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? reasoningEffort : reasoningEffortForModel(acp, currentModel.id, reasoningEffort, canonicalProviderId === COPILOT_CLI_PROVIDER_ID)
   )
   const currentSpeed = modelOptionFor(speedOptions, speedExplicit ? serviceTier : CODEX_SPEED_INHERIT_ID)
-  const variantOptions = providerConfigVariantOptions(acp, providerId)
+  const variantOptions = providerConfigVariantOptions(acp, providerId, optionChoices)
+  const variantMenuProps = (option: AcpConfigOption) => ({
+    label: option.name || option.id,
+    value: option.currentValue,
+    options: option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description })),
+    onChange: (value: string) => onSelectConfigOption(option.id, value),
+    disabled: modelDisabled,
+  })
   const goalPairLocked = featurePreference === 'uam' && smallModelMode && goalActive
   const modelDisabled = acpRuntimeBlocksControlChanges(acp) || goalPairLocked
+  // Nothing to choose then, so the mode is shown as text.
+  const onlyDefaultMode = providerModes.length === 1 && providerModes[0].id === 'default' && (providerModeId ?? 'default') === 'default'
   const architectModelsInOptions = featurePreference === 'uam' && smallModelMode
   const selectorDisabled = architectModelsInOptions || (modelDisabled && !canChangeProvider)
   const modelBlockReason = architectModelsInOptions ? 'Worker model is managed in Options'
@@ -394,7 +413,6 @@ export function ComposerToolbar({
   const modelTriggerRef = useRef<HTMLButtonElement>(null)
   const modelWasOpenRef = useRef(false)
   const modelListId = useId()
-  const goalToggleId = useId()
   const computerUseToggleId = useId()
   const architectToggleId = useId()
 
@@ -422,12 +440,12 @@ export function ComposerToolbar({
   }, [optionsOpen])
   const chipStyle = {
     height: 26,
-    borderRadius: 6,
+    borderRadius: 'var(--r-sm)',
     border: '1px solid transparent',
     background: 'color-mix(in srgb, var(--surface-up) 72%, transparent)',
     color: 'var(--text-2)',
   }
-  const memoryOn = memoryLevel !== 'off'
+  const memoryOn = memoryLevelInForce !== 'off'
   // Turning memory back on uses the default level; a default of "off" falls back to Strict.
   const memoryRestoreLevel: MemoryLevel = defaultMemoryLevel === 'off' ? 'strict' : defaultMemoryLevel
   const iconChipStyle = {
@@ -444,7 +462,7 @@ export function ComposerToolbar({
         color: 'var(--text-2)',
       }}
     >
-      <div ref={optionsRef} className="relative shrink-0" style={isCompanionContext() ? { display: 'none' } : undefined}>
+      <div ref={optionsRef} className="relative shrink-0">
         <IconButton
           ref={optionsTriggerRef}
           icon={<Plus size={16} aria-hidden />}
@@ -473,21 +491,19 @@ export function ComposerToolbar({
             onRequestClose={() => setOptionsOpen(false)}
             className="uam-cmenu"
           >
-            {!isCompanionContext() && <>
-              {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
-              <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onAttachFile() }}>
-                <Paperclip size={15} aria-hidden className="uam-cmenu__icon" />
-                <span className="uam-cmenu__text"><span>Attach files</span></span>
-              </button>
-              {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
-              <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onOpenMarkdownStore() }}>
-                <span className="uam-cmenu__icon"><ComposerIcon name="markdown" /></span>
-                <span className="uam-cmenu__text"><span>Skills</span></span>
-                <ChevronRight size={14} aria-hidden className="uam-cmenu__trail" />
-              </button>
-              <div className="uam-cmenu__divider" />
-            </>}
-            <div className="uam-cmenu__section">Modes</div>
+            {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
+            <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onAttachFile() }}>
+              <Paperclip size={15} aria-hidden className="uam-cmenu__icon" />
+              <span className="uam-cmenu__text"><span>Attach files</span></span>
+            </button>
+            {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
+            <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onOpenMarkdownStore() }}>
+              <span className="uam-cmenu__icon"><ComposerIcon name="markdown" /></span>
+              <span className="uam-cmenu__text"><span>Skills</span></span>
+              <ChevronRight size={14} aria-hidden className="uam-cmenu__trail" />
+            </button>
+            <div className="uam-cmenu__divider" />
+            <div className="uam-label uam-cmenu__section">Modes</div>
             <ComposerToggleRow
               id={goalToggleId}
               icon={<Target size={15} aria-hidden className="uam-cmenu__icon" style={{ color: goalActive || goalArmed ? 'var(--purple)' : undefined }} />}
@@ -496,13 +512,18 @@ export function ComposerToolbar({
               disabled={modelDisabled}
               onChange={() => { setOptionsOpen(false); onToggleGoal() }}
             />
-            {COMPUTER_USE_ENABLED && !isCompanionContext() && <ComposerToggleRow
+            {COMPUTER_USE_ENABLED && <ComposerToggleRow
               id={computerUseToggleId}
               icon={<MousePointer2 size={15} aria-hidden className="uam-cmenu__icon" style={{ color: computerUseMode ? 'var(--accent)' : undefined }} />}
               label="Computer use…"
               checked={computerUseMode}
               onChange={() => { setOptionsOpen(false); onToggleComputerUseMode() }}
             />}
+            {/* ui: raw button kept — uam-cmenu__item row look and classes; MenuItem would swap them for uam-menu-item */}
+            {COMPUTER_USE_ENABLED && onOpenComputerUseHistory && <button type="button" role="menuitem" className="uam-cmenu__item" onClick={() => { setOptionsOpen(false); onOpenComputerUseHistory() }}>
+              <History size={15} aria-hidden className="uam-cmenu__icon" />
+              <span className="uam-cmenu__text"><span>Computer use history</span></span>
+            </button>}
             {featurePreference === 'uam' && <ComposerToggleRow
               id={architectToggleId}
               title="Plan first, then run and review one verified step at a time"
@@ -535,7 +556,7 @@ export function ComposerToolbar({
               </div>
             </>}
             <div className="uam-cmenu__divider" />
-            <div className="uam-cmenu__section">Chat settings</div>
+            <div className="uam-label uam-cmenu__section">Chat settings</div>
             {hasReasoningEffort && (
               <div className="uam-cmenu__setting">
                 <span>Reasoning</span>
@@ -565,13 +586,7 @@ export function ComposerToolbar({
             {variantOptions.map((option) => (
               <div key={option.id} className="uam-cmenu__setting">
                 <span className="truncate">{option.name || option.id}</span>
-                <MenuSelect
-                  label={option.name || option.id}
-                  value={option.currentValue}
-                  options={option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description }))}
-                  onChange={(value) => onSelectConfigOption(option.id, value)}
-                  disabled={modelDisabled}
-                />
+                <MenuSelect {...variantMenuProps(option)} />
               </div>
             ))}
             {featurePreference === 'uam' && (
@@ -585,7 +600,13 @@ export function ComposerToolbar({
                 />
               </div>
             )}
-            {featurePreference === 'provider' && providerModes.length > 0 && (
+            {featurePreference === 'provider' && providerModes.length > 0 && (onlyDefaultMode ? <>
+              <div className="uam-cmenu__setting">
+                <span>Mode</span>
+                <span>{providerModes[0].name}</span>
+              </div>
+              <p className="px-2 pb-1 text-xs" style={{ color: 'var(--text-3)' }}>This agent has no Plan mode.</p>
+            </> : (
               <div className="uam-cmenu__setting">
                 <span>Mode</span>
                 <MenuSelect
@@ -601,7 +622,7 @@ export function ComposerToolbar({
                   disabled={modelDisabled}
                 />
               </div>
-            )}
+            ))}
             <div className="uam-cmenu__setting">
               <span>Permissions</span>
               <MenuSelect
@@ -622,7 +643,11 @@ export function ComposerToolbar({
               <MenuSelect
                 label="Memory"
                 value={memoryLevel}
-                options={MEMORY_LEVEL_OPTIONS.map((option) => ({ value: option.id, label: option.label, description: option.detail }))}
+                options={MEMORY_LEVEL_OPTIONS.map((option) => ({
+                  value: option.id,
+                  label: option.id === 'default' && memoryLevel === 'default' ? `Default (${memoryLevelLabel(memoryLevelInForce)})` : option.label,
+                  description: option.detail,
+                }))}
                 onChange={(level) => onSelectMemoryLevel(level as MemoryLevel)}
                 disabled={memoryDisabled}
               />
@@ -641,7 +666,7 @@ export function ComposerToolbar({
           onClick={onToggleDictation}
           disabled={!dictationAvailable || dictationState === 'starting' || dictationState === 'stopping'}
           className="uam-composer-action uam-dictation-button flex h-[26px] min-w-0 flex-1 items-center justify-center gap-3 px-3 text-xs font-semibold animate-fade-in"
-          style={{ borderRadius: 6, opacity: !dictationAvailable || dictationState === 'starting' || dictationState === 'stopping' ? 0.55 : 1 }}
+          style={{ borderRadius: 'var(--r-sm)', opacity: !dictationAvailable || dictationState === 'starting' || dictationState === 'stopping' ? 0.55 : 1 }}
         >
           {dictationState === 'listening' ? (
             <span className="uam-dictation-listening-indicator uam-dictation-wave uam-dictation-wave--wide" aria-hidden>
@@ -656,7 +681,7 @@ export function ComposerToolbar({
       ) : <>
       <fieldset style={{ border: 0, padding: 0, margin: 0 }} className="animate-fade-in uam-composer-status-chips flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
         {goalArmed && <ActiveModeChip label="Goal: next message" compactLabel="Goal" icon={<Target size={12} aria-hidden style={{ color: 'var(--purple)' }} />} onClear={onToggleGoal} />}
-        {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUseAwaitingTarget ? 'Computer use: awaiting target approval' : 'Computer use'} compactLabel="Computer" icon={<MousePointer2 size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
+        {COMPUTER_USE_ENABLED && computerUseMode && <ActiveModeChip label={computerUseAwaitingTarget ? 'Computer use: asks before each app' : 'Computer use'} compactLabel="Computer" icon={<MousePointer2 size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={onToggleComputerUseMode} />}
         {featurePreference === 'provider' && providerPlanActive && <ComposerChoice label="Provider mode" chipLabel="Provider Plan" value={providerModeId ?? 'default'} icon={<ClipboardList size={12} aria-hidden />} options={providerModes.map((mode) => ({ value: mode.id, label: mode.name, description: mode.description }))} onChange={onSelectProviderMode} disabled={modelDisabled} />}
         <ComposerChoice
           label="Permissions"
@@ -680,18 +705,18 @@ export function ComposerToolbar({
           className="uam-composer-action inline-flex h-[26px] min-w-0 shrink-0 items-center gap-1.5 px-2 text-xs"
           style={{ ...chipStyle, color: memoryOn ? 'var(--text)' : 'var(--text-3)' }}
         >
-          <span>{memoryOn ? `Memory On · ${MEMORY_LEVEL_OPTIONS.find((option) => option.id === memoryLevel)?.label ?? memoryLevel}` : 'Memory Off'}</span>
+          <span>{memoryOn ? `Memory On · ${memoryLevelLabel(memoryLevelInForce)}` : 'Memory Off'}</span>
         </Button></Tooltip>
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
         {hasReasoningEffort && <ComposerChoice label="Reasoning" chipLabel={`Reasoning: ${currentReasoning.label}`} value={currentReasoning.id} icon={<Cpu size={12} aria-hidden />} options={reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled }))} onChange={onSelectReasoning} disabled={modelDisabled} />}
-        {variantOptions.map((option) => <ComposerChoice key={option.id} label={option.name || option.id} value={option.currentValue} icon={<Cpu size={12} aria-hidden />} options={option.options.map((choice) => ({ value: choice.value, label: choice.name || choice.value, description: choice.description }))} onChange={(value) => onSelectConfigOption(option.id, value)} disabled={modelDisabled} />)}
+        {variantOptions.map((option) => <ComposerChoice key={option.id} {...variantMenuProps(option)} icon={<Cpu size={12} aria-hidden />} />)}
         {speedExplicit && <ComposerChoice label="Speed" chipLabel={`Speed: ${currentSpeed.label}`} value={currentSpeed.id} icon={<Sparkles size={12} aria-hidden />} options={speedOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))} onChange={onSelectSpeed} disabled={modelDisabled} />}
 
       </fieldset>
       <div className="flex shrink-0 items-center gap-2">
         {draftPending && <Tooltip label="You have unsent text in the composer"><span data-draft-indicator className="text-xs" style={{ color: 'var(--text-3)' }}>Draft</span></Tooltip>}
-        <ProviderAllowanceIndicator providerId={providerId} sourceProviderId={acp?.providerId} rateLimits={acp?.providerUsage?.rateLimits} running={Boolean(acp?.running)} />
+        <ProviderAllowanceIndicator providerId={providerId} executionHostId={executionHostId || 'local'} processing={running} sourceProviderId={acp?.providerId} rateLimits={acp?.providerUsage?.rateLimits} running={Boolean(acp?.running)} />
         <div ref={modelMenuRef} className="relative">
           <Tooltip label={selectorDisabled ? undefined : `Model · ${providerName} · ${currentModel.label} · ${runtimeStatusLabel}`}><Button
             ref={modelTriggerRef}
@@ -711,7 +736,7 @@ export function ComposerToolbar({
             className="uam-provider-model-trigger uam-composer-action inline-flex min-w-0 max-w-[150px] items-center gap-1.5 px-2"
             style={{
               ...chipStyle,
-              borderRadius: 6,
+              borderRadius: 'var(--r-sm)',
               color: modelOpen ? 'var(--text)' : 'var(--text-2)',
               background: modelOpen ? 'var(--surface-high)' : chipStyle.background,
               opacity: selectorDisabled ? 0.55 : 1,
@@ -731,11 +756,7 @@ export function ComposerToolbar({
               className="uam-composer-model-popover"
               style={{
                 width: 360,
-                border: '1px solid var(--border-bright)',
-                borderRadius: 8,
-                background: 'var(--surface)',
-                boxShadow: 'var(--elev-3)',
-                padding: 0,
+                padding: 0
               }}
             >
               <ModelPickerContent
@@ -762,7 +783,6 @@ export function ComposerToolbar({
         <IconButton
           icon={<Mic size={15} aria-hidden />}
           label={dictationLabel}
-          tooltip={isCompanionContext() ? `${dictationLabel} · or use your keyboard microphone` : undefined}
           size="sm"
           aria-pressed="false"
           data-dictation-state="idle"
@@ -770,7 +790,7 @@ export function ComposerToolbar({
           disabled={!dictationAvailable}
           disabledReason={dictationAvailable ? undefined : 'Dictation requires the desktop app'}
           className="uam-composer-action uam-composer-secondary-control uam-dictation-button h-[26px] w-[26px] text-xs font-semibold inline-flex items-center justify-center p-0"
-          style={{ borderRadius: 6, opacity: dictationAvailable ? 1 : 0.55 }}
+          style={{ borderRadius: 'var(--r-sm)', opacity: dictationAvailable ? 1 : 0.55 }}
         />
       </div>
       </>}
@@ -787,10 +807,10 @@ export function ComposerToolbar({
           data-state={alternateSendAvailable ? 'open' : 'closed'}
           onClick={onSendAlternate}
           className="uam-composer-action uam-composer-secondary-control uam-composer-alternate-send h-[26px] w-[26px] shrink-0 inline-flex items-center justify-center p-0"
-          style={{ borderRadius: 6 }}
+          style={{ borderRadius: 'var(--r-sm)' }}
         />}
         {running && !editing && (holdSend || !canSend) && (
-          <IconButton title="Cancel turn" icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" tooltip={false} onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 8, border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
+          <IconButton icon={<Square size={11} fill="currentColor" aria-hidden />} label="Cancel turn" onClick={onCancelTurn} className="uam-composer-action h-8 w-8 shrink-0 text-xs font-semibold inline-flex items-center justify-center" style={{ width: 32, height: 32, borderRadius: 'var(--r-md)', border: '1px solid color-mix(in srgb, var(--red) 46%, var(--border-bright))', background: 'color-mix(in srgb, var(--red) 14%, var(--surface))', color: 'var(--red)' }} />
         )}
         {(holdSend || editing || !running || canSend) && <ComposerSendButton canSend={canSend} running={running} editing={editing} steer={steerByDefault} label={sendLabel ?? (steerByDefault ? steerLabel : undefined)} title={sendTitle ?? (steerByDefault ? `${steerLabel}: ${steerDetail}` : undefined)} />}
     </div>
@@ -812,7 +832,7 @@ export function ComposerSendButton({ canSend, running = false, editing = false, 
       style={{
         width: 32,
         height: 32,
-        borderRadius: 8,
+        borderRadius: 'var(--r-md)',
         border: '1px solid color-mix(in srgb, var(--accent) 64%, var(--border-bright))',
         background: canSend ? 'var(--accent)' : 'var(--surface-up)',
         color: canSend ? 'var(--on-accent)' : 'var(--text-3)',

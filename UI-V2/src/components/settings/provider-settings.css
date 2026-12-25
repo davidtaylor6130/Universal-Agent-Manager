@@ -6,20 +6,15 @@
   color: var(--text-3);
 }
 
-.uam-prov-label {
-  font-size: var(--fs-xs);
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--text-3);
-}
 
 .uam-prov-card {
   border: 1px solid var(--border);
-  border-radius: var(--r-md);
+  border-radius: var(--r-lg);
   background: var(--surface);
   overflow: hidden;
 }
+
+.uam-prov-card :is(th, td):first-child { padding-left: var(--sp-4); }
 
 .uam-prov-card tbody tr {
   transition: background var(--dur-fast) var(--ease-out-soft);
@@ -47,22 +42,10 @@
 }
 
 .uam-prov-status[data-tone='success'] { color: var(--success); }
-.uam-prov-status[data-tone='warning'] { color: var(--warning); }
-.uam-prov-status[data-tone='error'] { color: var(--error); }
+.uam-prov-status[data-tone='warning'] { color: var(--warning-text); }
+.uam-prov-status[data-tone='error'] { color: var(--error-text); }
 
 .uam-prov-card td:not(:first-child):not(:nth-child(2)), .uam-prov-card th:not(:first-child):not(:nth-child(2)) { text-align: center; }
-
-/* Shared warning tint for session banners. */
-.uam-prov-warning {
-  border-bottom: 1px solid color-mix(in srgb, var(--warning) 45%, var(--border));
-  background: color-mix(in srgb, var(--warning) 9%, var(--bg));
-  color: var(--text);
-}
-
-.uam-prov-warning__title {
-  color: var(--warning);
-  font-weight: 600;
-}
 
 /* Multiline MCP JSON / import editor. */
 .uam-prov-json {
@@ -113,11 +96,6 @@
 }
 
 /* Overview matrix: host segmented control, sticky provider column, availability glyphs. */
-.uam-prov-seg { display: inline-flex; padding: 2px; gap: 2px; border: 1px solid var(--border); border-radius: var(--r-md); background: var(--surface); }
-.uam-prov-seg__item { height: 24px; padding: 0 var(--sp-3); border-radius: var(--r-sm); font-size: var(--fs-sm); color: var(--text-2); transition: background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease); }
-.uam-prov-seg__item:hover { color: var(--text); background: var(--sidebar-item-hover); }
-.uam-prov-seg__item[aria-selected='true'] { color: var(--text); background: var(--surface-high); box-shadow: var(--elev-1); }
-.uam-prov-seg__item:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 .uam-prov-provider { display: flex; align-items: center; gap: var(--sp-2); text-align: left; min-width: 0; border-radius: var(--r-sm); }
 .uam-prov-provider:not(:disabled):hover .uam-prov-provider__name { color: var(--accent); }
 .uam-prov-provider__name { font-size: var(--fs-base); font-weight: 500; color: var(--text); transition: color var(--dur-fast) var(--ease); }
@@ -134,22 +112,7 @@
 .uam-prov-provider-cell { min-width: 168px; }
 .uam-prov-glyph-cell { width: 1%; text-align: center; }
 
-/* Legacy dialog shell kept only for settings/AutomationSchedules.tsx and AutomationSettings.tsx until they move to Dialog (#678 follow-up),
-   and the optional advanced disclosure inside a server row. */
-.uam-mcp-dialog {
-  display: grid;
-  gap: var(--sp-3);
-  width: min(560px, calc(100vw - 32px));
-  max-height: calc(100vh - 32px);
-  overflow-y: auto;
-  padding: var(--sp-5);
-  border: 1px solid var(--border-bright);
-  border-radius: var(--r-lg);
-  background: var(--surface);
-  color: var(--text);
-  box-shadow: var(--elev-3);
-}
-.uam-mcp-dialog:focus { outline: none; }
+/* The optional advanced disclosure inside a server row. */
 .uam-mcp-advanced > summary { color: var(--text-2); border-radius: var(--r-sm); }
 .uam-mcp-advanced > summary:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 
@@ -182,18 +145,12 @@
 .uam-prov-option__chevron { margin-left: auto; color: var(--text-3); transition: transform var(--dur-fast) var(--ease); }
 .uam-prov-option:hover .uam-prov-option__chevron { transform: translateX(2px); }
 
-/* Agent editor dialog: fixed header and footer, the fields scroll between them. */
-.uam-central-dialog { width: min(680px, calc(100vw - 32px)); padding: 0; gap: 0; overflow: hidden; grid-template-rows: auto minmax(0, 1fr) auto; }
-.uam-central-dialog__head { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-4) var(--sp-5); border-bottom: 1px solid var(--border); }
-.uam-central-dialog__body { display: grid; align-content: start; gap: var(--sp-3); min-height: 0; overflow-y: auto; padding: var(--sp-4) var(--sp-5); }
-.uam-central-dialog__foot { display: flex; align-items: center; justify-content: flex-end; gap: var(--sp-2); padding: var(--sp-3) var(--sp-5); border-top: 1px solid var(--border); }
-
 /* Scan current chats dialog: fixed head and foot, the candidate list scrolls. */
 .uam-scan-title-row { display: inline-flex; align-items: center; gap: var(--sp-2); flex-wrap: wrap; }
-.uam-scan-chip { padding: 0 var(--sp-2); border-radius: 999px; border: 1px solid var(--border); font-size: var(--fs-xs); font-weight: 400; line-height: 18px; color: var(--text-3); }
+.uam-scan-chip { padding: 0 var(--sp-2); border-radius: var(--r-full); border: 1px solid var(--border); font-size: var(--fs-xs); font-weight: 400; line-height: 18px; color: var(--text-3); }
 
 /* Overview matrix with many servers: one "MCP servers" count chip opens a popover with each switch. */
-.uam-prov-mcp-chip { display: inline-flex; align-items: center; gap: var(--sp-2); height: 24px; padding: 0 var(--sp-2); border: 1px solid var(--border); border-radius: 999px; background: var(--surface-up); font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
+.uam-prov-mcp-chip { display: inline-flex; align-items: center; gap: var(--sp-2); height: 24px; padding: 0 var(--sp-2); border: 1px solid var(--border); border-radius: var(--r-full); background: var(--surface-up); font-size: var(--fs-sm); color: var(--text-2); white-space: nowrap; transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease); }
 .uam-prov-mcp-chip:hover:not(:disabled), .uam-prov-mcp-chip[aria-expanded='true'] { background: var(--surface-high); border-color: var(--border-bright); color: var(--text); }
 .uam-prov-mcp-chip:focus-visible { outline: var(--focus-ring); outline-offset: var(--focus-offset); }
 .uam-prov-mcp-chip:disabled { opacity: .5; cursor: default; }
@@ -201,7 +158,7 @@
 .uam-prov-meter i { width: 4px; height: 10px; border-radius: 2px; background: var(--surface-high); }
 .uam-prov-meter i[data-state='on'] { background: var(--success); }
 .uam-prov-meter i[data-state='unknown'] { opacity: .4; }
-.uam-prov-pop { display: grid; gap: 2px; width: min(320px, calc(100vw - 16px)); padding: var(--sp-2); border: 1px solid var(--border-bright); border-radius: var(--r-md); background: var(--surface); box-shadow: var(--elev-3); animation: uam-prov-pop-in var(--dur-base) var(--ease-out-soft) both; }
+.uam-prov-pop { display: grid; gap: 2px; width: min(320px, calc(100vw - 16px)); padding: var(--sp-2); animation: uam-prov-pop-in var(--dur-base) var(--ease-out-soft) both; }
 .uam-prov-pop[data-state='closed'] { animation: uam-prov-pop-out var(--dur-exit) var(--ease) forwards; pointer-events: none; }
 .uam-prov-pop:focus { outline: none; }
 .uam-prov-pop__row { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); min-height: 32px; padding: 0 var(--sp-2); border-radius: var(--r-sm); }

@@ -2,15 +2,17 @@
 
 #include "common/memory/memory_library_store.h"
 #include "common/paths/path_utils.h"
+#include "remote/runner_protocol.h"
 #include <nlohmann/json.hpp>
 
 namespace uam::remote
 {
 	inline nlohmann::json EncodeMemoryEntry(const MemoryLibraryStore::Entry& entry)
 	{
-		return {{"id", entry.id}, {"title", entry.title}, {"category", entry.category}, {"scope", entry.scope},
+		// The file's own text, which may hold bytes that are not valid UTF-8.
+		return WithValidUtf8({{"id", entry.id}, {"title", entry.title}, {"category", entry.category}, {"scope", entry.scope},
 		    {"confidence", entry.confidence}, {"sourceChatId", entry.source_chat_id}, {"lastObserved", entry.last_observed},
-		    {"occurrenceCount", entry.occurrence_count}, {"preview", entry.preview}};
+		    {"occurrenceCount", entry.occurrence_count}, {"preview", entry.preview}});
 	}
 
 	inline bool DecodeMemoryEntry(const nlohmann::json& value, MemoryLibraryStore::Entry& entry)

@@ -1,3 +1,5 @@
+import { sessionById } from '../../utils/sessionIndex'
+import { listedSessions } from '../../utils/listedSessions'
 import { NativeConversation, SubagentPaneContent } from '../chat/SubagentPaneContent'
 import { SubagentHeader } from '../chat/SubagentTranscript'
 import { SubagentRouteStage, subagentStageKey } from './SubagentRouteStage'
@@ -9,9 +11,10 @@ import { Panel, PanelGroup, PanelResizeHandle } from 'react-resizable-panels'
 import { useAppStore } from '../../store/useAppStore'
 import { useShallow } from 'zustand/react/shallow'
 import { ChatView } from '../views/ChatView'
-import { isCefContext, isCompanionContext, sendToCEF } from '../../ipc/cefBridge'
+import { isCefContext, sendToCEF } from '../../ipc/cefBridge'
 import { Button, IconButton, Notice, SegmentedControl, StatusDot, Tooltip } from '../ui'
 import { shortcutLabel } from '../../utils/shortcuts'
+import { settleChatInputFocus } from '../../utils/activeInputFocus'
 import { reportAppFailure } from '../../utils/appFailure'
 import type { Session } from '../../types/session'
 import type { Message } from '../../types/message'
@@ -81,7 +84,7 @@ export function BootstrapStateNotice() {
   if (!error) return null
   return (
     <div className="px-2 pt-2">
-      <Notice tone="error" title="Startup state not loaded" dismissible={false} actions={<Button
+      <Notice tone="error" title="Startup state did not load" dismissible={false} actions={<Button
         size="sm"
         aria-label="Retry loading startup state"
         // aria-disabled, not disabled: a disabled button drops focus to body mid-retry.
@@ -119,7 +122,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
   // Display-only access to this already executable, actually linked child; never a runtime grant.
   const nativeFollowupAllowed = useAppStore(state => {
     if (!lineage) return false
-    const live = state.sessions.find(candidate => candidate.id === session.id)
+    const live = sessionById(state.sessions, session.id)
     if (!live || live.createdAt.getTime() !== session.createdAt.getTime() || !canExecuteNativeSubagent(live)) return false
     const parent = subagentParentFor(live, state.sessions)
     const renderedParent = subagentParentFor(session, state.sessions)
@@ -321,7 +324,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
           <span className="uam-chat-pane__title truncate text-sm font-semibold" style={{ color: 'var(--text)' }} title={session.name}>{session.name}</span>
           <span
             data-testid={`chat-workspace-${session.id}`}
-            className="uam-chat-pane__workspace flex min-w-0 gap-1 text-[10px] font-normal"
+            className="uam-chat-pane__workspace flex min-w-0 gap-1 text-xs font-normal"
             style={{ color: 'var(--text-3)' }}
             // A remote host is its own chip with its own tooltip, so the native title covers only what the chip does not.
             title={executionHostIsRemote ? undefined : workspaceDirectory ? `${workspaceDirectory} · ${executionHostLabel}` : executionHostLabel}
@@ -333,11 +336,7 @@ const ChatPane = memo(function ChatPane({ session, active, leafId, paneIndex, mu
         </div>
 
         <div
-          className="uam-chat-pane__view-switch flex items-center p-0.5 mr-2"
-          style={{
-            borderRadius: 6,
-            background: 'var(--surface-up)',
-          }}
+          className="uam-chat-pane__view-switch mr-2 flex items-center"
         >
           <SegmentedControl
             aria-label="Session view"
@@ -395,7 +394,7 @@ function SubagentPane({ parent, route, leafId, paneIndex, active, multiPane, onA
   parent: Session; route: SubagentRoute; leafId: string; paneIndex: number; active: boolean; multiPane: boolean
   onActivate: (leafId: string, sessionId?: string) => void; onBack: () => void
 }) {
-  const child = useAppStore(state => route.kind === 'native' ? state.sessions.find(candidate => candidate.id === route.chatId) : undefined)
+  const child = useAppStore(state => route.kind === 'native' ? sessionById(state.sessions, route.chatId) : undefined)
   const executable = child && canExecuteNativeSubagent(child) && subagentParentFor(child, useAppStore.getState().sessions)?.id === parent.id
   const selectedId = useAppStore(state => state.activeSessionId)
   useEffect(() => {
@@ -458,11 +457,12 @@ const EmptyPane = memo(function EmptyPane({ active, leafId, paneIndex, multiPane
 
 export function MainPanel() {
   const subagentNavigationVersion = useSyncExternalStore(subscribeSubagentNavigation, subagentNavigationRevision)
-  const sessions = useAppStore(useShallow((s) => s.sessions))
+  // Panes, routes and branch families follow the chat list; only the chats on screen follow every state patch.
+  const sessions = useAppStore((s) => listedSessions(s.sessions))
   const activeSessionId = useAppStore((s) => s.activeSessionId)
   const previousActiveSessionId = useRef<string | null>(activeSessionId)
   const [glideSessionId, setGlideSessionId] = useState<string | null>(null)
-  const lastAppliedStateRevision = useAppStore((s) => s.lastAppliedStateRevision)
+  const hydrated = useAppStore((s) => !isCefContext() || s.lastAppliedStateRevision >= 0)
   const setActiveSession = useAppStore((s) => s.setActiveSession)
   const loadSessionMessages = useAppStore((s) => s.loadSessionMessages)
   const unloadSessionMessages = useAppStore((s) => s.unloadSessionMessages)
@@ -471,10 +471,11 @@ export function MainPanel() {
   const panelRef = useRef<HTMLDivElement>(null)
   const [dropTargetPane, setDropTargetPane] = useState<string | null>(null)
   const leaves = chatGridLeaves(layout.root)
+  const paneSessions = useAppStore(useShallow((s) => leaves.map((leaf) => sessionById(s.sessions, leaf.sessionId))))
   const visibleIds = [...new Set(leaves.flatMap(leaf => {
-    const parent = sessions.find(session => session.id === leaf.sessionId)
+    const parent = sessionById(sessions, leaf.sessionId)
     const route = parent && subagentRouteFor(leaf.id, parent)
-    return route?.kind === 'native' && sessions.some(session => session.id === route.chatId) ? [leaf.sessionId, route.chatId] : [leaf.sessionId]
+    return route?.kind === 'native' && sessionById(sessions, route.chatId) ? [leaf.sessionId, route.chatId] : [leaf.sessionId]
   }))]
   useLayoutEffect(() => {
     const selected = sessions.find(session => session.id === activeSessionId)
@@ -511,7 +512,7 @@ export function MainPanel() {
   }, [activeSessionId])
   const visibleAcpSignatures = useAppStore(useShallow((s) => visibleIds.map((id) => {
     const binding = id ? s.acpBindingBySessionId[id] : undefined
-    const messageCount = id ? s.sessions.find((session) => session.id === id)?.messageCount ?? 0 : 0
+    const messageCount = sessionById(s.sessions, id)?.messageCount ?? 0
     return `${binding?.processing ? 1 : 0}:${binding?.turnSerial ?? 0}:${messageCount}`
   })))
   const previousVisibleAcp = useRef(new Map<string, { processing: boolean; turnSerial: number; messageCount: number }>())
@@ -522,9 +523,11 @@ export function MainPanel() {
   useLayoutEffect(() => {
     if (!returnFocusLeaf) return
     const target = [...(panelRef.current?.querySelectorAll<HTMLElement>('[data-leaf-id]') || [])].find(element => element.dataset.leafId === returnFocusLeaf)
-    target?.querySelector<HTMLTextAreaElement>('textarea')?.focus({ preventScroll: true })
+    target?.querySelector<HTMLElement>('.uam-composer-input')?.focus({ preventScroll: true })
     setReturnFocusLeaf('')
   }, [returnFocusLeaf])
+  // Every commit: the selection, layout and chat list that bring a side chat or its main chat on screen settle separately.
+  useLayoutEffect(() => settleChatInputFocus(useAppStore.getState().activeSessionId))
   useEffect(() => writeChatGridLayout(layout), [layout])
   useEffect(() => subscribeChatGridLayout((next) => setLayout((current) => current === next ? current : next)), [])
   useEffect(() => useAppStore.subscribe((state) => {
@@ -541,14 +544,14 @@ export function MainPanel() {
       if (acp && (acp.running || acp.processing || !['stopped', 'failed', 'error'].includes(acp.lifecycleState))) continue
       if (cli && (cli.running || cli.processing || !['stopped', 'failed', 'error'].includes(cli.lifecycleState))) continue
       pendingNativeReleaseIds.current.delete(id)
-      if (isCefContext() && !isCompanionContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
+      if (isCefContext()) void sendToCEF({ action: 'releaseChatMessages', payload: { chatId: id } })
     }
   }), [])
 
   useEffect(() => {
-    if (isCefContext() && lastAppliedStateRevision < 0) return
+    if (!hydrated) return
     setLayout((current) => clearMissingChats(current, sessions.map((session) => session.id)))
-  }, [lastAppliedStateRevision, sessions])
+  }, [hydrated, sessions])
 
   useEffect(() => {
     if (!activeSessionId) return
@@ -586,14 +589,14 @@ export function MainPanel() {
   }, [activeSessionId, sessions, subagentNavigationVersion])
 
   useEffect(() => {
-    if (isCefContext() && !isCompanionContext()) {
+    if (isCefContext()) {
       void sendToCEF({ action: 'setVisibleChatIds', payload: { chatIds: visibleIds.filter((id): id is string => Boolean(id)) } })
     }
   }, [visibleIds.join('|')])
 
   // Restored pane IDs can exist before their session summaries arrive.
   const visibleHistoryOwners = visibleIds.map((id) => {
-    const birth = sessions.find((session) => session.id === id)?.createdAt.getTime()
+    const birth = sessionById(sessions, id)?.createdAt.getTime()
     return [id, Number.isFinite(birth) ? birth! : null] as const
   })
   const visibleHistoryOwnerKey = JSON.stringify(visibleHistoryOwners)
@@ -615,7 +618,7 @@ export function MainPanel() {
     for (const id of previous) {
       if (current.has(id)) continue
       const state = useAppStore.getState()
-      if (isCefContext() && !isCompanionContext() && (state.acpBindingBySessionId[id]?.running || state.cliBindingBySessionId[id]?.running || state.acpBindingBySessionId[id]?.processing || state.cliBindingBySessionId[id]?.processing)) {
+      if (isCefContext() && (state.acpBindingBySessionId[id]?.running || state.cliBindingBySessionId[id]?.running || state.acpBindingBySessionId[id]?.processing || state.cliBindingBySessionId[id]?.processing)) {
         pendingNativeReleaseIds.current.add(id)
       }
       if (state.acpBindingBySessionId[id]?.processing || state.cliBindingBySessionId[id]?.processing) {
@@ -681,8 +684,8 @@ export function MainPanel() {
     })
   }, [setActiveSession])
 
-  const pane = (leafId: string, index: number, sessionId: string) => {
-    const session = sessions.find((candidate) => candidate.id === sessionId)
+  const pane = (leafId: string, index: number) => {
+    const session = paneSessions[index]
     const route = session && subagentRouteFor(leafId, session)
     // An orphan can still own a valid child route; its unavailable-parent view is the return destination.
     if (session && !route && hasNativeSubagentLineage(session) && !subagentParentFor(session, sessions)) return <OrphanSubagentPane key={`orphan:${session.id}`} child={session} leafId={leafId} paneIndex={index} active={layout.activeLeafId === leafId} multiPane={leaves.length > 1} onActivate={() => selectPane(leafId, session.id)} onClose={() => clearChat(leafId, session.id)} />
@@ -702,7 +705,7 @@ export function MainPanel() {
   }
 
   const stageKey = (leafId: string, sessionId: string) => {
-    const session = sessions.find((candidate) => candidate.id === sessionId)
+    const session = sessionById(sessions, sessionId)
     const route = session && subagentRouteFor(leafId, session)
     return route ? subagentStageKey(sessionId, route.kind === 'native' ? route.chatId : route.runId) : sessionId
   }
@@ -734,7 +737,7 @@ export function MainPanel() {
         setActiveSession(sessionId)
       }}
     >
-      <SubagentRouteStage routeKey={stageKey(leafId, sessionId)}>{pane(leafId, index, sessionId)}</SubagentRouteStage>
+      <SubagentRouteStage routeKey={stageKey(leafId, sessionId)}>{pane(leafId, index)}</SubagentRouteStage>
     </div>
   )
 
@@ -768,7 +771,7 @@ export function MainPanel() {
         label={label}
         tooltip={paneLimitReached ? `Maximum ${MAX_CHAT_PANES} panes` : undefined}
         tooltipSide="bottom"
-        className="uam-layout-button flex h-7 w-8 items-center justify-center rounded"
+        className="uam-layout-button flex h-7 w-8 items-center justify-center rounded-sm"
         disabled={paneLimitReached}
         onClick={() => splitActivePane(direction)}
         style={{ color: 'var(--text-2)', background: 'transparent' }}
@@ -791,7 +794,7 @@ export function MainPanel() {
               label="Close active pane"
               tooltipSide="bottom"
               variant="danger"
-              className="flex h-7 w-8 items-center justify-center rounded"
+              className="flex h-7 w-8 items-center justify-center rounded-sm"
               onClick={() => activeLeaf && closePane(activeLeaf.id)}
             />
           )}

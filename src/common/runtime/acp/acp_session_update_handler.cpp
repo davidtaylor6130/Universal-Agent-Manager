@@ -166,7 +166,7 @@ namespace
 		if (status == "failed" || status == "cancelled")
 		{
 			if (status == "failed")
-				uam::diagnostics::Write("[ACP] Compaction failed for " + session.provider_id + ": " +
+				uam::diagnostics::Write("[ACP] Compaction failed for " + session.provider_id + ": error=" +
 				    JsonDiagnosticStringValue(details, "error"));
 			if (event != session.turn_events.end() && event->type == "context_compaction_pending") session.turn_events.erase(event);
 			sync_live_state();
@@ -250,7 +250,7 @@ void HandleSessionUpdate(AppState& app, AcpSessionState& session, ChatSession& c
 		const std::string current_mode_id = uam::nlohmann_json::TrimmedStringValue(update, {"currentModeId"});
 		if (!current_mode_id.empty())
 		{
-			session.current_mode_id = AppApprovalModeId(current_mode_id);
+			SetReportedAcpMode(session, current_mode_id);
 		}
 		return;
 	}
@@ -265,7 +265,7 @@ void HandleSessionUpdate(AppState& app, AcpSessionState& session, ChatSession& c
 				const auto confirmed = std::ranges::find_if(session.available_config_options, [&](const AcpConfigOptionState& option) {
 					return option.id == session.config_option_change_id && option.current_value == session.config_option_change_requested_value;
 				});
-				if (confirmed != session.available_config_options.end()) ClearAcpConfigOptionChangeRequest(session);
+				if (confirmed != session.available_config_options.end()) KeepConfirmedConfigOption(app, session, chat);
 			}
 			session.awaiting_model_config_options = false;
 			(void)ProviderRuntimeRegistry::ResolveById(session.provider_id).OnAcpReconcileModelOptions(app, session, chat);

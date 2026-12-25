@@ -188,7 +188,7 @@ UAM_TEST(SecretRequestPlanModeNeedsAllowOnce)
 	UAM_ASSERT(uam::UamControlService::BeginSecretDelivery(fixture.app, "caller", pending->request_id_json, target, &error));
 }
 
-UAM_TEST(SecretRequestShowsInRootChatForSubagentAndTellsThePhoneToUseTheComputer)
+UAM_TEST(SecretRequestShowsInRootChatForSubagentAndTellsClientsWithoutTheCardToUseTheComputer)
 {
 	SecretFixture fixture;
 	fixture.AddChat("child");
@@ -201,6 +201,7 @@ UAM_TEST(SecretRequestShowsInRootChatForSubagentAndTellsThePhoneToUseTheComputer
 	UAM_ASSERT_EQ(pending->questions.front().id, std::string("secretRequest"));
 	UAM_ASSERT(pending->questions.front().options.empty() && !pending->questions.front().is_other);
 	UAM_ASSERT(pending->questions.front().question.find("Answer it on the computer") != std::string::npos);
+	UAM_ASSERT(pending->questions.front().is_secret);
 	UAM_ASSERT_EQ(pending->secret_request.value("label", ""), std::string("GitHub token"));
 	UAM_ASSERT(pending->secret_request.at("host").is_null());
 	const nlohmann::json state = nlohmann::json::parse(uam::StateUpdateForTests(fixture.app));

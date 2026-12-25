@@ -4,6 +4,7 @@ import argparse
 import os
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 from test_remote_runner_compatibility import Bridge
@@ -47,13 +48,20 @@ def verify(runner):
             top = bridge.request("directory.list", path="/")["result"]
             assert top["directory"] == "/" and top["parentDirectory"] == ""
 
+            if sys.platform == "linux":  # Only Linux file systems accept a name that is not text.
+                os.mkdir(os.fsencode(workspace) + b"/caf\xe9")
+                for index in range(198):
+                    (workspace / f"child-{index}").mkdir()
+                named = bridge.request("directory.list", path=str(workspace))["result"]
+                assert len(named["directories"]) == 200 and named["truncated"] is False, "An unreadable name was listed or counted."
+
             assert "does not exist" in refused(bridge, str(workspace / "missing"))
             assert "not a directory" in refused(bridge, str(workspace / "notes.txt"))
             assert "absolute" in refused(bridge, "workspace/alpha")
         finally:
             bridge.close()
         assert bridge.process.returncode == 0
-    print("PASS: native runner directory listing, trailing-separator normalization and refusals")
+    print("PASS: native runner directory listing, trailing-separator normalization, unreadable names and refusals")
 
 
 if __name__ == "__main__":

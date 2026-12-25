@@ -10,7 +10,6 @@ const bridge = vi.hoisted(() => ({ cef: false, send: vi.fn() }))
 vi.mock('../../ipc/cefBridge', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../ipc/cefBridge')>(),
   isCefContext: () => bridge.cef,
-  isCompanionContext: () => false,
   sendToCEF: bridge.send,
 }))
 import { SessionItem } from './SessionItem'
@@ -109,4 +108,43 @@ it('does not make a click on a hovered chat wait behind queued status reads', as
   expect(historyReads()).toBe(1)
   expect(finished).toEqual([])
   await sleep(READ_MS) // let the status read finish so its timer cannot touch the next test's lane
+})
+
+it('reads its chat again only when something the row shows from changes, not on every store update', () => {
+  const chat: Session = { id: 'row-chat', name: 'Row chat', viewMode: 'chat', folderId: null, providerId: 'codex-cli', createdAt, updatedAt: createdAt, executionHostId: 'local', workspaceDirectory: '/fixture', messageCount: 1 }
+  let reads = 0
+  const binding = (processing: boolean) => ({ get processing() { reads += 1; return processing }, lifecycleState: 'idle' }) as unknown as ReturnType<typeof useAppStore.getState>['acpBindingBySessionId'][string]
+  const other = { ...chat, id: 'other-chat', name: 'Other' }
+  useAppStore.setState({ sessions: [chat, other], activeSessionId: 'other-chat', folders: [], messages: {}, acpBindingBySessionId: { 'row-chat': binding(false), 'other-chat': binding(false) }, cliBindingBySessionId: {} })
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+  try {
+    act(() => root.render(<SessionItem sessionId="row-chat" session={chat} familySessionIds={['row-chat']} />))
+    const row = () => host.querySelector('[data-session-id="row-chat"]')!.getAttribute('aria-label') ?? host.textContent
+    const idle = row()
+    reads = 0
+    // Streamed text, another chat's turn and another chat's summary all pass this row by.
+    for (let update = 0; update < 20; update += 1) act(() => useAppStore.setState((state) => ({
+      messages: { ...state.messages, 'other-chat': [] },
+      acpBindingBySessionId: { ...state.acpBindingBySessionId, 'other-chat': binding(true) },
+      sessions: [chat, { ...other, messageCount: update }],
+    })))
+    expect(reads).toBe(0)
+    act(() => useAppStore.setState((state) => ({ acpBindingBySessionId: { ...state.acpBindingBySessionId, 'row-chat': binding(true) } })))
+    expect(reads).toBeGreaterThan(0)
+    expect(row()).not.toBe(idle)
+  } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('keeps the age of an activity card current while the chat the sidebar passes stays the same', () => {
+  const chat: Session = { id: 'aging', name: 'Aging', viewMode: 'chat', folderId: null, providerId: 'codex-cli', createdAt, updatedAt: new Date(Date.now() - 3 * 60 * 60_000), interactionAt: createdAt,
+    executionHostId: 'local', workspaceDirectory: '/fixture', messageCount: 1 }
+  useAppStore.setState({ sessions: [chat], activeSessionId: null, folders: [], messages: {}, acpBindingBySessionId: {}, cliBindingBySessionId: {} })
+  const host = document.createElement('div'); document.body.append(host); const root = createRoot(host)
+  try {
+    act(() => root.render(<SessionItem sessionId="aging" session={chat} familySessionIds={['aging']} activityLayout />))
+    expect(host.textContent).toContain('3h')
+    act(() => useAppStore.setState({ sessions: [{ ...chat, updatedAt: new Date(Date.now() - 5 * 60_000) }] }))
+    expect(host.textContent).toContain('5m')
+    expect(host.textContent).not.toContain('3h')
+  } finally { act(() => root.unmount()); host.remove() }
 })

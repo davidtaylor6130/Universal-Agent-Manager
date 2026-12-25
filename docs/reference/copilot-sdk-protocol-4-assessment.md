@@ -1,51 +1,53 @@
 # Copilot SDK protocol 4 assessment
 
-Source assessment, 2026-11-23. Nothing here comes from a live provider run or an authenticated account, and it does not establish acceptance. UAM still admits only [verified protocols](../providers/copilot/copilot.md); this page records why protocol 4 stays refused and what porting it needs.
+Source assessment, first written 2026-11-23 and updated 2026-12-22 when UAM gained protocol 4 support. Nothing here comes from an authenticated account or a real prompt, and it does not establish acceptance. The product behaviour is in [GitHub Copilot CLI](../providers/copilot/copilot.md#sdk-protocol).
 
 ## Sources
 
-- `@github/copilot-sdk@1.0.34`, the newest published SDK on npm: `SDK_PROTOCOL_VERSION = 3`, accepting 3 only, paired with CLI 1.0.112 (`copilotCliVersion`).
-- `@github/copilot-linux-x64@1.0.113` and `@1.0.114` from npm, inspected without running them. The Node single-executable blob embeds a `copilot.tgz` holding `cli-main.js`, a bundled `copilot-sdk/` (`SDK_PROTOCOL_VERSION = 4`, accepting 4 only) and the native `prebuilds/<platform>/runtime.node`.
-- The bundled `changelog.json` has no protocol or SDK entry for 1.0.113 or 1.0.114.
+- `@github/copilot-linux-x64` 1.0.112 (protocol 3) and 1.0.113, 1.0.114, 1.0.120 and 1.0.128 (protocol 4) from npm, inspected without a session. Each executable embeds a package with the bundled `copilot-sdk`, JSON schemas and the native `runtime.node`.
+- 1.0.128 publishes the exact setup request as `runtime-contracts.schema.json` (`ProtocolSessionCreateRequest` and `ProtocolSessionResumeRequest`), which allows no other keys. UAM's create and resume requests validate against it; the protocol 3 shape does not.
+- Unauthenticated `ping` and `status.get` calls: 1.0.112 answers protocol 3 and 1.0.128 answers protocol 4.
 
-CLI 1.0.112 reports protocol 3. 1.0.113 (published 2026-11-17) is the first stable release that reports 4; its prereleases were not inspected. The server answers `ping`, `connect` and `status.get` with its one protocol number and has no negotiation. A client does not send its protocol version.
+A server answers `ping`, `connect` and `status.get` with its one protocol number and has no negotiation. A client does not send its protocol version.
 
-## What changed for UAM's requests
+## Session setup
 
-Method names are identical in both SDKs. These are unchanged: `ping`, `status.get`, `models.list` (apart from two deprecated price fields UAM does not read), `account.getQuota`, `session.send` (including `mode: immediate`), `session.abort`, `session.model.*`, `session.history.compact`, `session.permissions.*`, `session.ui.handlePendingExitPlanMode`, `session.managedSettings.get`, `session.metadata.snapshot` and `session.tools.*`. The permission, user-input and exit-plan-mode request data, and the SDK code that answers them, are also unchanged.
+Method names are the same in both protocols, and the results and events UAM reads from `models.list`, `account.getQuota`, `session.send`, `session.abort`, `session.model.*`, `session.history.compact`, `session.permissions.*`, `session.ui.handlePendingExitPlanMode`, `session.managedSettings.get`, `session.metadata.snapshot` and `session.tools.*` only gained fields.
 
-`session.create` and `session.resume` parameters moved from flat keys to groups. The keys UAM sends move as follows:
+`session.create` and `session.resume` parameters moved from flat keys to groups. UAM builds and extends the request with the flat names, then regroups it once, in the last step before it is written to a CLI that reported protocol 4:
 
 | Protocol 3 | Protocol 4 |
 |---|---|
 | `requestPermission` | `permissions.request` |
-| `permissionMode`, `sandboxConfig` | `permissions.mode`, `permissions.sandbox` |
 | `requestUserInput`, `requestExitPlanMode` | `interaction.requestUserInput`, `interaction.requestExitPlanMode` |
 | `streaming`, `includeSubAgentStreamingEvents` | `events.streaming`, `events.includeSubAgentStreamingEvents` |
 | `mcpServers`, `envValueMode` | `mcp.servers`, `mcp.envValueMode` |
 | `availableTools`, `excludedTools` | `tools.availableTools`, `tools.excludedTools` |
 | `reasoningEffort` | `inference.reasoningEffort` |
-| `managedSettings`, `excludedManagedSettings`, `enforceManagedModelDefaults` | `policy.*` |
-| `configDir`, `disableResume` | `configDirectory`, `suppressResumeEvent` |
+| `managedSettings` | `policy.managedSettings` |
+| `enableFileHooks`, `hookDirectories` | `hooks.enableRepositoryHooks`, `hooks.directories` |
+| `toolFilterPrecedence: "excluded"` | not sent; an excluded tool always wins |
 
-The 1.0.114 server reads only the grouped keys. For example, it sets `enablePermissionCallback` from `permissions?.request ?? false` and `enableUserInputCallback` from `interaction?.requestUserInput ?? false`. The native runtime in both versions contains the error "Session option '…' has moved to '…' in protocol 4; update the SDK or request payload". 1.0.114 also contains "Legacy SDK options are deprecated; use grouped options".
+A key without a group keeps its flat name, so the CLI reports it instead of UAM dropping it. The native runtime contains the error "Session option '…' has moved to '…' in protocol 4; update the SDK or request payload", and from 1.0.120 also a migration table for the old names.
 
-## What changed in UAM's events
+## Permissions
 
-In the protocol-4 event schema, `data.parentToolCallId` is gone from `assistant.message`, `assistant.message_delta`, `assistant.usage`, `tool.execution_start` and `tool.execution_complete`; only the envelope `agentId` remains. UAM uses `parentToolCallId` to attach subagent tool rows and history to their parent task tool, and in managed continuation's tool checks.
+Copilot still raises `permission.requested` and waits for `session.permissions.handlePendingPermissionRequest` with `approve-once`, `reject` or `user-not-available`. A sub-agent's request arrives on the same session. `program.permission_requested` carries the same request data, so UAM answers it the same way.
 
-`tool.execution_partial_result`, which UAM reads for streamed `partialOutput`, is replaced by `tool.shell_output`. The `terminal` content type in `tool.execution_complete` is replaced by `shellExit`. `providerRouting` is added to session start, resume and model-change data, which is additive.
+- Without `permissions.request`, the SDK documents that a request needing approval is denied.
+- Setup can choose `permissions.mode`. When it is absent, a new session takes Copilot's default and a resumed session its previous mode. `allow-all` approves tools without asking, so UAM sends `manual` and checks `permissionModeResult` and `session.permissions_changed`.
+- `extension-launch` is a new request kind, and a shell request can be marked `readOnly`.
+- `managedApprovalRequired` can be set on `promptRequest` alone; UAM reads both places.
 
-## Why protocol 4 stays refused
+## Events
 
-UAM's current setup request sends `requestPermission` and `requestUserInput` flat. Under protocol 4, a server either rejects that request or, if it accepts the flat shape, leaves the permission and user-input callbacks off. In the second case UAM would no longer see Copilot's permission requests, and its approval ceilings would not apply. That is not safe to infer. Subagent attribution and partial shell output also need new mappings.
-
-Porting needs the grouped setup shape on create, resume and managed continuation, `agentId`-based child attribution, and `tool.shell_output` handling. Each needs fixture coverage of the protocol-4 wire messages before 4 joins the verified list.
+- `parentToolCallId` is gone from `assistant.message`, `assistant.message_delta`, `assistant.usage`, `tool.execution_start` and `tool.execution_complete`. The event's `agentId` remains, and `subagent.started` ties that id to its tool call, so UAM looks the parent up there.
+- `tool.execution_partial_result` is replaced by `tool.shell_output`, which appends `text` and counts `sequence` from 0. CLI 1.0.112 can send both for the same output; UAM shows it once. CLI 1.0.60 describes the older event as an incremental chunk and 1.0.112 as a merged snapshot, so UAM prefers `tool.shell_output` whenever a CLI sends it. The completed result replaces the live text.
 
 ## Unknown without a live run
 
-- Whether 1.0.113 and 1.0.114 reject flat keys or migrate them with a warning, and which key is reported first.
-- What the server does with tool permission requests when `permissions.request` is absent: deny, auto-approve or apply its own default.
-- Whether managed continuation's `toolFilterPrecedence` is accepted on create as `tools.filterPrecedence`.
-- The exact `tool.shell_output` payload the server emits, and whether `agentId` reliably maps to the `subagent.started` tool call.
-- Whether the 1.0.113 prereleases report 3 or 4.
+- That a signed-in session on each protocol accepts the setup, streams, asks for approval and resumes.
+- Which mode a session starts in when setup asks for `manual` under an organisation policy.
+- Whether a `hook` request accepts `approve-once`. Copilot's own screen answers it with `approved` in both versions.
+- When Copilot raises `program.permission_requested`.
+- How often `tool.shell_output` is sent for a very chatty command. UAM stops the live preview for a message that already holds 32,768 events and keeps the turn running.

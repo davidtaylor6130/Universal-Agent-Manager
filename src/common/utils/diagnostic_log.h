@@ -15,7 +15,8 @@ inline constexpr std::size_t kMaxEntryBytes = 16 * 1024;
 inline constexpr int kAuditRetentionDays = 90;
 inline constexpr std::size_t kMaxAuditFileBytes = 1024 * 1024;
 
-/// <summary>Enables desktop logging after acquiring the data-root lock. Rotates oversized existing logs into path.1; the worker expires regular backups using the configured age, with zero disabling expiry.</summary>
+/// <summary>Enables desktop logging after acquiring the data-root lock. Rotates oversized existing logs into path.1; the worker expires regular backups using the configured age, with zero disabling expiry.
+/// A backup is replaced only by a completed rotation. A log that cannot be rotated keeps growing up to twice kMaxFileBytes, and a failed file is tried again every minute.</summary>
 bool StartFileLog(const std::filesystem::path& path, std::string& error, int backup_retention_days = 14);
 /// <summary>Changes only regular backup age expiry; returns false while an expiry removal owns its lease.</summary>
 bool ConfigureBackupRetention(int days);
@@ -23,6 +24,8 @@ bool ConfigureBackupRetention(int days);
 void FlushFileLog();
 /// <summary>Drains and closes the file after desktop workers stop; subsequent diagnostics use stderr.</summary>
 void StopFileLog();
+/// <summary>Test seam: makes moving the log over its backup fail, and sets how long a failure waits before the next attempt.</summary>
+void SetRotationForTests(bool fail, std::chrono::milliseconds retry_delay);
 /// <summary>Queues one bounded entry without disk IO. A full queue drops oldest pending entries with a logged count.</summary>
 void Write(std::string_view message);
 

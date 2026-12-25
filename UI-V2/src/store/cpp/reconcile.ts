@@ -9,7 +9,7 @@ import type { Session, Folder } from '../../types/session'
 import type { Attachment, Message, MessageBlock } from '../../types/message'
 import type { Provider } from '../../types/provider'
 import { readChatViewMode } from '../../utils/chatGridStorage'
-import { COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
+import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 import {
   DEFAULT_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
@@ -153,6 +153,9 @@ export function providerFromCppProvider(provider: CppProvider, previous: Provide
   return nextProvider
 }
 
+const sameComputerUse = (previous: Session['computerUse'], next: Session['computerUse']) =>
+  previous === next || JSON.stringify(previous) === JSON.stringify(next)
+
 export function sessionsEquivalent(previous: Session, next: Session): boolean {
   return previous.gitBaseBranch === next.gitBaseBranch &&
     (previous.uamControlEnabled ?? false) === (next.uamControlEnabled ?? false) &&
@@ -182,6 +185,7 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     (previous.modelId ?? '') === (next.modelId ?? '') &&
     (previous.reviewerModelId ?? '') === (next.reviewerModelId ?? '') &&
     (previous.reasoningEffort ?? '') === (next.reasoningEffort ?? '') &&
+    JSON.stringify(previous.providerOptionChoices ?? {}) === JSON.stringify(next.providerOptionChoices ?? {}) &&
     (previous.serviceTier ?? '') === (next.serviceTier ?? '') &&
     (previous.serviceTierExplicit ?? (previous.serviceTier ?? '') !== '') === (next.serviceTierExplicit ?? false) &&
     (previous.approvalMode ?? 'default') === next.approvalMode &&
@@ -196,9 +200,10 @@ export function sessionsEquivalent(previous: Session, next: Session): boolean {
     (previous.computerUseTargetId ?? '') === (next.computerUseTargetId ?? '') &&
     (previous.computerUseTargetTitle ?? '') === (next.computerUseTargetTitle ?? '') &&
     (previous.computerUseTargetInputMode ?? 'foreground') === (next.computerUseTargetInputMode ?? 'foreground') &&
-    JSON.stringify(previous.computerUse) === JSON.stringify(next.computerUse) &&
+    (!COMPUTER_USE_ENABLED || sameComputerUse(previous.computerUse, next.computerUse)) &&
     (previous.memoryEnabled ?? true) === next.memoryEnabled &&
     (previous.memoryLevel ?? ((previous.memoryEnabled ?? true) ? 'strict' : 'off')) === next.memoryLevel &&
+    previous.memoryLevelInForce === next.memoryLevelInForce &&
     (previous.smallModelMode ?? false) === (next.smallModelMode ?? false) &&
     (previous.memoryLastProcessedMessageCount ?? 0) === next.memoryLastProcessedMessageCount &&
     (previous.memoryLastProcessedAt ?? '') === next.memoryLastProcessedAt &&
@@ -252,7 +257,8 @@ export function sessionFromCppChat(
     remoteRecoveryEnabled: chat.remoteRecoveryEnabled ?? false,
     remoteRecoveryState: chat.remoteRecoveryState ?? '',
     name: chat.title || 'Untitled',
-    customIcon: chat.customIcon,
+    // A field parsed again with the same content keeps its object, so a reader of the chat list can compare by identity.
+    customIcon: customIconsEqual(previous?.customIcon, chat.customIcon) ? previous?.customIcon : chat.customIcon,
     viewMode: pendingViewMode ?? readChatViewMode(chat.id) ?? previous?.viewMode ?? 'chat',
     folderId: chat.folderId || null,
     isPinned: chat.pinned ?? false,
@@ -266,6 +272,7 @@ export function sessionFromCppChat(
     modelId: chat.modelId ?? '',
     reviewerModelId: chat.reviewerModelId ?? '',
     reasoningEffort: normalizeCodexReasoningEffort(chat.reasoningEffort),
+    providerOptionChoices: chat.providerOptionChoices,
     serviceTier: normalizeCodexServiceTier(chat.serviceTier),
     serviceTierExplicit: chat.serviceTierExplicit ?? normalizeCodexServiceTier(chat.serviceTier) !== '',
     approvalMode: normalizeAcpApprovalMode(chat.approvalMode),
@@ -280,9 +287,10 @@ export function sessionFromCppChat(
     computerUseTargetId: chat.computerUseTargetId ?? '',
     computerUseTargetTitle: chat.computerUseTargetTitle ?? '',
     computerUseTargetInputMode: chat.computerUseTargetInputMode ?? 'foreground',
-    computerUse: chat.computerUse,
+    ...(COMPUTER_USE_ENABLED ? { computerUse: sameComputerUse(previous?.computerUse, chat.computerUse) ? previous?.computerUse : chat.computerUse } : {}),
     memoryLevel: normalizeMemoryLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
     memoryEnabled: memoryEnabledForLevel(chat.memoryLevel, chat.memoryEnabled ?? true),
+    memoryLevelInForce: chat.memoryLevelInForce,
     smallModelMode: chat.smallModelMode ?? false,
     memoryLastProcessedMessageCount: chat.memoryLastProcessedMessageCount ?? 0,
     memoryLastProcessedAt: chat.memoryLastProcessedAt ?? '',
@@ -298,7 +306,7 @@ export function sessionFromCppChat(
     routingAssignedConnectionIdentity: chat.routingAssignedConnectionIdentity,
     routingAssignedProviderConfigurationIdentity: chat.routingAssignedProviderConfigurationIdentity,
     routingWaitReason: chat.routingWaitReason,
-    routingWaitHosts: chat.routingWaitHosts,
+    routingWaitHosts: sameRoutingWaitHosts(previous?.routingWaitHosts, chat.routingWaitHosts) ? previous?.routingWaitHosts : chat.routingWaitHosts,
     routingReservationPending: chat.routingReservationPending,
     routingUnresolvedReservation: chat.routingUnresolvedReservation,
 
@@ -415,6 +423,7 @@ export function normalizeAcpLifecycleState(value: unknown, running: boolean, pro
     value === 'processing' ||
     value === 'waitingPermission' ||
     value === 'waitingUserInput' ||
+    value === 'waiting_quota' ||
     value === 'error'
   ) {
     return value
@@ -542,6 +551,8 @@ function pendingPermissionEquivalent(existing: AcpPendingPermission | null, next
     existing.safetyTier === next.safetyTier &&
     existing.safetyRequiresApproval === next.safetyRequiresApproval &&
     existing.ruleNotice === next.ruleNotice &&
+    existing.summary === next.summary &&
+    JSON.stringify(existing.arguments) === JSON.stringify(next.arguments) &&
     existing.options.length === next.options.length &&
     existing.options.every((option, index) => {
       const other = next.options[index]
@@ -641,6 +652,7 @@ export function acpBindingsEquivalent(existing: AcpBinding | undefined, next: Ac
     existing.waitIsStale === next.waitIsStale &&
     existing.waitStaleReason === next.waitStaleReason &&
     existing.waitSeconds === next.waitSeconds &&
+    (existing.limitResetsAt ?? 0) === (next.limitResetsAt ?? 0) &&
     pendingPermissionEquivalent(existing.pendingPermission, next.pendingPermission) &&
     pendingUserInputEquivalent(existing.pendingUserInput, next.pendingUserInput) &&
     agentInfoEquivalent(existing.agentInfo, next.agentInfo) &&
@@ -785,6 +797,7 @@ export function acpBindingFromCppChat(chat: CppChat, previous: AcpBinding | unde
     waitIsStale: Boolean(acp?.waitIsStale),
     waitStaleReason: typeof acp?.waitStaleReason === 'string' ? acp.waitStaleReason : '',
     waitSeconds: typeof acp?.waitSeconds === 'number' ? acp.waitSeconds : 0,
+    limitResetsAt: acp?.limitResetsAt ?? 0,
     pendingPermission: acp?.pendingPermission ?? null,
     pendingUserInput: acp?.pendingUserInput ?? null,
     providerUsage: acp?.providerUsage ?? null,

@@ -5,6 +5,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/memory_service.h"
+#include "common/provider/provider_setup_copies.h"
 #include "common/memory/memory_categories.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -16,11 +17,14 @@
 #include "common/utils/time_utils.h"
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <map>
 #include <optional>
 #include <set>
 #include <sstream>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace fs = std::filesystem;
@@ -129,6 +133,7 @@ bool MemoryLibraryService::ResolveScope(const uam::AppState& app, std::string_vi
 {
 	ClearError(error_out);
 	out_scope = Scope{};
+	out_scope.data_root = app.data_root;
 	const std::string normalized_scope = uam::strings::TrimAndLowerAscii(scope_type);
 	if (normalized_scope == "all")
 	{
@@ -141,8 +146,9 @@ bool MemoryLibraryService::ResolveScope(const uam::AppState& app, std::string_vi
 		{
 			if (uam::paths::IsControllerLocalWorkspace(folder)) continue;
 			Scope remote;
-			if (!ResolveScope(app, "folder", folder.id, remote, error_out)) return false;
-			out_scope.remote_scopes.push_back(std::move(remote));
+			std::string remote_error;
+			if (ResolveScope(app, "folder", folder.id, remote, &remote_error)) out_scope.remote_scopes.push_back(std::move(remote));
+			else out_scope.unavailable.push_back({"folder", folder.id, uam::strings::TrimOrFallback(folder.title, "Project memory"), std::move(remote_error)});
 		}
 		return true;
 	}
@@ -216,26 +222,87 @@ namespace
 		entry.root_path = uam::paths::PathFromUtf8(scope.remote_workspace + "/.UAM");
 		entry.file_path = entry.root_path / uam::paths::PathFromUtf8(entry.id);
 	}
+
+	/// <summary>Lists every SSH workspace over one connection per host, a few hosts at a time, so an unreachable host costs only its own workspaces and one wait.</summary>
+	void ListRemoteScopes(const std::vector<MemoryLibraryService::Scope>& scopes, std::vector<MemoryLibraryService::Entry>& entries,
+	    std::vector<MemoryLibraryService::Failure>& failures, std::stop_token stop_token)
+	{
+		struct Outcome
+		{
+			std::vector<MemoryLibraryService::Entry> entries;
+			std::string error;
+		};
+		std::map<std::string, std::vector<std::size_t>> by_host;
+		for (std::size_t index = 0; index < scopes.size(); ++index) by_host[scopes[index].remote_host->id].push_back(index);
+		std::vector<std::vector<std::size_t>> hosts;
+		for (auto& [id, members] : by_host) hosts.push_back(std::move(members));
+		std::vector<Outcome> outcomes(scopes.size());
+		std::atomic<std::size_t> next{0};
+		const auto list_hosts = [&]()
+		{
+			for (std::size_t host = next++; host < hosts.size(); host = next++)
+			{
+				std::string connection_error;
+				try
+				{
+					const std::unique_ptr<uam::remote::RunnerClient> client = MemoryClient(scopes[hosts[host].front()]);
+					for (const std::size_t index : hosts[host])
+					{
+						Outcome& outcome = outcomes[index];
+						if (connection_error.empty() && !client->IsConnected() && !client->Connect(&connection_error, stop_token) && connection_error.empty())
+							connection_error = "The SSH host could not be reached.";
+						if (!connection_error.empty()) { outcome.error = connection_error; continue; }
+						if (!client->ListMemoryEntries(uam::paths::PathFromUtf8(scopes[index].remote_workspace), outcome.entries, &outcome.error, stop_token) && outcome.error.empty())
+							outcome.error = "The workspace's memory could not be read.";
+					}
+				}
+				catch (const std::exception& exception)
+				{
+					for (const std::size_t index : hosts[host])
+						if (outcomes[index].entries.empty()) outcomes[index].error = exception.what();
+				}
+			}
+		};
+		constexpr std::size_t kConcurrentHosts = 4;
+		{
+			std::vector<std::jthread> workers;
+			for (std::size_t worker = 1; worker < std::min(hosts.size(), kConcurrentHosts); ++worker) workers.emplace_back(list_hosts);
+			list_hosts();
+		}
+		for (std::size_t index = 0; index < scopes.size(); ++index)
+		{
+			const MemoryLibraryService::Scope& scope = scopes[index];
+			if (!outcomes[index].error.empty())
+			{
+				failures.push_back({"folder", scope.folder_id, scope.label, uam::strings::ReplaceInvalidUtf8(std::move(outcomes[index].error))});
+				continue;
+			}
+			for (MemoryLibraryService::Entry& entry : outcomes[index].entries)
+			{
+				SetRemoteEntryScope(scope, entry);
+				entry.id = RemoteMemoryPrefix(scope) + entry.id;
+				entries.push_back(std::move(entry));
+			}
+		}
+	}
 }
 
-std::vector<MemoryLibraryService::Entry> MemoryLibraryService::ListEntries(const Scope& scope, std::string* error_out)
+std::vector<MemoryLibraryService::Entry> MemoryLibraryService::ListEntries(const Scope& scope, std::string* error_out, std::vector<Failure>* failures_out, std::stop_token stop_token)
 {
+	ClearError(error_out);
 	if (scope.remote_host)
 	{
 		std::vector<Entry> entries;
-		if (!MemoryClient(scope)->ListMemoryEntries(uam::paths::PathFromUtf8(scope.remote_workspace), entries, error_out)) return {};
+		if (!MemoryClient(scope)->ListMemoryEntries(uam::paths::PathFromUtf8(scope.remote_workspace), entries, error_out, stop_token)) return {};
 		for (Entry& entry : entries) SetRemoteEntryScope(scope, entry);
 		return entries;
 	}
+	if (scope.scope_type != "all") return MemoryLibraryStore::ListEntries(scope, error_out);
+	std::vector<Failure> failures = scope.unavailable;
 	std::vector<Entry> entries;
-	if (!scope.roots.empty() || !scope.root_path.empty()) entries = MemoryLibraryStore::ListEntries(scope, error_out);
-	if (error_out != nullptr && !error_out->empty()) return {};
-	for (const Scope& remote : scope.remote_scopes)
-	{
-		std::vector<Entry> remote_entries = ListEntries(remote, error_out);
-		if (error_out != nullptr && !error_out->empty()) return {};
-		for (Entry& entry : remote_entries) { entry.id = RemoteMemoryPrefix(remote) + entry.id; entries.push_back(std::move(entry)); }
-	}
+	if (!scope.roots.empty()) entries = MemoryLibraryStore::ListEntries(scope, nullptr, &failures);
+	ListRemoteScopes(scope.remote_scopes, entries, failures, stop_token);
+	if (failures_out != nullptr) *failures_out = std::move(failures);
 	return entries;
 }
 
@@ -256,7 +323,12 @@ bool MemoryLibraryService::ReadEntryContent(const Scope& scope, std::string_view
 	// Only the owning scope is listed: a local entry must not depend on SSH hosts being reachable.
 	std::vector<Entry> entries;
 	if (scope.remote_host) entries = ListEntries(scope, error_out);
-	else if (!scope.roots.empty() || !scope.root_path.empty()) entries = MemoryLibraryStore::ListEntries(scope, error_out);
+	else if (scope.scope_type == "all")
+	{
+		std::vector<Failure> other_locations;
+		entries = MemoryLibraryStore::ListEntries(scope, nullptr, &other_locations);
+	}
+	else entries = MemoryLibraryStore::ListEntries(scope, error_out);
 	if (error_out != nullptr && !error_out->empty()) return false;
 	const auto found = std::ranges::find(entries, entry_id, &Entry::id);
 	if (found == entries.end())
@@ -280,6 +352,7 @@ bool MemoryLibraryService::ReadEntryContent(const Scope& scope, std::string_view
 		SetError(error_out, "Memory entry could not be read.");
 		return false;
 	}
+	text = uam::strings::ReplaceInvalidUtf8(std::move(text));
 	std::istringstream input(text);
 	std::string line;
 	bool in_memory = false;
@@ -325,5 +398,19 @@ bool MemoryLibraryService::DeleteEntry(const Scope& scope, std::string_view id, 
 		}
 		SetError(error_out, "The memory entry's SSH workspace no longer exists."); return false;
 	}
-	return MemoryLibraryStore::DeleteEntry(scope, id, error_out);
+	fs::path deleted;
+	if (!MemoryLibraryStore::DeleteEntry(scope, id, error_out, &deleted)) return false;
+	if (scope.data_root.empty()) return true;
+	// Providers read memories from installed setup copies, so the memory leaves those now, not when a copy is next replaced.
+	const fs::path global_root = MemoryService::GlobalMemoryRoot(scope.data_root);
+	std::vector<Root> roots = scope.roots;
+	roots.push_back(Root{scope.scope_type, scope.folder_id, scope.label, scope.root_path});
+	for (const Root& root : roots)
+	{
+		const std::optional<fs::path> relative = root.root_path.empty() ? std::nullopt : uam::paths::RelativePathIfInsideRoot(root.root_path, deleted);
+		if (!relative) continue;
+		(void)uam::provider_setup_copies::RemoveMemory(scope.data_root, root.root_path == global_root ? "global" : "workspace", root.root_path, uam::paths::PortablePathString(*relative));
+		break;
+	}
+	return true;
 }

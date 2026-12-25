@@ -32,17 +32,9 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove() })
 
 describe('WorkspacePicker', () => {
-  it('uses the modal field surface and visible focus border', () => {
-    const picker = trigger()
-    expect(picker.className).toContain('rounded-md')
-    expect(picker.className).toContain('px-3')
-    expect(picker.className).toContain('py-2')
-    expect(picker.style.background).toBe('var(--surface-up)')
-    expect(picker.style.color).toBe('var(--text)')
-    act(() => picker.focus())
-    expect(picker.style.borderColor).toBe('var(--accent)')
-    act(() => picker.blur())
-    expect(picker.style.borderColor).toBe('var(--border)')
+  it('looks like every other select trigger, with no styling of its own', () => {
+    expect(trigger().className).toContain('uam-menu-select__trigger')
+    expect(trigger().getAttribute('style')).toBeNull()
   })
 
   it('shows each workspace custom icon in the list and trigger, with the folder icon as fallback', () => {

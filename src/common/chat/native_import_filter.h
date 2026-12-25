@@ -65,6 +65,13 @@ namespace uam::chat_import
 		return false;
 	}
 
+	/// <summary>The time before which startup import leaves a session for explicit discovery; 0 when the limit is off.</summary>
+	inline std::time_t NativeImportStartupCutoff(const AppSettings& settings, std::time_t now)
+	{
+		if (settings.native_import_startup_max_age_days <= 0) return 0;
+		return now - static_cast<std::time_t>(settings.native_import_startup_max_age_days) * 86400;
+	}
+
 	/// <summary>
 	/// True when startup import should leave this session for explicit discovery: its last recorded activity is
 	/// before the user's startup age limit (exactly the limit is still offered). A missing or unreadable time never hides a session.
@@ -72,7 +79,7 @@ namespace uam::chat_import
 	inline bool NativeImportOlderThanStartupLimit(const AppSettings& settings, const ChatSession& chat, std::time_t now)
 	{
 		if (settings.native_import_startup_max_age_days <= 0) return false;
-		const std::time_t cutoff = now - static_cast<std::time_t>(settings.native_import_startup_max_age_days) * 86400;
+		const std::time_t cutoff = NativeImportStartupCutoff(settings, now);
 		const std::string cutoff_text = uam::time::detail::FormatTimestamp(uam::time::detail::UtcTimeSnapshot(cutoff), uam::time::kIsoUtcTimestampFormat);
 		const std::string& activity = chat.updated_at.empty() ? chat.created_at : chat.updated_at;
 		return uam::time::CompareHistoryTimestamps(activity, cutoff_text).order == uam::time::HistoryTimestampOrder::Before;

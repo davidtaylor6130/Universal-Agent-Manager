@@ -61,6 +61,48 @@ describe('Sidebar', () => {
     } finally { act(() => root.unmount()) }
   })
 
+  it('shows a deletion that goes on for a while and leaves without a message when it ends', async () => {
+    vi.useFakeTimers()
+    const host = document.createElement('div'), root = createRoot(host)
+    const row = () => host.querySelector('[data-testid="sidebar-deletion-progress"]')
+    act(() => root.render(<Sidebar />))
+    try {
+      // A quick deletion never shows the row.
+      act(() => useAppStore.setState({ deletionProgress: { completed: 0, total: 1 } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+      act(() => useAppStore.setState({ deletionProgress: undefined }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+      expect(row()).toBeNull()
+      act(() => useAppStore.setState({ deletionProgress: { completed: 1, total: 12 } }))
+      await act(async () => { await vi.advanceTimersByTimeAsync(400) })
+      act(() => useAppStore.setState({ deletionProgress: { completed: 3, total: 12, currentLabel: 'alpha' } }))
+      expect(row()).toBeNull()
+      await act(async () => { await vi.advanceTimersByTimeAsync(100) })
+      expect(row()?.querySelector('[role="progressbar"]')?.getAttribute('aria-valuenow')).toBe('3')
+      expect(row()?.textContent).toBe('Deleting · 3 of 12 removedalpha')
+      act(() => useAppStore.setState({ deletionProgress: undefined }))
+      expect(row()).toBeNull()
+    } finally { act(() => root.unmount()); vi.useRealTimers() }
+  })
+
+  it('offers a provider turned off on this computer while another computer has it on', () => {
+    const off = (executionHostId: string) => ({ providerId: 'antigravity-cli', executionHostId, enabled: false })
+    const executionHosts = useAppStore.getState().executionHosts
+    useAppStore.setState({
+      providers: [{ id: 'antigravity-cli', name: 'Antigravity CLI' }, { id: 'claude-cli', name: 'Claude Code' }] as ReturnType<typeof useAppStore.getState>['providers'],
+      executionHosts: [{ id: 'local', label: 'This computer', transport: 'local' }, { id: 'lab', label: 'Lab', transport: 'ssh' }] as ReturnType<typeof useAppStore.getState>['executionHosts'],
+      providerAvailability: [off('local')],
+    })
+    const host = document.createElement('div'), root = createRoot(host)
+    act(() => root.render(<Sidebar />))
+    const offered = () => host.querySelector('[data-testid="chat-search"]')!.getAttribute('data-providers')
+    try {
+      expect(offered()).toBe('antigravity-cli,claude-cli')
+      act(() => useAppStore.setState({ providerAvailability: [off('local'), off('lab')] }))
+      expect(offered()).toBe('claude-cli')
+    } finally { act(() => root.unmount()); useAppStore.setState({ executionHosts }) }
+  })
+
   it('distinguishes a failed deep search from no matches and retries', async () => {
     vi.useFakeTimers()
     const requests: string[] = []

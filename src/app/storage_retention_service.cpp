@@ -1,5 +1,7 @@
 #include "app/storage_retention_service.h"
+#include "common/config/settings_normalization.h"
 #include "common/platform/background_thread_priority.h"
+#include "common/provider/provider_setup_copies.h"
 
 #include "common/state/app_state.h"
 #include "common/paths/path_utils.h"
@@ -14,6 +16,7 @@ namespace uam
 	namespace
 	{
 		constexpr int64_t kDayMs = 86400000;
+		constexpr int64_t kSetupCopiesIntervalMs = 3600000;
 		constexpr std::size_t kRecordLimit = 4096;
 		bool SafeStoragePath(const std::filesystem::path& root, const std::filesystem::path& path)
 		{
@@ -109,6 +112,8 @@ namespace uam
 	{
 		if (m_task) CancelOwner(m_task->owner);
 		if (m_queued) CancelOwner(m_queued->owner);
+		if (m_setupCopies) CancelOwner(m_setupCopies);
+		m_setupCopies.reset(); m_setupCopiesWorker = {}; m_setupCopiesAtMs = 0;
 		m_task.reset(); m_queued.reset(); m_clear.reset(); m_rootLease.reset();
 	}
 
@@ -134,6 +139,55 @@ namespace uam
 			uam::diagnostics::Write("[storage retention] Storage retention worker could not start: " + std::string(exception.what()));
 			Record failure; failure.error = "Storage cleanup could not start.";
 			std::promise<Record> ready; task->worker = ready.get_future(); ready.set_value(std::move(failure));
+		}
+	}
+
+	void StorageRetentionService::PollSetupCopies(const AppState& app, int64_t now_ms)
+	{
+		if (m_setupCopiesWorker.valid())
+		{
+			if (!app.settings.worktree_cleanup_enabled && m_setupCopies) CancelOwner(m_setupCopies);
+			if (m_setupCopiesWorker.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+			try { m_setupCopiesWorker.get(); }
+			catch (const std::exception& exception) { diagnostics::Write("[storage retention] Setup copy cleanup failed: " + std::string(exception.what())); }
+			m_setupCopies.reset();
+		}
+		if (!app.settings.worktree_cleanup_enabled) { m_setupCopiesAtMs = 0; return; }
+		const std::chrono::hours unused_age(24 * settings::CleanupRetentionDays(app.settings.worktree_retention_days));
+		if (unused_age != m_setupCopiesAge) m_setupCopiesAtMs = 0;
+		m_setupCopiesAge = unused_age;
+		// A clock set back must not postpone the next run beyond one interval.
+		if (now_ms < m_setupCopiesAtMs && m_setupCopiesAtMs - now_ms <= kSetupCopiesIntervalMs) return;
+		m_setupCopiesAtMs = now_ms + kSetupCopiesIntervalMs;
+		std::set<std::string> in_use;
+		const auto keep = [&in_use](const std::filesystem::path& directory)
+		{
+			if (!directory.empty()) in_use.insert(paths::Utf8PathString(directory.filename()));
+		};
+		for (const std::unique_ptr<AcpSessionState>& session : app.acp_sessions)
+		{
+			if (!session) continue;
+			keep(session->provider_configuration_directory);
+			keep(session->active_uam_agent_adapter_directory);
+		}
+		for (const std::unique_ptr<CliTerminalState>& terminal : app.cli_terminals)
+			if (terminal) keep(terminal->provider_configuration_directory);
+		for (const UamControlCapability& capability : app.uam_control_capabilities) keep(capability.provider_configuration_directory);
+		const std::shared_ptr<Owner> owner = std::make_shared<Owner>();
+		owner->root_lease = m_rootLease; owner->root_lease_bound = m_originallyBound;
+		std::packaged_task<void()> work([owner, unused_age, root = m_root, in_use = std::move(in_use)]()
+		{
+			const std::shared_ptr<void> root_lease = owner->root_lease.lock();
+			if (owner->root_lease_bound && !root_lease) return;
+			(void)provider_setup_copies::RemoveUnused(root, in_use, unused_age, owner->cancellation.get_token());
+		});
+		m_setupCopies = owner;
+		m_setupCopiesWorker = work.get_future();
+		try { uam::platform::StartBackgroundThread(std::move(work)).detach(); }
+		catch (const std::system_error& exception)
+		{
+			diagnostics::Write("[storage retention] Setup copy cleanup could not start: " + std::string(exception.what()));
+			m_setupCopiesWorker = {}; m_setupCopies.reset();
 		}
 	}
 
@@ -171,6 +225,7 @@ namespace uam
 			(void)diagnostics::ConfigureBackupRetention(0);
 			const std::shared_ptr<Task> task = std::make_shared<Task>(); task->root = m_root; Start(task);
 		}
+		PollSetupCopies(app, now_ms);
 		if (m_task && m_task->worker.valid() && m_task->worker.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
 		{
 			Record result;

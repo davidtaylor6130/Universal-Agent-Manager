@@ -9,6 +9,7 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace uam::copilot
 {
@@ -17,7 +18,9 @@ namespace uam::copilot
 /// Every Copilot SDK reader (chat, model refresh, saved-image Retry, managed continuation and the
 /// account reader) admits a running CLI only through this list. Add a protocol only with fixture
 /// coverage of its wire messages; permission and approval routing must stay as strict as protocol 3.
-inline constexpr std::array<std::int64_t, 1> kVerifiedSdkProtocols{3};
+/// Protocol 4 moved the setup options into groups (GroupSessionOptions), sends shell output as
+/// tool.shell_output and names a sub-agent only by its agentId.
+inline constexpr std::array<std::int64_t, 2> kVerifiedSdkProtocols{3, 4};
 
 /// The protocolVersion a ping, connect or status.get result reports. Missing, non-integer and negative values are unreported.
 inline std::optional<std::int64_t> ReportedSdkProtocol(const nlohmann::json& result)
@@ -71,6 +74,39 @@ inline std::string SdkProtocolRefusal(std::optional<std::int64_t> protocol)
 inline std::string SdkProtocolRefusalForResult(const nlohmann::json& result)
 {
 	return SdkProtocolRefusal(ReportedSdkProtocol(result));
+}
+
+/// Moves the flat session.create/resume options into the groups protocol 4 requires; it refuses the flat names.
+/// An option missing from this list keeps its flat name, so the CLI reports it instead of UAM dropping it silently.
+inline void GroupSessionOptions(nlohmann::json& params)
+{
+	struct Move { const char* flat; const char* group; const char* name; };
+	static constexpr Move kMoves[] = {
+	    {"streaming", "events", "streaming"},
+	    {"includeSubAgentStreamingEvents", "events", "includeSubAgentStreamingEvents"},
+	    {"requestPermission", "permissions", "request"},
+	    {"requestUserInput", "interaction", "requestUserInput"},
+	    {"requestExitPlanMode", "interaction", "requestExitPlanMode"},
+	    {"envValueMode", "mcp", "envValueMode"},
+	    {"mcpServers", "mcp", "servers"},
+	    {"reasoningEffort", "inference", "reasoningEffort"},
+	    {"availableTools", "tools", "availableTools"},
+	    {"excludedTools", "tools", "excludedTools"},
+	    {"managedSettings", "policy", "managedSettings"},
+	    {"enableFileHooks", "hooks", "enableRepositoryHooks"},
+	    {"hookDirectories", "hooks", "directories"},
+	};
+	for (const Move& move : kMoves)
+	{
+		const auto option = params.find(move.flat);
+		if (option == params.end()) continue;
+		nlohmann::json value = std::move(*option);
+		params.erase(option);
+		params[move.group][move.name] = std::move(value);
+	}
+	// Protocol 4 setup has no precedence option: an excluded tool always wins over the allowed list there.
+	if (const auto precedence = params.find("toolFilterPrecedence"); precedence != params.end() && *precedence == "excluded")
+		params.erase(precedence);
 }
 
 }

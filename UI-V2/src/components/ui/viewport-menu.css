@@ -1,5 +1,14 @@
 /* ViewportMenu open/close: the menu grows out of its trigger side and shrinks back toward it.
    Timing from --dur-* / --ease* tokens; reduced motion and Motion Off stop it (data-motion="off" also sets --motion-scale 0). */
+/* The one floating surface for every menu, picker and popover; features set only width and padding. */
+.uam-viewport-menu {
+  border: 1px solid var(--border-bright);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--elev-3);
+}
+:where(.uam-viewport-menu) { padding: var(--sp-1); }
 .uam-viewport-menu[data-viewport-menu] {
   --vmenu-x: 0px;
   --vmenu-y: calc(var(--sp-1) * -1);

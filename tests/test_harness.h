@@ -364,6 +364,14 @@ namespace uam_test
 		return RunTestCommand("git --version");
 	}
 
+	inline AppSettings VcsSwitches(const bool git, const bool svn)
+	{
+		AppSettings settings;
+		settings.git_enabled = git;
+		settings.svn_enabled = svn;
+		return settings;
+	}
+
 	/// <summary>Whether a real-svn case can run. Without svn and svnadmin the case is skipped, except under
 	/// UAM_REQUIRE_SVN=1 (set in CI, which installs both), where a missing client fails it instead.</summary>
 	inline bool RealSvnAvailable()

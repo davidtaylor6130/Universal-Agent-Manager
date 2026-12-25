@@ -20,6 +20,10 @@ namespace uam::remote
 	/// Set for a UAM tool server that replaces an earlier one while its provider keeps running (remote reattach, relay
 	/// restart): the provider finished its MCP handshake long ago, so the server records the connection itself.
 	inline constexpr const char* kUamControlResumedEnvironment = "UAM_CONTROL_RESUMED";
+	/// Set for a tool server whose host relay reads kUamControlHeldNotice.
+	inline constexpr const char* kUamControlHeldNoticeEnvironment = "UAM_CONTROL_HELD_NOTICE";
+	/// The tool server's word to the host relay that a call (params.requestId) now waits for the user. The relay keeps it.
+	inline constexpr std::string_view kUamControlHeldNotice = "notifications/uam_held";
 	/// Provider-side deadline for one UAM tool call, where UAM sets it (Codex, OpenCode). A question or approval card
 	/// waits for the user, so this is the default Tool call limit rather than a short transport budget; every other
 	/// UAM tool is bounded by the tool server itself.
@@ -97,6 +101,18 @@ namespace uam::remote
 	inline constexpr std::string_view kRemoteSourceExitAckPrefix = "\x1eUAM_REMOTE_SOURCE_EXIT_ACK ";
 	inline constexpr std::string_view kRemoteInputDeliveryPrefix = "\x1eUAM_REMOTE_INPUT ";
 	inline constexpr std::string_view kRemoteInputReceiptPrefix = "\x1eUAM_REMOTE_INPUT_ACK ";
+	/// Largest input sent to a remote chat as one delivery, before its base64 encoding.
+	inline constexpr std::size_t kMaxRemoteInputDeliveryBytes = 2 * 1024 * 1024;
+	inline constexpr std::size_t kMaxRemoteDeliveryTokenBytes = 256;
+	inline constexpr std::size_t kMaxRemoteDeliveryIdBytes = 96;
+	/// Longest line BuildRemoteInputDeliveryLine returns: prefix, token, id, base64 payload, two spaces and the newline.
+	inline constexpr std::size_t kMaxRemoteInputDeliveryLineBytes = kRemoteInputDeliveryPrefix.size() +
+	    kMaxRemoteDeliveryTokenBytes + kMaxRemoteDeliveryIdBytes + (kMaxRemoteInputDeliveryBytes + 2) / 3 * 4 + 3;
+	/// Largest native framed message body the desktop proxy forwards.
+	inline constexpr std::size_t kMaxRemoteNativeFrameBytes = 4 * 1024 * 1024;
+	/// Input the desktop proxy holds while it waits for the host: the largest single message and what follows it.
+	inline constexpr std::size_t kMaxProxyInputBytes = kMaxRemoteNativeFrameBytes + 64 * 1024;
+	static_assert(kMaxProxyInputBytes >= kMaxRemoteInputDeliveryLineBytes + 64 * 1024);
 	inline bool UsesDurableRemoteOutputHandshake(int protocol_version,
 	                                            std::string_view delivery_token)
 	{

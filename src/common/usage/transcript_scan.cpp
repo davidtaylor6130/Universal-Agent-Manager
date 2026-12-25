@@ -207,7 +207,7 @@ namespace uam::usage
 		if (input.value == INVALID_HANDLE_VALUE || !SetFilePointerEx(input.value, offset, nullptr, FILE_BEGIN))
 		{ result.error = "Could not open Gemini history."; return result; }
 #else
-		std::ifstream input;
+		io::ReadFileStream input;
 		if (!io::OpenReadFile(path, input)) { result.error = "Could not open Gemini history."; return result; }
 		input.seekg(static_cast<std::streamoff>(m_readOffset));
 #endif
@@ -272,7 +272,7 @@ namespace uam::usage
 			if (error) { result.error = "Could not inspect Gemini history timestamp."; return result; }
 			if (m_path == path && size == m_seenSize && modified == m_lastWriteTime && m_readOffset == size) { result.complete = true; return result; }
 			Reset(); m_path = path; result.reset = true;
-			std::ifstream input;
+			io::ReadFileStream input;
 			if (!io::OpenReadFile(path, input)) { result.error = "Could not open Gemini history."; return result; }
 			GeminiProjection header(cancelled);
 			if (!nlohmann::json::sax_parse(input, &header) || header.session.empty() || !header.saw_messages)
@@ -316,7 +316,7 @@ namespace uam::usage
 		}
 		const std::filesystem::file_time_type modified = std::filesystem::last_write_time(native_path, error);
 		if (error) { result.error = "Could not inspect the usage transcript timestamp."; return result; }
-		std::ifstream input;
+		io::ReadFileStream input;
 		if (!io::OpenReadFile(path, input)) { result.error = "Could not open the usage transcript."; return result; }
 		const bool changed_path = m_path != path;
 		bool rewritten = size < m_readOffset || (!m_path.empty() && size <= m_seenSize && modified != m_lastWriteTime);

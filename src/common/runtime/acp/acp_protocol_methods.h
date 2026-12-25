@@ -47,6 +47,7 @@ namespace uam::acp_methods
 	inline constexpr const char* kItemFileChangeRequestApproval = "item/fileChange/requestApproval";
 	inline constexpr const char* kItemPermissionsRequestApproval = "item/permissions/requestApproval";
 	inline constexpr const char* kItemToolRequestUserInput = "item/tool/requestUserInput";
+	inline constexpr const char* kMcpServerElicitationRequest = "mcpServer/elicitation/request";
 	inline constexpr const char* kError = "error";
 
 	inline constexpr auto kLifecycleResultMethods = std::to_array<std::string_view>({

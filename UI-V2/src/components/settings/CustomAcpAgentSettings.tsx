@@ -1,5 +1,5 @@
 import { forwardRef, useEffect, useImperativeHandle, useState } from 'react'
-import { Plus, Trash2 } from 'lucide-react'
+import { Plus } from 'lucide-react'
 import { Button, Chip, ConfirmDialog, Presence, Reveal, RowButton } from '../ui'
 import { sendToCEF } from '../../ipc/cefBridge'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
@@ -113,6 +113,8 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   const dirty = Boolean(saved && draft && selectedId !== null && JSON.stringify(draft) !== JSON.stringify(draftFrom(current)))
   const environment = draft ? parseEnvironment(draft.environmentText) : []
   const environmentError = typeof environment === 'string' ? environment : ''
+  /** An agent needs a command; one already saved without it can still be renamed. */
+  const saveBlocked = Boolean(environmentError) || (!draft?.command.trim() && (selectedId === NEW_AGENT || Boolean(current?.command.trim())))
   const icons = CUSTOM_ACP_ICONS.filter((icon) => saved?.icons.includes(icon.id))
 
   const select = (id: string | null, view: CustomAcpAgentsView | null = saved) => {
@@ -158,7 +160,7 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
   }
 
   const save = async (next?: () => void) => {
-    if (!draft || selectedId === null || saving || typeof environment === 'string') return
+    if (!draft || selectedId === null || saving || saveBlocked || typeof environment === 'string') return
     setSaving(true)
     try {
       const response = await sendToCEF<CustomAcpAgentsView>({ action: 'setCustomAcpAgent', payload: {
@@ -230,7 +232,12 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
       </SettingsSection>
       <Reveal open={draft !== null}>
         {draft && (
-          <SettingsSection title={selectedId === NEW_AGENT ? 'New agent' : current?.name ?? 'Agent'}>
+          <SettingsSection title={selectedId === NEW_AGENT ? 'New agent' : current?.name ?? 'Agent'} actions={<>
+              {current && <Button size="sm" variant="danger" disabled={saving || removing} onClick={() => setConfirmRemove(true)}>Remove agent</Button>}
+              <Button size="sm" disabled={saving || (!dirty && selectedId !== NEW_AGENT)}
+                onClick={() => selectedId === NEW_AGENT ? select(null) : setDraft(draftFrom(current))}>Discard</Button>
+              <SaveButton saving={saving} disabled={(!dirty && selectedId !== NEW_AGENT) || saving || saveBlocked} onClick={() => void save()}>Save agent</SaveButton>
+            </>}>
             <SettingsField label="Name" htmlFor="custom-acp-name">
               <input id="custom-acp-name" className={field} value={draft.displayName} placeholder="Custom ACP agent" maxLength={80} disabled={saving}
                 onChange={(event) => set({ displayName: event.currentTarget.value })} />
@@ -248,20 +255,13 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
                 onChange={(event) => set({ command: event.currentTarget.value })} />
             </SettingsField>
             <SettingsField label="Arguments" htmlFor="custom-acp-arguments" hint="One per line, passed exactly as written.">
-              <textarea id="custom-acp-arguments" className={field} rows={4} style={monoArea} value={draft.argumentsText} spellCheck={false} disabled={saving}
+              <textarea id="custom-acp-arguments" className="uam-field uam-field--area w-full" rows={4} style={monoArea} value={draft.argumentsText} spellCheck={false} disabled={saving}
                 onChange={(event) => set({ argumentsText: event.currentTarget.value })} />
             </SettingsField>
             <SettingsField label="Environment" htmlFor="custom-acp-environment" hint={environmentError || "One NAME=value per line, added to the agent's environment."}>
-              <textarea id="custom-acp-environment" className={field} rows={3} style={monoArea} value={draft.environmentText} spellCheck={false} disabled={saving}
+              <textarea id="custom-acp-environment" className="uam-field uam-field--area w-full" rows={3} style={monoArea} value={draft.environmentText} spellCheck={false} disabled={saving}
                 aria-invalid={environmentError ? true : undefined} onChange={(event) => set({ environmentText: event.currentTarget.value })} />
             </SettingsField>
-            <div className="uam-set-actions flex gap-2">
-              <SaveButton saving={saving} disabled={(!dirty && selectedId !== NEW_AGENT) || saving || Boolean(environmentError)} onClick={() => void save()}>Save</SaveButton>
-              <Button size="sm" variant="ghost" disabled={saving || (!dirty && selectedId !== NEW_AGENT)}
-                onClick={() => selectedId === NEW_AGENT ? select(null) : setDraft(draftFrom(current))}>Discard</Button>
-              {current && <Button size="sm" variant="danger" leadingIcon={<Trash2 size={14} aria-hidden="true" />} disabled={saving || removing}
-                onClick={() => setConfirmRemove(true)}>Remove</Button>}
-            </div>
           </SettingsSection>
         )}
       </Reveal>
@@ -293,11 +293,11 @@ export const CustomAcpAgentSettings = /* @__PURE__ */ forwardRef<CustomAcpAgentS
           </SettingsSection>
         )}
       </Reveal>
-      <ConfirmDialog open={confirmRemove && Boolean(current)} title={`Remove ${current?.name ?? 'agent'}?`} confirmLabel="Remove" busy={removing} settingsOwned
+      <ConfirmDialog open={confirmRemove && Boolean(current)} title={`Remove ${current?.name ?? 'agent'}?`} confirmLabel="Remove agent" busy={removing} settingsOwned
         onConfirm={() => void remove()} onCancel={() => setConfirmRemove(false)}>
         Chats that use this agent stop working and say so when you next send to them.
       </ConfirmDialog>
-      <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved custom ACP agent" busy={saving} saveDisabled={Boolean(environmentError)}
+      <Presence open={Boolean(exit)}>{exit && <UnsavedChangesDialog title="Unsaved custom ACP agent" busy={saving} saveDisabled={saveBlocked}
         onStay={() => setExit(null)} onDiscard={() => { const next = exit; setExit(null); setDraft(draftFrom(current)); next() }} onSave={() => void save(exit)} />}</Presence>
     </div>
   )

@@ -25,10 +25,10 @@ namespace
 			UAM_ASSERT(RunGitForTest(repository, "add source.txt"));
 			UAM_ASSERT(RunGitForTest(repository, "commit -m earlier"));
 			UAM_ASSERT(RunGitForTest(repository, "branch feature/earlier"));
-			earlier = uam::ReadWorkspaceVcsContext(repository, true, false).current_commit;
+			earlier = uam::ReadWorkspaceVcsContext(repository, VcsSwitches(true, false)).current_commit;
 			UAM_ASSERT(uam::io::WriteTextFile(repository / "source.txt", "head survivor\n"));
 			UAM_ASSERT(RunGitForTest(repository, "commit -am head"));
-			head = uam::ReadWorkspaceVcsContext(repository, true, false).current_commit;
+			head = uam::ReadWorkspaceVcsContext(repository, VcsSwitches(true, false)).current_commit;
 			app.data_root = temporary.root / "data";
 			app.settings.git_default_base_branch = "missing-global-default";
 		}
@@ -63,7 +63,7 @@ UAM_TEST(GitChatBaseOverrideCreatesFromChosenCommitWithoutSwitchingSource)
 		UAM_ASSERT(uam::GitWorktreeService().CreateForChat(fixture.app, chat).ok);
 		UAM_ASSERT_EQ(chat.workspace_base_ref, choice.empty() ? fixture.head : fixture.earlier);
 		UAM_ASSERT_EQ(ReadFile(uam::paths::PathFromUtf8(chat.workspace_worktree_directory) / "source.txt"), choice.empty() ? "head survivor\n" : "earlier\n");
-		UAM_ASSERT_EQ(uam::ReadWorkspaceVcsContext(fixture.repository, true, false).current_commit, fixture.head);
+		UAM_ASSERT_EQ(uam::ReadWorkspaceVcsContext(fixture.repository, VcsSwitches(true, false)).current_commit, fixture.head);
 		UAM_ASSERT_EQ(ReadFile(fixture.repository / "source.txt"), "head survivor\n");
 	}
 }
@@ -244,7 +244,7 @@ UAM_TEST(GitChatBaseOverrideChangedDuringPreparationCannotPublishOrLaunchOldChoi
 		UAM_ASSERT_EQ(saved->title, "newer choice title");
 		UAM_ASSERT_EQ(saved->messages.back().content, "newer choice body");
 		UAM_ASSERT_EQ(ReadFile(fixture.repository / "source.txt"), "head survivor\n");
-		UAM_ASSERT_EQ(uam::ReadWorkspaceVcsContext(fixture.repository, true, false).current_commit, fixture.head);
+		UAM_ASSERT_EQ(uam::ReadWorkspaceVcsContext(fixture.repository, VcsSwitches(true, false)).current_commit, fixture.head);
 		UAM_ASSERT_EQ(ReadFile(foreign / "keep.txt"), "foreign survivor\n");
 		UAM_ASSERT(RunGitForTest(fixture.repository, "show-ref --verify refs/heads/foreign-survivor"));
 		UAM_ASSERT(fixture.app.worktree_retention_gate.TryAcquireCleanup());

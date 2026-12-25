@@ -12,6 +12,7 @@ namespace uam::acp_permissions
 	inline constexpr const char* kCodexCommandRequestKind = "codex-command";
 	inline constexpr const char* kCodexFileRequestKind = "codex-file";
 	inline constexpr const char* kCodexPermissionsRequestKind = "codex-permissions";
+	inline constexpr const char* kCodexMcpToolRequestKind = "codex-mcp-tool";
 	inline constexpr const char* kPermissionsToolKind = "permissions";
 
 	inline constexpr const char* kAcceptDecision = "accept";

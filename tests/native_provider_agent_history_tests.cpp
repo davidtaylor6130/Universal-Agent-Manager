@@ -142,6 +142,178 @@ UAM_TEST(ClaudeExactChildHistoryIsRichPassiveAndExcludedFromBulkImport)
 	UAM_ASSERT(!uam::claude::ParseNativeAgentHistory(reference, fixture.claude_text, fixture.workspace, &error, cancel.get_token()));
 }
 
+namespace
+{
+	const std::string kClaudeTranscriptSession = "44444444-4444-4444-8444-444444444444";
+
+	/// One root-session transcript row. An empty parent is written as null, as Claude writes a chain's first row.
+	nlohmann::json ClaudeTranscriptRow(const char* type, const std::string& uuid, const std::string& parent, nlohmann::json content, const std::string& response = {})
+	{
+		nlohmann::json row{{"type", type}, {"uuid", uuid}, {"parentUuid", parent.empty() ? nlohmann::json(nullptr) : nlohmann::json(parent)},
+		    {"sessionId", kClaudeTranscriptSession}, {"isSidechain", false}, {"cwd", "/work/project"}, {"timestamp", "2026-11-01T10:00:00Z"},
+		    {"message", {{"role", type}, {"content", std::move(content)}}}};
+		if (!response.empty()) row["message"]["id"] = response;
+		return row;
+	}
+
+	nlohmann::json ClaudeToolUse(const std::string& id, const char* name = "Read")
+	{
+		return nlohmann::json::array({{{"type", "tool_use"}, {"id", id}, {"name", name}, {"input", {{"file_path", id + ".cpp"}}}}});
+	}
+
+	nlohmann::json ClaudeToolResult(const std::string& id, const std::string& text)
+	{
+		return nlohmann::json::array({{{"type", "tool_result"}, {"tool_use_id", id}, {"content", text}}});
+	}
+
+	std::string ClaudeTranscript(const std::vector<nlohmann::json>& rows)
+	{
+		std::string text;
+		for (const auto& row : rows) text += row.dump() + "\n";
+		return text;
+	}
+}
+
+UAM_TEST(ClaudeTranscriptKeepsTheConversationFromBeforeEveryCompaction)
+{
+	// Claude ends the chain at a compaction (parentUuid null) and names the last earlier message in logicalParentUuid.
+	const auto boundary = [](const char* uuid, const nlohmann::json& before)
+	{
+		return nlohmann::json{{"type", "system"}, {"subtype", "compact_boundary"}, {"uuid", uuid}, {"parentUuid", nullptr}, {"logicalParentUuid", before},
+		    {"sessionId", kClaudeTranscriptSession}, {"isSidechain", false}, {"cwd", "/work/project"}, {"timestamp", "2026-11-01T10:00:00Z"}};
+	};
+	auto summary = ClaudeTranscriptRow("user", "s1", "b1", "First summary");
+	summary["isCompactSummary"] = true;
+	std::vector<nlohmann::json> rows = {ClaudeTranscriptRow("user", "u1", {}, "First question"), ClaudeTranscriptRow("assistant", "a1", "u1", "First answer"),
+	    boundary("b1", "a1"), summary, ClaudeTranscriptRow("user", "u2", "s1", "Second question"), ClaudeTranscriptRow("assistant", "a2", "u2", "Second answer"),
+	    boundary("b2", "a2"), ClaudeTranscriptRow("user", "u3", "b2", "Third question"), ClaudeTranscriptRow("assistant", "a3", "u3", "Third answer")};
+	std::string error;
+	const auto chat = uam::claude::ParseNativeTranscript(ClaudeTranscript(rows), kClaudeTranscriptSession, "/work/project", &error);
+	UAM_ASSERT(chat.has_value());
+	std::string shape;
+	for (const Message& message : chat->messages) shape += (message.content.empty() ? "[" + message.blocks.front().type + ":" + message.blocks.front().text + "]" : message.content) + "|";
+	UAM_ASSERT_EQ(shape, std::string("First question|First answer|[context_compaction:First summary]|Second question|Second answer|[context_compaction:]|Third question|Third answer|"));
+
+	// Only a compaction continues past a missing parent, and a boundary naming a later row cannot loop.
+	rows[4]["parentUuid"] = nullptr;
+	rows[4]["logicalParentUuid"] = "s1";
+	rows[6]["logicalParentUuid"] = "a3";
+	const auto looped = uam::claude::ParseNativeTranscript(ClaudeTranscript(rows), kClaudeTranscriptSession, "/work/project", &error);
+	UAM_ASSERT(looped.has_value());
+	UAM_ASSERT_EQ(looped->messages.size(), std::size_t{3});
+	rows[6]["logicalParentUuid"] = "a2";
+	UAM_ASSERT_EQ(uam::claude::ParseNativeTranscript(ClaudeTranscript(rows), kClaudeTranscriptSession, "/work/project", &error)->messages.size(), std::size_t{5});
+}
+
+UAM_TEST(ClaudeTranscriptKeepsEveryParallelToolCallAndResult)
+{
+	// One response with three parallel calls is three rows; each result hangs from its own call, and the next answer
+	// follows whichever result came last. Here that is the first call's, so the chain alone sees one call of three.
+	auto agent_result = ClaudeTranscriptRow("user", "r3", "t3", ClaudeToolResult("call-3", "Child finished"));
+	agent_result["toolUseResult"] = {{"status", "completed"}, {"agentId", "a1b2c3d4e5f60718"}};
+	auto failed = ClaudeToolResult("call-2", "No such file");
+	failed.front()["is_error"] = true;
+	std::vector<nlohmann::json> rows = {ClaudeTranscriptRow("user", "u1", {}, "Read three files"),
+	    ClaudeTranscriptRow("assistant", "t1", "u1", ClaudeToolUse("call-1"), "msg-1"), ClaudeTranscriptRow("assistant", "t2", "t1", ClaudeToolUse("call-2"), "msg-1"),
+	    ClaudeTranscriptRow("assistant", "t3", "t2", ClaudeToolUse("call-3", "Task"), "msg-1"), agent_result, ClaudeTranscriptRow("user", "r2", "t2", failed),
+	    ClaudeTranscriptRow("user", "r1", "t1", ClaudeToolResult("call-1", "First file")),
+	    // An answer the user went back from: its own response, its calls and their results stay out.
+	    ClaudeTranscriptRow("user", "old", "r1", "Abandoned question"), ClaudeTranscriptRow("assistant", "old-call", "old", ClaudeToolUse("call-old"), "msg-old"),
+	    ClaudeTranscriptRow("user", "old-result", "old-call", ClaudeToolResult("call-old", "Abandoned result")),
+	    ClaudeTranscriptRow("assistant", "a2", "r1", "All three read", "msg-2")};
+	std::string error;
+	const auto check = [&](const ChatSession& chat)
+	{
+		std::vector<ToolCall> tools;
+		for (const Message& message : chat.messages) tools.insert(tools.end(), message.tool_calls.begin(), message.tool_calls.end());
+		UAM_ASSERT_EQ(tools.size(), std::size_t{3});
+		UAM_ASSERT(tools[0].id == "call-1" && tools[0].status == "completed" && tools[0].result_text == "First file");
+		UAM_ASSERT(tools[1].id == "call-2" && tools[1].status == "error" && tools[1].result_text == "No such file");
+		UAM_ASSERT(tools[2].id == "call-3" && tools[2].status == "completed" && tools[2].result_text == "Child finished");
+		UAM_ASSERT_EQ(tools[2].sub_agent_id, uam::native_agents::BuildHistoryId("claude-cli", kClaudeTranscriptSession, "a1b2c3d4e5f60718", "local"));
+		UAM_ASSERT_EQ(chat.messages.front().content, std::string("Read three files"));
+		UAM_ASSERT_EQ(chat.messages.back().content, std::string("All three read"));
+		UAM_ASSERT_EQ(chat.messages.size(), std::size_t{5});
+	};
+	auto chat = uam::claude::ParseNativeTranscript(ClaudeTranscript(rows), kClaudeTranscriptSession, "/work/project", &error);
+	UAM_ASSERT(chat.has_value());
+	check(*chat);
+	// When the last call's result comes last the chain holds every call and only the other results are off it.
+	rows.back()["parentUuid"] = "r3";
+	chat = uam::claude::ParseNativeTranscript(ClaudeTranscript(rows), kClaudeTranscriptSession, "/work/project", &error);
+	UAM_ASSERT(chat.has_value());
+	check(*chat);
+}
+
+UAM_TEST(ClaudeHistoryThatChangedFolderKeepsItsStartingWorkspaceLocallyAndOverSsh)
+{
+	NativeProviderAgentFixture fixture;
+	const std::string nested = uam::paths::Utf8PathString(fixture.temp.root / "workspace" / "nested");
+	const auto move_after_first = [&](const std::string& text, bool first_row_too = false)
+	{
+		std::istringstream lines(text);
+		std::string moved;
+		bool first = true;
+		for (std::string line; std::getline(lines, line); first = false)
+		{
+			auto row = nlohmann::json::parse(line);
+			if (!first || first_row_too) row["cwd"] = nested;
+			moved += row.dump() + "\n";
+		}
+		return moved;
+	};
+	const fs::path parent_file = fixture.claude_child.parent_path().parent_path().parent_path() / (fixture.parent + ".jsonl");
+	std::string parent_text = ReadFile(parent_file);
+	auto answer = nlohmann::json::parse(parent_text);
+	answer.update({{"type", "assistant"}, {"uuid", "parent-answer"}, {"parentUuid", "u"}, {"cwd", nested}, {"message", {{"content", "After cd"}}}});
+	parent_text += answer.dump() + "\n";
+	UAM_ASSERT(uam::io::WriteTextFile(parent_file, parent_text));
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.claude_child, move_after_first(fixture.claude_text)));
+
+	// Over SSH: the helper reads both, and the controller accepts what it sent.
+	ExecutionHost host; host.id = "fixture-ssh"; host.transport = "ssh"; host.platform = uam::remote::native_history::Platform();
+	ChatSession source; source.provider_id = "claude-cli"; source.native_session_id = fixture.parent; source.execution_host_id = host.id; source.workspace_directory = fixture.workspace;
+	const auto read = [&](const std::string& agent, nlohmann::json& snapshot)
+	{
+		uam::remote::RunnerState state;
+		nlohmann::json request{{"id", "read"}, {"type", "provider.history.read"}, {"providerId", "claude-cli"}, {"sessionId", fixture.parent}, {"workspace", fixture.workspace}, {"offset", 0}};
+		if (!agent.empty()) request["agentId"] = agent;
+		const auto response = state.HandleProcessRequest(request);
+		if (!response.value("ok", false)) return false;
+		std::string text;
+		UAM_ASSERT(uam::base64::Decode(response["result"].value("data", ""), text));
+		snapshot = {{"providerId", "claude-cli"}, {"sessionId", fixture.parent}, {"workspace", fixture.workspace}, {"text", text}};
+		if (!agent.empty()) snapshot["agentId"] = agent;
+		return true;
+	};
+	nlohmann::json snapshot;
+	std::string error;
+	UAM_ASSERT(read({}, snapshot));
+	const auto parent = ChatHistorySyncService().ParseRemoteNativeHistorySnapshot(host, source, snapshot, &error);
+	UAM_ASSERT(parent.has_value());
+	UAM_ASSERT_EQ(parent->workspace_directory, fixture.workspace);
+	UAM_ASSERT_EQ(parent->messages.back().content, std::string("After cd"));
+	UAM_ASSERT(read(fixture.claude_agent, snapshot));
+	const auto child_id = uam::native_agents::BuildHistoryId("claude-cli", fixture.parent, fixture.claude_agent, host.id);
+	const auto child = uam::native_agents::ParseHistorySnapshot(host, source, child_id, snapshot, &error);
+	UAM_ASSERT(child.has_value());
+	UAM_ASSERT_EQ(child->messages.back().content, std::string("Exact Claude child answer"));
+
+	// Locally, the same child.
+	const auto local = uam::claude::LoadNativeAgentHistory(fixture.Reference("claude-cli"), fixture.workspace, &error);
+	UAM_ASSERT(local.has_value());
+	UAM_ASSERT_EQ(local->messages.back().content, std::string("Exact Claude child answer"));
+
+	// A row naming another session is refused wherever it stands, and so is a child that began in another folder.
+	auto foreign = answer; foreign["sessionId"] = "55555555-5555-4555-8555-555555555555"; foreign["uuid"] = "foreign";
+	UAM_ASSERT(uam::io::WriteTextFile(parent_file, parent_text + foreign.dump() + "\n"));
+	UAM_ASSERT(!read({}, snapshot));
+	UAM_ASSERT(uam::io::WriteTextFile(parent_file, parent_text));
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.claude_child, move_after_first(fixture.claude_text, true)));
+	UAM_ASSERT(!read(fixture.claude_agent, snapshot));
+	UAM_ASSERT(!uam::claude::LoadNativeAgentHistory(fixture.Reference("claude-cli"), fixture.workspace, &error));
+}
+
 UAM_TEST(ClaudeNativeAgentResultsAndTaskEventsLinkOnlyExactOwnedChild)
 {
 	NativeProviderAgentFixture fixture;
