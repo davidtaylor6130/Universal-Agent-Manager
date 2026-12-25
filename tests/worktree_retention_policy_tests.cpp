@@ -1349,6 +1349,50 @@ UAM_TEST(WorktreeNamesAvoidAPlaceThatAStoredChatStillRecords)
 	UAM_ASSERT(second.workspace_worktree_directory != first.workspace_worktree_directory);
 }
 
+UAM_TEST(WorktreeNamesOfABranchedChatComeFromTheChatsInMemory)
+{
+	if (!GitAvailableForTests()) return;
+	CleanupFixture fixture("uam-worktree-branched-names");
+	uam::AppState& app = fixture.app;
+	const auto place = [&](const std::string& id, const std::string& title)
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.title = title;
+		chat.workspace_directory = fixture.repo.string();
+		UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, chat).ok);
+		// The person removed the folder and the branch by hand; only the chat still names them.
+		UAM_ASSERT(RunGitForTest(fixture.repo, "worktree remove --force " + ShellQuoteForTest(chat.workspace_worktree_directory)));
+		UAM_ASSERT(RunGitForTest(fixture.repo, "branch -D " + ShellQuoteForTest(chat.workspace_branch_name)));
+		UAM_ASSERT(!ChatRepository::DeleteChatStorageFiles(app.data_root, id).Failed());
+		return chat;
+	};
+	ChatSession source;
+	source.id = "source";
+	source.title = "Source";
+	source.workspace_directory = fixture.repo.string();
+	UAM_ASSERT(uam::GitWorktreeService().CreateForChat(app, source).ok);
+	const ChatSession listed = place("listed", "Listed"), hidden = place("hidden", "Hidden"), excluded = place("excluded", "Excluded"), unknown = place("unknown", "Unknown");
+	app.chats.push_back(listed);
+	app.hidden_agent_chat_ownership.chats.push_back(hidden);
+	app.excluded_provider_chats.push_back(excluded);
+	const auto branched_place = [&](const std::string& title)
+	{
+		ChatSession branch;
+		branch.id = "branch-" + title;
+		branch.title = title;
+		const uam::GitWorktreeOperationResult result = uam::GitWorktreeService().CreateBranchForChat(app, source, branch, source.workspace_base_ref);
+		if (!result.ok) uam_test::Fail(result.message.c_str(), __FILE__, __LINE__);
+		return branch.workspace_worktree_directory;
+	};
+	UAM_ASSERT(branched_place("Listed") != listed.workspace_worktree_directory);
+	UAM_ASSERT(branched_place("Hidden") != hidden.workspace_worktree_directory);
+	UAM_ASSERT(branched_place("Excluded") != excluded.workspace_worktree_directory);
+	// Branching runs on the app's own thread, which knows every chat and must not read them all from disk again.
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, unknown));
+	UAM_ASSERT_EQ(branched_place("Unknown"), unknown.workspace_worktree_directory);
+}
+
 UAM_TEST(WorktreeCleanupNeverReplacesACopySavedFromAnotherWorktree)
 {
 	if (!GitAvailableForTests()) return;

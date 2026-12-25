@@ -945,7 +945,7 @@ namespace uam
 		std::filesystem::path SavedWorktreesRoot(const std::filesystem::path& data_root) { return data_root / "worktrees" / "saved"; }
 
 		/// Folders that other chats work in, also when nothing is there now: a removed worktree can come back to its place.
-		std::set<std::string> WorktreeFoldersOfOtherChats(const AppState& app, const std::string& chat_id, std::stop_token stop)
+		std::set<std::string> WorktreeFoldersOfOtherChats(const AppState& app, const std::string& chat_id, const bool every_chat_in_memory, std::stop_token stop)
 		{
 			std::set<std::string> folders;
 			const auto add = [&](const ChatSession& other)
@@ -955,18 +955,21 @@ namespace uam
 					// Only UAM's own folders matter. Resolving others could wait for a drive that is offline.
 					if (directory->find("worktrees") != std::string::npos) folders.insert(*directory);
 			};
-			for (const ChatSession& other : app.chats) add(other);
+			for (const std::vector<ChatSession>* chats : {&app.chats.items(), &app.excluded_provider_chats, &app.hidden_agent_chat_ownership.chats})
+				for (const ChatSession& other : *chats) add(other);
 			// Async operation snapshots contain only the target chat; consult persisted metadata too.
-			for (const ChatSession& other : ChatRepository::LoadLocalChatSummariesReadOnly(app.data_root, stop)) add(other);
+			if (!every_chat_in_memory)
+				for (const ChatSession& other : ChatRepository::LoadLocalChatSummariesReadOnly(app.data_root, stop)) add(other);
 			std::set<std::string> keys;
 			for (const std::string& directory : folders) keys.insert(WorktreeFolderKey(uam::paths::PathFromUtf8(directory)));
 			return keys;
 		}
 
 		/// Avoids filesystem and branch collisions, and places that saved changes or another chat return to, without adding IDs to readable names.
+		/// `every_chat_in_memory` is for the app's own state on its own thread, which must not wait for every stored chat to be read.
 		bool ChooseWorktreeName(const AppState& app, const std::filesystem::path& source,
 		    const std::filesystem::path& repository, const ChatSession& chat, std::string& name,
-		    std::filesystem::path& worktree, std::string& error, std::stop_token stop = {})
+		    std::filesystem::path& worktree, std::string& error, const bool every_chat_in_memory, std::stop_token stop = {})
 		{
 			std::string refs;
 			if (!GitOutput(repository, "for-each-ref refs/heads", &refs, &error, stop)) return false;
@@ -997,7 +1000,7 @@ namespace uam
 				prefix = agent + "-" + std::to_string(suffix);
 			}
 			const std::string base = prefix + preferred.substr(separator);
-			const std::set<std::string> other_chats = WorktreeFoldersOfOtherChats(app, chat.id, stop);
+			const std::set<std::string> other_chats = WorktreeFoldersOfOtherChats(app, chat.id, every_chat_in_memory, stop);
 			const auto awaited = [&](const std::filesystem::path& path)
 			{
 				const std::string key = WorktreeFolderKey(path);
@@ -2905,7 +2908,7 @@ namespace uam
 
 		std::string branch_name;
 		std::filesystem::path worktree_root;
-		if (!ChooseWorktreeName(app, source_root, repository, chat, branch_name, worktree_root, result.message, stop))
+		if (!ChooseWorktreeName(app, source_root, repository, chat, branch_name, worktree_root, result.message, false, stop))
 		{
 			if (managed_repository) (void)uam::paths::RemoveAllNoThrow(repository);
 			return result;
@@ -3022,7 +3025,7 @@ namespace uam
 		const std::filesystem::path repository = managed_repository ? ManagedRepositoryRoot(app, source_root, branch.id) : parent_repository;
 		std::string branch_name;
 		std::filesystem::path worktree;
-		if (!ChooseWorktreeName(app, source_root, parent_repository, branch, branch_name, worktree, result.message)) return result;
+		if (!ChooseWorktreeName(app, source_root, parent_repository, branch, branch_name, worktree, result.message, true)) return result;
 		if (uam::paths::PathExistsNoThrow(repository) && managed_repository)
 		{
 			result.message = "The branch's managed repository path already exists.";
