@@ -75,6 +75,10 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
         after_url = subprocess.check_output(svn + ["info", "--show-item", "url", str(working_copy) + "@"], text=True, timeout=30)
         assert after_url == before_url, "refusal must preserve the selected working-copy URL"
         run("update", "--set-depth", "infinity", str(working_copy / "child") + "@")
+    # A single excluded file, which svn's depth listing shows like any other file.
+    run("update", "--set-depth", "exclude", str(working_copy / "child" / "retained.txt") + "@")
+    subprocess.run([str(binary), "--sparse-integration", str(working_copy), str(config)], check=True, timeout=120)
+    run("update", "--set-depth", "infinity", str(working_copy / "child" / "retained.txt") + "@")
     # A commit leaves a mixed-revision working copy: the committed file is newer than the root. It is clean, so the
     # switch may proceed, and the pinned switch must bring every node to one revision.
     run("update", str(working_copy) + "@")
@@ -164,6 +168,16 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
             # The fixture signs in once without saving the password; the binary then has no credentials to offer.
             run("checkout", "--username", "fixture", "--password", "fixture-password", "svn://127.0.0.1:%d/served/lines/main" % port, str(served_copy))
             subprocess.run([str(binary), "--credentials-integration", str(served_copy), str(config)], check=True, timeout=120)
+            # A folder and a file this account may not read are left out of the checkout by the server, not by the person: the
+            # working copy counts as complete.
+            run("mkdir", served.as_uri() + "/lines/feature%20a", served.as_uri() + "/lines/main/private", "-m", "a private folder")
+            run("import", str(files / "file-1.txt"), served.as_uri() + "/lines/main/secret.txt", "-m", "a private file")
+            (served / "conf" / "svnserve.conf").write_text("[general]\nanon-access = read\nauthz-db = authz\n")
+            (served / "conf" / "authz").write_text("[/]\n* = r\n[/lines/main/private]\n* =\n[/lines/main/secret.txt]\n* =\n")
+            restricted_copy = root / "restricted copy"
+            run("checkout", "svn://127.0.0.1:%d/served/lines/main" % port, str(restricted_copy))
+            assert not (restricted_copy / "private").exists() and not (restricted_copy / "secret.txt").exists(), "the fixture must hide both"
+            subprocess.run([str(binary), "--restricted-integration", str(restricted_copy), str(config)], check=True, timeout=120)
         finally:
             server.kill()
             server.wait(timeout=30)

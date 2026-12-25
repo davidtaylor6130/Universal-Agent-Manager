@@ -275,7 +275,7 @@ namespace uam
 			return segments.empty() ? "^/" : "^" + JoinFolder(segments);
 		}
 		/// The first column of `svn info --show-item <field> --depth infinity` is `value` for every node; `blank` also accepts a
-		/// node without one (a file has no depth).
+		/// node without one (a file has no depth). An empty `value` only asks that no node is without one.
 		bool EveryItem(const std::string& output, std::string_view value, const bool blank)
 		{
 			std::istringstream lines(output);
@@ -286,7 +286,7 @@ namespace uam
 				if (line.empty()) continue;
 				++count;
 				const std::string_view item = std::string_view(line).substr(0, line.find(' '));
-				if (item != value && !(blank && item.empty())) return false;
+				if (value.empty() ? item.empty() : item != value && !(blank && item.empty())) return false;
 			}
 			return count > 0;
 		}
@@ -358,7 +358,11 @@ namespace uam
 				// `P` also covers folders this account may not read, which a listing leaves out, so the listing decides. It also
 				// serves a computer whose svn comes without svnversion.
 				std::string inventory;
-				return Inventory("depth", directory, inventory) && EveryItem(inventory, "infinity", true);
+				if (!Inventory("depth", directory, inventory) || !EveryItem(inventory, "infinity", true)) return false;
+				// An excluded file has a blank depth like every other file. Unlike them it has no last change either, as only an
+				// added one does too; the longer XML output, read for those alone, then names the depth of each.
+				if (!Inventory("last-changed-revision", directory, inventory)) return false;
+				return EveryItem(inventory, {}, false) || (Inventory({}, directory, inventory) && inventory.find("<depth>exclude</depth>") == std::string::npos);
 			}
 			/// Every file and folder is at `revision`, so the working copy's URL at that revision is what it holds.
 			bool SingleRevision(const std::string& directory, const std::string& revision)
@@ -435,9 +439,13 @@ namespace uam
 				range = match[1].str();
 				return true;
 			}
+			/// One `field` of every node, or the full XML output without one.
 			bool Inventory(const std::string& field, const std::string& directory, std::string& output)
 			{
-				if (RunTree({"info", "--non-interactive", "--show-item", field, "--depth", "infinity", "--", directory + "@"}, output, kInventoryLimit)) return true;
+				std::vector<std::string> args{"info", "--non-interactive"};
+				if (field.empty()) args.push_back("--xml"); else args.insert(args.end(), {"--show-item", field});
+				args.insert(args.end(), {"--depth", "infinity", "--", directory + "@"});
+				if (RunTree(args, output, kInventoryLimit)) return true;
 				if (output.size() > kInventoryLimit || m_failure.find(platform::kCapturedCommandOutputLimitError) != std::string::npos)
 					m_failure = "This working copy has more files and folders than UAM can check";
 				return false;

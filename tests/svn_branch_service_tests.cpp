@@ -103,6 +103,8 @@ namespace
 		std::string inventory_depth = "infinity";
 		/// Replaces svn's recursive depth listing, and svnversion's reply; `svnversion_ok` false is a client without svnversion.
 		std::string inventory, version;
+		/// Files `svn update --set-depth exclude` left out, and files added here: svn lists neither with a last change.
+		bool excluded_file = false, added_file = false;
 		bool svnversion_ok = true, inventory_ok = true;
 		std::string info_xml;
 		int inventory_reads = 0, sparse_inventory_read = 0;
@@ -145,7 +147,12 @@ namespace
 				{
 					if (args[2] == "--xml")
 					{
-						Check(std::find(args.begin(), args.end(), "infinity") == args.end(), "the root is read without its contents");
+						if (std::find(args.begin(), args.end(), "infinity") != args.end())
+						{
+							Check(excluded_file || added_file, "the long listing is read only when a file has no last change");
+							output = "<?xml version=\"1.0\"?><info><entry path=\"copy/file\"><wc-info><depth>" + std::string(excluded_file ? "exclude" : "infinity") + "</depth></wc-info></entry></info>";
+							return true;
+						}
 						output = info_xml.empty() ? "<?xml version=\"1.0\"?><info><entry kind=\"dir\" path=\"copy\"><wc-info><wcroot-abspath>" + uam::paths::Utf8PathString(wcroot.empty() ? directory : wcroot) + "</wcroot-abspath><depth>infinity</depth></wc-info></entry></info>" : info_xml;
 						return true;
 					}
@@ -161,7 +168,7 @@ namespace
 					else if (field == "repos-uuid") output = uuid;
 					else if (field == "kind") output = "dir";
 					else if (field == "revision") output = args.back().starts_with("file:") ? head : revision;
-					else if (field == "last-changed-revision") output = "7";
+					else if (field == "last-changed-revision") output = args[4] != "--depth" ? "7" : "2          copy\n" + std::string(excluded_file || added_file ? "" : "2") + "           copy/child/file";
 					else return false;
 					output += '\n';
 					return true;
@@ -246,6 +253,14 @@ namespace
 			Check(uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "a client without svnversion is checked by the listing");
 			f.inventory_depth = "exclude";
 			Check(!uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "and still refuses excluded folders");
+		}
+		for (const bool svnversion : {true, false})
+		{
+			Fixture f; const auto found = uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner());
+			f.version = "2P"; f.svnversion_ok = svnversion; f.excluded_file = true;
+			Check(!uam::SwitchSvnBranch(f.scope, found.context, "^/lines/feature & fix", f.Runner()).ok && f.switches == 0, "one excluded file refuses the switch");
+			f.excluded_file = false; f.added_file = true;
+			Check(uam::DiscoverSvnBranches(f.scope, "^/lines", f.Runner()).ok, "an added file is not an excluded one");
 		}
 		for (int changed_read : {2, 3})
 		{
@@ -651,6 +666,17 @@ namespace
 		Check(uam::diagnostics::g_log.find("E170001") != std::string::npos, "svn's own lines go to the log");
 		std::cout << "PASS: real svnserve without anonymous access asks for credentials: " << found.error << "\n";
 	}
+	/// Files the account may not read are missing without having been left out by the person, so the working copy is listed.
+	void RestrictedWorkingCopy(const std::filesystem::path& directory, const std::string& config)
+	{
+		uam::SvnBranchScope scope{directory, directory, {}, true};
+		const uam::SvnBranchRunner run = RealRunner(config, true);
+		std::string range, failure;
+		Check(run({"svnversion", "-n", uam::paths::Utf8PathString(directory)}, 10000, range, failure) && range.ends_with('P'), "svnversion calls the working copy partial: " + range);
+		const auto found = uam::DiscoverSvnBranches(scope, "^/lines", run);
+		Check(found.ok && found.branches.size() == 2, "a working copy without the files this account may not read is listed: " + found.error);
+		std::cout << "PASS: real svnserve hides a folder and a file, and the working copy still counts as complete\n";
+	}
 	/// svn+ssh through the shared environment: ssh runs in batch mode and its refusal reads as missing credentials.
 	void SshProbe(const std::string& config, const std::string& url)
 	{
@@ -736,6 +762,7 @@ int main(int argc, char** argv)
 		else if (argc == 4 && std::string(argv[1]) == "--sparse-integration") RealWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3], true);
 		else if (argc == 4 && std::string(argv[1]) == "--locale-off-integration") LocaleOffWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--credentials-integration") CredentialsWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
+		else if (argc == 4 && std::string(argv[1]) == "--restricted-integration") RestrictedWorkingCopy(uam::paths::PathFromUtf8(argv[2]), argv[3]);
 		else if (argc == 4 && std::string(argv[1]) == "--ssh-probe") SshProbe(argv[2], argv[3]);
 		else if (argc == 2 && std::string(argv[1]) == "--ownership-regression") SourceOwnershipCases();
 		else if (argc == 2 && std::string(argv[1]) == "--depth-regression") SparseDescendantCases();
