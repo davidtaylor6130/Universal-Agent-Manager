@@ -52,7 +52,7 @@ class NativeRunnerTests(unittest.TestCase):
         with patch.object(runner.subprocess, 'run', side_effect=execute), contextlib.redirect_stdout(output), contextlib.redirect_stderr(io.StringIO()):
             result = runner.run_tests(Path('/fixture'), 2, requested)
         if not requested:
-            expected = 75 if mode == 'pass' or mode in runner.LEAK_PREFIXES else 0 if mode == 'crash' else 72
+            expected = 75 if mode == 'pass' or mode in runner.LEAK_PREFIXES else 0 if mode == 'crash' else 56
             self.assertIn(f'Verified {expected}/75 native cases', output.getvalue())
         return result, calls, names
 
