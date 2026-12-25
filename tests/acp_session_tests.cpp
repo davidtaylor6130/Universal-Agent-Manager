@@ -13145,14 +13145,16 @@ UAM_TEST(AcpRetriedMessageStoppedAfterDeliveryIsNotOfferedAgain)
 UAM_TEST(AcpSteerWhileTheProviderRestartsAfterACrashIsDelivered)
 {
 	// The first message reached the provider that died or the one started after it, or it still waits: for the next start,
-	// for a start that is under way after a refused setup, or for the immediate start after an exit.
-	enum class Crash { Delivered, DeliveredByRestart, WaitingForStart, StartingAgain, StartingAtOnce };
-	for (const Crash crash : {Crash::Delivered, Crash::DeliveredByRestart, Crash::WaitingForStart, Crash::StartingAgain, Crash::StartingAtOnce})
+	// for a start that is under way after a refused setup, for the chat's mode once that start answered, or for the immediate
+	// start after an exit.
+	enum class Crash { Delivered, DeliveredByRestart, WaitingForStart, StartingAgain, SettingMode, StartingAtOnce };
+	for (const Crash crash : {Crash::Delivered, Crash::DeliveredByRestart, Crash::WaitingForStart, Crash::StartingAgain, Crash::SettingMode, Crash::StartingAtOnce})
 	for (const bool queued : {true, false})
 	{
 		const bool delivered = crash == Crash::Delivered || crash == Crash::DeliveredByRestart;
 		const bool at_once = crash == Crash::StartingAtOnce || crash == Crash::DeliveredByRestart;
 		StartingProviderFixture fixture(at_once ? "exit 1" : kRejectStart, crash == Crash::Delivered ? 0 : 1);
+		if (crash == Crash::SettingMode) fixture.Chat().approval_mode = "plan";
 		const auto send = [&](const std::string& text) { UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, text, {}, {}, false, &fixture.error)); };
 		// The restart is held from the poll that schedules it, so the steer always arrives before it.
 		const auto hold_restart = [&]
@@ -13177,6 +13179,11 @@ UAM_TEST(AcpSteerWhileTheProviderRestartsAfterACrashIsDelivered)
 			fixture.Session().reconnect_not_before_time_s = 0.0;
 			UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().reconnect_pending; }));
 		}
+		if (crash == Crash::SettingMode)
+		{
+			fixture.Session().reconnect_not_before_time_s = 0.0;
+			UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().session_ready && fixture.Session().mode_change_request_id != 0; }));
+		}
 		const int running_request = fixture.Session().prompt_request_id;
 		if (!delivered) UAM_ASSERT(running_request == 0 && fixture.Chat().messages.front().acp_prompt_not_sent);
 		if (queued) UAM_ASSERT(uam::SteerQueuedAcpPrompt(fixture.app, fixture.Chat().id, 1, &fixture.error));
@@ -13186,6 +13193,13 @@ UAM_TEST(AcpSteerWhileTheProviderRestartsAfterACrashIsDelivered)
 			UAM_ASSERT(fixture.Session().cancel_requested); // A steer still stops a turn the provider has.
 			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, fixture.Session(), fixture.Chat(),
 			    nlohmann::json{{"jsonrpc", "2.0"}, {"id", running_request}, {"result", {{"stopReason", "cancelled"}}}}.dump()));
+		}
+		if (crash == Crash::SettingMode)
+		{
+			UAM_ASSERT(!fixture.Session().cancel_requested);
+			fixture.Chat().approval_mode.clear(); // Only the first message waits for the mode; the stand-in never answers it.
+			UAM_ASSERT(uam::ProcessAcpLineForTests(fixture.app, fixture.Session(), fixture.Chat(),
+			    nlohmann::json{{"jsonrpc", "2.0"}, {"id", fixture.Session().mode_change_request_id}, {"result", nlohmann::json::object()}}.dump()));
 		}
 		fixture.Session().reconnect_not_before_time_s = 0.0; // The held wait passes.
 		// A message the provider never got goes out on the restart, ahead of the steer; one it had is not sent twice.

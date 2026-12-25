@@ -4549,7 +4549,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 	    is nothing for a steer to stop. Local only, where an unwritten request proves the provider can't have the message. */
 	static bool RestartStillSendsMessage(const AcpSessionState& session, const ChatSession& chat)
 	{
-		const bool restarting = session.reconnect_pending || session.crash_restart_attempts > 0 || session.reconnect_first_failure_turn_serial == session.turn_serial;
+		// The failure is matched by time: its turn serial is withdrawn when session setup succeeds, before the message is written.
+		const bool restarting = session.reconnect_pending || session.crash_restart_attempts > 0 ||
+		    (session.reconnect_first_failure_time_s > 0.0 && session.reconnect_first_failure_time_s >= session.turn_started_time_s);
 		if (!restarting || chat.execution_host_id != uam::execution_hosts::kLocalHostId || !session.processing || session.prompt_request_id != 0 ||
 		    session.queued_prompt.empty() || !session.transport_ownership_error.empty() || acp_detail::HasPendingAcpColdLaunch(session)) return false;
 		const int index = session.turn_user_message_index;
