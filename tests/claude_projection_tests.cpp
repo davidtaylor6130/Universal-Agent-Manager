@@ -2640,6 +2640,29 @@ UAM_TEST(ClaudeQuotaContinuationThatCannotRunSaysWhy)
 #endif
 }
 
+UAM_TEST(ClaudeQuotaGivesNoHeldReasonWhileClaudeWorksOn)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	ClaudeQuotaFixture fixture;
+	const auto reason = [&fixture] { return uam::StateSerializer::Serialize(fixture.app)["chats"][0]["acpSession"]["lastError"].get<std::string>(); };
+	fixture.session->running = fixture.session->session_ready = true;
+	fixture.session->claude_live_background_task_ids.insert("child");
+	fixture.Send(fixture.Event());
+	fixture.Send(fixture.Result());
+	UAM_ASSERT_EQ(fixture.app.chats.front().claude_quota_continuation.state, std::string("held"));
+	fixture.session->last_error.clear(); // A session reconnected to its SSH host after a restart has no error text of its own.
+	UAM_ASSERT_EQ(reason(), std::string(uam::acp_detail::kClaudeQuotaHeldReason));
+
+	// The background task reports back and Claude asks for permission by itself.
+	fixture.Send({{"type", "control_request"}, {"request_id", "late-write"},
+	    {"request", {{"subtype", "can_use_tool"}, {"tool_name", "Write"}, {"tool_use_id", "write-1"},
+	        {"input", {{"file_path", (fixture.temp.root / "result.txt").string()}, {"content", "done"}}}}}});
+	UAM_ASSERT(fixture.session->processing);
+	UAM_ASSERT_EQ(fixture.app.chats.front().claude_quota_continuation.state, std::string("held"));
+	UAM_ASSERT_EQ(reason(), std::string());
+#endif
+}
+
 UAM_TEST(ClaudeQuotaSaysWhyWhenClaudeCodeIsSwitchedOff)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI

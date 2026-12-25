@@ -2303,7 +2303,7 @@ namespace uam
 					acp_json["computePoolWait"]["runAnyway"] = session->compute_pool_wait_run_anyway;
 				}
 			}
-			acp_json["lastError"] = session->last_error.empty() && chat.claude_quota_continuation.state == "held" ? std::string(acp_detail::kClaudeQuotaHeldReason) : session->last_error;
+			acp_json["lastError"] = session->last_error.empty() && chat.claude_quota_continuation.state == "held" && !session->processing ? std::string(acp_detail::kClaudeQuotaHeldReason) : session->last_error;
 			if (session->remote_stop_force_offered) acp_json["remoteStopForceAvailable"] = true;
 			acp_json["timeoutStop"] = !session->last_error.empty() && session->timeout_stop_error == session->last_error
 			    ? (session->timeout_stop_kind.empty()
