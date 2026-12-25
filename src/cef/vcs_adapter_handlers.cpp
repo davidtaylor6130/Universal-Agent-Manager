@@ -69,6 +69,7 @@ namespace
 	using uam::query_handler_async::AsyncFailure;
 	using uam::query_handler_async::AsyncSuccess;
 	using uam::query_handler_async::RunAsyncCefQuery;
+	using uam::query_handler_internal::FindPayloadChatOrFail;
 
 	/// Loads the registry, applies `change` (which returns an HTTP status and error, or 0 to skip saving) and answers
 	/// with the list.

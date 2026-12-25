@@ -499,6 +499,9 @@ void UamQueryHandler::HandleGetChatWorktreeStatus(CefRefPtr<CefBrowser> /*browse
 
 void UamQueryHandler::HandleCreateChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr)
 	{
@@ -645,6 +648,9 @@ namespace
 
 void UamQueryHandler::HandleAnswerWorktreeCleanup(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const std::string answer = payload.value("answer", "");
 	const std::string id = payload.value("id", "");
 	const std::optional<uam::WorktreeCleanupAnswer> choice = answer == "told" ? std::optional(uam::WorktreeCleanupAnswer::Told) : answer == "keep" ? std::optional(uam::WorktreeCleanupAnswer::Keep)
@@ -676,6 +682,9 @@ void UamQueryHandler::HandleAnswerWorktreeCleanup(CefRefPtr<CefBrowser> browser,
 
 void UamQueryHandler::HandleRestoreChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	const ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr) return;
 	std::string error;
@@ -686,6 +695,9 @@ void UamQueryHandler::HandleRestoreChatWorktree(CefRefPtr<CefBrowser> browser, c
 
 void UamQueryHandler::HandlePortChatWorktreeChanges(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb)
 {
+#if UAM_ENABLE_VCS_ADAPTERS
+	if (RefuseAdapterWrite(payload, cb)) return;
+#endif
 	ChatSession* chat = FindPayloadChatOrFail(m_app, payload, cb);
 	if (chat == nullptr)
 	{
