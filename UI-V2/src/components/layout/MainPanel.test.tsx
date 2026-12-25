@@ -32,6 +32,8 @@ vi.mock('@xterm/addon-fit', () => ({
 import { BootstrapStateNotice, MainPanel } from './MainPanel'
 import { useAppStore } from '../../store/useAppStore'
 import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
+import { composerInput, dispatchBeforeInput, inputValue, setInputValue, typeText } from '../../test/composerInput'
+import { writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { assignChatToPane, chatGridLeaves, defaultChatGridLayout, readChatGridLayout, readChatViewMode, setChatInLeaf, splitChatLeaf, writeChatGridLayout, writeChatViewMode } from '../../utils/chatGridStorage'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -1296,6 +1298,128 @@ describe('MainPanel', () => {
     expect(requests).not.toContain('createSideChat')
     expect(readChatGridLayout().root).toMatchObject({ sessionId: side.id })
     act(() => root.unmount()); host.remove(); delete window.cefQuery
+  })
+
+  describe('side chat focus', () => {
+    type Reply = { action: string; succeed: (data: unknown) => void }
+    /** Holds the side-chat request until the test answers it, as native does while it saves the chat. */
+    const setup = async (active: 'main' | 'side', panes: string[]) => {
+      const main = useAppStore.getState().sessions[0]
+      const side = { ...main, id: 'side-1', temporaryParentChatId: main.id, name: 'Side chat' }
+      const other = { ...main, id: 'chat-2', name: 'Other' }
+      useAppStore.setState({ sessions: active === 'side' ? [main, side, other] : [main, other], activeSessionId: active === 'side' ? side.id : main.id, messages: { [main.id]: [], [side.id]: [], [other.id]: [] } })
+      const layout = paneLayout(...panes)
+      const activeId = active === 'side' ? side.id : main.id
+      writeChatGridLayout({ ...layout, activeLeafId: chatGridLeaves(layout.root).find(leaf => leaf.sessionId === activeId)!.id })
+      for (const id of [main.id, side.id, other.id]) writeChatComposerDraft(id, { text: '', attachments: [] })
+      const replies: Reply[] = []
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { action } = JSON.parse(request)
+        if (action === 'createSideChat' || action === 'dismissSideChat') replies.push({ action, succeed: data => onSuccess(JSON.stringify(data)) })
+        else onSuccess('{}')
+      }
+      const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
+      await act(async () => root.render(<MainPanel />))
+      const composerOf = (id: string) => composerInput(host.querySelector(`[data-testid="chat-pane-${id}"]`)!)
+      const button = (label: string) => Array.from(host.querySelectorAll<HTMLButtonElement>('button')).find(item => item.getAttribute('aria-label') === label || item.textContent === label)!
+      const press = (label: string) => act(async () => { button(label).focus(); button(label).click() })
+      const sendSide = async () => {
+        composerOf(main.id).focus()
+        act(() => setInputValue(composerOf(main.id), '/side'))
+        await act(async () => { composerOf(main.id).dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })) })
+      }
+      const finishCreate = () => act(async () => {
+        useAppStore.setState({ sessions: [main, side, other] })
+        replies.find(reply => reply.action === 'createSideChat')!.succeed({ chatId: side.id })
+      })
+      return { main, side, other, host, replies, composerOf, press, sendSide, finishCreate, close: () => { act(() => root.unmount()); host.remove(); delete window.cefQuery } }
+    }
+
+    it.each([['one pane', ['chat-1']], ['split panes', ['chat-2', 'chat-1']]])('puts the cursor in a new side chat, the main chat on return and the side chat on resume with %s', async (_label, panes) => {
+      const view = await setup('main', panes)
+      try {
+        await view.sendSide()
+        // Typed before native has made the chat, then after it opened.
+        act(() => typeText(view.composerOf('chat-1'), 'quick '))
+        await view.finishCreate()
+        expect(document.activeElement).toBe(view.composerOf('side-1'))
+        act(() => { document.dispatchEvent(new Event('selectionchange')); typeText(document.activeElement!, 'question') })
+        expect(inputValue(view.composerOf('side-1'))).toBe('quick question')
+
+        await view.press('Return to main chat')
+        expect(document.activeElement).toBe(view.composerOf('chat-1'))
+        expect(inputValue(view.composerOf('chat-1'))).toBe('')
+
+        await view.press('Resume side chat')
+        expect(document.activeElement).toBe(view.composerOf('side-1'))
+        act(() => { document.dispatchEvent(new Event('selectionchange')); dispatchBeforeInput(document.activeElement!, 'insertText', '?') })
+        expect(inputValue(view.composerOf('side-1'))).toBe('quick question?')
+      } finally { view.close() }
+    })
+
+    it('waits for the state update that lists the new side chat, keeping what is typed and sent meanwhile for it', async () => {
+      const view = await setup('main', ['chat-2', 'chat-1'])
+      const sendAcpPrompt = vi.fn()
+      useAppStore.setState({ sendAcpPrompt })
+      try {
+        await view.sendSide()
+        act(() => typeText(view.composerOf('chat-1'), 'quick'))
+        await act(async () => { view.composerOf('chat-1').dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })) })
+        await act(async () => view.replies[0].succeed({ chatId: 'side-1' }))
+        // An unrelated held update first: selecting a chat it does not list would fall back to another chat.
+        await act(async () => useAppStore.setState({ sessions: [view.other, view.main] }))
+        expect(useAppStore.getState().activeSessionId).toBe('chat-1')
+        expect(document.activeElement).toBe(view.composerOf('chat-1'))
+        await act(async () => useAppStore.setState({ sessions: [view.other, view.main, view.side] }))
+        expect(document.activeElement).toBe(view.composerOf('side-1'))
+        expect(inputValue(view.composerOf('side-1'))).toBe('quick')
+        expect(sendAcpPrompt).not.toHaveBeenCalled()
+      } finally { view.close() }
+    })
+
+    it('puts the cursor in the main chat after a dismissal whose state update arrives before the reply', async () => {
+      const view = await setup('side', ['chat-2', 'side-1'])
+      writeChatComposerDraft('chat-1', { text: 'main draft', attachments: [] })
+      try {
+        await view.press('Dismiss side chat')
+        // Native sends both together, so the reply is handled before the pane shows the main chat.
+        await act(async () => {
+          useAppStore.setState({ sessions: [view.main, view.other], activeSessionId: view.main.id })
+          view.replies[0].succeed({ parentChatId: view.main.id })
+        })
+        expect(document.activeElement).toBe(view.composerOf('chat-1'))
+        expect(inputValue(view.composerOf('chat-1'))).toBe('main draft')
+      } finally { view.close() }
+    })
+
+    it('leaves the cursor in a chat the user moved to while the side chat was being made', async () => {
+      const view = await setup('main', ['chat-1', 'chat-2'])
+      try {
+        await view.sendSide()
+        act(() => typeText(view.composerOf('chat-1'), 'kept here'))
+        await act(async () => view.composerOf('chat-2').focus())
+        expect(useAppStore.getState().activeSessionId).toBe('chat-2')
+        await view.finishCreate()
+        expect(document.activeElement).toBe(view.composerOf('chat-2'))
+        expect(inputValue(view.composerOf('chat-1'))).toBe('kept here')
+        // The dropped request does not come back when the side chat is opened later some other way.
+        await act(async () => { (document.activeElement as HTMLElement).blur(); assignChatToPane('side-1', readChatGridLayout().activeLeafId); useAppStore.getState().setActiveSession('side-1') })
+        expect(document.activeElement).toBe(document.body)
+      } finally { view.close() }
+    })
+
+    it.each([['dialog', 'aria-modal'], ['field outside the chat', 'data-field']])('leaves the cursor in a %s opened while the side chat was being made', async (_label, attribute) => {
+      const view = await setup('main', ['chat-1'])
+      const surface = document.createElement('div'); surface.setAttribute(attribute, 'true')
+      const field = document.createElement('input'); surface.appendChild(field); document.body.appendChild(surface)
+      try {
+        await view.sendSide()
+        field.focus()
+        await view.finishCreate()
+        expect(view.composerOf('side-1')).toBeTruthy()
+        expect(document.activeElement).toBe(field)
+      } finally { surface.remove(); view.close() }
+    })
   })
 
   it('reports all desktop pane chat IDs for safe native transcript retention', async () => {

@@ -12077,8 +12077,9 @@ describe('ChatView', () => {
     const session = useAppStore.getState().sessions[0]
     const select = vi.fn()
     useAppStore.setState({ activeSessionId: session.id, setActiveSession: select })
+    const listSideChat = () => useAppStore.setState((state) => ({ sessions: [...state.sessions, { ...session, id: 'side-1', temporaryParentChatId: session.id }] }))
     const requests: { action: string; payload?: Record<string, unknown> }[] = []
-    window.cefQuery = ({ request, onSuccess }) => { const parsed = JSON.parse(request); requests.push(parsed); onSuccess(JSON.stringify(parsed.action === 'createSideChat' ? { chatId: 'side-1' } : {})) }
+    window.cefQuery = ({ request, onSuccess }) => { const parsed = JSON.parse(request); requests.push(parsed); if (parsed.action === 'createSideChat') listSideChat(); onSuccess(JSON.stringify(parsed.action === 'createSideChat' ? { chatId: 'side-1' } : {})) }
     const host = document.createElement('div'); document.body.appendChild(host); const root = createRoot(host)
     await act(async () => root.render(<ChatView session={session} />))
     const input = composerInput(host)!
