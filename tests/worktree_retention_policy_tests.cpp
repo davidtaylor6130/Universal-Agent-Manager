@@ -24,7 +24,7 @@ namespace
 
 	void WaitForRetention(uam::WorktreeRetentionService& service, uam::AppState& app, std::chrono::steady_clock::time_point now)
 	{
-		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(120); // Aged files make Git read all of them again, which is slow on a Mac.
 		while (service.WorkerPending() && std::chrono::steady_clock::now() < deadline)
 		{
 			service.Poll(app, now);

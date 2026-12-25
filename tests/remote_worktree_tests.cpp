@@ -426,6 +426,12 @@ UAM_TEST(RemoteFolderWithGitAndSvnIsNamedAndOnlyTheFollowedSystemIsUsed)
 		const std::string update = service.Update(fixture.app, chat, uam::VcsType::Svn).error;
 		const std::string expected = choice.empty() ? "UAM does not know which to follow" : choice == "git" ? "This workspace follows Git" : "";
 		UAM_ASSERT(expected.empty() ? update.find("follow") == std::string::npos : update.find(expected) != std::string::npos);
+		{
+			// The app's own thread waits for this answer: it must not need the host. The merge itself asks and refuses.
+			ScopedEnvVar no_ssh{"PATH", (fixture.temp.root / "no-tools").string()};
+			UAM_ASSERT_EQ(uam::VcsMergeRefusal(fixture.app, chat, uam::VcsType::Svn), std::string());
+		}
+		if (!expected.empty()) UAM_ASSERT(service.RunMerge(fixture.app, chat, uam::VcsType::Svn, {}).error.find(expected) != std::string::npos);
 		std::string error;
 		if (service.CaptureChatBaseline(fixture.app, chat, &error) != (choice == "git")) Fail((choice + ": " + error).c_str(), __FILE__, __LINE__);
 		IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
