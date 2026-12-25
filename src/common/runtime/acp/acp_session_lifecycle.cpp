@@ -2656,6 +2656,13 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	}
 #endif
 	ChatSession launch_chat = remote ? chat : LocalLaunchMetadata(chat);
+	// The local copy leaves out the messages. Say that the chat has replies, so a session Claude lost is not taken for
+	// one it never started; unanswered messages alone do not prove that a session existed.
+	if (!remote && chat.messages_loaded && std::ranges::any_of(std::as_const(chat.messages), [](const Message& message) { return message.role == MessageRole::Assistant; }))
+	{
+		launch_chat.messages_loaded = false;
+		launch_chat.persisted_message_count = std::as_const(chat.messages).size();
+	}
 	if (session.goal_internal_session)
 		launch_chat.native_session_id.clear();
 	launch_chat.computer_use_globally_enabled = app.settings.computer_use_globally_enabled;

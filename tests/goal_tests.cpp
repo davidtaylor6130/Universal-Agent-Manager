@@ -4,6 +4,7 @@
 #include "app/uam_control_service.h"
 #include "common/runtime/acp/acp_goal_loop.h"
 #include "common/runtime/acp/acp_session_internal.h"
+#include "common/provider/claude_named_session.h"
 #include "common/provider/provider_runtime.h"
 #include "common/security/read_only_command.h"
 #include <functional>
@@ -3595,6 +3596,21 @@ namespace
 			Session().running = true;
 		}
 
+		/// <summary>Answers the silent stand-in's startup request, then waits until the message is written to it.</summary>
+		void WaitForPrompt()
+		{
+			WaitForGoalSaves(app, [&]()
+			{
+				(void)uam::PollAllAcpSessions(app);
+				if (Session().initialize_request_id != 0)
+					(void)uam::ProcessAcpLineForTests(app, Session(), ReviewChat(), nlohmann::json{{"type", "control_response"}, {"response", {{"subtype", "success"},
+					    {"request_id", std::to_string(Session().initialize_request_id)}, {"response", nlohmann::json::object()}}}}.dump());
+				return Session().session_ready && Session().queued_prompt.empty();
+			});
+			UAM_ASSERT_EQ(Session().last_error, std::string{});
+			UAM_ASSERT(Session().session_ready && Session().processing && Session().queued_prompt.empty());
+		}
+
 		void Refuse()
 		{
 			UAM_ASSERT(uam::ProcessAcpLineForTests(app, Session(), ReviewChat(), nlohmann::json{{"type", "result"}, {"subtype", "error_during_execution"}, {"is_error", true},
@@ -3665,6 +3681,45 @@ UAM_TEST(AcpClaudeRefusalWithoutItsConversationContinuesOnceInANewSession)
 	UAM_ASSERT(!session.processing);
 	UAM_ASSERT_EQ(session.turn_serial, turn_serial);
 	UAM_ASSERT(session.last_error.find("No conversation found") != std::string::npos);
+}
+
+UAM_TEST(AcpClaudeConversationNamedInTheTerminalIsResumedAndReplacedWhenItsTranscriptIsGone)
+{
+	// CLI View named this session and Claude's folder no longer has it. A chat with replies did use it; one without did not.
+	for (const bool answered : {true, false})
+	{
+		TempDir temp("uam-claude-named-conversation");
+		LostClaudeConversationFixture fixture(temp);
+		const fs::path config = temp.root / "claude-folder";
+		fs::create_directories(config / "projects");
+		ScopedEnvVar config_directory("CLAUDE_CONFIG_DIR", config.string());
+		ChatSession& chat = fixture.ReviewChat();
+		chat.claude_named_session = ClaudeNamedSessionKey(LostClaudeConversationFixture::kConversation);
+		UAM_ASSERT(!chat.claude_named_session.empty());
+		if (!answered) chat.messages.erase(chat.messages.begin() + 1);
+		chat.messages.back().input_write_completed = false;
+		auto& session = fixture.Session();
+		session.resumed_prompt.clear();
+		session.queued_prompt = "Which door?";
+		session.prompt_request_id = 0;
+		session.turn_first_user_message_index = session.turn_user_message_index = static_cast<int>(std::as_const(chat.messages).size()) - 1;
+		fixture.ExitBeforeDelivery();
+		fixture.WaitForLaunch();
+		const std::string launch = LastGoalProviderLaunch(session);
+		UAM_ASSERT(launch.find(std::string(answered ? "--resume " : "--session-id ") + LostClaudeConversationFixture::kConversation) != std::string::npos);
+		UAM_ASSERT(launch.find(answered ? "--session-id" : "--resume") == std::string::npos);
+		UAM_ASSERT(chat.messages_loaded);
+		UAM_ASSERT_EQ(std::as_const(chat.messages).size(), std::size_t{answered ? 3u : 2u});
+		if (!answered) continue;
+
+		fixture.WaitForPrompt();
+		session.diagnostics.clear();
+		fixture.Refuse();
+		fixture.WaitForLaunch();
+		fixture.AssertContinuesInANewSession();
+		fixture.WaitForPrompt();
+		UAM_ASSERT(std::ranges::any_of(session.turn_events, [](const uam::AcpTurnEventState& event) { return event.type == "session_replaced"; }));
+	}
 }
 
 UAM_TEST(AcpManagedFollowupNeverReplacesItsLostConversation)
