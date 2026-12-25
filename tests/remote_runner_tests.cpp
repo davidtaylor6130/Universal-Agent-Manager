@@ -10194,15 +10194,17 @@ UAM_TEST(AcpRemoteUntransportedPromptExitsCountBackOffAndEndThroughTheExitHandle
 	UAM_ASSERT(session.processing && !session.pending_prompt_delivery && !chat.messages.back().interrupted && session.lifecycle_state != "error");
 	// Once the minute has passed, the next exit returns the prompt: through the exit handler, never the launch gate.
 	deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-	while ((session.running || session.processing || session.reconnect_pending) && std::chrono::steady_clock::now() < deadline)
+	while (session.processing && std::chrono::steady_clock::now() < deadline)
 	{
 		session.reconnect_first_failure_time_s = -1.0e6;
 		if (session.reconnect_pending) session.reconnect_not_before_time_s = 0.0;
-		if (session.processing) session.turn_checkpoint_preflight_pending = true;
+		session.turn_checkpoint_preflight_pending = true;
 		(void)uam::PollAllAcpSessions(app);
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
 	}
-	UAM_ASSERT(!session.running && !session.processing && !session.reconnect_pending && !session.pending_prompt_delivery);
+	UAM_ASSERT(!session.running && !session.processing && !session.pending_prompt_delivery);
+	// The chat is idle now, and its process may still be on the host, so it keeps looking for that as every idle chat does.
+	UAM_ASSERT(session.reconnect_pending && session.recovering_remote_process && !session.recovering_remote_turn);
 	UAM_ASSERT_EQ(session.lifecycle_state, std::string("error"));
 	UAM_ASSERT(!session.last_error.empty());
 	UAM_ASSERT(std::ranges::any_of(session.diagnostics, [](const uam::AcpDiagnosticEntryState& entry) { return entry.reason == "exhausted"; }));
