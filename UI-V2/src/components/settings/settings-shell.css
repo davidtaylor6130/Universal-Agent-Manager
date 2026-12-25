@@ -28,7 +28,8 @@
 .uam-settings-frame--full > .uam-settings-page-header { margin-bottom: var(--sp-2); }
 
 /* ── Settings language (SettingsPrimitives) ─────────────────── */
-.uam-set-section { display: grid; gap: var(--sp-2); margin-bottom: var(--sp-6); animation: uam-set-in var(--dur-enter) var(--ease-out-soft) backwards; }
+/* minmax(0, 1fr): a long line shortens or wraps instead of making its section wider than the page. */
+.uam-set-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--sp-2); margin-bottom: var(--sp-6); animation: uam-set-in var(--dur-enter) var(--ease-out-soft) backwards; }
 .uam-set-section:nth-child(2) { animation-delay: 30ms; } .uam-set-section:nth-child(3) { animation-delay: 60ms; } .uam-set-section:nth-child(n+4) { animation-delay: 90ms; }
 .uam-set-section__head { display: flex; align-items: flex-end; justify-content: space-between; gap: var(--sp-3); padding-inline: 2px; }
 .uam-set-section__desc { margin-top: 2px; font-size: var(--fs-xs); color: var(--text-3); line-height: 1.45; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
