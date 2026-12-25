@@ -10601,6 +10601,34 @@ UAM_TEST(AcpRemoteTurnLostWithItsHostLeavesTheChatUsable)
 	UAM_ASSERT_EQ(fixture.TimesReceived("Message of the lost turn"), 0);
 }
 
+UAM_TEST(AcpRemoteProcessStillInTheChatFolderKeepsASecondProviderFromStarting)
+{
+	// The helper was restarted and forgot the provider, but the host still reports a process in the chat's folder.
+	for (const bool message_waits : {false, true})
+	{
+		RemoteDropFixture fixture;
+		fixture.process_check = "UAM_SESSION_PROCESS_RUNNING";
+		fixture.SetHostAway(true);
+		fixture.DropConnection();
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.reconnect_attempts >= 2; }));
+		std::string error;
+		if (message_waits) UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.chat.id, "Sent beside the old process", &error));
+		fixture.RestartHelper();
+		fixture.SetHostAway(false);
+		const int attempts = fixture.session.reconnect_attempts;
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.Launches() > 0 || fixture.session.reconnect_attempts >= attempts + 3; }));
+		UAM_ASSERT_EQ(fixture.Launches(), 0);
+		UAM_ASSERT(fixture.chat.remote_process_exists);
+		if (message_waits) continue;
+		// Once that process has ended, the chat gets its new provider.
+		fixture.process_check = std::string(uam::remote::kRemoteHelperNotRunningToken);
+		fixture.SetHostAway(false);
+		UAM_ASSERT(fixture.PollUntil([&] { return fixture.session.running && fixture.session.session_ready && !fixture.session.recovering_remote_process; }));
+		UAM_ASSERT_EQ(fixture.Launches(), 1);
+		fixture.SendAndAssertAnswered("Sent after the old process ended");
+	}
+}
+
 UAM_TEST(AcpRemoteDropAsATurnEndsDoesNotReplayItsAnswerIntoTheNextTurn)
 {
 	const std::string answer = R"({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"private-native-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Previous answer."}}}})";

@@ -9045,12 +9045,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 				    ? ConfirmedRemoteConfigurationStartupError(session, exit_code) : std::nullopt;
 				const bool remote_startup_rejected = remote_startup_error.has_value();
 				// An idle provider that owes nothing is replaced once its helper has no record of it. Asking the host as well
-				// is for stops and turns: a host that cannot be checked must not leave this chat without a provider.
+				// is for stops and turns: a host that cannot be checked must not leave this chat without a provider. One that
+				// reports a process in the chat's folder does stop the replacement, or two would work on one conversation.
 				const bool idle_process_gone = session.recovering_remote_process && !child_tasks_were_live &&
 				    (!turn_was_active || !session.queued_prompt.empty()) && session.prompt_request_id == 0 && !session.pending_prompt_delivery &&
 				    chat.remote_prompt_delivery_id.empty() && !chat.remote_turn_reconnect_pending && !session.remote_stop_pending &&
 				    !session.remote_stop_unconfirmed && !chat.remote_stop_cleanup_pending && !chat.remote_restart_pending &&
 				    !uam::copilot::NeedsNativeWireMigration(chat, session.provider_id) &&
+				    RemoteProxyExitLine(session.recent_stderr) != uam::remote::kRemoteSessionProcessRunningLine &&
 				    session.recent_stderr.find("The remote process does not exist.") != std::string::npos;
 				const bool remote_process_missing = exit_code == 70 &&
 				    (idle_process_gone || RemoteProxyExitConfirmsMissingProcess(session.recent_stderr));
