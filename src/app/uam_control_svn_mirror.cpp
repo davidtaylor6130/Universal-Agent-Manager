@@ -170,8 +170,8 @@ namespace uam::uam_control_svn_mirror
 				if (state.rebase_required)
 					return {.ok = true,
 					        .result = {{"svnPath", state.svn_path}, {"upstream", SvnGitMirrorUpstreamName(state.svn_path)}, {"revision", state.revision}, {"branch", state.branch}, {"commits", nlohmann::json::array()},
-					                   {"rebaseRequired", true}, {"note", "This branch does not contain the pulled SVN revisions; rebase it onto " + SvnGitMirrorUpstreamName(state.svn_path) + " first, then preview again."}},
-					        .reason = "The branch must be rebased before anything can be published."};
+					                   {"rebaseRequired", true}, {"note", "This branch does not contain the newest SVN revisions UAM has. Call svn_pull, which also shows this chat what other chats pulled or published, rebase onto " + SvnGitMirrorUpstreamName(state.svn_path) + ", then preview again."}},
+					        .reason = "The chat must pull from SVN and rebase its branch before anything can be published."};
 				nlohmann::json commits = nlohmann::json::array();
 				for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
 				return {.ok = true,

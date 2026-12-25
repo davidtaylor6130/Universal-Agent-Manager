@@ -1036,7 +1036,7 @@ export function VcsCommitPanel() {
       setPublish(null)
       setNoticeTone('warning')
       setNotice(next && !next.ok ? `The branch changed, and its commits could not be read again: ${next.error}`
-        : next?.rebaseRequired ? `The branch changed. Rebase onto ${next.svnPath || 'the repository root'} first.`
+        : next?.rebaseRequired ? `The branch changed. Pull from SVN, then rebase onto ${next.svnPath || 'the repository root'}.`
         : 'The branch changed and has no commits left to publish.')
       setNoticeLines([])
       await refresh(selectedVcsType, true)
@@ -1182,7 +1182,7 @@ export function VcsCommitPanel() {
             </span>
           </div>}
           {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
-            Rebase onto {mirror.svnPath || 'the repository root'} first: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>git rebase {mirror.upstream}</code>
+            Pull from SVN, then rebase onto {mirror.svnPath || 'the repository root'}: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>git rebase {mirror.upstream}</code>
             {mirror.upstream.includes('%') && ' (Git needs the % codes)'}
           </p>}
           {snapshot && <p className="mb-2 text-xs" style={{ color: 'var(--text-3)' }}>
