@@ -192,7 +192,8 @@ namespace uam
 		                           int timeout_ms = kVcsCommandTimeoutMs, std::stop_token cancellation = {})
 		{
 			ProcessExecutionResult result;
-			m_lost_connection = false;
+			m_lost_connection = m_timed_out = false;
+			if (!cancellation.stop_possible()) cancellation = m_cancellation;
 			if (cancellation.stop_requested() || argv.empty()) return result;
 			if (!Ready(&result.error))
 			{
@@ -255,9 +256,17 @@ namespace uam
 			}
 			// The runner accepts at most this much in one write.
 			constexpr std::size_t kInputChunkBytes = 256 * 1024;
-			for (; following && !standard_input.empty(); standard_input.remove_prefix(std::min(standard_input.size(), kInputChunkBytes)))
-				following = follow([&] { return m_client->WriteProcess(session_id, standard_input.substr(0, kInputChunkBytes), &request_error); });
-			following = following && follow([&] { return m_client->CloseProcessInput(session_id, &request_error); });
+			// A command that ended before it read its input refuses the rest, and its output says why. The input then stays open,
+			// so that a command that is still reading cannot take a cut-off message or file list as the whole.
+			std::string input_refused;
+			for (; following && input_refused.empty() && !standard_input.empty(); standard_input.remove_prefix(std::min(standard_input.size(), kInputChunkBytes)))
+				if (!follow([&] { return m_client->WriteProcess(session_id, standard_input.substr(0, kInputChunkBytes), &request_error); }))
+				{
+					following = m_client->IsConnected();
+					input_refused = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
+				}
+			const auto refusal_ends = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+			if (following && input_refused.empty()) following = follow([&] { return m_client->CloseProcessInput(session_id, &request_error); });
 			// Output is asked for from the last byte received, so a repeated request neither loses nor repeats any.
 			uam::remote::ProcessPollResult polled;
 			std::string stopped_because;
@@ -281,6 +290,7 @@ namespace uam
 					(void)m_client->RemoveProcess(session_id);
 					return result;
 				}
+				if (!input_refused.empty() && std::chrono::steady_clock::now() >= refusal_ends) { request_error = input_refused; following = false; break; }
 				// A dropped connection is picked up by the next poll, which reports what it has already received.
 				if (!m_client->AcknowledgeProcessOutput(session_id, polled, &request_error) && m_client->IsConnected()) following = false;
 				if (!following) break;
@@ -299,7 +309,7 @@ namespace uam
 				else if (m_lost_connection) stopped_because = std::string(kRemoteVcsResultUnknown);
 				else if (!following) stopped_because = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
 				else stopped_because = "The remote VCS command timed out.";
-				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = true;
+				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = m_timed_out = true;
 				if (!result.error.empty() && !result.error.ends_with('\n')) result.error += '\n';
 				result.error += stopped_because;
 			}
@@ -315,6 +325,13 @@ namespace uam
 			    "vcs-copy-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
 			    uam::paths::PathFromUtf8(source), uam::paths::PathFromUtf8(target), overwrite,
 			    error_out);
+		}
+
+		bool WriteNewFile(const std::string& path, const std::string& text, std::string& error)
+		{
+			return Ready(&error) && m_client->UploadFile(
+			    "vcs-write-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
+			    uam::paths::PathFromUtf8(path), text, &error);
 		}
 
 		bool RemoveFile(const std::string& path)
@@ -345,6 +362,11 @@ namespace uam
 		/// is recorded before Run's cleanup, which reconnects; a runner that merely refused a command was not lost.</summary>
 		bool LastRunLostConnection() const { return m_lost_connection; }
 
+		bool LastRunTimedOut() const { return m_timed_out; }
+
+		/// Stops a Run that has no stop token of its own, until called with an empty one.
+		void CancelWith(std::stop_token stop) { m_cancellation = std::move(stop); }
+
 		std::string NullDevice() const
 		{
 			return m_host != nullptr &&
@@ -358,6 +380,8 @@ namespace uam
 		std::unique_ptr<uam::remote::RunnerClient> m_client;
 		std::string m_error;
 		bool m_lost_connection = false;
+		bool m_timed_out = false;
+		std::stop_token m_cancellation;
 	};
 
 	namespace
@@ -377,6 +401,30 @@ namespace uam
 			return failure == RemoteProbeFailure::TimedOut
 			    ? "Reading the repository on the remote host timed out."
 			    : "Lost the connection to the remote host while reading the repository.";
+		}
+
+		/// Decide for an action on an SSH workspace. A folder the helper may not look into, or a linked `.git`, does not claim
+		/// that both systems are there: as Status does, only a workspace both clients can read then needs the choice.
+		bool DecideOrDetectOne(RemoteVcsContext& context, const AppSettings& settings, uam::RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {})
+		{
+			if (context.Decide(settings, decision, error, stop)) return true;
+			// A host that did not answer in time would keep each question below waiting just as long.
+			if (stop.stop_requested() || context.LastRunTimedOut() || !context.Ready()) return false;
+			context.CancelWith(stop);
+			RemoteProbeFailure probe_failure = RemoteProbeFailure::None;
+			int detected = 0;
+			for (const VcsProvider* provider : VcsProviders())
+			{
+				if (probe_failure != RemoteProbeFailure::None || stop.stop_requested()) break;
+				std::string root;
+				if (provider->Enabled(settings) && provider->DetectRemote(context, context.WorkspaceDirectory(), root, probe_failure)) ++detected;
+			}
+			context.CancelWith({});
+			if (probe_failure != RemoteProbeFailure::None) error = RemoteProbeFailureMessage(probe_failure);
+			if (detected > 1 || probe_failure != RemoteProbeFailure::None || stop.stop_requested()) return false;
+			decision = {};
+			error.clear();
+			return true;
 		}
 
 		bool RemoteOutput(RemoteVcsContext& context, const std::string& cwd,
@@ -412,12 +460,23 @@ namespace uam
 			std::function<ProcessExecutionResult(const std::vector<std::string>&)> run;
 			/// The workspace as svn prints it, so failure messages can name paths relative to it.
 			std::string workspace;
+			/// Write and delete a file, by absolute path, on the computer svn runs on.
+			std::function<bool(const std::string& path, const std::string& text, std::string& error)> write_file = {};
+			std::function<void(const std::string& path)> remove_file = {};
+			bool windows = false;
 			ProcessExecutionResult operator()(const std::vector<std::string>& args) const { return run(args); }
 		};
 
 		SvnRunner LocalSvnRunner(const std::filesystem::path& workspace, const bool svnversion = false)
 		{
-			return {[workspace, svnversion](const std::vector<std::string>& args) { return svnversion ? RunSvnVersion(workspace, args) : RunSvn(workspace, args); }, uam::paths::Utf8PathString(workspace)};
+			return {[workspace, svnversion](const std::vector<std::string>& args) { return svnversion ? RunSvnVersion(workspace, args) : RunSvn(workspace, args); }, uam::paths::Utf8PathString(workspace),
+			    [](const std::string& path, const std::string& text, std::string& error)
+			    {
+				    if (uam::io::WriteTextFile(uam::paths::PathFromUtf8(path), text)) return true;
+				    error = "UAM could not save the list of files for SVN.";
+				    return false;
+			    },
+			    [](const std::string& path) { (void)uam::paths::RemoveFileNoThrow(uam::paths::PathFromUtf8(path)); }, uam::vcs::kLocalHostIsWindows};
 		}
 
 		/// `svnversion` instead of `svn` reads the working copy's revision range on the host.
@@ -428,7 +487,9 @@ namespace uam
 				std::vector<std::string> argv = {svnversion ? "svnversion" : "svn"};
 				argv.insert(argv.end(), args.begin(), args.end());
 				return context.Run(cwd, argv, uam::vcs::SvnEnvironment(context.Platform()));
-			}, cwd};
+			}, cwd,
+			    [&context](const std::string& path, const std::string& text, std::string& error) { return context.WriteNewFile(path, text, error); },
+			    [&context](const std::string& path) { (void)context.RemoveFile(path); }, uam::vcs::IsWindowsHostPlatform(context.Platform())};
 		}
 
 		/// How a failure is logged: a failure the person sees is logged; one the caller expects or discards is not.
@@ -610,6 +671,22 @@ namespace uam
 				std::error_code error;
 				std::filesystem::remove(m_index, error);
 				std::filesystem::remove(m_index.string() + ".lock", error);
+			}
+			/// Deletes notes Git keeps in its own folder; one that is not there is no error.
+			void RemoveGitFiles(const std::vector<std::string>& names) const
+			{
+				std::vector<std::string> args{"rev-parse", "--path-format=absolute"};
+				for (const std::string& name : names) args.insert(args.end(), {"--git-path", name});
+				const ProcessExecutionResult located = Run(std::move(args), false);
+				if (!CommandSucceeded(located)) return;
+				std::istringstream lines(located.output);
+				for (std::string line; std::getline(lines, line);)
+				{
+					const std::string path = uam::strings::Trim(line);
+					if (path.empty()) continue;
+					if (m_remote) (void)m_remote->RemoveFile(path);
+					else (void)uam::paths::RemoveFileNoThrow(uam::paths::PathFromUtf8(path));
+				}
 			}
 			ProcessExecutionResult SeedSourceIndex() const
 			{
@@ -846,6 +923,14 @@ namespace uam
 			return std::nullopt;
 		}
 
+		/// Whether something is at `path` itself, so a link counts even when nothing is where it leads. Empty when that cannot be read.
+		std::optional<bool> ItemExists(const std::filesystem::path& path)
+		{
+			std::error_code ignored;
+			const std::filesystem::file_status found = std::filesystem::symlink_status(path, ignored);
+			return found.type() == std::filesystem::file_type::none ? std::nullopt : std::optional<bool>(std::filesystem::exists(found));
+		}
+
 		/// `local_root` enables symlink-resolving containment and on-disk race checks for controller-local workspaces.
 		bool PrepareSvnCommitTargets(const SvnRunner& svn, const std::filesystem::path* local_root, const std::vector<std::string>& files, SvnCommitPlan& plan, std::string& error)
 		{
@@ -873,15 +958,11 @@ namespace uam
 			// One fresh read for the whole selection: the panel's list can be older than what is on disk now.
 			std::string output;
 			if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) return false;
+			if (svn_history::UnfinishedSwitch(output, [&svn] { return svn(svn_history::kRevisionListing).output; })) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
 			std::vector<VcsChangedFile> changed = ParseSvnStatusOutput(output, svn.workspace);
 			const std::map<std::string, VcsChangedFile*> rows = SvnRowsByKey(changed);
 			LinkSvnCommitRows(rows);
 			std::set<std::string> removed_folders;
-			const auto exists_locally = [&](const std::filesystem::path& relative, bool& exists)
-			{
-				exists = std::filesystem::exists(root / relative, path_error);
-				return !path_error;
-			};
 			for (const std::string& file : selected)
 			{
 				const std::filesystem::path relative = uam::paths::PathFromUtf8(file).lexically_normal();
@@ -906,11 +987,10 @@ namespace uam
 					if (leaf ? code.find('C') != std::string::npos : row != rows.end() && IsSvnTreeConflict(*row->second)) { error = "'" + row->second->path + "' is in conflict. Resolve it before committing."; return false; }
 					if (item == '~') { error = "'" + row->second->path + "' is obstructed: something else is in its place. Move that away, then commit again."; return false; }
 					if (leaf && row != rows.end() && !row->second->commit_blocked.empty()) { error = "'" + file + "' cannot be committed. " + row->second->commit_blocked; return false; }
-					bool exists = true;
 					if (unversioned_parent || item == '?')
 					{
 						unversioned_parent = true;
-						if (local_root != nullptr && (!exists_locally(current, exists) || !exists)) { error = "A selected SVN addition no longer exists."; return false; }
+						if (local_root != nullptr && !ItemExists(root / current).value_or(false)) { error = "A selected SVN addition no longer exists."; return false; }
 						// svn add stops at a nested working copy, after it has already scheduled the rest of the folder.
 						if (leaf && local_root != nullptr)
 							if (const std::optional<std::filesystem::path> nested = NestedSvnWorkingCopy(root / current))
@@ -939,7 +1019,7 @@ namespace uam
 						}
 					if (item == '!')
 					{
-						if (local_root != nullptr && (!exists_locally(current, exists) || exists)) { error = "A missing SVN path changed before scheduling."; return false; }
+						if (local_root != nullptr && ItemExists(root / current).value_or(true)) { error = "A missing SVN path changed before scheduling."; return false; }
 						plan.deletions.push_back(target);
 						removed_folders.insert(key);
 					}
@@ -948,6 +1028,50 @@ namespace uam
 			}
 			return !plan.targets.empty();
 		}
+
+		/// Names the targets of one svn command: as arguments, or a long list in a file that is deleted with this object. An SSH host
+		/// takes 256 arguments and a Windows process about 32,000 characters.
+		class SvnTargetList
+		{
+		  public:
+			explicit SvnTargetList(const SvnRunner& svn) : m_svn(svn) {}
+			SvnTargetList(const SvnTargetList&) = delete;
+			SvnTargetList& operator=(const SvnTargetList&) = delete;
+			~SvnTargetList() { if (!m_file.empty()) m_svn.remove_file(m_file); }
+
+			/// `command` ends with `--`; false with `error` when the list could not be stored.
+			bool AddTo(std::vector<std::string>& command, const std::vector<std::string>& targets, std::string& error)
+			{
+				std::size_t bytes = 0;
+				for (const std::string& target : targets) bytes += target.size() + 3;
+				if (!m_svn.write_file || (targets.size() <= 200 && bytes <= 6 * 1024))
+				{
+					command.insert(command.end(), targets.begin(), targets.end());
+					return true;
+				}
+				// svn keeps its own temporary files here too: never listed as a change, and as private as the working copy.
+				std::string info;
+				if (!SvnOutput(m_svn, {"info", "--xml", "--non-interactive", "--", "."}, &info, error)) return false;
+				const std::string root = svn_history::WorkingCopyRoot(info);
+				if (root.empty()) { error = "SVN did not say where this working copy is."; return false; }
+				std::string listed;
+				for (const std::string& target : targets)
+				{
+					// ponytail: svn reads this file in its system's own encoding, which only Windows does not make UTF-8. Such a name stays
+					// an argument there, so a few hundred of them at once can still be too many for a Windows host.
+					if (m_svn.windows && std::ranges::any_of(target, [](const unsigned char byte) { return byte >= 0x80; })) command.push_back(target);
+					else listed += target + "\n";
+				}
+				m_file = root + "/.svn/tmp/uam-targets-" + PlatformServicesFactory::Instance().process_service.GenerateUuid();
+				if (!m_svn.write_file(m_file, listed, error)) return false;
+				command.insert(std::next(command.begin()), {"--targets", m_file});
+				return true;
+			}
+
+		  private:
+			const SvnRunner& m_svn;
+			std::string m_file;
+		};
 
 		/// Schedules only the selected paths, then publishes them in one commit with empty depth so unselected descendants stay local.
 		/// svn still takes a deleted or copied folder whole at that depth, while an edit inside a copied one waits for its own row.
@@ -963,8 +1087,7 @@ namespace uam
 			}
 			for (const std::string& target : plan.deletions)
 			{
-				std::error_code path_error;
-				if (local_root != nullptr && (std::filesystem::exists(*local_root / uam::paths::PathFromUtf8(target.substr(0, target.size() - 1)), path_error) || path_error))
+				if (local_root != nullptr && ItemExists(*local_root / uam::paths::PathFromUtf8(target.substr(0, target.size() - 1))).value_or(true))
 				{ error = "A missing SVN path changed before scheduling; local scheduling is retained."; return false; }
 				// --keep-local never removes a file that reappeared after the status check.
 				if (!SvnOutput(svn, {"delete", "--non-interactive", "--keep-local", "--", target}, nullptr, error))
@@ -974,7 +1097,6 @@ namespace uam
 			{
 				std::string output;
 				if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) { error += retained; return false; }
-				// ponytail: every added descendant becomes an argv target; very large new trees can reach OS argv limits.
 				std::set<std::string> listed;
 				for (const VcsChangedFile& added : ParseSvnStatusOutput(output, svn.workspace))
 				{
@@ -989,7 +1111,8 @@ namespace uam
 				if (plan.targets.empty()) { error = "Nothing was sent to SVN: the selected items were only scheduled to be added and are already gone, so that scheduling was cancelled."; return false; }
 			}
 			std::vector<std::string> commit = {"commit", "--non-interactive", "--depth", "empty", "--force-log", "-m", message, "--"};
-			commit.insert(commit.end(), plan.targets.begin(), plan.targets.end());
+			SvnTargetList target_list(svn);
+			if (!target_list.AddTo(commit, plan.targets, error)) { error += retained; return false; }
 			committed = svn(commit);
 			if (CommandSucceeded(committed)) return true;
 			LogSvnFailure(committed, "commit", svn.workspace);
@@ -1052,27 +1175,37 @@ namespace uam
 			return stats;
 		}
 
+		/// Git knows these two ids without storing the object.
+		std::string EmptyTree(const VcsCommandRunner& run)
+		{
+			const ProcessExecutionResult format = run({"rev-parse", "--show-object-format"}, kVcsCommandTimeoutMs);
+			return CommandSucceeded(format) && uam::strings::Trim(format.output) == "sha256" ? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+		}
+
 		/// Before a repository's first commit there is no HEAD, and Git compares against the empty tree instead.
 		std::string HeadOrEmptyTree(const VcsCommandRunner& run)
 		{
 			const ProcessExecutionResult head = run({"rev-parse", "--verify", "--quiet", "HEAD"}, kVcsCommandTimeoutMs);
-			if (head.timed_out || head.canceled || head.exit_code != 1) return "HEAD";
-			// Git knows these two ids without storing the object.
-			const ProcessExecutionResult format = run({"rev-parse", "--show-object-format"}, kVcsCommandTimeoutMs);
-			return CommandSucceeded(format) && uam::strings::Trim(format.output) == "sha256" ? "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321" : "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+			return head.timed_out || head.canceled || head.exit_code != 1 ? "HEAD" : EmptyTree(run);
 		}
 
 		/// Line counts of the tracked `files` between `ref` and the working tree, in at most two Git processes whatever their number.
 		void ApplyTrackedLineStats(const VcsCommandRunner& run, const std::string& ref, std::vector<VcsChangedFile>& files)
 		{
-			const ProcessExecutionResult counted = run({"diff", "--numstat", "-z", ref, "--"}, kVcsCommandTimeoutMs);
+			const ProcessExecutionResult counted = run({"diff", "--numstat", "-z", "--no-renames", ref, "--"}, kVcsCommandTimeoutMs);
 			if (!CommandSucceeded(counted)) return;
 			std::map<std::string, LineStats> stats = ParseGitNumstat(counted.output);
-			// Git lists a file that this diff paired with another one as a rename only under its new name; counted one by one, each has its own row.
-			if (std::ranges::any_of(files, [&](const VcsChangedFile& file) { return file.status != "??" && !stats.contains(file.path); }))
+			// Only a row listed as a rename is compared with its old name. This diff can also pair two rows that status lists apart, such as
+			// a new name that is staged and an old one that is not.
+			if (std::ranges::any_of(files, IsRename))
 			{
-				const ProcessExecutionResult separate = run({"diff", "--numstat", "-z", "--no-renames", ref, "--"}, kVcsCommandTimeoutMs);
-				if (CommandSucceeded(separate)) stats.merge(ParseGitNumstat(separate.output));
+				const ProcessExecutionResult paired = run({"diff", "--numstat", "-z", ref, "--"}, kVcsCommandTimeoutMs);
+				if (CommandSucceeded(paired))
+				{
+					const std::map<std::string, LineStats> renames = ParseGitNumstat(paired.output);
+					for (const VcsChangedFile& file : files)
+						if (const auto found = renames.find(file.path); found != renames.end() && IsRename(file)) stats[file.path] = found->second;
+				}
 			}
 			for (VcsChangedFile& file : files)
 			{
@@ -1338,36 +1471,6 @@ namespace uam
 
 		constexpr std::string_view kGitHeadUnreadable = "Git could not read the current commit, so nothing was committed. Try again.";
 
-		struct GitIndexSnapshot
-		{
-			std::filesystem::path path;
-			std::string content;
-			bool existed = false;
-		};
-
-		bool CaptureGitIndex(const std::filesystem::path& workspace, GitIndexSnapshot& snapshot, std::string& error)
-		{
-			std::string index_path;
-			if (!OutputCommand(BuildGitCommandInDirectory(workspace, "rev-parse --git-path index"), &index_path, &error)) return false;
-			snapshot.path = uam::paths::PathFromUtf8(index_path);
-			if (snapshot.path.is_relative()) snapshot.path = workspace / snapshot.path;
-			snapshot.existed = uam::paths::PathExistsNoThrow(snapshot.path);
-			if (snapshot.existed && !uam::io::TryReadBinaryFile(snapshot.path, snapshot.content))
-			{
-				error = "Failed to preserve the Git staging area before committing.";
-				return false;
-			}
-			return true;
-		}
-
-		bool RestoreGitIndex(const GitIndexSnapshot& snapshot)
-		{
-			if (snapshot.existed) return uam::io::WriteBinaryFile(snapshot.path, snapshot.content);
-			std::error_code error;
-			std::filesystem::remove(snapshot.path, error);
-			return !error;
-		}
-
 		/// <summary>The commit HEAD names, empty before the first commit, nothing when Git could not answer.</summary>
 		std::optional<std::string> GitHeadCommit(const VcsCommandRunner& git)
 		{
@@ -1375,44 +1478,6 @@ namespace uam
 			if (CommandSucceeded(head)) return uam::strings::Trim(head.output);
 			if (!head.timed_out && !head.canceled && !head.output_truncated && head.exit_code == 1) return std::string{};
 			return std::nullopt;
-		}
-
-		/// <summary>Settles a `git commit` that did not report success. Once HEAD has moved, the saved staging area describes the
-		/// previous commit and restoring it would stage the reverse of the new one, so it is restored only while HEAD is unchanged.
-		/// Returns true when the commit was created and only its answer was lost.</summary>
-		bool SettleUnconfirmedGitCommit(const VcsCommandRunner& git, const std::string& previous_head, const std::string& message, const std::function<bool()>& restore_index,
-		                                const std::function<void()>& drop_backup, ProcessExecutionResult& committed, std::string& error)
-		{
-			const std::optional<std::string> head = GitHeadCommit(git);
-			if (!head)
-			{
-				error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
-				return false;
-			}
-			if (*head == previous_head)
-			{
-				if (!restore_index()) error += " The previous Git staging area could not be restored.";
-				return false;
-			}
-			drop_backup();
-			const bool git_answered = committed.exit_code >= 0 && !committed.timed_out && !committed.canceled;
-			if (!git_answered)
-			{
-				// Someone else can commit here during the drop, so the commit must follow ours and carry this message.
-				const ProcessExecutionResult created = git({"log", "-1", "--no-show-signature", "--encoding=UTF-8", "--format=%H %P%n%B", *head}, kVcsCommandTimeoutMs);
-				const std::string subject = uam::strings::Trim(message.substr(0, message.find('\n')));
-				if (CommandSucceeded(created) && uam::strings::Trim(created.output.substr(0, created.output.find('\n'))) == *head + (previous_head.empty() ? "" : " " + previous_head) &&
-				    created.output.find(subject) != std::string::npos)
-				{
-					committed = {};
-					committed.ok = true;
-					committed.exit_code = 0;
-					error.clear();
-					return true;
-				}
-			}
-			error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
-			return false;
 		}
 
 		bool OutputGitUntrackedDiff(const std::filesystem::path& workspace, const std::string& path, std::string* output_out, std::string* error_out)
@@ -1492,7 +1557,7 @@ namespace uam
 			{
 				RemoteVcsContext context(app, chat);
 				uam::RemoteVcsDecision decision;
-				if (!context.Decide(app.settings, decision, error)) return error;
+				if (!DecideOrDetectOne(context, app.settings, decision, error)) return error;
 				follow = decision.follow;
 				if (follow == uam::vcs_choice::Follow::Undecided) undecided = uam::vcs_choice::UndecidedMessage(decision.git_path, decision.svn_path);
 			}
@@ -2492,13 +2557,7 @@ namespace uam
 				const std::filesystem::path git_root = root.empty() ? workspace : uam::paths::PathFromUtf8(root);
 				GitCommitSelection selection;
 				if (!SelectGitCommit(status, files, selection, error)) return false;
-				const VcsCommandRunner git = LocalGitRunner(git_root, {});
-				const std::optional<std::string> previous_head = GitHeadCommit(git);
-				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
-				GitIndexSnapshot index_snapshot;
-				if (!CaptureGitIndex(git_root, index_snapshot, error)) return false;
-				if (CommitGitSelection(GitReviewIndex(git_root), message, selection, committed, error)) return true;
-				return SettleUnconfirmedGitCommit(git, *previous_head, message, [&] { return RestoreGitIndex(index_snapshot); }, [] {}, committed, error);
+				return CommitGitSelection(GitReviewIndex(git_root), message, selection, committed, error);
 			}
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
@@ -2508,31 +2567,7 @@ namespace uam
 					cwd = std::move(root);
 				GitCommitSelection selection;
 				if (!SelectGitCommit(status, selected_files, selection, error)) return false;
-				const VcsCommandRunner git = RemoteGitRunner(context, cwd);
-				const std::optional<std::string> previous_head = GitHeadCommit(git);
-				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
-				std::string index_path;
-				if (!RemoteOutput(context, cwd,
-				                  {"git", "rev-parse", "--path-format=absolute", "--git-path", "index"},
-				                  &index_path, &error)) return false;
-				const std::string backup_path = index_path + ".uam-backup-" +
-				    PlatformServicesFactory::Instance().process_service.GenerateUuid();
-				const bool had_index = context.CopyFile(index_path, backup_path, false, &error);
-				if (!had_index && error != "The source file does not exist.") return false;
-				if (!had_index) error.clear();
-				if (CommitGitSelection(GitReviewIndex(uam::paths::PathFromUtf8(cwd), {}, &context), message, selection, committed, error))
-				{
-					if (had_index) (void)context.RemoveFile(backup_path);
-					return true;
-				}
-				return SettleUnconfirmedGitCommit(git, *previous_head, message,
-				    [&]
-				    {
-					    const bool restored = had_index ? context.CopyFile(backup_path, index_path, true, nullptr) : context.RemoveFile(index_path);
-					    if (restored && had_index) (void)context.RemoveFile(backup_path);
-					    return restored;
-				    },
-				    [&] { if (had_index) (void)context.RemoveFile(backup_path); }, committed, error);
+				return CommitGitSelection(GitReviewIndex(uam::paths::PathFromUtf8(cwd), {}, &context), message, selection, committed, error);
 			}
 
 			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override
@@ -2556,6 +2591,8 @@ namespace uam
 			{
 				std::vector<std::string> removed;
 				std::vector<std::string> added;
+				/// New files marked with `git add -N`. A list of what is staged leaves these out.
+				std::set<std::string> intended;
 			};
 
 			static bool SelectGitCommit(const VcsCommitStatus& status, const std::vector<std::string>& files, GitCommitSelection& selection, std::string& error)
@@ -2578,6 +2615,7 @@ namespace uam
 						if (row->status.find('R') != std::string::npos && !row->previous_path.empty()) selection.removed.push_back(row->previous_path);
 					const bool deleted = std::ranges::any_of(rows, [](const VcsChangedFile* row) { return row->status.find('D') != std::string::npos; });
 					(deleted ? selection.removed : selection.added).push_back(path);
+					if (rows.front()->status == " A") selection.intended.insert(path);
 				}
 				return true;
 			}
@@ -2592,11 +2630,76 @@ namespace uam
 				return false;
 			}
 
-			/// Commits HEAD plus exactly the selected rows, built in the private index; `git commit -- <paths>` would read each path from
+			/// Whether `path` is one of `selected`, or one of the two is a folder holding the other, so that changing one can undo the other.
+			static bool TouchesSelection(const std::set<std::string>& selected, const std::string& path)
+			{
+				const auto below = selected.lower_bound(path + "/");
+				if (below != selected.end() && below->starts_with(path + "/")) return true;
+				for (std::size_t end = path.size(); end != std::string::npos && end > 0; end = path.rfind('/', end - 1))
+					if (selected.contains(path.substr(0, end))) return true;
+				return false;
+			}
+
+			/// What the staging area holds instead of `base`, by path.
+			static bool ReadStagedChanges(const GitReviewIndex& index, const std::string& base, std::map<std::string, GitRawChange>& staged, std::string& error)
+			{
+				const ProcessExecutionResult listed = index.Run(GitRawDiffArgs({"--cached", base}), false);
+				if (!CommandSucceeded(listed) || listed.output_truncated)
+				{
+					error = listed.output_truncated ? "Too many files are staged to commit a selection of them." : CommandOutputAndErrorOr(listed, "Git could not read the staged files.");
+					return false;
+				}
+				for (GitRawChange& change : ParseGitRawDiff(listed.output))
+				{
+					std::string path = change.path;
+					staged.emplace(std::move(path), std::move(change));
+				}
+				return true;
+			}
+
+			/// Puts the selected paths back to what was staged there `before`, where the staging area still holds what the commit
+			/// staged (`ours`). An entry someone staged since then, and every other path, stays.
+			static bool UndoGitStaging(const GitReviewIndex& index, const std::string& base, const std::set<std::string>& selected, const std::set<std::string>& intended,
+			                           const std::map<std::string, GitRawChange>& before, const std::map<std::string, GitRawChange>& ours)
+			{
+				std::map<std::string, GitRawChange> now;
+				std::string error;
+				if (!ReadStagedChanges(index, base, now, error)) return false;
+				// Without a change a path is staged as `base` has it.
+				const auto find = [](const std::map<std::string, GitRawChange>& staged, const std::string& path)
+				{
+					const auto found = staged.find(path);
+					return found == staged.end() ? nullptr : &found->second;
+				};
+				const auto same = [](const GitRawChange* left, const GitRawChange* right)
+				{
+					return left == nullptr || right == nullptr ? left == right : left->new_mode == right->new_mode && left->new_id == right->new_id;
+				};
+				std::set<std::string> paths;
+				for (const auto* staged : {&before, &ours})
+					for (const auto& [path, change] : *staged)
+						if (TouchesSelection(selected, path)) paths.insert(path);
+				std::string entries, marked;
+				for (const std::string& path : paths)
+				{
+					const GitRawChange* const was = find(before, path);
+					const GitRawChange* const staged = find(ours, path);
+					if (same(was, staged) || !same(staged, find(now, path))) continue;
+					entries += (was != nullptr ? was->new_mode + " " + was->new_id : staged->old_mode + " " + staged->old_id) + "\t" + path + '\0';
+					if (intended.contains(path)) (marked += path) += '\0';
+				}
+				return StageGitPaths(index, false, {"update-index", "-z", "--index-info"}, entries, error) &&
+				       StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"}, marked, error);
+			}
+
+			/// Commits what HEAD names plus exactly the selected rows, built in the private index; `git commit -- <paths>` would read each path from
 			/// disk again and so refuse or misrecord staged deletions, renames and folders replaced by links. The repository's own
-			/// staging area keeps what was staged but not selected. The caller restores it when this fails.
+			/// staging area keeps what was staged but not selected, and a commit that fails takes back only its own staging.
 			static bool CommitGitSelection(const GitReviewIndex& index, const std::string& message, const GitCommitSelection& selection, ProcessExecutionResult& committed, std::string& error)
 			{
+				const VcsCommandRunner git = [&index](const std::vector<std::string>& args, int) { return index.Run(args, false); };
+				const std::optional<std::string> parent = GitHeadCommit(git);
+				if (!parent) { error = std::string(kGitHeadUnreadable); return false; }
 				// Git itself refuses a commit of selected files here, because it would end the operation without the rest.
 				for (const char* operation : {"MERGE_HEAD", "CHERRY_PICK_HEAD"})
 					if (CommandSucceeded(index.Run({"rev-parse", "--quiet", "--verify", operation}, false)))
@@ -2610,35 +2713,110 @@ namespace uam
 					for (const std::string& path : paths) (list += path) += '\0';
 					return list;
 				};
-				// Every added path is a changed file from status, so one that matches an ignore rule was staged on purpose.
-				if (!StageGitPaths(index, false, {"update-index", "--force-remove", "-z", "--stdin"}, path_list(selection.removed), error) ||
-				    !StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, path_list(selection.added), error)) return false;
-				// The commit takes the selected entries as staged rather than from disk, which on Windows shows neither the executable bit nor a link.
-				ProcessExecutionResult step = index.Run(GitRawDiffArgs({"--cached"}), false);
-				if (!CommandSucceeded(step) || step.output_truncated)
-				{
-					error = step.output_truncated ? "Too many files are staged to commit a selection of them." : CommandOutputAndErrorOr(step, "Git could not read the staged files.");
-					return false;
-				}
 				std::set<std::string> selected(selection.removed.begin(), selection.removed.end());
 				// Status lists a nested repository with a trailing slash; its entry has none.
 				for (const std::string& path : selection.added) selected.insert(path.ends_with('/') ? path.substr(0, path.size() - 1) : path);
-				std::string entries;
-				for (const GitRawChange& change : ParseGitRawDiff(step.output))
-					if (selected.contains(change.path)) entries += (change.status == 'D' ? "0 " + change.old_id : change.new_mode + " " + change.new_id) + "\t" + change.path + '\0';
-				step = index.SeedSourceIndex();
-				if (CommandSucceeded(step))
+				const std::string base = parent->empty() ? EmptyTree(git) : *parent;
+				std::map<std::string, GitRawChange> before, ours;
+				if (!ReadStagedChanges(index, base, before, error)) return false;
+				// Every added path is a changed file from status, so one that matches an ignore rule was staged on purpose.
+				const bool staged = StageGitPaths(index, false, {"update-index", "--force-remove", "-z", "--stdin"}, path_list(selection.removed), error) &&
+				                    StageGitPaths(index, false, {"--literal-pathspecs", "add", "--force", "--pathspec-from-file=-", "--pathspec-file-nul"}, path_list(selection.added), error);
+				std::string read_error;
+				const bool known = ReadStagedChanges(index, base, ours, read_error);
+				if (staged && !known) error = read_error;
+				if (staged && known)
 				{
-					const bool has_commit = CommandSucceeded(index.Run({"rev-parse", "--quiet", "--verify", "HEAD"}, false));
-					step = index.Run(has_commit ? std::vector<std::string>{"read-tree", "--reset", "--no-recurse-submodules", "HEAD"} : std::vector<std::string>{"read-tree", "--empty"});
+					// The commit takes the selected entries as staged rather than from disk, which on Windows shows neither the executable bit nor a link.
+					std::string entries;
+					for (const auto& [path, change] : ours)
+						if (selected.contains(path)) entries += (change.status == 'D' ? "0 " + change.old_id : change.new_mode + " " + change.new_id) + "\t" + path + '\0';
+					if (CreateGitCommit(index, git, *parent, message, selected, entries, committed, error)) return true;
 				}
-				if (!CommandSucceeded(step)) { error = CommandOutputAndErrorOr(step, "Git could not prepare the commit."); return false; }
-				if (!StageGitPaths(index, true, {"update-index", "-z", "--index-info"}, entries, error)) return false;
-				// Automatic cleanup would run against the private index and not see what only the real one still holds.
-				committed = index.Run({"-c", "maintenance.auto=false", "-c", "gc.auto=0", "commit", "-m", message});
-				if (CommandSucceeded(committed)) return true;
-				error = CommandOutputAndErrorOr(committed, "Git did not commit the selected files.");
+				const std::optional<std::string> head = GitHeadCommit(git);
+				std::string changed;
+				if (!head) error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
+				// Once a new commit holds a selected path, putting back what was staged before it would stage its reverse.
+				else if (*head != *parent && !SelectionUnchangedBetween(index, git, *parent, *head, selected, changed)) error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
+				else if (!known || !UndoGitStaging(index, base, selected, selection.intended, before, ours)) error += " The previous Git staging area could not be restored.";
 				return false;
+			}
+
+			/// Creates the commit of `entries` on top of `parent` and moves the branch to it.
+			static bool CreateGitCommit(const GitReviewIndex& index, const VcsCommandRunner& git, std::string parent, const std::string& message, const std::set<std::string>& selected, const std::string& entries, ProcessExecutionResult& committed, std::string& error)
+			{
+				if (entries.empty()) { error = "The selected files have no changes to commit."; return false; }
+				// Only `git commit` reads this setting itself. Which key and program sign stays Git's own choice.
+				ProcessExecutionResult step = index.Run({"config", "--bool", "--get", "commit.gpgSign"}, false);
+				if (!CommandSucceeded(step) && step.exit_code != 1) { error = CommandOutputAndErrorOr(step, "Git could not read whether commits are signed."); return false; }
+				const bool sign = uam::strings::Trim(step.output) == "true";
+				const std::string text = uam::strings::Trim(message) + "\n";
+				const std::string history_note = "commit: " + std::string(uam::strings::Utf8Prefix(text.substr(0, text.find('\n')), 200));
+
+				// `git commit` takes whatever commit is newest as the parent, and so undoes one made since these files were read.
+				// This commit names its parent, and the branch moves to it only while it is still there.
+				constexpr int kAttempts = 20;
+				for (int attempt = 0; attempt < kAttempts; ++attempt)
+				{
+					step = index.Run(parent.empty() ? std::vector<std::string>{"read-tree", "--empty"} : std::vector<std::string>{"read-tree", "--no-recurse-submodules", parent});
+					if (!CommandSucceeded(step)) { error = CommandOutputAndErrorOr(step, "Git could not prepare the commit."); return false; }
+					if (!StageGitPaths(index, true, {"update-index", "-z", "--index-info"}, entries, error)) return false;
+					step = index.Run({"write-tree"});
+					const std::string tree = uam::strings::Trim(step.output);
+					if (!CommandSucceeded(step) || !IsGitObjectId(tree)) { error = CommandOutputAndErrorOr(step, "Git could not prepare the commit."); return false; }
+
+					std::vector<std::string> args{"commit-tree", tree, "-F", "-"};
+					if (sign) args.push_back("-S");
+					if (!parent.empty()) args.insert(args.end(), {"-p", parent});
+					step = index.Run(args, false, text);
+					// The id is the last line; a command that takes input returns its warnings with its output.
+					const std::string printed = uam::strings::Trim(step.output);
+					const std::string commit = printed.substr(printed.rfind('\n') + 1);
+					if (!CommandSucceeded(step) || !IsGitObjectId(commit)) { error = CommandOutputAndErrorOr(step, "Git did not commit the selected files."); return false; }
+
+					step = index.Run({"update-ref", "-m", history_note, "HEAD", commit, parent.empty() ? std::string(commit.size(), '0') : parent}, false);
+					if (!CommandSucceeded(step))
+					{
+						error = CommandOutputAndErrorOr(step, "Git did not commit the selected files.");
+						const std::optional<std::string> head = GitHeadCommit(git);
+						if (!head || *head == parent) return false;
+						// The answer can be lost after the branch moved, and someone can commit on top before this look.
+						if (!CommandSucceeded(index.Run({"merge-base", "--is-ancestor", commit, *head}, false)))
+						{
+							if (!SelectionUnchangedBetween(index, git, parent, *head, selected, error)) return false;
+							parent = *head;
+							continue;
+						}
+					}
+					error.clear();
+					// What a squash or a revert left for the next commit; `git commit` removes it too.
+					index.RemoveGitFiles({"SQUASH_MSG", "MERGE_MSG", "REVERT_HEAD", "AUTO_MERGE"});
+					committed = index.Run({"log", "-1", "--no-show-signature", "--shortstat", "--format=[%h] %s", commit}, false);
+					if (!CommandSucceeded(committed)) committed = {};
+					committed.ok = true;
+					committed.exit_code = 0;
+					return true;
+				}
+				error = "Other commits kept being made in this folder, so nothing was committed.";
+				return false;
+			}
+
+			/// Whether the selected rows still fit on `head`: nothing between `parent` and `head` changed one of them.
+			static bool SelectionUnchangedBetween(const GitReviewIndex& index, const VcsCommandRunner& git, const std::string& parent, const std::string& head, const std::set<std::string>& selected, std::string& error)
+			{
+				const ProcessExecutionResult step = index.Run(GitRawDiffArgs({parent.empty() ? EmptyTree(git) : parent, head.empty() ? EmptyTree(git) : head}), false);
+				if (!CommandSucceeded(step) || step.output_truncated)
+				{
+					error = "Another commit was made at the same moment and Git could not say what it changed, so nothing was committed.";
+					return false;
+				}
+				for (const GitRawChange& change : ParseGitRawDiff(step.output))
+					if (TouchesSelection(selected, change.path))
+					{
+						error = "Another commit changed '" + change.path + "' at the same moment, so nothing was committed.";
+						return false;
+					}
+				return true;
 			}
 
 			/// A stopped or timed-out merge step may leave Git mid-operation; say what to check rather than guess.
@@ -2849,22 +3027,23 @@ namespace uam
 		}
 
 		/// Branch selection's svn adapter: this computer's RunSvn, or for an SSH workspace the host's own svn through its runner,
-		/// with the same environment Status, History and Update use there. As locally, `stop` ends only reads; a copy commit or
-		/// a switch that has started is let finish (SvnCommandChangesRepository).
+		/// with the same environment Status, History and Update use there. As locally, `stop` ends reads and a switch, never a
+		/// copy commit or the cleanup after a stopped switch (SvnCommandRunsToItsEnd).
 		SvnBranchRunner BranchRunner(const AppState& snapshot, const ChatSession& chat, const std::stop_token stop)
 		{
 			if (uam::paths::IsControllerLocalWorkspace(chat)) return CreateSvnBranchRunner(stop);
 			auto context = std::make_shared<RemoteVcsContext>(snapshot, chat);
 			return [context, stop](const std::vector<std::string>& args, const int timeout_ms, std::string& output, std::string& failure)
 			{
-				const bool changes_repository = SvnCommandChangesRepository(args);
 				output.clear();
-				if (changes_repository && stop.stop_requested()) { failure = "Canceled."; return false; }
+				if (SvnCommandChangesRepository(args) && stop.stop_requested()) { failure = "Canceled."; return false; }
+				// The switch may still be running on a host that stopped answering, and a cleanup would break its lock.
+				if (!args.empty() && args.front() == "cleanup" && context->LastRunLostConnection()) { failure = std::string(kRemoteVcsResultUnknown); return false; }
 				const bool svnversion = !args.empty() && args.front() == "svnversion";
 				std::vector<std::string> argv;
 				if (!svnversion) argv.push_back("svn");
 				argv.insert(argv.end(), args.begin(), args.end());
-				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, changes_repository ? std::stop_token{} : stop);
+				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, SvnCommandRunsToItsEnd(args) ? std::stop_token{} : stop);
 				output = result.output;
 				const bool succeeded = CommandSucceeded(result) && !result.output_truncated;
 				if (succeeded) failure.clear();
@@ -2891,7 +3070,7 @@ namespace uam
 			case SvnBranchCreateOutcome::Refused: diagnostics::Write("[svn] Branch creation refused before anything was committed."); break;
 			case SvnBranchCreateOutcome::NotCreated: diagnostics::Write("[svn] Branch creation failed; the branch is confirmed absent."); break;
 			case SvnBranchCreateOutcome::NeedsInspection: diagnostics::Write("[svn] Branch creation needs inspection: the repository commit was not confirmed."); break;
-			case SvnBranchCreateOutcome::CreatedNotSwitched: diagnostics::Write("[svn] Created a branch on the server; the working copy was not switched."); break;
+			case SvnBranchCreateOutcome::CreatedNotSwitched: diagnostics::Write("[svn] Created a branch on the server; the working copy was not confirmed to be on it."); break;
 			case SvnBranchCreateOutcome::CreatedAndSwitched: diagnostics::Write("[svn] Created a branch on the server and switched the working copy to it."); break;
 			}
 		}
@@ -3588,7 +3767,7 @@ namespace uam
 			}
 
 			/// Switches the working copy only, or creates a branch on the server and then switches to it; the chat's saved
-			/// branch fields stay as they are. `stop` ends only the reads: the runner lets the copy commit and the switch finish.
+			/// branch fields stay as they are. `stop` ends the reads and the switch; the runner lets the copy commit finish.
 			VcsBranchOutcome SwitchBranch(AppState& snapshot, ChatSession& chat, const VcsBranchSelection& selection, const std::stop_token stop) const override
 			{
 				SvnBranchResult result;
@@ -4234,6 +4413,22 @@ namespace uam
 		return uam::paths::DirectoriesOverlap(uam::paths::Utf8PathString(left), uam::paths::Utf8PathString(right), case_insensitive);
 	}
 
+	bool VcsFolderBeingSwitched(const AppState& app, const std::string_view execution_host_id, const std::filesystem::path& directory)
+	{
+		const auto host_of = [](const std::string_view id) { return id.empty() ? std::string_view("local") : id; };
+		return std::ranges::any_of(app.branch_switch_folders, [&](const auto& entry)
+		{
+			const auto switching = std::ranges::find_if(app.chats, [&](const ChatSession& chat) { return chat.id == entry.first; });
+			return switching != app.chats.end() && host_of(switching->execution_host_id) == host_of(execution_host_id) &&
+			    VcsWorkspacesOverlap(app, *switching, entry.second, directory);
+		});
+	}
+
+	bool VcsWorkingCopyBeingSwitched(const AppState& app, const ChatSession& chat)
+	{
+		return !app.branch_switch_folders.empty() && VcsFolderBeingSwitched(app, chat.execution_host_id, uam::paths::ResolveWorkspaceRootPath(app, chat));
+	}
+
 	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string_view action, std::vector<std::string>& fenced)
 	{
 		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
@@ -4259,7 +4454,10 @@ namespace uam
 	{
 		if (chat.imported_read_only) return "This chat's workspace is read-only.";
 		if (VcsChatRuntimeBusy(app, chat.id)) return "Stop the chat's agent before merging.";
-		return MergeGateError(VcsProviderFor(type), app, chat);
+		const VcsProvider& provider = VcsProviderFor(type);
+		// The app's own thread waits for this answer, so an SSH host is only asked by RunMerge on its worker.
+		if (!uam::paths::IsControllerLocalWorkspace(chat)) return HistoryGateError(provider, app.settings, vcs::VcsCapability::Merge);
+		return MergeGateError(provider, app, chat);
 	}
 
 	VcsMergeResult VcsCommitService::RunMerge(const AppState& app, const ChatSession& chat, const VcsType type, const VcsMergeRequest& request, const std::stop_token stop) const
@@ -4436,7 +4634,10 @@ namespace uam
 	{
 		std::filesystem::path workspace;
 		std::string host_id;
-		/// The remembered Git or SVN choices it was prepared with; a new choice prepares it again.
+		/// Whether this workspace used Git when it was prepared, which decides the kind of baseline; a choice that changes that
+		/// prepares it again. An SSH host's folders are read by the worker, so `roots` stays empty until it knows.
+		bool git_followed = true;
+		std::optional<uam::RemoteVcsDecision> roots;
 		std::vector<VcsWorkspaceChoice> choices;
 		std::shared_ptr<std::stop_source> cancellation = std::make_shared<std::stop_source>();
 		std::mutex mutex;
@@ -4450,6 +4651,18 @@ namespace uam
 
 	namespace
 	{
+		bool FollowsGit(const uam::vcs_choice::Follow follow) { return follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(follow); }
+
+		/// Whether this SSH chat's own folder now uses the other system. A choice for another folder must not, because a
+		/// baseline prepared again stops the launch that needs it, for example a goal's next turn. Call with task.mutex held.
+		bool RemoteFollowChanged(const AppState& app, const ChatSession& chat, const ChatBaselinePreparation& task)
+		{
+			const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
+			// The host has not said which folder holds the SVN files, so any choice can be about this chat's.
+			if (host == nullptr || !task.roots) return app.settings.svn_enabled && task.choices != app.settings.vcs_workspace_choices;
+			return FollowsGit(uam::FollowedRemoteSystem(*host, app.settings, *task.roots)) != task.git_followed;
+		}
+
 		/// The SVN record and its saved copies; a Git baseline's small record is left as before.
 		void RemoveSvnChatBaseline(const AppState& app, const std::string& chat_id)
 		{
@@ -4536,21 +4749,24 @@ namespace uam
 		}
 		const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
 		// With both Git and SVN files, only the followed system records a baseline; before the choice there is none.
-		const uam::vcs_choice::Follow follow = uam::paths::IsControllerLocalWorkspace(chat) ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
+		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
+		const uam::vcs_choice::Follow follow = local ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
 		if (follow == uam::vcs_choice::Follow::Undecided) return ChatBaselineReadiness::Unavailable;
 		// A plain local SVN working copy gets its own kind of baseline (#310).
-		if (uam::paths::IsControllerLocalWorkspace(chat) && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
+		if (local && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
 		    !(app.settings.svn_enabled && uam::paths::FindNearestVcsRoot(workspace).svn))
 			return ChatBaselineReadiness::Unavailable;
 		auto found = app.repository_baseline_preparations.find(chat.id);
 		bool failed = false;
+		bool follow_changed = false;
 		if (found != app.repository_baseline_preparations.end())
 		{
 			std::scoped_lock lock(found->second->mutex);
 			failed = found->second->result == ChatBaselineReadiness::Failed;
+			follow_changed = local ? found->second->git_followed != FollowsGit(follow) : RemoteFollowChanged(app, chat, *found->second);
 		}
 		if (found != app.repository_baseline_preparations.end() &&
-		    ((retry_failed && failed) || found->second->workspace != workspace || found->second->choices != app.settings.vcs_workspace_choices || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
+		    ((retry_failed && failed) || found->second->workspace != workspace || follow_changed || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
 		{
 			found->second->cancellation->request_stop();
 			{
@@ -4574,6 +4790,7 @@ namespace uam
 			std::shared_ptr<ChatBaselinePreparation> task = std::make_shared<ChatBaselinePreparation>();
 			task->workspace = workspace;
 			task->host_id = ChatBaselineHostIdentity(app, chat);
+			task->git_followed = FollowsGit(follow);
 			task->choices = app.settings.vcs_workspace_choices;
 			const std::filesystem::path data_root = app.data_root;
 			const AppSettings settings = app.settings;
@@ -4591,6 +4808,8 @@ namespace uam
 				ChatBaselineReadiness result = ChatBaselineReadiness::Unavailable;
 				bool svn_capture = false;
 				bool already_saved = false;
+				bool git_followed = FollowsGit(follow);
+				std::optional<uam::RemoteVcsDecision> roots;
 				try
 				{
 					std::unique_ptr<RemoteVcsContext> remote;
@@ -4598,8 +4817,11 @@ namespace uam
 					GitReviewIndex probe(workspace, target->cancellation->get_token(), remote.get());
 					uam::RemoteVcsDecision remote_decision;
 					// Git on the host is read, and written to, only once it is known to be the followed system.
-					const bool git_followed = remote ? !settings.svn_enabled || (remote->Decide(settings, remote_decision, error, target->cancellation->get_token()) && remote_decision.follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(remote_decision.follow))
-					    : !uam::vcs_choice::FollowsSvn(follow);
+					if (remote && settings.svn_enabled)
+					{
+						if (DecideOrDetectOne(*remote, settings, remote_decision, error, target->cancellation->get_token())) roots = remote_decision;
+						git_followed = roots && FollowsGit(roots->follow);
+					}
 					const ProcessExecutionResult repository = !git_followed ? ProcessExecutionResult{} : probe.Run({"rev-parse", "--show-toplevel"});
 					if (CommandSucceeded(repository))
 					{
@@ -4636,6 +4858,8 @@ namespace uam
 					if (target->chat_deleted || !already_saved) RemoveSvnChatBaseline(snapshot, chat.id);
 					if (result == ChatBaselineReadiness::Ready) result = ChatBaselineReadiness::Failed;
 				}
+				target->git_followed = git_followed;
+				target->roots = std::move(roots);
 				target->result = result;
 				target->error = std::move(error);
 			});

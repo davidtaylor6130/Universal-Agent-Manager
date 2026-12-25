@@ -69,6 +69,8 @@ namespace uam
 		AppState snapshot;
 		std::vector<std::string> folder_ids;
 		std::unordered_set<std::string> deleted_ids;
+		/// <summary>Finished sub-agents deleted with their root chat, whose saved records are read on the worker.</summary>
+		std::unordered_set<std::string> archived_agent_ids;
 		std::unordered_set<std::string> retained_native_keys;
 		std::unordered_set<std::string> retained_workspace_keys;
 		std::vector<NativeDeletionOwner> retained_native_owners;

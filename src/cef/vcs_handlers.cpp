@@ -409,6 +409,22 @@ namespace
 	constexpr std::size_t kMaxVcsRequestsInFlight = 16;
 	constexpr std::size_t kMaxVcsRequestIdBytes = 160;
 
+	/// Runs `settled` just before the one answer, which every bridge path gives on the UI thread.
+	class SettledCallback final : public CefMessageRouterBrowserSide::Callback
+	{
+	  public:
+		SettledCallback(CefRefPtr<Callback> callback, std::function<void()> settled) : m_callback(std::move(callback)), m_settled(std::move(settled)) {}
+		void Success(const CefString& response) override { Settle(); m_callback->Success(response); }
+		void Success(const void* data, size_t size) override { Settle(); m_callback->Success(data, size); }
+		void Failure(int code, const CefString& message) override { Settle(); m_callback->Failure(code, message); }
+
+	  private:
+		void Settle() { if (const std::function<void()> settled = std::exchange(m_settled, nullptr)) settled(); }
+		CefRefPtr<Callback> m_callback;
+		std::function<void()> m_settled;
+		IMPLEMENT_REFCOUNTING(SettledCallback);
+	};
+
 	/// Local paths compare the way the controller's file system does; a remote host's paths are compared ignoring case only
 	/// on Windows hosts, whose separators also differ from a POSIX controller's.
 	bool WorkspacesOverlap(const uam::AppState& app, const ChatSession& chat, const std::filesystem::path& left, const std::filesystem::path& right)
@@ -1409,8 +1425,8 @@ void UamQueryHandler::HandleGetSvnMirrorState(CefRefPtr<CefBrowser> /*browser*/,
 		        for (const auto& commit : state.commits) commits.push_back({{"commit", commit.commit}, {"subject", commit.subject}, {"files", commit.files}});
 		        nlohmann::json left_out = nlohmann::json::array();
 		        for (const auto& item : state.left_out) left_out.push_back({{"path", item.path}, {"revision", item.revision}});
-		        return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"upstream", uam::SvnGitMirrorUpstreamName(state.svn_path)}, {"branch", state.branch}, {"revision", state.revision},
-		            {"rebaseRequired", state.rebase_required}, {"commits", std::move(commits)}, {"leftOut", std::move(left_out)}});
+		        return AsyncDisplaySuccess(nlohmann::json{{"ok", true}, {"mirror", state.mirror}, {"svnPath", state.svn_path}, {"upstream", uam::SvnGitMirrorUpstreamName(state.upstream_ref)}, {"branch", state.branch}, {"revision", state.revision},
+		            {"rebaseRequired", state.rebase_required}, {"rebaseCommand", state.rebase_command}, {"commits", std::move(commits)}, {"leftOut", std::move(left_out)}});
 	        },
 	        [this, request_id, stop](AsyncCefResult&)
 	        {
@@ -1508,6 +1524,14 @@ std::string UamQueryHandler::SnapshotSourceUpdateRefusal(const ChatSession& chat
 	for (const auto& [request_id, target] : m_vcsUpdateTargets)
 		if (WorkspacesOverlap(m_app, chat, source, target)) return "The working copy this chat was copied from is being updated. Port changes back after the update finishes.";
 	return {};
+}
+
+CefRefPtr<UamQueryHandler::Callback> UamQueryHandler::TrackVcsRequest(const std::string& request_id, std::shared_ptr<std::stop_source> stop, CefRefPtr<Callback> callback, const std::string_view busy)
+{
+	if (request_id.size() > kMaxVcsRequestIdBytes || m_vcsRequestStops.contains(request_id)) { callback->Failure(409, std::string(busy)); return nullptr; }
+	if (m_vcsRequestStops.size() >= kMaxVcsRequestsInFlight) { callback->Failure(429, "Wait for another repository request to finish."); return nullptr; }
+	m_vcsRequestStops[request_id] = std::move(stop);
+	return new SettledCallback(std::move(callback), [this, request_id]() { m_vcsRequestStops.erase(request_id); });
 }
 
 void UamQueryHandler::HandleCancelVcsRequest(CefRefPtr<CefBrowser> /*browser*/, const nlohmann::json& payload, CefRefPtr<Callback> cb)

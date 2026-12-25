@@ -1683,16 +1683,17 @@ namespace detail
 	}
 
 	/// <summary>Whether every word after `from` that starts with '-' is a listed option. A listed `valued` option takes the next word when it
-	/// carries no `=`. Other words are counted as operands. Used for the Git commands that list without arguments and change
-	/// something with them; `-n` and `-n5` ask `git tag` for message lines.</summary>
+	/// carries no `=`, whatever that word looks like. Other words are counted as operands, and the words read as options go to `options`.
+	/// Used for the Git commands that list without arguments and change something with them; `-n` and `-n5` ask `git tag` for message lines.</summary>
 	inline bool OnlyOptions(const std::vector<Word>& words, std::size_t from, std::initializer_list<std::string_view> flags,
-	    std::initializer_list<std::string_view> valued, std::size_t& operands)
+	    std::initializer_list<std::string_view> valued, std::size_t& operands, std::vector<std::string_view>* options = nullptr)
 	{
 		operands = 0;
 		for (std::size_t i = from; i < words.size(); ++i)
 		{
 			const std::string_view text = words[i].text;
 			if (!IsOption(text)) { ++operands; continue; }
+			if (options != nullptr) options->push_back(text);
 			const std::string_view name = text.substr(0, text.find('='));
 			// Short options can be joined (-av); each letter must be a listed option of its own.
 			if (text[1] != '-' && std::all_of(text.begin() + 1, text.end(), [&](char letter) { return OneOf(std::string("-") + letter, flags); })) continue;
@@ -1725,11 +1726,13 @@ namespace detail
 		if (command == "branch" || command == "tag")
 		{
 			if (command == "tag" && (first == "-v" || first == "--verify")) return true;
+			std::vector<std::string_view> options;
 			const bool known = OnlyOptions(words, from, {"-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-l", "--list", "-i", "--ignore-case",
 			    "--show-current", "--abbrev", "--no-abbrev", "--color", "--no-color", "--column", "--no-column", "--omit-empty"},
-			    {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"}, operands);
-			// With an operand these create something, unless an option makes it a pattern to list.
-			return known && (operands == 0 || any_option([](std::string_view word) { return ShortOptionIn(word, "l") || word == "--list" || word.starts_with("-n") ||
+			    {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at", "--sort", "--format"}, operands, &options);
+			// With an operand these create something, unless an option makes it a pattern to list. An option's value, as in
+			// `--format -l`, is not such an option.
+			return known && (operands == 0 || std::any_of(options.begin(), options.end(), [](std::string_view word) { return ShortOptionIn(word, "l") || word == "--list" || word.starts_with("-n") ||
 			    LongOptionIn(word, {"--contains", "--no-contains", "--merged", "--no-merged", "--points-at"}); }));
 		}
 		if (command == "remote") return OneOf(first, {"show", "get-url"}) || (OnlyOptions(words, from, {"-v", "--verbose"}, {}, operands) && operands == 0);
