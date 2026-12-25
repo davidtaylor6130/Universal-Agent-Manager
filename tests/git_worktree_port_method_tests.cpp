@@ -2,6 +2,11 @@
 #include "app/managed_subagent_control_service.h"
 #include "app/managed_subagent_followup_service.h"
 
+#if !defined(_WIN32)
+#include <csignal>
+#include <sys/resource.h>
+#endif
+
 using namespace uam_test;
 
 namespace
@@ -1411,6 +1416,77 @@ UAM_TEST(GitWorktreePatchPortKeepsAWorktreeWithIgnoredFiles)
 	}
 }
 
+UAM_TEST(GitWorktreePortRefusesAnUnfinishedGitOperation)
+{
+	if (!GitAvailableForTests()) return;
+	// The merges that keep the chat's own files leave no change behind, only the open merge itself.
+	for (const auto& [method, operation] : std::initializer_list<std::pair<std::string, std::string>>{{"patch", "merge side"}, {"patch", "rebase side"}, {"patch", "cherry-pick side"},
+	         {"patch", "stash pop"}, {"patch", "merge -s ours --no-commit side"}, {"squash", "merge -s ours --no-commit side"}})
+	{
+		PortFixture fixture(method);
+		const bool stash = operation == "stash pop", conflicts = operation.find("ours") == std::string::npos;
+		fs::remove(fixture.worktree / "private.txt");
+		WorktreeGit(fixture, "switch -c side " + fixture.source_head);
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "chat.txt", "the other side\n"));
+		WorktreeGit(fixture, "add chat.txt");
+		WorktreeGit(fixture, stash ? "stash" : "commit -m side");
+		WorktreeGit(fixture, "switch " + fixture.chat_branch);
+		UAM_ASSERT_EQ(RunGitForTest(fixture.worktree, "-c user.email=fixture@example.test -c user.name=Fixture " + operation), !conflicts);
+		const std::string unmerged = PortGitOutput(fixture.worktree, "ls-files --unmerged"), status = PortGitOutput(fixture.worktree, "status");
+		UAM_ASSERT_EQ(unmerged.empty(), !conflicts);
+
+		const uam::GitWorktreeOperationResult refused = Port(fixture);
+		if (refused.ok || refused.message.find(uam::paths::PortablePathString(fixture.worktree)) == std::string::npos) throw TestFailure(method + ", " + operation + ": " + refused.message);
+		UAM_ASSERT(!fs::exists(fixture.source / "chat.txt") && PortGitOutput(fixture.source, "status --porcelain").empty());
+		UAM_ASSERT_EQ(fixture.app.chats.front().workspace_worktree_directory, fixture.worktree.string());
+		UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "ls-files --unmerged"), unmerged);
+		UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "status"), status);
+
+		WorktreeGit(fixture, stash ? "reset --hard" : operation.substr(0, operation.find(' ')) + " --abort");
+		const uam::GitWorktreeOperationResult ported = Port(fixture);
+		if (!ported.ok) throw TestFailure(method + ", " + operation + ": " + ported.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "chat.txt"), "committed chat change\n");
+	}
+}
+
+UAM_TEST(GitWorktreePatchPortNamesEditsGitWasToldToOverlook)
+{
+	if (!GitAvailableForTests()) return;
+	for (const bool changed : {true, false})
+	{
+		PortFixture fixture("patch");
+		for (const char* name : {"assumed.txt", "gone.txt", "skipped caf\xC3\xA9.txt", "same.txt", "untouched.txt"})
+			UAM_ASSERT(uam::io::WriteTextFile(fixture.source / uam::paths::PathFromUtf8(name), "tracked\n"));
+		SourceCommit(fixture, "files");
+		WorktreeGit(fixture, "merge -m catch-up " + fixture.source_head);
+		fs::remove(fixture.worktree / "private.txt");
+		const fs::path skipped = fixture.worktree / uam::paths::PathFromUtf8("skipped caf\xC3\xA9.txt");
+		WorktreeGit(fixture, "update-index --assume-unchanged assumed.txt gone.txt same.txt untouched.txt");
+		// The user's folder already has this edit, so nothing is lost with the worktree.
+		for (const fs::path& folder : {fixture.source, fixture.worktree}) UAM_ASSERT(uam::io::WriteTextFile(folder / "same.txt", "the same edit\n"));
+		SourceCommit(fixture, "same");
+		WorktreeGit(fixture, "update-index --skip-worktree " + ShellQuoteForTest(uam::paths::Utf8PathString(skipped.filename())));
+		if (changed)
+		{
+			UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "assumed.txt", "only here\n"));
+			UAM_ASSERT(uam::io::WriteTextFile(skipped, "only here too\n"));
+			fs::remove(fixture.worktree / "gone.txt");
+		}
+		const uam::GitWorktreeOperationResult ported = Port(fixture);
+		if (!ported.ok) throw TestFailure(ported.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "chat.txt"), "committed chat change\n");
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "assumed.txt"), "tracked\n");
+		if (fs::exists(fixture.worktree) != changed) throw TestFailure(ported.message);
+		if (!changed) continue;
+		for (const char* name : {"assumed.txt", "gone.txt", "skipped caf\xC3\xA9.txt"}) UAM_ASSERT(ported.message.find(name) != std::string::npos);
+		UAM_ASSERT(ported.message.find("same.txt") == std::string::npos && ported.message.find("untouched.txt") == std::string::npos);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / "assumed.txt"), "only here\n");
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(skipped), "only here too\n");
+		// The files keep their marks.
+		UAM_ASSERT(PortGitOutput(fixture.worktree, "status --porcelain").empty());
+	}
+}
+
 UAM_TEST(GitWorktreeSnapshotPortKeepsAWorktreeWithIgnoredFiles)
 {
 	if (!GitAvailableForTests()) return;
@@ -1532,6 +1608,85 @@ UAM_TEST(GitWorktreePatchPortFailureLeavesTheWorktreeUnstaged)
 	UAM_ASSERT(!failed.ok && failed.message == "Failed to write patch file.");
 	UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "status --porcelain"), "?? new.txt");
 	fixture.AssertRetained();
+}
+
+#if !defined(_WIN32)
+UAM_TEST(GitWorktreePatchPortKeepsTheWorktreeWhenThePatchIsCutOff)
+{
+	if (!GitAvailableForTests()) return;
+	PortFixture fixture("patch");
+	fs::remove(fixture.worktree / "private.txt"); // Nothing else may be the reason the worktree stays.
+	std::string large;
+	while (large.size() < 256U * 1024U) large += "a line that packs well, so only the patch is large\n";
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "large.txt", large));
+	// A patch cut off where the last file starts is still a valid patch, so only the failed write can refuse the port.
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "add large.txt"));
+	const std::size_t cut = PortGitOutput(fixture.worktree, "diff --binary --no-color --cached " + fixture.source_head).size() + 1;
+	UAM_ASSERT(RunGitForTest(fixture.worktree, "reset"));
+	UAM_ASSERT(cut > large.size());
+	UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "last.txt", "only here\n"));
+	uam::GitWorktreeOperationResult refused;
+	{
+		const ScopedEnvVar untranslated("LC_ALL", "C");
+		// The size limit stops a write the way a full disk does: the first part is kept and the rest fails.
+		struct FileSizeLimit
+		{
+			rlimit previous{};
+			void (*previous_handler)(int) = SIG_DFL;
+			explicit FileSizeLimit(std::size_t bytes)
+			{
+				UAM_ASSERT(getrlimit(RLIMIT_FSIZE, &previous) == 0);
+				previous_handler = std::signal(SIGXFSZ, SIG_IGN);
+				rlimit small = previous;
+				small.rlim_cur = static_cast<rlim_t>(bytes);
+				UAM_ASSERT(setrlimit(RLIMIT_FSIZE, &small) == 0);
+			}
+			~FileSizeLimit() { (void)setrlimit(RLIMIT_FSIZE, &previous); std::signal(SIGXFSZ, previous_handler); }
+		} limit(cut);
+		refused = Port(fixture);
+	}
+	if (refused.ok) throw TestFailure("ported an incomplete patch: " + refused.message);
+	UAM_ASSERT(refused.message.find("standard output") != std::string::npos);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / "last.txt"), "only here\n");
+	UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "status --porcelain"), "?? large.txt\n?? last.txt");
+	UAM_ASSERT_EQ(PortGitOutput(fixture.source, "rev-parse refs/heads/" + fixture.chat_branch), fixture.chat_head);
+	UAM_ASSERT(!fs::exists(fixture.source / "chat.txt") && !fs::exists(fixture.source / "large.txt"));
+	UAM_ASSERT(fs::is_empty(fixture.app.data_root / "worktrees" / "patches"));
+
+	// With room again, the same port finishes.
+	const uam::GitWorktreeOperationResult ported = Port(fixture);
+	if (!ported.ok) throw TestFailure(ported.message);
+	UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "last.txt"), "only here\n");
+	UAM_ASSERT(uam::io::ReadTextFile(fixture.source / "large.txt") == large);
+}
+#endif
+
+UAM_TEST(GitWorktreePatchPortWritesToADataFolderWithShellCharacters)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temporary("uam-port-shell");
+	const fs::path source = temporary.root / "source";
+	UAM_ASSERT(uam::io::WriteTextFile(source / "file.txt", "baseline\n"));
+	UAM_ASSERT(RunGitForTest(source, "init"));
+	UAM_ASSERT(RunGitForTest(source, "add ."));
+	UAM_ASSERT(RunGitForTest(source, "-c user.email=fixture@example.test -c user.name=Fixture commit -m baseline"));
+	uam::AppState app;
+	// The patch path is a shell redirect target: spaces, quotes, `&`, `$`, a cmd.exe variable and non-ASCII text stay literal.
+	app.data_root = temporary.root / uam::paths::PathFromUtf8("d\xC3\xA4ta & $HOME %OS% 100% user's");
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.chats.push_back(ChatDomainService().CreateNewChat("", "codex-cli"));
+	ChatSession& chat = app.chats.front();
+	chat.workspace_directory = source.string();
+	const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(app, chat);
+	if (!created.ok) throw TestFailure(created.message);
+	const fs::path worktree = uam::paths::PathFromUtf8(chat.workspace_worktree_directory);
+	UAM_ASSERT(uam::io::WriteTextFile(worktree / "new.txt", "chat change\n"));
+	const uam::GitWorktreeOperationResult ported = uam::GitWorktreeService().PortChatChanges(app, chat);
+	if (!ported.ok) throw TestFailure(ported.message);
+	UAM_ASSERT(ported.patch_path.parent_path() == uam::paths::AbsolutePathNoThrow(app.data_root / "worktrees" / "patches") && fs::file_size(ported.patch_path) > 0);
+	UAM_ASSERT(uam::io::ReadTextFile(ported.patch_path).starts_with("diff --git a/new.txt b/new.txt"));
+	UAM_ASSERT_EQ(uam::strings::Trim(uam::io::ReadTextFile(source / "new.txt")), "chat change");
+	UAM_ASSERT(!fs::exists(worktree));
 }
 
 UAM_TEST(GitWorktreeStagedPortNamesFilesThatWereNeverCommitted)

@@ -1886,12 +1886,12 @@ namespace
 		return std::nullopt;
 	}
 
-	std::string QueuePayload(const ChatSession& chat)
+	std::string QueuePayload(const ChatSession& chat, std::size_t skip_newest = 0)
 	{
 		JsonValue payload = uam::json::Object();
 		JsonValue prompts = uam::json::Array();
-		for (const uam::AcpQueuedUserPromptState& prompt : chat.acp_queued_prompts)
-			uam::json::PushValue(prompts, AcpQueuedPromptToJson(prompt));
+		for (std::size_t index = 0; index + skip_newest < chat.acp_queued_prompts.size(); ++index)
+			uam::json::PushValue(prompts, AcpQueuedPromptToJson(chat.acp_queued_prompts[index]));
 		uam::json::SetValue(payload, kChatAcpQueuedPromptsField, std::move(prompts));
 		uam::json::SetBool(payload, kChatAcpQueueHeldField, chat.acp_queue_held);
 		uam::json::SetNumber(payload, kChatAcpDispatchedQueuedPromptCountField, static_cast<double>(chat.acp_dispatched_queued_prompt_count));
@@ -5538,9 +5538,9 @@ std::string ChatRepository::QueueStorageOwner(const ChatSession& chat)
 	return QueueOwner(chat);
 }
 
-std::string ChatRepository::QueueAdmissionFingerprint(const ChatSession& chat)
+std::string ChatRepository::QueueAdmissionFingerprint(const ChatSession& chat, std::size_t skip_newest)
 {
-	return QueueOwner(chat) + "\n" + QueuePayload(chat);
+	return QueueOwner(chat) + "\n" + QueuePayload(chat, skip_newest);
 }
 
 bool ChatRepository::SaveQueuedPromptOutbox(const fs::path& data_root, ChatSession& chat, bool* full_save_required, const std::function<bool()>& still_owned)
@@ -7541,9 +7541,17 @@ try
 		bool exists = false, managed = false;
 		const auto queue = ReadQueueJournal(queue_path, exists, &managed);
 		// A matching revision is already consumed: its historical base is not replay authority.
-		if (!exists || !queue || managed || !queue->prompts.empty() || queue->dispatched != 0 ||
-		    queue->revision != chat.acp_queue_storage_revision || queue->owner != QueueOwner(*document) ||
-		    queue->owner != QueueOwner(chat) || !journal->Current()) return {};
+		if (!exists || !queue || managed || queue->revision != chat.acp_queue_storage_revision || !journal->Current()) return {};
+		// It can still list input that was sent since. Input whose own row is saved here is settled, and that row also
+		// ties the journal to this chat: it may have been written before the chat had its native identity.
+		const bool settled = !queue->prompts.empty() && queue->revision == JsonStringOrEmpty(document->Find(kQueueRevisionField)) &&
+		    std::ranges::all_of(queue->prompts, [&](const uam::AcpQueuedUserPromptState& prompt)
+		    {
+			    return prompt.native_input_id && std::ranges::any_of(decoded.chat->messages, [&](const Message& row)
+			        { return row.role == MessageRole::User && row.native_input_id == prompt.native_input_id; });
+		    });
+		if (!settled && (!queue->prompts.empty() || queue->dispatched != 0 || queue->owner != QueueOwner(*document) ||
+		    queue->owner != QueueOwner(chat))) return {};
 	}
 	if (!owned() || !primary->Current() || (summary && !summary->Current()) || (journal && !journal->Current())) return {};
 	proof->root = root; proof->primary_path = primary_path; proof->summary_path = summary_path; proof->queue_path = queue_path;
