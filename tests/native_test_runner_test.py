@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,7 +43,7 @@ class NativeRunnerTests(unittest.TestCase):
             if mode == 'crash':
                 return subprocess.CompletedProcess(command, 1, '')
             if mode in runner.LEAK_PREFIXES:
-                (self.temp / f'{mode}{batch[0]}').mkdir()
+                (self.temp / f'{mode}{batch[0]}' / 'saved').mkdir(parents=True)
             if mode == 'missing':
                 batch = batch[:-1]
             if mode == 'duplicate':
@@ -132,6 +133,30 @@ class NativeRunnerTests(unittest.TestCase):
         for prefix in runner.LEAK_PREFIXES:
             with self.subTest(prefix=prefix):
                 self.assertEqual(self.exercise(prefix)[0], 1)
+
+    def test_a_helper_stopped_while_starting_or_finishing_is_not_a_leak(self):
+        # (files in the folder, expected result); the folder of a running helper always has its lock file.
+        spool = 'uam-runner-spool-5b015110-f677-456d-9638-909e6aa915fb'
+        for name, files, expected in [(spool, [], 0), (spool, ['.owner-lock.pending'], 0), (spool, ['.owner-lock'], 1),
+                                      (spool, ['.owner-lock.pending', 'case.stdout'], 1), ('uam-runner-spool-location-7', [], 1)]:
+            folder = self.temp / name
+            def execute(command, **kwargs):
+                if command[1] == '--list-tests':
+                    return subprocess.CompletedProcess(command, 0, 'One')
+                folder.mkdir()
+                for file in files:
+                    (folder / file).touch()
+                return subprocess.CompletedProcess(command, 0, '[PASS] One\n')
+            output, errors = io.StringIO(), io.StringIO()
+            with self.subTest(name=name, files=files), patch.object(runner.subprocess, 'run', side_effect=execute), \
+                    contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+                self.assertEqual(runner.run_tests(Path('/fixture'), 1), expected)
+                self.assertEqual(folder.exists(), bool(expected))
+                if expected:
+                    self.assertIn(f'{folder}: {", ".join(files) or "empty"}', errors.getvalue())
+                    shutil.rmtree(folder)
+                else:
+                    self.assertIn(str(folder), output.getvalue())
 
     def test_retry_failed_once_reruns_only_failed_cases(self):
         attempts = {}
