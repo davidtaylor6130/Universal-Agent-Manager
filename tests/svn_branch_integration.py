@@ -211,7 +211,8 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-composer-@") as temporary:
             for number in range(100):
                 file = contents / ("folder-%d" % (number % 4)) / ("file-%d.txt" % number)
                 file.parent.mkdir(parents=True, exist_ok=True)
-                file.write_bytes(base64.encodebytes(os.urandom(6000)))
+                # copytree keeps file times and svn on macOS reads whole seconds: at one length the commit could miss the new files.
+                file.write_bytes(base64.encodebytes(os.urandom(6000 if line == "main" else 6100)))
             if line == "main":
                 run("import", str(contents), dropped_url + "/lines/main", "-m", "main files")
                 run("copy", dropped_url + "/lines/main", dropped_url + "/lines/next", "-m", "next line")
