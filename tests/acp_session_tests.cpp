@@ -7974,7 +7974,7 @@ UAM_TEST(AcpModelAndModeOptionsNeverReplaceTheChatsOwnSettings)
 		chat.model_id = "provider/chosen";
 		chat.approval_mode.clear();
 		// Saved by an earlier version from the phone's provider options.
-		chat.provider_option_choices = {{test.model_option, "provider/other"}, {test.mode_option, "loose"}, {"effort", "high"}};
+		chat.provider_option_choices = std::map<std::string, std::string>{{test.model_option, "provider/other"}, {test.mode_option, "loose"}, {"effort", "high"}};
 		app.chats.push_back(std::move(chat));
 		const std::string chat_id = app.chats.front().id;
 		auto owned = std::make_unique<uam::AcpSessionState>();

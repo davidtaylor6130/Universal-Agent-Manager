@@ -203,7 +203,7 @@ UAM_TEST(UamControlChatCreateKeepsTheProviderOptionsOfTheSameModel)
 {
 	// OpenCode's effort is saved as a provider option, not in the chat's own effort field.
 	ChatCreateFixture fixture;
-	fixture.app.chats.front().provider_option_choices = {{"effort", "high"}};
+	fixture.app.chats.front().provider_option_choices["effort"] = "high";
 	const auto created = [&](const char* request_id, const nlohmann::json& arguments)
 	{
 		const nlohmann::json reply = fixture.Call(request_id, arguments);

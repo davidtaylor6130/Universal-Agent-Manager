@@ -258,7 +258,7 @@ UAM_TEST(ChatMessageRefusedForReaderOrSideChat)
 UAM_TEST(HandoffCreatesNewChatAndKeepsOriginal)
 {
 	CrossChatFixture fixture;
-	fixture.Chat("caller").provider_option_choices = {{"effort", "high"}};
+	fixture.Chat("caller").provider_option_choices["effort"] = "high";
 	const ChatSession original = fixture.Chat("caller");
 	const std::size_t chats_before = fixture.app.chats.size();
 	// chat_create in YOLO starts at once; a handoff still asks.
