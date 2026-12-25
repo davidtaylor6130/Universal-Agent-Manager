@@ -477,6 +477,11 @@ namespace uam
 		/// True when `path` contains, is inside or is the same file as any protected path, or that cannot be verified.
 		bool OverlapsProtectedPath(const std::filesystem::path& path, const std::vector<std::filesystem::path>& protected_paths)
 		{
+			const auto missing = [](const std::filesystem::path& place)
+			{
+				std::error_code error;
+				return std::filesystem::status(place, error).type() == std::filesystem::file_type::not_found;
+			};
 			for (const std::filesystem::path& protected_path : protected_paths)
 			{
 				if (protected_path.empty()) continue;
@@ -492,7 +497,8 @@ namespace uam
 					for (std::filesystem::path parent = pair.first; ; parent = parent.parent_path())
 					{
 						if (std::filesystem::equivalent(parent, pair.second, reference_error)) return true;
-						if (reference_error && reference_error != std::errc::no_such_file_or_directory) return true;
+						// A Mac reports a missing file as not supported, like one it could not read, so its status tells which it was.
+						if (reference_error && reference_error != std::errc::no_such_file_or_directory && !missing(parent) && !missing(pair.second)) return true;
 						reference_error.clear();
 						if (parent == parent.parent_path()) break;
 					}
