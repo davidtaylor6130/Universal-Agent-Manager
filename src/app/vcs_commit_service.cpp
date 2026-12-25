@@ -2389,11 +2389,14 @@ namespace uam
 
 			void PopulateLocalStatus(const VcsStatusRequest& request, const std::filesystem::path& workspace, const std::filesystem::path& root, VcsCommitStatus& status) const override
 			{
+				const bool checked = request.context_only || ShowNewFilesOnlyGitIgnores(root, nullptr);
 				const std::string ref = uam::strings::Trim(request.comparison_ref);
 				if (ref == "chat") PopulateChatComparisonDetails(request.app, request.chat, status, root, request.include_line_stats);
 				else if (!ref.empty() && !IsGitObjectId(ref)) status.error = "The saved chat comparison point is invalid.";
 				else if (!ref.empty()) PopulateGitComparisonDetails(status, workspace, root, request.include_line_stats, ref);
 				else PopulateGitStatusDetails(status, workspace, root, request.include_line_stats, request.context_only);
+				if (!checked)
+					status.warning += (status.warning.empty() ? "" : " ") + std::string("UAM could not check SVN's ignore rules, so a new file whose name differs from an ignored one only in upper and lower case may not be listed.");
 			}
 
 			void PopulateRemoteStatus(RemoteVcsContext& context, const VcsStatusRequest& request, const std::string& root, VcsCommitStatus& status) const override
