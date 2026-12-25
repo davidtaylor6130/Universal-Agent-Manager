@@ -10355,10 +10355,11 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 	}
 
-	/** True while a Send, Steer or provider start waits for this chat's save. */
-	static bool HasPendingMessageSave(const std::shared_ptr<PendingChatSaveTask>& task)
+	/** How long a replaced snapshot waits for its next save: until the next poll while a Send, Steer or provider start waits for it. */
+	static double RevokedSaveDelaySeconds(const std::shared_ptr<PendingChatSaveTask>& task)
 	{
-		return task && (task->queued_admission || !task->admissions.empty() || task->initial_prompt_failure_owned);
+		const bool message_waits = task && (task->queued_admission || !task->admissions.empty() || task->initial_prompt_failure_owned);
+		return message_waits ? 0.001 : 1.0;
 	}
 
 	static bool HasPendingRemoteAck(const std::shared_ptr<PendingChatSaveTask>& task)
@@ -11537,7 +11538,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 					const bool failed = !published && task->publication_owned->load(std::memory_order_acquire);
 					if (task->binding_receipt || failed) defer_results(task, false);
 					const ChatSaveFailure cause{"background_publication_not_confirmed", false};
-					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : HasPendingMessageSave(task) ? 0.0 : 1.0);
+					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : RevokedSaveDelaySeconds(task));
 				}
 				const bool icon_published = published && metadata_matches && task->publishing && app.data_root == task->data_root &&
 				    ChatRepository::ChatStorageRevision(app.data_root, chat_id) == std::optional<std::string>(task->publishing->primary_revision);
@@ -11622,9 +11623,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 						app.pending_chat_save_retry_owners.erase(chat_id);
 						continue;
 					}
-					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : 1.0);
-					// A revoked snapshot owes a waiting receipt (control audit, remote acknowledgement, message) a new one at once.
-					if (!failed && (HasPendingControlAudit(task) || HasPendingRemoteAck(task) || HasPendingMessageSave(task))) app.pending_chat_save_at_by_chat_id[chat_id] = now;
+					app.pending_chat_save_at_by_chat_id[chat_id] = now + (failed ? acp_detail::NoteChatSaveFailed(app, chat_id, &cause) : RevokedSaveDelaySeconds(task));
+					// A revoked snapshot owes a waiting receipt (control audit, remote acknowledgement) a new one at once.
+					if (!failed && (HasPendingControlAudit(task) || HasPendingRemoteAck(task))) app.pending_chat_save_at_by_chat_id[chat_id] = now;
 				}
 			}
 			if (task && task->binding_terminal)
