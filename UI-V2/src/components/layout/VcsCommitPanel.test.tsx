@@ -760,6 +760,49 @@ describe('SVN merge', () => {
     expect(notice).not.toContain('unversioned')
   })
 
+  it('clears the message UAM offered once its merge is aborted or gone, and never one the person wrote', async () => {
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    const type = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), value)
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const mergeFrom = async () => {
+      await act(async () => button('Merge')!.click())
+      await act(async () => dialogButton('Preview')!.click())
+      await act(async () => dialogButton('Merge branch')!.click())
+    }
+    const abort = async () => {
+      await act(async () => button('Abort merge')!.click())
+      await act(async () => dialogButton('Abort merge')!.click())
+    }
+    let source = '/trunk'
+    svnMerge({})
+    const plain = useAppStore.getState().mergeVcsBranch
+    useAppStore.setState({ mergeVcsBranch: (async (...args: Parameters<typeof plain>) => ({ ...await plain(...args), ...('sources' in args[2] ? { sources: [{ path: source, reintegrate: false, eligible: 1, blocked: '' }] } : {}) })) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await mergeFrom()
+    expect(summary().value).toBe('Merge ^/trunk into ^/branches/feature')
+    await abort()
+    expect(summary().value).toBe('')
+    // The next merge gets its own message, also when the last one ended after a visit to another chat.
+    source = '/branches/other'
+    await mergeFrom()
+    expect(summary().value).toBe('Merge ^/branches/other into ^/branches/feature')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(summary().value).toBe('Merge ^/branches/other into ^/branches/feature')
+    await abort()
+    expect(summary().value).toBe('')
+    // Changed by the person, or typed before the merge: kept.
+    await mergeFrom()
+    await type('Merge ^/branches/other, reviewed')
+    await abort()
+    expect(summary().value).toBe('Merge ^/branches/other, reviewed')
+    await mergeFrom()
+    await abort()
+    expect(summary().value).toBe('Merge ^/branches/other, reviewed')
+  })
+
   it('does not call a merge complete when SVN left paths out, and holds its commit until it is aborted', async () => {
     svnMerge({ skipped: ['n.txt', 'd/x.txt'] })
     await startMerge()

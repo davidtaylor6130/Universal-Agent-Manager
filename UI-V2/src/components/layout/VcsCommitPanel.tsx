@@ -183,6 +183,8 @@ interface SvnMergeInProgress {
   /** The commit summary and description as last shown, so leaving the chat does not lose them. */
   title: string
   description: string
+  /** The summary UAM itself filled in for it; empty when the person's own was kept. */
+  offeredTitle: string
 }
 
 /** Merges in progress for this app run, by working copy: chats that share one see the same merge. */
@@ -538,6 +540,8 @@ export function VcsCommitPanel() {
   const latestGenerateRequestRef = useRef(0)
   const latestCommitRequestRef = useRef(0)
   const draftRevisionRef = useRef(0)
+  /** The merge summary UAM filled in here, until its merge is over. */
+  const offeredTitleRef = useRef('')
 
   useEffect(() => {
     latestStatusRequestRef.current = ''
@@ -552,6 +556,7 @@ export function VcsCommitPanel() {
     setSelectedFiles([])
     setTitle('')
     setDescription('')
+    offeredTitleRef.current = ''
     setNotice('')
     setNoticeLines([])
     latestResolveRequestRef.current += 1
@@ -757,11 +762,22 @@ export function VcsCommitPanel() {
     draftRevisionRef.current += 1
     setTitle(svnMerge.title)
     setDescription(svnMerge.description)
+    offeredTitleRef.current = svnMerge.offeredTitle
   }, [svnMerge]) // eslint-disable-line react-hooks/exhaustive-deps
+  // The merge is over without its commit, such as after an abort: the summary offered for it must not reach the next one.
+  // What the person typed or changed stays.
+  useEffect(() => {
+    if (!offeredTitleRef.current || !status.available || status.activeVcsType !== 'svn' || status.mergeInProgress) return
+    if (title === offeredTitleRef.current) {
+      draftRevisionRef.current += 1
+      setTitle('')
+    }
+    offeredTitleRef.current = ''
+  }, [status]) // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => {
     if (svnMerge) Object.assign(svnMerge, { title, description })
     // A merge started before UAM restarted, or outside it: only its message is known.
-    else if (mergeInProgress && status.activeVcsType === 'svn' && (title || description)) svnMergesInProgress.set(workingCopy, { reintegrate: false, source: '', skipped: [], revisionsLeft: false, updateNeeded: false, title, description })
+    else if (mergeInProgress && status.activeVcsType === 'svn' && (title || description)) svnMergesInProgress.set(workingCopy, { reintegrate: false, source: '', skipped: [], revisionsLeft: false, updateNeeded: false, title, description, offeredTitle: '' })
   }, [title, description]) // eslint-disable-line react-hooks/exhaustive-deps
   const skippedCount = svnMerge?.skipped.length ?? 0
   // What svn:externals brings in belongs to another working copy: it neither blocks a merge nor waits to be resolved in one.
@@ -919,9 +935,9 @@ export function VcsCommitPanel() {
     // The merge commit needs a message; offer the usual one, which the person can edit.
     const range = svnMergedRange(result.output)
     const mergeTitle = title.trim() ? title : `${source?.reintegrate ? 'Reintegrate' : 'Merge'} ^${target.branch}${range ? ` ${range}` : ''} into ^${target.target ?? ''}`.trim()
-    if (svn && result.ok && target.mode === 'merge') svnMergesInProgress.set(mergedCopy, { reintegrate: Boolean(source?.reintegrate), source: target.branch, skipped, revisionsLeft, updateNeeded: false, title: mergeTitle, description })
+    if (svn && result.ok && target.mode === 'merge') svnMergesInProgress.set(mergedCopy, { reintegrate: Boolean(source?.reintegrate), source: target.branch, skipped, revisionsLeft, updateNeeded: false, title: mergeTitle, description, offeredTitle: mergeTitle === title ? '' : mergeTitle })
     else if (svn && result.ok) svnMergesInProgress.delete(mergedCopy)
-    else if (result.updateNeeded) svnMergesInProgress.set(mergedCopy, { reintegrate: false, source: '', skipped: [], revisionsLeft: false, title, description, ...known, updateNeeded: true })
+    else if (result.updateNeeded) svnMergesInProgress.set(mergedCopy, { reintegrate: false, source: '', skipped: [], revisionsLeft: false, title, description, offeredTitle: '', ...known, updateNeeded: true })
     if (latestMergeRequestRef.current !== request || useAppStore.getState().activeSessionId !== target.chatId) {
       if (result.ok) await refreshRef.current(undefined, true)
       return
@@ -933,7 +949,7 @@ export function VcsCommitPanel() {
     setMerge(null)
     setCommitOutput(result.output)
     const into = svn ? target.target || 'this working copy' : currentBranch || 'the current branch'
-    if (target.mode === 'merge' && svn && mergeTitle !== title) { draftRevisionRef.current += 1; setTitle(mergeTitle) }
+    if (target.mode === 'merge' && svn && mergeTitle !== title) { draftRevisionRef.current += 1; setTitle(mergeTitle); offeredTitleRef.current = mergeTitle }
     if (target.mode === 'commit') { draftRevisionRef.current += 1; setTitle(''); setDescription('') }
     // Git's abort keeps edits that were never staged, so those files are named rather than claiming a full restore. SVN's names
     // the person's own files that are unversioned now, such as one in a folder the merge had added.
