@@ -1,6 +1,6 @@
 import { sessionById } from '../../utils/sessionIndex'
 import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react'
-import { ArrowDownToLine, ArrowUpFromLine, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
+import { ArrowDownToLine, ArrowUpFromLine, Ban, CheckCircle2, Info, ChevronRight, Circle, ExternalLink, FileCheck2, FolderGit2, FolderOpen, GitBranch, GitCommitHorizontal, GitMerge, Globe, History, LoaderCircle, MessageSquareDiff, PanelRightClose, RotateCw, Sparkles, TriangleAlert, Undo2, Download } from 'lucide-react'
 import { useAppStore, type VcsChangedFile, type VcsCommitStatus, type VcsType } from '../../store/useAppStore'
 import type { SvnMirrorCommit, SvnMirrorState, VcsMergeSource, VcsOpenInAction, VcsResolveChoice, VcsUpdateResult } from '../../store/cpp/types'
 import { createRequestId } from '../../ipc/cefBridge'
@@ -53,6 +53,71 @@ export function svnConflict(vcsType: VcsType, status: string): { content: boolea
 
 /** Git's porcelain codes for a path the merge left unmerged. */
 const GIT_UNMERGED = new Set(['DD', 'AU', 'UD', 'UA', 'DU', 'AA', 'UU'])
+
+const EXTERNAL_REASON = 'From svn:externals. Commit it from its own checkout.'
+
+/** An edited or missing file external is listed in this working copy, but still belongs to another place in the repository. */
+function isExternalRow(vcsType: VcsType, file: VcsChangedFile): boolean {
+  return file.external === true || (vcsType === 'svn' && file.status.charAt(4) === 'X')
+}
+
+/** Files and folders named apart, such as `2 files and 1 folder`; `prefix` goes before the first noun. */
+function countLabel(files: VcsChangedFile[], prefix = ''): string {
+  // Git lists a nested repository with a trailing slash.
+  const folders = files.filter((file) => file.folder || file.wholeFolder || file.path.endsWith('/')).length
+  const parts = [[files.length - folders, 'file'], [folders, 'folder']].filter(([count], index) => count !== 0 || (index === 0 && files.length === 0))
+  return parts.map(([count, noun], index) => `${count} ${index === 0 ? prefix : ''}${noun}${count === 1 ? '' : 's'}`).join(' and ')
+}
+
+/** Why each path that cannot be ticked for a commit cannot be, by path: a conflict, an SVN external, or a row SVN commits only
+ * together with one of those or with something outside this workspace. */
+function commitBlocks(status: VcsCommitStatus): Map<string, string> {
+  const blocks = new Map<string, string>()
+  const listed = new Set(status.changedFiles.map((file) => file.path))
+  for (const file of status.changedFiles) {
+    if (rowConflict(status.activeVcsType, file.status)) blocks.set(file.path, 'Resolve this conflict before committing.')
+    else if (isExternalRow(status.activeVcsType, file)) blocks.set(file.path, EXTERNAL_REASON)
+    else if (file.commitBlocked) blocks.set(file.path, file.commitBlocked)
+  }
+  for (let size = -1; size !== blocks.size;) {
+    size = blocks.size
+    for (const file of status.changedFiles) {
+      const missing = blocks.has(file.path) ? undefined : file.commitWith?.find((path) => !listed.has(path) || blocks.has(path))
+      if (missing !== undefined) blocks.set(file.path, `SVN commits this together with ${missing}, which cannot be committed here.`)
+    }
+  }
+  return blocks
+}
+
+/** `path` and every row that has to be ticked with it, or, when unticking, every row that cannot stay ticked without it. */
+function linkedPaths(files: VcsChangedFile[], path: string, unticking: boolean): Set<string> {
+  const linked = new Set([path])
+  const byPath = new Map(files.map((file) => [file.path, file]))
+  const dependents = new Map<string, string[]>()
+  if (unticking) for (const file of files) for (const other of file.commitWith ?? []) dependents.set(other, [...dependents.get(other) ?? [], file.path])
+  // A Set also visits what is added while it is iterated.
+  for (const current of linked) for (const other of (unticking ? dependents.get(current) : byPath.get(current)?.commitWith) ?? []) linked.add(other)
+  return linked
+}
+
+/** The ticked paths a fresh read still lists and lets be committed, each with everything it now has to be committed with. */
+function stillCommittable(paths: string[], status: VcsCommitStatus): string[] {
+  const blocks = commitBlocks(status)
+  const listed = new Set(status.changedFiles.map((file) => file.path))
+  let kept = paths.filter((path) => listed.has(path) && !blocks.has(path))
+  for (let size = -1; size !== kept.length;) {
+    size = kept.length
+    const ticked = new Set(kept)
+    const incomplete = new Set(status.changedFiles.filter((file) => file.commitWith?.some((other) => !ticked.has(other))).map((file) => file.path))
+    kept = kept.filter((path) => !incomplete.has(path))
+  }
+  return kept
+}
+
+/** How the commit confirmation names what happens to a folder SVN takes whole. */
+function wholeFolderAction(status: string): string {
+  return status.charAt(0) === 'D' ? 'deleted' : status.charAt(3) === '+' ? 'copied or moved' : 'replaced'
+}
 
 /** The branch merge dialog: choosing what to merge into the current branch, confirming an abort of the merge in progress, or
  * (SVN) confirming the merge's commit to the server. SVN offers sources with their state and requires a Preview first. */
@@ -423,6 +488,7 @@ export function VcsCommitPanel() {
   const [description, setDescription] = useState('')
   const [loading, setLoading] = useState(false)
   const [committing, setCommitting] = useState(false)
+  const [confirmingFolders, setConfirmingFolders] = useState(false)
   const [generating, setGenerating] = useState(false)
   const [notice, setNotice] = useState('')
   const [noticeTone, setNoticeTone] = useState<'success' | 'info' | 'warning' | 'error'>('error')
@@ -467,6 +533,7 @@ export function VcsCommitPanel() {
     setLoading(false)
     setGenerating(false)
     setCommitting(false)
+    setConfirmingFolders(false)
     latestMirrorActionRef.current += 1
     setMirror(null)
     setMirrorAction(null)
@@ -519,7 +586,7 @@ export function VcsCommitPanel() {
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
     if (effective.available && effective.activeVcsType === 'svn' && !effective.mergeInProgress) svnMergesInProgress.delete(activeSessionId)
-    setSelectedFiles((current) => current.filter((file) => effective.changedFiles.some((changed) => changed.path === file && !rowConflict(effective.activeVcsType, changed.status))))
+    setSelectedFiles((current) => stillCommittable(current, effective))
     if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
       const detailed = await getVcsCommitStatus(activeSessionId, effective.activeVcsType, {
         includeLineStats: true,
@@ -528,7 +595,7 @@ export function VcsCommitPanel() {
       if (latestStatusRequestRef.current !== requestKey) return
       if (detailed) {
         setStatus(detailed)
-        setSelectedFiles((current) => current.filter((file) => detailed.changedFiles.some((changed) => changed.path === file)))
+        setSelectedFiles((current) => stillCommittable(current, detailed))
       }
     }
   }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
@@ -542,16 +609,29 @@ export function VcsCommitPanel() {
   const commitDisabled = !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
   const generateDisabled = !systemEnabled || generating || !status.available || selectedFiles.length === 0
   const selectedFileSet = useMemo(() => new Set(selectedFiles), [selectedFiles])
-  // A conflicted path cannot be committed until it is resolved, so it is never selected.
-  const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !rowConflict(status.activeVcsType, file.status)), [status.changedFiles, status.activeVcsType])
+  // What a commit would refuse, such as a conflict or an external, is never selected.
+  const blockedFiles = useMemo(() => commitBlocks(status), [status])
+  const selectableFiles = useMemo(() => status.changedFiles.filter((file) => !blockedFiles.has(file.path)), [status.changedFiles, blockedFiles])
+  // SVN publishes these with contents the list does not show, so committing them is confirmed.
+  const wholeFolders = useMemo(() => {
+    const folders = status.changedFiles.filter((file) => file.wholeFolder && selectedFileSet.has(file.path)).map((file) => ({ ...file, key: `${file.path.replace(/\\/g, '/')}/` }))
+    return folders.filter((file) => !folders.some((outer) => outer !== file && file.key.startsWith(outer.key)))
+  }, [status.changedFiles, selectedFileSet])
+  // A folder dialog a refresh left empty is over; it must not come back when another folder is ticked.
+  useEffect(() => { if (wholeFolders.length === 0) setConfirmingFolders(false) }, [wholeFolders])
+  const counted = status.changedFiles.filter((file) => !isExternalRow(status.activeVcsType, file))
+  const externalCount = status.changedFiles.length - counted.length
+  const commitLabel = `Commit ${countLabel(status.changedFiles.filter((file) => selectedFileSet.has(file.path)))}`
   const allSelected = selectableFiles.length > 0 && selectableFiles.every((file) => selectedFileSet.has(file.path))
   const lineStatsReady = status.lineStatsReady !== false
   const maxChange = Math.max(1, ...status.changedFiles.map((file) => file.additions + file.deletions))
 
   const toggleFile = (path: string) => {
-    setSelectedFiles((current) =>
-      current.includes(path) ? current.filter((candidate) => candidate !== path) : [...current, path]
-    )
+    setSelectedFiles((current) => {
+      const unticking = current.includes(path)
+      const linked = linkedPaths(status.changedFiles, path, unticking)
+      return unticking ? current.filter((candidate) => !linked.has(candidate)) : [...new Set([...current, ...linked])]
+    })
   }
 
   const toggleAllFiles = () => {
@@ -582,6 +662,7 @@ export function VcsCommitPanel() {
   }
 
   const commit = async () => {
+    setConfirmingFolders(false)
     if (!activeSessionId || commitDisabled) return
     const sourceSessionId = activeSessionId
     const request = ++latestCommitRequestRef.current
@@ -1075,7 +1156,7 @@ export function VcsCommitPanel() {
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
           </button>}
-          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${status.changedFiles.length} changed file${status.changedFiles.length === 1 ? '' : 's'}`}</span>
+          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : `${countLabel(counted, 'changed ')}${externalCount > 0 ? ` · ${externalCount} external` : ''}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
           {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
@@ -1086,6 +1167,9 @@ export function VcsCommitPanel() {
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
+            const blocked = blockedFiles.get(file.path)
+            // A conflict already says so in its row and has its own actions.
+            const reason = conflict || mergeInProgress ? undefined : blocked
             // An uncommitted SVN merge records itself as a property change on the root; it has no lines to count.
             const mergeTracking = isSvnMergeTrackingRow(status, file.path)
             const row = (
@@ -1125,21 +1209,22 @@ export function VcsCommitPanel() {
                 </RowButton>
             )
             return (
-              <div key={file.path} className="uam-rv-file group" data-selected={selected} style={{ color: selected ? 'var(--text)' : 'var(--text-2)' }}>
+              <div key={file.path} className="uam-rv-file group" data-selected={selected} data-blocked={reason ? '' : undefined} style={{ color: selected ? 'var(--text)' : 'var(--text-2)' }}>
                 {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
                 <button
                   type="button"
                   role="checkbox"
                   aria-checked={selected}
-                  aria-label={conflict ? `Resolve the conflict in ${file.path} before selecting it` : `${selected ? 'Deselect' : 'Select'} ${file.path}`}
+                  aria-label={conflict ? `Resolve the conflict in ${file.path} before selecting it` : blocked ? `${file.path} cannot be selected. ${blocked}` : `${selected ? 'Deselect' : 'Select'} ${file.path}`}
                   // Focusable while unavailable, so keyboard users still hear why it cannot be selected.
-                  aria-disabled={conflict ? true : undefined}
-                  onClick={() => { if (!conflict) toggleFile(file.path) }}
+                  aria-disabled={blocked ? true : undefined}
+                  onClick={() => { if (!blocked) toggleFile(file.path) }}
                   className="uam-rv-check-btn"
                 >
-                  {selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
+                  {blocked ? <Ban size={15} aria-hidden /> : selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
                 </button>}
                 {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
+                {reason && <span className="uam-rv-file__reason">{reason}</span>}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
                     file={file}
@@ -1186,8 +1271,8 @@ export function VcsCommitPanel() {
             <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || skippedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
               {committing ? 'Committing…' : 'Commit merge'}
             </Button>
-          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { void commit() }}>
-            {committing ? 'Committing…' : `Commit ${selectedFiles.length} file${selectedFiles.length === 1 ? '' : 's'}`}
+          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { if (wholeFolders.length > 0) setConfirmingFolders(true); else void commit() }}>
+            {committing ? 'Committing…' : commitLabel}
           </Button>}
         </div>
       </div>}
@@ -1215,6 +1300,20 @@ export function VcsCommitPanel() {
       >
         <span className="block font-mono text-xs" style={{ color: 'var(--text)' }}>{resolving?.path}</span>
         <span className="mt-2 block">{resolving && resolveChoice ? resolveChoice.confirm[resolving.kind] : ''}</span>
+      </ConfirmDialog>
+      <ConfirmDialog
+        open={confirmingFolders && wholeFolders.length > 0}
+        title="Commit whole folders?"
+        confirmLabel={commitLabel}
+        tone="primary"
+        onConfirm={() => { void commit() }}
+        onCancel={() => setConfirmingFolders(false)}
+      >
+        <span className="block">SVN commits these folders with everything inside them, including files not listed here:</span>
+        <span className="mt-2 block max-h-40 overflow-y-auto font-mono text-xs" style={{ color: 'var(--text)' }}>
+          {wholeFolders.map((file) => <span key={file.path} className="block break-all">{file.path} ({wholeFolderAction(file.status)})</span>)}
+        </span>
+        {wholeFolders.some((file) => file.status.charAt(3) === '+') && <span className="mt-2 block">Your edits inside a copied or moved folder are committed only if they are selected too.</span>}
       </ConfirmDialog>
       <ConfirmDialog
         open={Boolean(merge && merge.chatId === activeSessionId && !merge.refused)}

@@ -896,6 +896,135 @@ describe('SVN merge review fixes', () => {
   })
 })
 
+describe('SVN commit selection', () => {
+  type Row = { path: string; status: string; external?: boolean; commitWith?: string[]; commitBlocked?: string; folder?: boolean; wholeFolder?: boolean }
+  const svnStatus = (rows: Row[]) => ({
+    available: true, vcsTypes: ['svn'], activeVcsType: 'svn', workspaceDirectory: '/tmp/a', branchOrRevision: '5', capabilities: ['status', 'commit'],
+    changedFiles: rows.map((row) => ({ staged: false, additions: 0, deletions: 0, binary: false, ...row })),
+    lineStatsReady: true, warning: '', error: '',
+  })
+  const original = useAppStore.getState().commitVcsChanges
+  afterEach(() => { useAppStore.setState({ commitVcsChanges: original }) })
+  const show = async (rows: Row[]) => {
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus(rows)) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+  }
+  const box = (path: string) => [...host.querySelectorAll<HTMLButtonElement>('[role="checkbox"]')].find((candidate) => candidate.closest('.uam-rv-file')?.querySelector(`[data-vcs-row="${path}"]`))!
+  const ticked = () => [...host.querySelectorAll<HTMLButtonElement>('[role="checkbox"][aria-checked="true"]')].map((candidate) => candidate.getAttribute('aria-label')!.replace('Deselect ', ''))
+  const click = async (element: HTMLElement) => { await act(async () => element.click()) }
+  const summary = (value: string) => act(() => {
+    const input = host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const commitButton = () => [...host.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => /^Commit \d+ (file|folder)/.test(visibleText(candidate)))!
+  const dialog = () => document.querySelector<HTMLElement>('[role="alertdialog"]')
+  const dialogButton = (name: string) => [...dialog()!.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => visibleText(candidate) === name)!
+
+  it('lists externals without counting them or letting them be selected', async () => {
+    await show([
+      { path: 'a.txt', status: 'M' }, { path: 'ext', status: 'X', external: true }, { path: 'ext/in.txt', status: 'M', external: true }, { path: 'pinned.txt', status: 'M   X' },
+    ])
+    expect(host.textContent).toContain('1 changed file · 3 external')
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
+    expect(host.textContent).toContain('1 selected')
+    expect(ticked()).toContain('a.txt')
+    for (const path of ['ext', 'ext/in.txt', 'pinned.txt'])
+    {
+      expect(box(path).getAttribute('aria-disabled')).toBe('true')
+      expect(box(path).closest('[data-blocked]')!.querySelector('.uam-rv-file__reason')!.textContent).toBe('From svn:externals. Commit it from its own checkout.')
+      expect(box(path).getAttribute('aria-label')).toBe(`${path} cannot be selected. From svn:externals. Commit it from its own checkout.`)
+      await click(box(path))
+      expect(box(path).getAttribute('aria-checked')).toBe('false')
+    }
+  })
+
+  it('ticks and unticks what SVN commits together as one', async () => {
+    await show([
+      { path: 'old', status: 'D', commitWith: ['new'], wholeFolder: true }, { path: 'new', status: 'A  +', commitWith: ['old'], wholeFolder: true },
+      { path: 'new/edited.txt', status: 'M  +', commitWith: ['new'] }, { path: 'other.txt', status: 'M' },
+    ])
+    await click(box('new/edited.txt'))
+    expect(ticked().sort()).toEqual(['new', 'new/edited.txt', 'old'])
+    await click(box('new/edited.txt'))
+    expect(ticked().sort()).toEqual(['new', 'old'])
+    await click(box('new/edited.txt'))
+    await click(box('old'))
+    expect(ticked()).toEqual([])
+  })
+
+  it('keeps a row from being selected when what it needs is conflicted or outside this workspace', async () => {
+    await show([
+      { path: 'moved.txt', status: 'D', commitWith: ['../elsewhere.txt'] }, { path: 'copy', status: 'A  + C', commitWith: ['from'] }, { path: 'from', status: 'D', commitWith: ['copy'] },
+      { path: 'clash', status: 'C' }, { path: 'needs', status: 'D', commitWith: ['clash'] }, { path: 'needs-too', status: 'M', commitWith: ['needs'] }, { path: 'free.txt', status: 'M' },
+      { path: 'gone/new.txt', status: '?', commitBlocked: "Its folder 'gone' is being deleted. Commit that deletion first." },
+    ])
+    expect(box('gone/new.txt').getAttribute('aria-label')).toBe("gone/new.txt cannot be selected. Its folder 'gone' is being deleted. Commit that deletion first.")
+    expect(box('moved.txt').getAttribute('aria-label')).toBe('moved.txt cannot be selected. SVN commits this together with ../elsewhere.txt, which cannot be committed here.')
+    expect(box('needs').getAttribute('aria-disabled')).toBe('true')
+    expect(box('needs-too').getAttribute('aria-disabled')).toBe('true')
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
+    expect(box('free.txt').getAttribute('aria-checked')).toBe('true')
+    expect(box('needs').getAttribute('aria-checked')).toBe('false')
+  })
+
+  it('drops a tick a refresh made impossible or left without what it needs', async () => {
+    await show([{ path: 'a.txt', status: 'D' }, { path: 'b.txt', status: 'M' }, { path: 'c.txt', status: 'M' }])
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Select all changed files"]')!)
+    expect(host.textContent).toContain('3 selected')
+    useAppStore.setState({ getVcsCommitStatus: vi.fn(async () => svnStatus([{ path: 'a.txt', status: 'D', commitWith: ['new.txt'] }, { path: 'new.txt', status: 'A  +', commitWith: ['a.txt'] }, { path: 'b.txt', status: 'M   X' }, { path: 'c.txt', status: 'M' }])) as never })
+    await click(host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!)
+    expect(ticked()).toEqual(['c.txt'])
+  })
+
+  it('names files and folders apart, and marks only blocked rows', async () => {
+    await show([
+      { path: 'a.txt', status: 'M' }, { path: 'b.txt', status: 'M' }, { path: 'new', status: '?', folder: true }, { path: 'old', status: 'D', wholeFolder: true }, { path: 'clash', status: 'C' },
+    ])
+    expect(host.textContent).toContain('3 changed files and 2 folders')
+    expect(host.textContent).not.toContain('external')
+    // A conflict keeps its own word and actions.
+    expect(host.querySelectorAll('[data-blocked]')).toHaveLength(0)
+    await click(box('a.txt'))
+    await click(box('new'))
+    expect(visibleText(commitButton())).toBe('Commit 1 file and 1 folder')
+    await click(box('a.txt'))
+    expect(visibleText(commitButton())).toBe('Commit 1 folder')
+  })
+
+  it('confirms folders SVN commits whole, but not files', async () => {
+    const commit = vi.fn(async () => ({ ok: true, message: 'Committed' }))
+    useAppStore.setState({ commitVcsChanges: commit as never })
+    await show([
+      { path: 'file.txt', status: 'D' }, { path: 'old', status: 'D', wholeFolder: true }, { path: 'old/sub', status: 'D', wholeFolder: true }, { path: 'copy', status: 'A  +', wholeFolder: true },
+    ])
+    summary('Tidy up')
+    await click(box('old'))
+    await click(box('old/sub'))
+    await click(box('copy'))
+    await click(commitButton())
+    expect(commit).not.toHaveBeenCalled()
+    expect(dialog()!.textContent).toContain('everything inside them')
+    expect(dialog()!.textContent).toContain('old (deleted)')
+    expect(dialog()!.textContent).not.toContain('old/sub')
+    expect(dialog()!.textContent).toContain('copy (copied or moved)')
+    expect(dialog()!.textContent).toContain('only if they are selected too')
+    await click(dialogButton('Cancel'))
+    expect(dialog()).toBeNull()
+    expect(commit).not.toHaveBeenCalled()
+    await click(commitButton())
+    await click(dialogButton('Commit 3 folders'))
+    expect(commit).toHaveBeenCalledWith('chat-a', 'svn', 'Tidy up', ['old', 'old/sub', 'copy'])
+    await act(async () => { useAppStore.setState({ activeSessionId: 'chat-b' }) })
+    commit.mockClear()
+    summary('One file')
+    await click(box('file.txt'))
+    await click(commitButton())
+    expect(dialog()).toBeNull()
+    expect(commit).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe('SVN through Git', () => {
   type MirrorState = Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['getSvnMirrorState']>>
   type PublishResult = Awaited<ReturnType<ReturnType<typeof useAppStore.getState>['publishSvnMirror']>>

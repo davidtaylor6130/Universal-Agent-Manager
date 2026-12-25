@@ -1105,6 +1105,14 @@ export interface VcsChangedFile {
   contentFingerprint?: string
   /** SVN: an unchanged item of svn:externals, or anything inside an external folder: no local change of this working copy. */
   external?: boolean
+  /** SVN: paths that must be committed with this one, such as the other side of a move. One missing from the list cannot be committed here. */
+  commitWith?: string[]
+  /** SVN: why this path cannot be committed as it stands. */
+  commitBlocked?: string
+  /** SVN: a folder rather than a file. */
+  folder?: boolean
+  /** SVN: a deleted, copied, moved or replaced folder, committed with contents the list does not show. */
+  wholeFolder?: boolean
 }
 
 export type VcsFollow = VcsType | 'svn-git'

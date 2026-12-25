@@ -1592,6 +1592,10 @@ export function sanitizeVcsCommitStatus(value: unknown): VcsCommitStatus | null 
                 binary: booleanOr(file.binary),
                 contentFingerprint: stringOr(file.contentFingerprint),
                 ...(file.external === true ? { external: true } : {}),
+                ...(Array.isArray(file.commitWith) ? { commitWith: file.commitWith.filter((path): path is string => typeof path === 'string') } : {}),
+                ...(typeof file.commitBlocked === 'string' && file.commitBlocked ? { commitBlocked: file.commitBlocked } : {}),
+                ...(file.folder === true ? { folder: true } : {}),
+                ...(file.wholeFolder === true ? { wholeFolder: true } : {}),
               }]
             : []
         })

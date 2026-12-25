@@ -559,10 +559,12 @@ UAM_TEST(RemoteSvnStatusDiffAndCommitGoThroughTheSvnProvider)
 	UAM_ASSERT(uam::RunSvn(checkout, {"update", "--non-interactive"}).exit_code == 0);
 	UAM_ASSERT(uam::io::WriteTextFile(checkout / "tracked.txt", "v2\n"));
 	UAM_ASSERT(uam::io::WriteTextFile(checkout / "new.txt", "brand new\n"));
+	UAM_ASSERT(uam::RunSvn(checkout, {"mkdir", "--non-interactive", "--", "folder"}).exit_code == 0);
 	host.chat.workspace_directory = checkout.string();
 
 	const uam::VcsCommitService vcs;
 	const uam::VcsCommitStatus status = vcs.Status(host.app, host.chat, uam::VcsType::Svn);
+	for (const uam::VcsChangedFile& file : status.changed_files) UAM_ASSERT_EQ(file.folder, file.path == "folder");
 	if (!status.error.empty()) throw TestFailure(status.error);
 	UAM_ASSERT(status.vcs_types == std::vector<uam::VcsType>{uam::VcsType::Svn});
 	UAM_ASSERT_EQ(status.active_vcs_type, uam::VcsType::Svn);

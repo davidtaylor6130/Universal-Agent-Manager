@@ -699,13 +699,12 @@ namespace uam
 			/// Workspace-relative peg targets; true schedules the selected new item with its non-ignored contents.
 			std::vector<std::pair<std::string, bool>> additions;
 			std::vector<std::string> deletions;
-			/// Selected unversioned items whose newly scheduled descendants are published with them.
-			std::vector<std::string> contents;
+			/// SvnRowKey of selected unversioned items whose newly scheduled descendants are published with them.
+			std::set<std::string> contents;
 			std::set<std::string> seen;
 			void AddTarget(const std::string& target) { if (seen.insert(target).second) targets.push_back(target); }
 		};
 
-		/// `local_root` enables symlink-resolving containment and on-disk race checks for controller-local workspaces.
 		/// Directory externals ('X' rows) are separate working copies; publishing into them would cross repositories.
 		std::vector<std::filesystem::path> SvnExternalRoots(const VcsCommitStatus& status)
 		{
@@ -715,7 +714,102 @@ namespace uam
 			return roots;
 		}
 
-		bool PrepareSvnCommitTargets(const SvnRunner& svn, const std::filesystem::path* local_root, const std::vector<std::string>& files, const std::vector<std::filesystem::path>& external_roots, SvnCommitPlan& plan, std::string& error)
+		/// One spelling per workspace-relative path for comparing selections with status rows.
+		std::string SvnRowKey(const std::filesystem::path& path) { return SlashKey(uam::paths::PortablePathString(path.lexically_normal())); }
+
+		std::string ParentKey(const std::string& key)
+		{
+			if (key == "." || key == "..") return {};
+			const std::size_t slash = key.rfind('/');
+			return slash == std::string::npos ? std::string(".") : key.substr(0, slash);
+		}
+
+		/// `.` is the workspace itself, which svn lists when the whole folder is new, copied or moved.
+		bool InsideKey(const std::string& key, const std::string& folder) { return folder == "." ? key != "." && !key.starts_with("..") : key.starts_with(folder + "/"); }
+
+		std::map<std::string, VcsChangedFile*> SvnRowsByKey(std::vector<VcsChangedFile>& files)
+		{
+			std::map<std::string, VcsChangedFile*> rows;
+			for (VcsChangedFile& file : files)
+				if (!file.status.empty()) rows.emplace(SvnRowKey(uam::paths::PathFromUtf8(file.path)), &file);
+			return rows;
+		}
+
+		bool IsSvnCopy(const VcsChangedFile& file) { return file.status.size() > 3 && file.status[3] == '+' && (file.status.front() == 'A' || file.status.front() == 'R'); }
+
+		bool IsSvnExternalRow(const VcsChangedFile& file) { return file.external || (file.status.size() > 4 && file.status[4] == 'X'); }
+		bool IsSvnTreeConflict(const VcsChangedFile& file) { return file.status.size() > 6 && file.status[6] == 'C'; }
+
+		/// Fills `commit_with`, what svn refuses to commit apart or what a folder committed alone would leave behind, and `commit_blocked`.
+		void LinkSvnCommitRows(const std::map<std::string, VcsChangedFile*>& rows)
+		{
+			const auto require = [](VcsChangedFile& file, const std::string& path)
+			{
+				if (path != file.path && std::ranges::find(file.commit_with, path) == file.commit_with.end()) file.commit_with.push_back(path);
+			};
+			for (const auto& [key, file] : rows)
+			{
+				if (IsSvnExternalRow(*file)) continue;
+				const char item = file->status.front();
+				if (item == '~') file->commit_blocked = "Something else is in its place. Move that away first.";
+				else if (uam::strings::Trim(file->path) != file->path) file->commit_blocked = "Its name starts or ends with a space. Commit it with svn.";
+				if (!file->moved_to.empty())
+				{
+					const auto target = rows.find(SvnRowKey(uam::paths::PathFromUtf8(file->moved_to)));
+					require(*file, target == rows.end() ? file->moved_to : target->second->path);
+				}
+				if (!file->moved_from.empty())
+				{
+					// The old place may since have gone with a folder around it; svn then needs the outermost deleted one.
+					std::string origin = file->moved_from;
+					for (std::string at = SvnRowKey(uam::paths::PathFromUtf8(origin)); !at.empty(); at = ParentKey(at))
+						if (const auto row = rows.find(at); row != rows.end() && (row->second->status.front() == 'D' || row->second->status.front() == 'R')) origin = row->second->path;
+					require(*file, origin);
+				}
+				bool holder = false, scheduled = false, missing = false, nearest = true;
+				for (std::string at = ParentKey(key); !at.empty(); at = ParentKey(at))
+				{
+					const auto row = rows.find(at);
+					if (row == rows.end()) continue;
+					VcsChangedFile& folder = *row->second;
+					const char around = folder.status.front();
+					if (file->commit_blocked.empty())
+					{
+						if (around == '~') file->commit_blocked = "Something else is in the place of its folder '" + folder.path + "'. Move that away first.";
+						else if (IsSvnTreeConflict(folder)) file->commit_blocked = "Its folder '" + folder.path + "' is in conflict. Resolve that first.";
+						else if (nearest && item == '?' && around == 'D') file->commit_blocked = "Its folder '" + folder.path + "' is being deleted. Commit that deletion first.";
+					}
+					nearest = false;
+					// Unlike a plain new folder, a copied or replaced one publishes more than its own row, so it is never added unasked.
+					if (!holder && (around == 'R' || IsSvnCopy(folder))) { require(*file, folder.path); holder = true; }
+					if (!scheduled && item == 'A' && (around == 'A' || around == 'R')) { require(folder, file->path); scheduled = true; }
+					if (!missing && (item == '!' || item == 'D') && around == '!') { require(folder, file->path); missing = true; }
+				}
+			}
+		}
+
+		std::string SvnCommitTogetherMessage(const std::string& path, const std::string& other, const bool listed)
+		{
+			const std::string key = SlashKey(path), other_key = SlashKey(other);
+			if (!listed) return "'" + path + "' is one side of a move whose other side, '" + other + "', is outside this workspace. SVN commits both together: use a chat at the checkout's root, or svn itself.";
+			if (InsideKey(key, other_key)) return "'" + path + "' is inside '" + other + "', a copied, moved or replaced folder that is not committed yet. Select that folder too.";
+			return "'" + path + "' and '" + other + "' are two sides of one move, which SVN commits together. Select both.";
+		}
+
+		/// The first working copy of its own at or below an unversioned item.
+		std::optional<std::filesystem::path> NestedSvnWorkingCopy(const std::filesystem::path& item)
+		{
+			std::error_code error;
+			if (std::filesystem::is_symlink(item, error) || !std::filesystem::is_directory(item, error)) return std::nullopt;
+			if (std::filesystem::exists(item / ".svn", error)) return item;
+			std::filesystem::recursive_directory_iterator entry(item, std::filesystem::directory_options::skip_permission_denied, error);
+			for (const std::filesystem::recursive_directory_iterator end; !error && entry != end; entry.increment(error))
+				if (entry->path().filename() == ".svn") return entry->path().parent_path();
+			return std::nullopt;
+		}
+
+		/// `local_root` enables symlink-resolving containment and on-disk race checks for controller-local workspaces.
+		bool PrepareSvnCommitTargets(const SvnRunner& svn, const std::filesystem::path* local_root, const std::vector<std::string>& files, SvnCommitPlan& plan, std::string& error)
 		{
 			const std::set<std::string> selected = SelectedFileSet(files);
 			std::error_code path_error;
@@ -725,23 +819,26 @@ namespace uam
 				root = std::filesystem::weakly_canonical(*local_root, path_error);
 				if (path_error) { error = "Failed to resolve the SVN workspace."; return false; }
 			}
+			std::set<std::string> selected_keys;
 			for (const std::string& file : selected)
 			{
 				const std::filesystem::path relative = uam::paths::PathFromUtf8(file);
 				if (relative.is_absolute() || relative.has_root_name() || relative.has_root_directory() || relative.empty()) { error = "SVN selections must be workspace-relative paths."; return false; }
 				for (const std::filesystem::path& component : relative)
 					if (component == ".." || component == ".svn") { error = "SVN selection escapes the workspace or targets administrative data."; return false; }
-				const std::filesystem::path normal = relative.lexically_normal();
-				for (const std::filesystem::path& external : external_roots)
-					if (std::mismatch(external.begin(), external.end(), normal.begin(), normal.end()).first == external.end())
-					{ error = "Resolve SVN conflicts, obstructions or external paths before committing."; return false; }
+				selected_keys.insert(SvnRowKey(relative));
 				if (local_root == nullptr) continue;
 				const std::filesystem::path resolved = std::filesystem::weakly_canonical(root / relative, path_error);
 				const std::filesystem::path contained = resolved.lexically_relative(root);
 				if (path_error || contained.empty() || *contained.begin() == "..") { error = "SVN selection is outside the workspace."; return false; }
 			}
-			std::set<std::filesystem::path> selected_paths;
-			for (const std::string& file : selected) selected_paths.insert(uam::paths::PathFromUtf8(file).lexically_normal());
+			// One fresh read for the whole selection: the panel's list can be older than what is on disk now.
+			std::string output;
+			if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) return false;
+			std::vector<VcsChangedFile> changed = ParseSvnStatusOutput(output, svn.workspace);
+			const std::map<std::string, VcsChangedFile*> rows = SvnRowsByKey(changed);
+			LinkSvnCommitRows(rows);
+			std::set<std::string> removed_folders;
 			const auto exists_locally = [&](const std::filesystem::path& relative, bool& exists)
 			{
 				exists = std::filesystem::exists(root / relative, path_error);
@@ -750,60 +847,63 @@ namespace uam
 			for (const std::string& file : selected)
 			{
 				const std::filesystem::path relative = uam::paths::PathFromUtf8(file).lexically_normal();
-				std::filesystem::path current;
+				std::vector<std::filesystem::path> levels;
+				if (relative != ".") levels.emplace_back(".");
+				for (const std::filesystem::path& component : relative) levels.push_back(levels.empty() || levels.back() == "." ? component : levels.back() / component);
 				bool unversioned_parent = false;
-				for (const std::filesystem::path& component : relative)
+				for (const std::filesystem::path& current : levels)
 				{
-					current /= component;
 					const bool leaf = current == relative;
+					const std::string key = SvnRowKey(current);
+					// Deleting a missing folder deletes the selected missing items inside it too.
+					if (!leaf && removed_folders.contains(key)) break;
 					const std::string target = uam::paths::PortablePathString(current) + "@";
 					// A selected new folder already schedules its contents; re-adding a descendant would fail.
 					if (!leaf && std::ranges::find(plan.additions, std::pair<std::string, bool>(target, true)) != plan.additions.end()) break;
-					std::string code;
-					if (!unversioned_parent)
-					{
-						std::string output;
-						if (!SvnOutput(svn, {"status", "--non-interactive", "--depth", "empty", "--", target}, &output, error)) return false;
-						const std::vector<VcsChangedFile> status = ParseSvnStatusOutput(output);
-						if (!status.empty()) code = status.front().status;
-					}
+					const auto row = rows.find(key);
+					const std::string code = row == rows.end() ? std::string() : row->second->status;
 					const char item = code.empty() ? ' ' : code.front();
-					if (code.find_first_of("C~X") != std::string::npos || item == 'I') { error = "Resolve SVN conflicts, obstructions or external paths before committing."; return false; }
+					if (row != rows.end() && (item == 'X' || IsSvnExternalRow(*row->second))) { error = "'" + file + "' comes from svn:externals, which this commit leaves alone. Commit it from its own checkout, or with svn."; return false; }
+					// svn still commits a file below a folder whose own properties are in conflict.
+					if (leaf ? code.find('C') != std::string::npos : row != rows.end() && IsSvnTreeConflict(*row->second)) { error = "'" + row->second->path + "' is in conflict. Resolve it before committing."; return false; }
+					if (item == '~') { error = "'" + row->second->path + "' is obstructed: something else is in its place. Move that away, then commit again."; return false; }
+					if (leaf && row != rows.end() && !row->second->commit_blocked.empty()) { error = "'" + file + "' cannot be committed. " + row->second->commit_blocked; return false; }
 					bool exists = true;
 					if (unversioned_parent || item == '?')
 					{
 						unversioned_parent = true;
 						if (local_root != nullptr && (!exists_locally(current, exists) || !exists)) { error = "A selected SVN addition no longer exists."; return false; }
+						// svn add stops at a nested working copy, after it has already scheduled the rest of the folder.
+						if (leaf && local_root != nullptr)
+							if (const std::optional<std::filesystem::path> nested = NestedSvnWorkingCopy(root / current))
+							{
+								error = "'" + uam::paths::PortablePathString(nested->lexically_relative(root)) + "' is an SVN working copy of its own, which this commit cannot include. Commit it from there, and select the items beside it separately or move it away.";
+								return false;
+							}
 						// Parents are added alone; a selected new folder brings its contents (svn add honours svn:ignore).
 						if (plan.seen.insert(target).second) { plan.additions.emplace_back(target, leaf); plan.targets.push_back(target); }
-						if (leaf) plan.contents.push_back(target);
-					}
-					else if (item == 'A' && leaf)
-					{
-						// After a failed commit the folder's scheduled contents are listed as their own rows. Publishing them
-						// unticked, or publishing the folder without them, would both diverge from the selection.
-						std::string listing;
-						if (!SvnOutput(svn, {"status", "--non-interactive", "--", target}, &listing, error)) return false;
-						for (const VcsChangedFile& added : ParseSvnStatusOutput(listing))
-						{
-							const std::filesystem::path child = uam::paths::PathFromUtf8(SlashKey(added.path)).lexically_normal();
-							if (!added.status.empty() && added.status.front() == 'A' && child != current && !selected_paths.contains(child))
-							{ error = "Select the scheduled items inside this new SVN folder too; committing the folder alone would leave them unpublished."; return false; }
-						}
+						if (leaf) plan.contents.insert(key);
 					}
 					if (item == 'A' && !leaf) plan.AddTarget(target);
 					if (!leaf) continue;
 					if (!unversioned_parent && code.empty()) { error = "A selected SVN path is no longer changed: " + file; return false; }
-					if (item == '!' || item == 'D')
-					{
-						std::string kind;
-						if (!SvnOutput(svn, {"info", "--non-interactive", "--show-item", "kind", "--", target}, &kind, error)) return false;
-						if (uam::strings::Trim(kind) == "dir") { error = "Select deleted SVN files individually; directory deletion can include unselected descendants."; return false; }
-						if (item == '!')
+					if (row != rows.end())
+						for (const std::string& other : row->second->commit_with)
 						{
-							if (local_root != nullptr && (!exists_locally(current, exists) || exists)) { error = "A missing SVN path changed before scheduling."; return false; }
-							plan.deletions.push_back(target);
+							const std::string other_key = SvnRowKey(uam::paths::PathFromUtf8(other));
+							if (selected_keys.contains(other_key)) continue;
+							if (!InsideKey(other_key, key)) error = SvnCommitTogetherMessage(row->second->path, other, rows.contains(other_key));
+							// After a failed commit the folder's scheduled contents are listed as their own rows. Publishing them
+							// unticked, or publishing the folder without them, would both diverge from the selection.
+							else if (item == '!') error = "Select the missing items inside '" + row->second->path + "' too; SVN deletes the folder with everything in it.";
+							else error = "Select the scheduled items inside this new SVN folder too; committing the folder alone would leave them unpublished.";
+							return false;
 						}
+					if (item == '!')
+					{
+						if (local_root != nullptr && (!exists_locally(current, exists) || exists)) { error = "A missing SVN path changed before scheduling."; return false; }
+						plan.deletions.push_back(target);
+						removed_folders.insert(key);
 					}
 					if (!unversioned_parent) plan.AddTarget(target);
 				}
@@ -811,24 +911,17 @@ namespace uam
 			return !plan.targets.empty();
 		}
 
-		/// Schedules only the selected paths, then publishes them with empty depth so unselected descendants stay local.
-		bool CommitSvnSelection(const SvnRunner& svn, const std::filesystem::path* local_root, const std::string& message, const std::vector<std::string>& files, const std::vector<std::filesystem::path>& external_roots, ProcessExecutionResult& committed, std::string& error)
+		/// Schedules only the selected paths, then publishes them in one commit with empty depth so unselected descendants stay local.
+		/// svn still takes a deleted or copied folder whole at that depth, while an edit inside a copied one waits for its own row.
+		bool CommitSvnSelection(const SvnRunner& svn, const std::filesystem::path* local_root, const std::string& message, const std::vector<std::string>& files, ProcessExecutionResult& committed, std::string& error)
 		{
 			SvnCommitPlan plan;
-			if (!PrepareSvnCommitTargets(svn, local_root, files, external_roots, plan, error)) return false;
+			if (!PrepareSvnCommitTargets(svn, local_root, files, plan, error)) return false;
 			constexpr std::string_view retained = " Local SVN scheduling is retained; no commit was attempted.";
 			for (const auto& [target, with_contents] : plan.additions)
 			{
 				if (!SvnOutput(svn, {"add", "--non-interactive", "--depth", with_contents ? "infinity" : "empty", "--", target}, nullptr, error))
 				{ error += retained; return false; }
-			}
-			for (const std::string& target : plan.contents)
-			{
-				std::string output;
-				if (!SvnOutput(svn, {"status", "--non-interactive", "--", target}, &output, error)) { error += retained; return false; }
-				// ponytail: every added descendant becomes an argv target; very large new trees can reach OS argv limits.
-				for (const VcsChangedFile& added : ParseSvnStatusOutput(output))
-					if (!added.status.empty() && added.status.front() == 'A') plan.AddTarget(SlashKey(added.path) + "@");
 			}
 			for (const std::string& target : plan.deletions)
 			{
@@ -838,6 +931,24 @@ namespace uam
 				// --keep-local never removes a file that reappeared after the status check.
 				if (!SvnOutput(svn, {"delete", "--non-interactive", "--keep-local", "--", target}, nullptr, error))
 				{ error += retained; return false; }
+			}
+			if (!plan.contents.empty() || !plan.deletions.empty())
+			{
+				std::string output;
+				if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) { error += retained; return false; }
+				// ponytail: every added descendant becomes an argv target; very large new trees can reach OS argv limits.
+				std::set<std::string> listed;
+				for (const VcsChangedFile& added : ParseSvnStatusOutput(output, svn.workspace))
+				{
+					listed.insert(SvnRowKey(uam::paths::PathFromUtf8(added.path)));
+					if (added.status.front() != 'A') continue;
+					for (std::string at = SvnRowKey(uam::paths::PathFromUtf8(added.path)); !at.empty(); at = ParentKey(at))
+						if (plan.contents.contains(at)) { plan.AddTarget(SlashKey(added.path) + "@"); break; }
+				}
+				// Deleting an item that was only scheduled to be added just cancels that; svn has nothing to commit for it.
+				for (const std::string& target : plan.deletions)
+					if (const std::string path = target.substr(0, target.size() - 1); !listed.contains(SvnRowKey(uam::paths::PathFromUtf8(path)))) std::erase(plan.targets, target);
+				if (plan.targets.empty()) { error = "Nothing was sent to SVN: the selected items were only scheduled to be added and are already gone, so that scheduling was cancelled."; return false; }
 			}
 			std::vector<std::string> commit = {"commit", "--non-interactive", "--depth", "empty", "--force-log", "-m", message, "--"};
 			commit.insert(commit.end(), plan.targets.begin(), plan.targets.end());
@@ -1583,8 +1694,61 @@ namespace uam
 			}
 			std::erase_if(status.changed_files, [&](const VcsChangedFile& file) { return std::ranges::find(status.conflict_leftovers, file.path) != status.conflict_leftovers.end(); });
 			status.merge_in_progress = svn_history::MergePending(timed, status.changed_files);
+			LinkSvnCommitRows(SvnRowsByKey(status.changed_files));
+			const auto takes_whole = [](const VcsChangedFile& file) { return !file.external && (file.status.front() == 'D' || file.status.front() == 'R' || IsSvnCopy(file)); };
+			std::vector<std::string> asked;
+			for (const VcsChangedFile& file : status.changed_files)
+				if (takes_whole(file) || file.status == "?") asked.push_back(file.path);
+			const std::map<std::string, std::string> kinds = svn_history::Kinds(timed, asked);
+			std::map<std::string, VcsChangedFile*> replaced;
+			for (VcsChangedFile& file : status.changed_files)
+			{
+				const auto kind = kinds.find(SlashKey(file.path));
+				// Unversioned, yet svn knows it: a working copy of its own, such as an external left inside a copied folder.
+				if (file.status == "?" && kind != kinds.end()) file.commit_blocked = "It is an SVN working copy of its own. Commit it from there.";
+				// An unread kind counts as a folder, so its confirmation is never skipped.
+				if (takes_whole(file)) file.folder = file.whole_folder = kind == kinds.end() || kind->second != "file";
+				if (file.status.front() != 'R' || file.whole_folder) continue;
+				// Clients disagree on how to escape '@' for the read below, so such a name counts as a folder too.
+				if (file.path.find('@') != std::string::npos) file.whole_folder = true;
+				else replaced[SlashKey(file.path)] = &file;
+			}
+			if (!replaced.empty())
+			{
+				// svn describes only the new file; what the replaced folder held shows as deletions below it.
+				std::vector<std::string> args = {"diff", "--summarize", "--non-interactive", "--"};
+				for (const auto& [path, file] : replaced) args.push_back(path);
+				if (!SvnOutput(svn, args, &output, error)) for (const auto& [path, file] : replaced) file->whole_folder = true;
+				else
+				{
+					std::istringstream lines(output);
+					for (std::string line; std::getline(lines, line);)
+						if (line.starts_with("D") && line.size() > 8)
+							for (std::string at = ParentKey(SlashKey(uam::strings::Trim(line.substr(8)))); !at.empty(); at = ParentKey(at))
+								if (const auto row = replaced.find(at); row != replaced.end()) row->second->whole_folder = true;
+				}
+			}
 			if (include_line_stats) ApplySvnLineStats(svn, status.changed_files);
 			return true;
+		}
+
+		/// Marks the folders PopulateSvnStatusDetails does not ask svn about, so the panel can name files and folders apart. `local_root`
+		/// answers from disk; svn is asked about what is missing there, or about every such row on another computer.
+		void MarkSvnFolders(const SvnRunner& svn, const std::filesystem::path* local_root, std::vector<VcsChangedFile>& files)
+		{
+			std::map<std::string, VcsChangedFile*> unknown;
+			for (VcsChangedFile& file : files)
+			{
+				if (IsSvnExternalRow(file) || file.folder || std::string_view("A!~? ").find(file.status.front()) == std::string_view::npos) continue;
+				std::error_code error;
+				const std::filesystem::file_status found = local_root == nullptr ? std::filesystem::file_status() : std::filesystem::symlink_status(*local_root / uam::paths::PathFromUtf8(file.path), error);
+				if (std::filesystem::exists(found)) file.folder = std::filesystem::is_directory(found);
+				else if (file.status.front() != '?') unknown[SlashKey(file.path)] = &file;
+			}
+			std::vector<std::string> asked;
+			for (const auto& [key, file] : unknown) asked.push_back(file->path);
+			for (const auto& [path, kind] : svn_history::Kinds([&svn](const std::vector<std::string>& args, int) { return svn(args); }, asked))
+				if (const auto row = unknown.find(path); row != unknown.end()) row->second->folder = kind == "dir";
 		}
 
 		/// The commit panel hides conflict leftovers, but a stale or scripted selection can still name one.
@@ -2730,7 +2894,7 @@ namespace uam
 			}
 			if (!saved.contains("complete") || !saved["complete"].is_boolean() || !saved["complete"].get<bool>())
 			{
-				error = "This chat began with more local changes than UAM records, so its own changes cannot be told apart.";
+				error = "UAM could not record every local change before this chat began, so its own changes cannot be told apart.";
 				return false;
 			}
 			baseline.revisions.root = JsonText(saved, "revision");
@@ -2914,12 +3078,26 @@ namespace uam
 			};
 			const SvnBaselineLimits limits = SvnBaselineLimitsStore();
 			const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + limits.time_budget;
-			const SvnRunner svn{[&](const std::vector<std::string>& args) { return RunSvn(workspace, args, kVcsCommandTimeoutMs, cancellation); }, uam::paths::Utf8PathString(workspace)};
-			const SvnRunner svnversion{[&](const std::vector<std::string>& args) { return RunSvnVersion(workspace, args, kVcsCommandTimeoutMs, cancellation); }, svn.workspace};
+			const auto late = [deadline] { return std::chrono::steady_clock::now() >= deadline; };
+			// The provider waits for this capture, so every svn command gets only what is left of the time budget.
+			const auto within_budget = [&](const auto& run, const std::vector<std::string>& args)
+			{
+				ProcessExecutionResult out_of_time;
+				out_of_time.timed_out = true;
+				if (late()) return out_of_time;
+				const auto left = std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+				return run(workspace, args, static_cast<int>(std::clamp<long long>(left, 1, kVcsCommandTimeoutMs)), cancellation);
+			};
+			const SvnRunner svn{[&](const std::vector<std::string>& args) { return within_budget(RunSvn, args); }, uam::paths::Utf8PathString(workspace)};
+			const SvnRunner svnversion{[&](const std::vector<std::string>& args) { return within_budget(RunSvnVersion, args); }, svn.workspace};
 			VcsCommitStatus status;
 			status.workspace_directory = svn.workspace;
-			if (!PopulateSvnStatusDetails(svn, svnversion, status, false)) return fail(uam::strings::NonEmptyOrFallback(status.error, "Failed to read SVN status."));
-			if (status.branch_or_revision.empty()) return fail("SVN did not report the working copy's revision.");
+			const bool read = PopulateSvnStatusDetails(svn, svnversion, status, false);
+			if (!late())
+			{
+				if (!read) return fail(uam::strings::NonEmptyOrFallback(status.error, "Failed to read SVN status."));
+				if (status.branch_or_revision.empty()) return fail("SVN did not report the working copy's revision.");
+			}
 			const SvnRevisionState revisions = ReadSvnRevisionState(svn, svnversion, status);
 			std::optional<std::vector<std::string>> ignores;
 			std::vector<std::pair<std::string, std::string>> paths;
@@ -2952,7 +3130,7 @@ namespace uam
 					total += size_error ? 0 : size;
 				}
 			}
-			bool complete = paths.size() <= limits.files && total <= limits.bytes;
+			bool complete = paths.size() <= limits.files && total <= limits.bytes && !late();
 			const std::filesystem::path copies = SvnBaselineCopies(app, chat);
 			std::error_code error;
 			std::filesystem::remove_all(copies, error);
@@ -2961,7 +3139,7 @@ namespace uam
 			nlohmann::json entries = nlohmann::json::array();
 			for (std::size_t index = 0; complete && index < paths.size() && !cancellation.stop_requested(); ++index)
 			{
-				if (std::chrono::steady_clock::now() > deadline)
+				if (late())
 				{
 					complete = false;
 					break;
@@ -3326,6 +3504,7 @@ namespace uam
 				std::set<std::string> from_baseline;
 				SvnChatBaseline baseline;
 				if (!PopulateSvnStatusDetails(LocalSvnRunner(workspace), LocalSvnRunner(workspace, true), status, request.include_line_stats && !since_chat, request.context_only)) return;
+				MarkSvnFolders(LocalSvnRunner(workspace), &workspace, status.changed_files);
 				const bool compared = !since_chat || ApplySvnChatBaseline(request.app, request.chat, workspace, status, from_baseline, baseline);
 				if (compared && request.include_line_stats)
 				{
@@ -3385,7 +3564,9 @@ namespace uam
 					status.baseline_unavailable = true;
 					return;
 				}
-				if (PopulateSvnStatusDetails(RemoteSvnRunner(context, status.workspace_directory), RemoteSvnRunner(context, status.workspace_directory, true), status, request.include_line_stats, request.context_only) && request.include_line_stats)
+				if (!PopulateSvnStatusDetails(RemoteSvnRunner(context, status.workspace_directory), RemoteSvnRunner(context, status.workspace_directory, true), status, request.include_line_stats, request.context_only)) return;
+				MarkSvnFolders(RemoteSvnRunner(context, status.workspace_directory), nullptr, status.changed_files);
+				if (request.include_line_stats)
 					for (VcsChangedFile& file : status.changed_files)
 						if (IsSvnUnversioned(file)) ApplyRemoteUntrackedLineStats(context, status.workspace_directory, file);
 			}
@@ -3445,7 +3626,7 @@ namespace uam
 			bool LocalCommit(const std::filesystem::path& workspace, const std::string& message, const std::vector<std::string>& files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
 			{
 				if (RefuseSvnConflictLeftovers(status, files, error)) return false;
-				return CommitSvnSelection(LocalSvnRunner(workspace), &workspace, message, files, SvnExternalRoots(status), committed, error);
+				return CommitSvnSelection(LocalSvnRunner(workspace), &workspace, message, files, committed, error);
 			}
 
 			VcsHistoryPage History(const VcsCommandRunner& run, const VcsHistoryRequest& request) const override { return svn_history::Log(run, request); }
@@ -3470,7 +3651,7 @@ namespace uam
 					for (VcsChangedFile& file : remote_status.changed_files) file.path = SlashKey(std::move(file.path));
 				}
 				if (RefuseSvnConflictLeftovers(remote_status, selected_files, error)) return false;
-				return CommitSvnSelection(RemoteSvnRunner(context, cwd), nullptr, message, selected_files, SvnExternalRoots(remote_status), committed, error);
+				return CommitSvnSelection(RemoteSvnRunner(context, cwd), nullptr, message, selected_files, committed, error);
 			}
 		};
 
@@ -4139,6 +4320,8 @@ namespace uam
 		std::mutex mutex;
 		ChatBaselineReadiness result = ChatBaselineReadiness::Pending;
 		std::string error;
+		/// The chat was deleted, so nothing this capture reads or writes may stay behind. A stop alone keeps a saved baseline.
+		bool chat_deleted = false;
 		// Destroy the worker first so its result fields remain alive until it exits.
 		std::jthread worker;
 	};
@@ -4166,6 +4349,11 @@ namespace uam
 
 	void DeleteChatRepositoryBaseline(AppState& app, const std::string& chat_id)
 	{
+		if (const auto found = app.repository_baseline_preparations.find(chat_id); found != app.repository_baseline_preparations.end())
+		{
+			std::scoped_lock lock(found->second->mutex);
+			found->second->chat_deleted = true;
+		}
 		CancelChatRepositoryBaseline(app, chat_id);
 		RemoveSvnChatBaseline(app, chat_id);
 	}
@@ -4280,6 +4468,7 @@ namespace uam
 				std::string error;
 				ChatBaselineReadiness result = ChatBaselineReadiness::Unavailable;
 				bool svn_capture = false;
+				bool already_saved = false;
 				try
 				{
 					std::unique_ptr<RemoteVcsContext> remote;
@@ -4307,6 +4496,7 @@ namespace uam
 					else if (!remote && settings.svn_enabled && SvnAvailable(workspace))
 					{
 						svn_capture = true;
+						already_saved = uam::paths::PathExistsNoThrow(ChatBaselinePath(snapshot, chat));
 						if (VcsCommitService().CaptureChatBaseline(snapshot, chat, &error, target->cancellation->get_token())) result = ChatBaselineReadiness::Ready;
 						// A broken or missing SVN client must not block the chat: its comparison says the baseline is missing.
 						else if (target->cancellation->stop_requested()) result = ChatBaselineReadiness::Failed;
@@ -4317,10 +4507,11 @@ namespace uam
 				catch (...) { result = ChatBaselineReadiness::Failed; error = "Repository baseline capture failed."; }
 				std::scoped_lock lock(target->mutex);
 				// A chat deleted while this capture ran was cancelled while still pending (under this lock), so whatever
-				// the capture wrote after its last check is removed here rather than left behind.
+				// the capture wrote after its last check is removed here rather than left behind. A baseline that was already saved
+				// and only read again outlives a stop: the chat has messages by now, so it could never be captured anew.
 				if (svn_capture && target->cancellation->stop_requested())
 				{
-					RemoveSvnChatBaseline(snapshot, chat.id);
+					if (target->chat_deleted || !already_saved) RemoveSvnChatBaseline(snapshot, chat.id);
 					if (result == ChatBaselineReadiness::Ready) result = ChatBaselineReadiness::Failed;
 				}
 				target->result = result;
@@ -4604,7 +4795,7 @@ namespace uam
 	bool VcsCommitService::CommitSvnSelectionForTests(const std::function<ProcessExecutionResult(const std::vector<std::string>&)>& svn, const std::string& message, const std::vector<std::string>& files, std::string& error)
 	{
 		ProcessExecutionResult committed;
-		return CommitSvnSelection(SvnRunner{svn, {}}, nullptr, message, files, {}, committed, error);
+		return CommitSvnSelection(SvnRunner{svn, {}}, nullptr, message, files, committed, error);
 	}
 
 	void VcsCommitService::SetSvnBaselineLimitsForTests(const std::size_t files, const std::uintmax_t bytes, const std::size_t folder_files, const std::uintmax_t folder_bytes, const std::chrono::milliseconds time_budget)

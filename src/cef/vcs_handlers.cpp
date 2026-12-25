@@ -342,6 +342,10 @@ namespace
 			    {"contentFingerprint", file.content_fingerprint},
 			    {"external", file.external},
 			});
+			if (!file.commit_with.empty()) files.back()["commitWith"] = file.commit_with;
+			if (!file.commit_blocked.empty()) files.back()["commitBlocked"] = file.commit_blocked;
+			if (file.folder) files.back()["folder"] = true;
+			if (file.whole_folder) files.back()["wholeFolder"] = true;
 		}
 
 		nlohmann::json json;
