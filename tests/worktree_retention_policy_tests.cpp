@@ -1298,6 +1298,18 @@ UAM_TEST(WorktreeCleanupNeverReplacesACopySavedFromAnotherWorktree)
 	stand_in();
 	if (!fixture.Answer(uam::WorktreeCleanupAnswer::Remove, worktree, error)) uam_test::Fail(error.c_str(), __FILE__, __LINE__);
 	UAM_ASSERT(!fs::exists(worktree) && copy_is_whole());
+
+	// Nor by a chat that only records this folder and worked on another branch.
+	ChatSession other;
+	other.id = "other";
+	other.workspace_source_directory = fixture.repo.string();
+	other.workspace_directory = other.workspace_worktree_directory = worktree.string();
+	other.workspace_isolation_kind = "gitWorktree";
+	other.workspace_branch_name = "another-branch";
+	app.chats.push_back(other);
+	const uam::GitWorktreeOperationResult discarded = uam::GitWorktreeService().DiscardChatChanges(app, app.chats.front());
+	if (!discarded.ok) uam_test::Fail(discarded.message.c_str(), __FILE__, __LINE__);
+	UAM_ASSERT(copy_is_whole());
 }
 
 UAM_TEST(WorktreeCleanupRestoreThatStoppedBeforeRemovingItsCopyCanSaveAgain)
