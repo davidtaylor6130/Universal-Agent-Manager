@@ -3109,6 +3109,22 @@ UAM_TEST(RemoteMcpShimAnswersForADesktopThatIsNotConnected)
 			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
 		}
 	}
+	{
+		// So does any other call once the desktop says that a permission rule or the permission mode holds it.
+		int id = 40;
+		for (const char* tool : {"agent_delegate", "agent_cancel", "pr_watch", "pr_unwatch", "schedule"})
+		{
+			uam::remote::RemoteMcpShimFilter filter;
+			replies.clear();
+			(void)filter.FromProvider(call(++id, tool), true, replies);
+			filter.Sent("server-1");
+			const std::string notice = nlohmann::json{{"jsonrpc", "2.0"}, {"method", "notifications/uam_held"}, {"params", {{"requestId", id}}}}.dump() + "\n";
+			UAM_ASSERT_EQ(filter.FromDesktop(notice), std::string()); // The provider never sees it.
+			UAM_ASSERT(!filter.Observe(false, "server-1", replies) && replies.empty());
+			const std::string answer = nlohmann::json{{"jsonrpc", "2.0"}, {"id", id}, {"result", {{"content", nlohmann::json::array()}}}}.dump() + "\n";
+			UAM_ASSERT_EQ(filter.FromDesktop(answer), answer);
+		}
+	}
 }
 
 UAM_TEST(RemoteRunnerChannelsRelayBoundedBytesInBothDirections)
@@ -4116,6 +4132,54 @@ UAM_TEST(RemoteStreamedUploadCutOffByADroppedConnectionLeavesNothingOnTheHost)
 	client.Disconnect();
 }
 #endif
+
+UAM_TEST(RemoteGitCommitWorksInAFolderWithANonAsciiName)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-vcs-folder-name");
+	const ProxyTestHost service(temp.root);
+	const ScopedEnvVar path("PATH", service.environment.front().second);
+	// A Windows controller reads a narrow path in its own code page, so the folder name must be handed over as UTF-8.
+	const fs::path repository = temp.root / uam::paths::PathFromUtf8("d\xC3\xA9p\xC3\xB4t \xE6\x97\xA5\xE6\x9C\xAC");
+	fs::create_directories(repository);
+	UAM_ASSERT(RunGitForTest(repository, "init"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.email uam@example.test"));
+	UAM_ASSERT(RunGitForTest(repository, "config user.name UAM"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v1\n"));
+	UAM_ASSERT(RunGitForTest(repository, "add tracked.txt"));
+	UAM_ASSERT(RunGitForTest(repository, "commit -m baseline"));
+	UAM_ASSERT(uam::io::WriteTextFile(repository / "tracked.txt", "v2\n"));
+
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	ExecutionHost host;
+	host.id = "folder-name-host";
+	host.label = "Folder name host";
+	host.transport = "ssh";
+	host.ssh_alias = "test-host";
+#if defined(_WIN32)
+	host.platform = "windows";
+#else
+	host.platform = "linux";
+#endif
+	host.architecture = "arm64";
+	host.runner_version = service.version;
+	host.runner_protocol_version = uam::remote::kRunnerProtocolVersion;
+	host.runner_status = "ready";
+	app.settings.execution_hosts.push_back(host);
+	ChatSession chat;
+	chat.id = "folder-name-chat";
+	chat.execution_host_id = host.id;
+	chat.workspace_directory = uam::paths::Utf8PathString(repository);
+
+	// The commit copies and removes the staging area by path as well as running Git in the folder.
+	const uam::VcsCommitResult committed = uam::VcsCommitService().Commit(app, chat, uam::VcsType::Git, "from a named folder", {"tracked.txt"});
+	if (!committed.ok) throw TestFailure(committed.error);
+	UAM_ASSERT(committed.status.changed_files.empty());
+	UAM_ASSERT(RunGitForTest(repository, "diff --quiet HEAD"));
+	for (const fs::directory_entry& entry : fs::directory_iterator(repository / ".git"))
+		UAM_ASSERT(uam::paths::Utf8PathString(entry.path().filename()).find("uam-backup") == std::string::npos);
+}
 
 UAM_TEST(RemoteRunnerProxyUsesTheConfiguredVersionAndAttachOnlyNeverStartsOrDuplicates)
 {

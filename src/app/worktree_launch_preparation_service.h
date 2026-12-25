@@ -74,6 +74,8 @@ namespace uam
 	bool WorktreeLaunchWaitsForChatSave(const AppState& app, const ChatSession& chat);
 	/// <summary>True while this chat's preparation worker or its admission save is still running; a finished result is not running.</summary>
 	bool IsWorktreeLaunchPreparationRunning(const AppState& app, const std::string& chat_id);
+	/// <summary>True when an SSH worktree made for this chat is on record, finished or not. The record names the folder it was made from.</summary>
+	bool HasRemoteWorktreeRecord(const std::filesystem::path& data_root, const ChatSession& chat);
 	bool PollWorktreeLaunchPreparations(AppState& app);
 	void CancelWorktreeLaunchPreparation(AppState& app, const std::string& chat_id, const std::shared_ptr<std::stop_source>& expected = {});
 }

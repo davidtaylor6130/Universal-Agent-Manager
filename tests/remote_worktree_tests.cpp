@@ -475,6 +475,34 @@ UAM_TEST(RemoteWorktreePlainExplicitOverrideAndCorruptGitStillFailClosed)
 #endif
 }
 
+UAM_TEST(RemoteWorktreeFirstSendNamesWhatTheRepositoryIsMissing)
+{
+#if !defined(_WIN32) && UAM_ENABLE_SSH
+	if (!GitAvailableForTests()) return;
+	for (const std::string scenario : {"no-commits", "no-commits-with-base", "missing-base", "invalid-base", "damaged-head"})
+	{
+		RemoteWorktreeFixture fixture;
+		if (scenario.starts_with("no-commits"))
+		{
+			fs::remove_all(fixture.source / ".git");
+			UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(fixture.source.string())));
+		}
+		if (scenario == "missing-base" || scenario == "no-commits-with-base") fixture.app.settings.git_default_base_branch = "release-line";
+		if (scenario == "invalid-base") fixture.app.settings.git_default_base_branch = "bad..name";
+		if (scenario == "damaged-head") UAM_ASSERT(fs::remove_all(fixture.source / ".git" / "objects") > 0);
+		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = fixture.Start();
+		UAM_ASSERT(!fixture.Settle(task));
+		const std::string expected = scenario.starts_with("no-commits") ? "Make a first commit in " + fixture.source.string()
+		    : scenario == "missing-base" ? "The default base branch release-line is missing"
+		    : scenario == "invalid-base" ? "The default Git base branch is invalid." : "fatal: not a git repository";
+		if (task->error.find(expected) == std::string::npos) throw TestFailure(scenario + ": " + task->error);
+		UAM_ASSERT_EQ(fixture.app.chats.front().workspace_isolation_kind, std::string(uam::paths::kPendingGitWorktreeIsolationKind));
+		UAM_ASSERT_EQ(ReadFile(fixture.source / "source.txt"), std::string("committed source\n"));
+		UAM_ASSERT(!fs::exists(task->receipt_file));
+	}
+#endif
+}
+
 UAM_TEST(RemoteWorktreeOptionalPullUsesCurrentHeadWithoutFetching)
 {
 #if !defined(_WIN32) && UAM_ENABLE_SSH

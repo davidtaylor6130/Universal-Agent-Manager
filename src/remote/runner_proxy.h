@@ -20,6 +20,10 @@ namespace uam::remote
 	/// Set for a UAM tool server that replaces an earlier one while its provider keeps running (remote reattach, relay
 	/// restart): the provider finished its MCP handshake long ago, so the server records the connection itself.
 	inline constexpr const char* kUamControlResumedEnvironment = "UAM_CONTROL_RESUMED";
+	/// Set for a tool server whose host relay reads kUamControlHeldNotice.
+	inline constexpr const char* kUamControlHeldNoticeEnvironment = "UAM_CONTROL_HELD_NOTICE";
+	/// The tool server's word to the host relay that a call (params.requestId) now waits for the user. The relay keeps it.
+	inline constexpr std::string_view kUamControlHeldNotice = "notifications/uam_held";
 	/// Provider-side deadline for one UAM tool call, where UAM sets it (Codex, OpenCode). A question or approval card
 	/// waits for the user, so this is the default Tool call limit rather than a short transport budget; every other
 	/// UAM tool is bounded by the tool server itself.

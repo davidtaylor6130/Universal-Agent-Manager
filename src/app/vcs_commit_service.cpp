@@ -38,6 +38,7 @@
 #include <algorithm>
 #include <regex>
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <thread>
 #include <cctype>
@@ -134,6 +135,15 @@ namespace uam
 		}
 	}
 
+	namespace
+	{
+		constexpr std::string_view kRemoteVcsResultUnknown = "The connection to the remote host was lost before this command finished, so its result is unknown. Check the workspace before you try again.";
+		// The helper stops a command nobody has followed for this long, so reconnecting later cannot find it running.
+		std::atomic<std::int64_t> g_remoteReconnectWindowMs{60000};
+	}
+
+	void SetRemoteVcsReconnectWindowForTests(const std::chrono::milliseconds window) { g_remoteReconnectWindowMs = window.count(); }
+
 	class RemoteVcsContext
 	{
 	  public:
@@ -201,54 +211,69 @@ namespace uam
 			}
 			// Every remote Git command passes through here, so it always carries the shared Git safety options.
 			if (git) command = uam::vcs::HardenedGitArgv(command, uam::vcs::IsWindowsHostPlatform(Platform()));
-			if (!m_client->StartProcess(session_id, std::filesystem::path(working_directory),
-			                            command, environment, &result.error))
-			{
-				m_lost_connection = !m_client->IsConnected();
-				return result;
-			}
-			bool input_written = true;
-			// The runner accepts at most this much in one write.
-			constexpr std::size_t kInputChunkBytes = 256 * 1024;
-			for (; input_written && !standard_input.empty(); standard_input.remove_prefix(std::min(standard_input.size(), kInputChunkBytes)))
-				input_written = m_client->WriteProcess(session_id, standard_input.substr(0, kInputChunkBytes), &result.error);
-			if (!input_written)
-			{
-				m_lost_connection = !m_client->IsConnected();
-				(void)m_client->StopProcess(session_id);
-				(void)m_client->RemoveProcess(session_id);
-				return result;
-			}
-			if (!m_client->CloseProcessInput(session_id, &result.error))
-			{
-				m_lost_connection = !m_client->IsConnected();
-				(void)m_client->StopProcess(session_id);
-				(void)m_client->RemoveProcess(session_id);
-				return result;
-			}
-
 			const auto deadline = std::chrono::steady_clock::now() +
 			                      std::chrono::milliseconds(timeout_ms);
-			while (!cancellation.stop_requested() && std::chrono::steady_clock::now() < deadline)
+			const auto ended = [&]
 			{
-				uam::remote::ProcessPollResult polled;
-				if (!m_client->PollProcess(session_id, polled, &result.error)) break;
-				if (!uam::platform::AppendCapturedCommandOutput(
-				        result, polled.standard_output.data(), polled.standard_output.size()))
+				return cancellation.stop_requested() || std::chrono::steady_clock::now() >= deadline;
+			};
+			// A dropped connection leaves the command running on the host. Reconnect and repeat the request while the
+			// helper still keeps the command; a helper that answers with a refusal ends the attempt. An older helper that
+			// does not wait for acknowledgements could lose output or take input twice, so nothing is repeated there.
+			const bool can_follow = m_client->SupportsProcessOutputAcknowledgement();
+			std::string request_error;
+			const auto follow = [&](const std::function<bool()>& request)
+			{
+				std::optional<std::chrono::steady_clock::time_point> give_up;
+				for (;;)
 				{
-					result.error = std::string(uam::platform::kCapturedCommandOutputLimitError);
-					break;
+					request_error.clear();
+					if (request()) return true;
+					if (m_client->IsConnected() || !can_follow) return false;
+					if (!give_up) give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(g_remoteReconnectWindowMs.load());
+					const auto stop_waiting = [&] { return ended() || std::chrono::steady_clock::now() >= *give_up || uam::remote::RunnerShutdownStarted(); };
+					do
+					{
+						if (stop_waiting()) return false;
+						std::this_thread::sleep_for(std::chrono::milliseconds(100));
+					} while (!m_client->Connect(&request_error, cancellation, stop_waiting));
 				}
-				if (result.error.size() + polled.standard_error.size() <=
-				    uam::platform::kCapturedCommandMaxOutputBytes)
-					result.error += polled.standard_error;
-				else
+			};
+			bool missing = false;
+			bool following = m_client->StartProcess(session_id, uam::paths::PathFromUtf8(working_directory), command, environment, &request_error);
+			if (!following && m_client->IsConnected())
+			{
+				result.error = request_error;
+				return result; // The helper refused the command, so nothing was started.
+			}
+			// The connection went before the start was confirmed. Starting again could run the command twice, so only the
+			// original one is looked up; the loop below reads its output from the beginning.
+			if (!following && can_follow)
+			{
+				uam::remote::ProcessPollResult found;
+				following = follow([&] { return m_client->PollProcess(session_id, found, &request_error, {}, nullptr, nullptr, &missing); });
+			}
+			// The runner accepts at most this much in one write.
+			constexpr std::size_t kInputChunkBytes = 256 * 1024;
+			for (; following && !standard_input.empty(); standard_input.remove_prefix(std::min(standard_input.size(), kInputChunkBytes)))
+				following = follow([&] { return m_client->WriteProcess(session_id, standard_input.substr(0, kInputChunkBytes), &request_error); });
+			following = following && follow([&] { return m_client->CloseProcessInput(session_id, &request_error); });
+			// Output is asked for from the last byte received, so a repeated request neither loses nor repeats any.
+			uam::remote::ProcessPollResult polled;
+			std::string stopped_because;
+			while (following && !ended())
+			{
+				const uam::remote::ProcessPollResult received = std::move(polled);
+				if (!follow([&] { return m_client->PollProcess(session_id, polled, &request_error, {}, nullptr, &received, &missing); })) { following = false; break; }
+				if (!uam::platform::AppendCapturedCommandOutput(
+				        result, polled.standard_output.data(), polled.standard_output.size()) ||
+				    result.error.size() + polled.standard_error.size() > uam::platform::kCapturedCommandMaxOutputBytes)
 				{
 					result.output_truncated = true;
 					result.error = std::string(uam::platform::kCapturedCommandOutputLimitError);
 					break;
 				}
-				if (!m_client->AcknowledgeProcessOutput(session_id, polled, &result.error)) break;
+				result.error += polled.standard_error;
 				if (!polled.running)
 				{
 					result.ok = true;
@@ -256,15 +281,28 @@ namespace uam
 					(void)m_client->RemoveProcess(session_id);
 					return result;
 				}
+				// A dropped connection is picked up by the next poll, which reports what it has already received.
+				if (!m_client->AcknowledgeProcessOutput(session_id, polled, &request_error) && m_client->IsConnected()) following = false;
+				if (!following) break;
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			}
-			if (result.error.empty())
-			{
-				result.timed_out = true;
-				result.error = "The remote VCS command timed out.";
-			}
 			// Read before the cleanup below: StopProcess reconnects, so a dropped bridge would otherwise read as connected.
-			m_lost_connection = !m_client->IsConnected();
+			// A command the host no longer knows ended while the connection was down.
+			m_lost_connection = !m_client->IsConnected() || missing;
+			if (!result.output_truncated)
+			{
+				if (cancellation.stop_requested())
+				{
+					result.canceled = true;
+					stopped_because = "The remote VCS command was canceled.";
+				}
+				else if (m_lost_connection) stopped_because = std::string(kRemoteVcsResultUnknown);
+				else if (!following) stopped_because = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
+				else stopped_because = "The remote VCS command timed out.";
+				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = true;
+				if (!result.error.empty() && !result.error.ends_with('\n')) result.error += '\n';
+				result.error += stopped_because;
+			}
 			(void)m_client->StopProcess(session_id);
 			(void)m_client->RemoveProcess(session_id);
 			return result;
@@ -275,7 +313,7 @@ namespace uam
 		{
 			return Ready(error_out) && m_client->CopyFile(
 			    "vcs-copy-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
-			    std::filesystem::path(source), std::filesystem::path(target), overwrite,
+			    uam::paths::PathFromUtf8(source), uam::paths::PathFromUtf8(target), overwrite,
 			    error_out);
 		}
 
@@ -283,7 +321,7 @@ namespace uam
 		{
 			return Ready(nullptr) && m_client->RemoveFile(
 			    "vcs-remove-" + PlatformServicesFactory::Instance().process_service.GenerateUuid(),
-			    std::filesystem::path(path), nullptr);
+			    uam::paths::PathFromUtf8(path), nullptr);
 		}
 
 		/// Which system this workspace follows, by the rule launch uses; false with `error` when the host could not say.
@@ -1298,6 +1336,8 @@ namespace uam
 			return selected;
 		}
 
+		constexpr std::string_view kGitHeadUnreadable = "Git could not read the current commit, so nothing was committed. Try again.";
+
 		struct GitIndexSnapshot
 		{
 			std::filesystem::path path;
@@ -1326,6 +1366,53 @@ namespace uam
 			std::error_code error;
 			std::filesystem::remove(snapshot.path, error);
 			return !error;
+		}
+
+		/// <summary>The commit HEAD names, empty before the first commit, nothing when Git could not answer.</summary>
+		std::optional<std::string> GitHeadCommit(const VcsCommandRunner& git)
+		{
+			const ProcessExecutionResult head = git({"rev-parse", "--verify", "--quiet", "HEAD"}, kVcsCommandTimeoutMs);
+			if (CommandSucceeded(head)) return uam::strings::Trim(head.output);
+			if (!head.timed_out && !head.canceled && !head.output_truncated && head.exit_code == 1) return std::string{};
+			return std::nullopt;
+		}
+
+		/// <summary>Settles a `git commit` that did not report success. Once HEAD has moved, the saved staging area describes the
+		/// previous commit and restoring it would stage the reverse of the new one, so it is restored only while HEAD is unchanged.
+		/// Returns true when the commit was created and only its answer was lost.</summary>
+		bool SettleUnconfirmedGitCommit(const VcsCommandRunner& git, const std::string& previous_head, const std::string& message, const std::function<bool()>& restore_index,
+		                                const std::function<void()>& drop_backup, ProcessExecutionResult& committed, std::string& error)
+		{
+			const std::optional<std::string> head = GitHeadCommit(git);
+			if (!head)
+			{
+				error += " UAM could not check whether the commit was created, so it left the staging area alone. Check the history before you commit again.";
+				return false;
+			}
+			if (*head == previous_head)
+			{
+				if (!restore_index()) error += " The previous Git staging area could not be restored.";
+				return false;
+			}
+			drop_backup();
+			const bool git_answered = committed.exit_code >= 0 && !committed.timed_out && !committed.canceled;
+			if (!git_answered)
+			{
+				// Someone else can commit here during the drop, so the commit must follow ours and carry this message.
+				const ProcessExecutionResult created = git({"log", "-1", "--no-show-signature", "--encoding=UTF-8", "--format=%H %P%n%B", *head}, kVcsCommandTimeoutMs);
+				const std::string subject = uam::strings::Trim(message.substr(0, message.find('\n')));
+				if (CommandSucceeded(created) && uam::strings::Trim(created.output.substr(0, created.output.find('\n'))) == *head + (previous_head.empty() ? "" : " " + previous_head) &&
+				    created.output.find(subject) != std::string::npos)
+				{
+					committed = {};
+					committed.ok = true;
+					committed.exit_code = 0;
+					error.clear();
+					return true;
+				}
+			}
+			error += " The branch moved to a new commit in the meantime, so UAM left the staging area alone. Check the history before you commit again.";
+			return false;
 		}
 
 		bool OutputGitUntrackedDiff(const std::filesystem::path& workspace, const std::string& path, std::string* output_out, std::string* error_out)
@@ -1957,36 +2044,67 @@ namespace uam
 			return SuggestionFromJson(*parsed);
 		}
 
-		void ApplyRemoteGitFingerprints(RemoteVcsContext& context, const std::string& root,
-		                                std::vector<VcsChangedFile>& files)
+		/// `path` as a pathspec that matches this file but never what is inside a folder of that name: a wildcard has to match
+		/// the whole path, so the last character becomes one. Git's own wildcards in the name match themselves the same way.
+		std::string FileOnlyPathspec(std::string path)
 		{
-			for (VcsChangedFile& file : files)
-			{
-				std::string output;
-				if (RemoteOutput(context, root, {"git", "hash-object", "--", file.path},
-				                 &output))
-					file.content_fingerprint = output;
-				else if (file.status.find('D') != std::string::npos)
-					file.content_fingerprint = "missing";
-			}
+			std::size_t last = path.size() - 1;
+			while (last > 0 && (static_cast<unsigned char>(path[last]) & 0xC0) == 0x80) --last;
+			for (std::size_t index = 0; index < path.size(); ++index)
+				if (index >= last || path[index] == '*' || path[index] == '[' || path[index] == '\\') path[index] = '?';
+			return ":(glob)" + path;
 		}
 
-		/// Counts a new file as added lines on the remote host; SVN-only hosts without Git keep zero counts.
-		void ApplyRemoteUntrackedLineStats(RemoteVcsContext& context, const std::string& root, VcsChangedFile& file)
+		/// Counts new files as added lines on the remote host, many files per command because every command is a round trip.
+		/// SVN-only hosts without Git keep zero counts.
+		void ApplyRemoteUntrackedLineStats(RemoteVcsContext& context, const std::string& root, std::vector<VcsChangedFile>& files,
+		                                   const std::function<bool(const VcsChangedFile&)>& untracked)
 		{
-			const ProcessExecutionResult untracked = context.Run(
-			    root, {"git", "diff", "--no-index", "--numstat", "-z", "--",
-			           context.NullDevice(), file.path});
-			if (!untracked.ok || untracked.timed_out || untracked.canceled ||
-			    (untracked.exit_code != 0 && untracked.exit_code != 1))
-				return;
-			const auto parsed = ParseGitNumstat(untracked.output);
 			// Windows SVN status rows use `\`; Git prints `/`.
-			if (const auto found = parsed.find(SlashKey(file.path)); found != parsed.end())
+			const bool windows = uam::vcs::IsWindowsHostPlatform(context.Platform());
+			const auto key = [windows](const VcsChangedFile& file) { return windows ? SlashKey(file.path) : file.path; };
+			// Git's line count per file, which includes a last line without a newline. A file without any line is not listed.
+			const auto count = [&](std::vector<std::string> argv, std::map<std::string, int>& counts)
 			{
-				file.additions = found->second.additions;
-				file.deletions = found->second.deletions;
-				file.binary = found->second.binary;
+				const ProcessExecutionResult result = context.Run(root, argv);
+				if (!result.ok || result.output_truncated || (result.exit_code != 0 && result.exit_code != 1)) return false;
+				for (std::size_t start = 0; start < result.output.size();)
+				{
+					const std::size_t name_end = result.output.find('\0', start);
+					const std::size_t line_end = name_end == std::string::npos ? name_end : result.output.find('\n', name_end);
+					if (line_end == std::string::npos) break;
+					if (const std::optional<int> lines = uam::parse::NonNegativeIntStrict(result.output.substr(name_end + 1, line_end - name_end - 1)))
+						counts[result.output.substr(start, name_end - start)] = *lines;
+					start = line_end + 1;
+				}
+				return true;
+			};
+			// The helper takes 256 arguments per command and Windows about 32,000 characters.
+			constexpr std::size_t kFilesPerCommand = 200, kPathBytesPerCommand = 24000;
+			for (auto next = files.begin(); next != files.end();)
+			{
+				std::vector<std::string> paths;
+				std::size_t bytes = 0;
+				const auto first = next;
+				for (; next != files.end() && paths.size() < kFilesPerCommand && bytes < kPathBytesPerCommand; ++next)
+				{
+					if (!untracked(*next) || next->path.empty() || next->path.ends_with('/')) continue;
+					paths.push_back(FileOnlyPathspec(key(*next)));
+					bytes += paths.back().size() + 3;
+				}
+				if (paths.empty()) continue;
+				std::vector<std::string> argv{"git", "grep", "--no-index", "--no-color", "--no-full-name", "--count", "-z", "-e", "", "--"};
+				argv.insert(argv.end(), paths.begin(), paths.end());
+				std::map<std::string, int> all, text;
+				if (!count(argv, all)) return;
+				argv.insert(argv.begin() + 2, "-I"); // Leaves binary files out.
+				if (!count(argv, text)) return;
+				for (auto file = first; file != next; ++file)
+				{
+					if (!untracked(*file)) continue;
+					if (const auto found = text.find(key(*file)); found != text.end()) file->additions = found->second;
+					else file->binary = all.contains(key(*file));
+				}
 			}
 		}
 
@@ -2004,9 +2122,7 @@ namespace uam
 		                             std::vector<VcsChangedFile>& files)
 		{
 			ApplyTrackedLineStats(RemoteGitRunner(context, root), ref, files);
-			for (VcsChangedFile& file : files)
-				if (file.status == "??") ApplyRemoteUntrackedLineStats(context, root, file);
-			ApplyRemoteGitFingerprints(context, root, files);
+			ApplyRemoteUntrackedLineStats(context, root, files, [](const VcsChangedFile& file) { return file.status == "??"; });
 		}
 
 		std::string RemoteNoIndexDiff(RemoteVcsContext& context, const std::string& cwd, const std::string& path, const VcsChangedFile& selected, std::string* error_out)
@@ -2283,7 +2399,6 @@ namespace uam
 				if (comparison_ref == "chat")
 				{
 					PopulateChatComparisonDetails(request.app, request.chat, status, uam::paths::PathFromUtf8(git_root), include_line_stats, &context);
-					ApplyRemoteGitFingerprints(context, git_root, status.changed_files);
 					return;
 				}
 
@@ -2380,11 +2495,13 @@ namespace uam
 				const std::filesystem::path git_root = root.empty() ? workspace : uam::paths::PathFromUtf8(root);
 				GitCommitSelection selection;
 				if (!SelectGitCommit(status, files, selection, error)) return false;
+				const VcsCommandRunner git = LocalGitRunner(git_root, {});
+				const std::optional<std::string> previous_head = GitHeadCommit(git);
+				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
 				GitIndexSnapshot index_snapshot;
 				if (!CaptureGitIndex(git_root, index_snapshot, error)) return false;
 				if (CommitGitSelection(GitReviewIndex(git_root), message, selection, committed, error)) return true;
-				if (!RestoreGitIndex(index_snapshot)) error += " The previous Git staging area could not be restored.";
-				return false;
+				return SettleUnconfirmedGitCommit(git, *previous_head, message, [&] { return RestoreGitIndex(index_snapshot); }, [] {}, committed, error);
 			}
 
 			bool RemoteCommit(RemoteVcsContext& context, std::string cwd, const std::string& message, std::vector<std::string> selected_files, const VcsCommitStatus& status, ProcessExecutionResult& committed, std::string& error) const override
@@ -2394,6 +2511,9 @@ namespace uam
 					cwd = std::move(root);
 				GitCommitSelection selection;
 				if (!SelectGitCommit(status, selected_files, selection, error)) return false;
+				const VcsCommandRunner git = RemoteGitRunner(context, cwd);
+				const std::optional<std::string> previous_head = GitHeadCommit(git);
+				if (!previous_head) { error = std::string(kGitHeadUnreadable); return false; }
 				std::string index_path;
 				if (!RemoteOutput(context, cwd,
 				                  {"git", "rev-parse", "--path-format=absolute", "--git-path", "index"},
@@ -2408,10 +2528,14 @@ namespace uam
 					if (had_index) (void)context.RemoveFile(backup_path);
 					return true;
 				}
-				if (had_index ? !context.CopyFile(backup_path, index_path, true, nullptr) : !context.RemoveFile(index_path))
-					error += " The previous Git staging area could not be restored.";
-				else if (had_index) (void)context.RemoveFile(backup_path);
-				return false;
+				return SettleUnconfirmedGitCommit(git, *previous_head, message,
+				    [&]
+				    {
+					    const bool restored = had_index ? context.CopyFile(backup_path, index_path, true, nullptr) : context.RemoveFile(index_path);
+					    if (restored && had_index) (void)context.RemoveFile(backup_path);
+					    return restored;
+				    },
+				    [&] { if (had_index) (void)context.RemoveFile(backup_path); }, committed, error);
 			}
 
 			VcsMergeResult Merge(const VcsCommandRunner& run, const VcsMergeRequest& request) const override
@@ -3572,8 +3696,7 @@ namespace uam
 				if (!PopulateSvnStatusDetails(RemoteSvnRunner(context, status.workspace_directory), RemoteSvnRunner(context, status.workspace_directory, true), status, request.include_line_stats, request.context_only)) return;
 				MarkSvnFolders(RemoteSvnRunner(context, status.workspace_directory), nullptr, status.changed_files);
 				if (request.include_line_stats)
-					for (VcsChangedFile& file : status.changed_files)
-						if (IsSvnUnversioned(file)) ApplyRemoteUntrackedLineStats(context, status.workspace_directory, file);
+					ApplyRemoteUntrackedLineStats(context, status.workspace_directory, status.changed_files, IsSvnUnversioned);
 			}
 
 			std::string LocalDiff(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string& path, std::string_view comparison_ref, std::string* error_out) const override

@@ -242,6 +242,7 @@ namespace uam::remote
 			if (!channel.OpenChannel(spec.session_id, &error, true, 0, {}, epoch)) return;
 			std::vector<std::pair<std::string, std::string>> environment = spec.environment;
 			if (resumed) environment.emplace_back(kUamControlResumedEnvironment, "1");
+			if (channel.SupportsHeldToolNotice()) environment.emplace_back(kUamControlHeldNoticeEnvironment, "1");
 			uam::platform::StdioProcessPlatformFields process;
 			if (!process_service.StartStdioProcess(process, spec.working_directory, spec.argv,
 			                                       &error, environment))
@@ -703,7 +704,7 @@ namespace uam::remote
 				}
 				const std::string name = tool_call && message.contains("params") && message["params"].is_object() && message["params"].contains("name") && message["params"]["name"].is_string()
 				    ? message["params"]["name"].get<std::string>() : std::string{};
-				// Same list as the desktop tool server's card methods: these wait for the user.
+				// These always wait for the user. The desktop says so when it holds any other call (kUamControlHeldNotice).
 				const bool card = name == "user_question" || name == "goal_create" || name == "chat_create" || name == "computer_use_request" ||
 				    name == "secret_request" || name == "chat_message" || name == "handoff";
 				m_pending[message["id"].dump()] = {message["id"], {}, tool_call, card, false};
@@ -735,6 +736,12 @@ namespace uam::remote
 			// The tool server writes whole JSON lines; anything else is the tail of a server that was replaced.
 			const nlohmann::json message = nlohmann::json::parse(line, nullptr, false);
 			if (!message.is_object()) return;
+			if (message.value("method", nlohmann::json{}) == nlohmann::json(kUamControlHeldNotice))
+			{
+				if (message.contains("params") && message["params"].is_object() && message["params"].contains("requestId"))
+					if (const auto held = m_pending.find(message["params"]["requestId"].dump()); held != m_pending.end()) held->second.card = true;
+				return;
+			}
 			if (message.contains("id") && !message.contains("method"))
 			{
 				const std::string key = message["id"].dump();

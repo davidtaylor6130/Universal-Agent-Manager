@@ -693,6 +693,16 @@ namespace uam
 		    !(found->second->saved.value_or(false) && found->second->error.empty() && !found->second->cancellation->stop_requested());
 	}
 
+	bool HasRemoteWorktreeRecord(const std::filesystem::path& data_root, const ChatSession& chat)
+	{
+		const std::string prefix = hashing::Hex64(hashing::Fnv1a64(chat.id)) + "-";
+		std::error_code error;
+		// A failed attempt's record is renamed and holds nothing.
+		for (std::filesystem::directory_iterator entry(data_root / ".worktree-launch", error), end; !error && entry != end; entry.increment(error))
+			if (entry->path().extension() == ".json" && uam::paths::Utf8PathString(entry->path().filename()).starts_with(prefix)) return true;
+		return false;
+	}
+
 	bool IsWorktreeLaunchPreparationRunning(const AppState& app, const std::string& chat_id)
 	{
 		const auto found = app.worktree_launch_preparations.find(chat_id);

@@ -1903,7 +1903,9 @@ namespace uam
 			if (observed_exit_out && !result.canceled && !result.timed_out) *observed_exit_out = result.exit_code;
 			if (result.canceled || result.timed_out || result.output_truncated || !result.error.empty() || result.exit_code != expected_exit || result.output.size() > 256 * 1024)
 			{
-				error = strings::NonEmptyOrFallback(result.error, "Remote Git could not verify this workspace.");
+				// Git's own message arrives with the command's output.
+				const std::string printed = strings::Trim(strings::Utf8Prefix(result.output, 2000));
+				error = strings::NonEmptyOrFallback(result.error, result.exit_code == expected_exit || printed.empty() ? "Remote Git could not verify this workspace." : printed);
 				return false;
 			}
 			output = strings::Trim(result.output);
@@ -2075,8 +2077,20 @@ namespace uam
 			if (!client.InspectPath(execution_hosts::JoinRemotePath(host->platform, source, ".git"), false, marker, &result.message, stop) ||
 			    (!marker.regular_file && !marker.directory)) return result;
 			const std::string base = strings::Trim(chat.git_base_branch_override.value_or(snapshot.settings.git_default_base_branch));
-			if ((!base.empty() && !RemoteGit(client, *host, source, {"check-ref-format", "--branch", base}, output, result.message, stop)) ||
-			    !RemoteGit(client, *host, source, {"rev-parse", "--verify", "--end-of-options", (base.empty() ? "HEAD" : "refs/heads/" + base) + "^{commit}"}, output, result.message, stop) || !IsGitObjectId(output)) return result;
+			int base_exit = -1;
+			if (!base.empty() && !RemoteGit(client, *host, source, {"check-ref-format", "--branch", base}, output, result.message, stop, 0, {}, &base_exit))
+			{ if (base_exit > 0) result.message = "The default Git base branch is invalid."; return result; }
+			if (!RemoteGit(client, *host, source, {"rev-parse", "--verify", "--end-of-options", (base.empty() ? "HEAD" : "refs/heads/" + base) + "^{commit}"}, output, result.message, stop, 0, {}, &base_exit))
+			{
+				std::string branch, ignored;
+				if (base_exit <= 0) return result;
+				if (RemoteGit(client, *host, source, {"symbolic-ref", "--quiet", "HEAD"}, branch, ignored, stop) &&
+				    RemoteGit(client, *host, source, {"show-ref", "--verify", "--quiet", branch}, output, ignored, stop, 1))
+					result.message = "This repository has no commits yet, and a chat's worktree starts from one. Make a first commit in " + source + " on the host, then send again.";
+				else if (!base.empty()) result.message = "The default base branch " + base + " is missing in " + source + " on the host; create it there or clear it in Git settings.";
+				return result;
+			}
+			if (!IsGitObjectId(output)) return result;
 			GitWorktreeCreationIntent intent;
 			intent.source = paths::PathFromUtf8(source);
 			intent.repository = paths::PathFromUtf8(common);

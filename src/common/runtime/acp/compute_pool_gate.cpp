@@ -2,6 +2,7 @@
 
 #include "app/chat_domain_service.h"
 #include "app/host_admission_integration.h"
+#include "app/repository_route_match_service.h"
 #include "common/config/compute_pools.h"
 #include "common/runtime/acp/acp_session_internal.h"
 
@@ -88,6 +89,33 @@ namespace uam
 			return session.compute_pool_ticket != 0 && session.compute_pool_ticket_turn_serial == session.turn_serial && !session.queued_prompt.empty();
 		}
 
+		bool RunHeldWorkAnyway(AppState& app, const std::string& chat_id)
+		{
+			bool applied = false;
+			bool start_check = false;
+			if (AcpSessionState* session = FindAcpSessionForChat(app, chat_id); session != nullptr && session->compute_pool_wait_run_anyway)
+			{
+				if (session->repository_check_held) start_check = true;
+				else session->host_admission_run_anyway = true;
+				session->reconnect_not_before_time_s = 0.0;
+				applied = true;
+			}
+			for (const std::unique_ptr<CliTerminalState>& terminal : app.cli_terminals)
+				if (terminal && (terminal->attached_chat_id == chat_id || terminal->frontend_chat_id == chat_id) && terminal->host_admission_run_anyway_offered)
+				{
+					if (terminal->repository_check_held) start_check = true;
+					else terminal->host_admission_run_anyway = true;
+					terminal->host_admission_retry_at_s = 0.0; // The next poll tries once more, now.
+					applied = true;
+				}
+			if (start_check)
+			{
+				(void)RefreshRepositoryRoutes(app, true);
+				app.execution_routing_retry_at_by_chat_id.erase(chat_id);
+			}
+			return applied;
+		}
+
 		nlohmann::json UsageForFrontend(const AppState& app)
 		{
 			nlohmann::json usage = nlohmann::json::object();
@@ -117,6 +145,41 @@ namespace uam
 
 	namespace acp_detail
 	{
+		void HoldAcpStart(AppState& app, AcpSessionState& session, const std::string& name, std::size_t in_use, std::size_t limit, const std::string& message, bool run_anyway)
+		{
+			const double now = GetAppTimeSeconds();
+			// Time spent held is not time spent running, as at the turn gate: a sub-agent's run limit waits too.
+			const bool continuing = !session.compute_pool_wait_message.empty() && now - session.compute_pool_ticket_seen_s < kStaleWaiterSeconds;
+			if (const auto deadline = app.agent_run_deadline_steady_ms.find(session.managed_agent_run_id); continuing && deadline != app.agent_run_deadline_steady_ms.end())
+				deadline->second += static_cast<std::int64_t>((now - session.compute_pool_ticket_seen_s) * 1000.0);
+			session.compute_pool_wait_name = name;
+			session.compute_pool_wait_in_use = static_cast<int>(in_use);
+			session.compute_pool_wait_limit = static_cast<int>(limit);
+			session.compute_pool_wait_message = message;
+			session.compute_pool_wait_run_anyway = run_anyway;
+			session.repository_check_held = false;
+			session.compute_pool_ticket_seen_s = now;
+		}
+
+		void ClearAcpStartHold(AcpSessionState& session)
+		{
+			session.compute_pool_wait_name.clear();
+			session.compute_pool_wait_message.clear();
+			session.compute_pool_wait_run_anyway = false;
+			session.repository_check_held = false;
+		}
+
+		void HoldAcpStartForRepositoryCheck(AppState& app, AcpSessionState& session, const ChatSession& chat, const std::string& message)
+		{
+			if (message.empty())
+			{
+				if (session.repository_check_held) ClearAcpStartHold(session);
+				return;
+			}
+			HoldAcpStart(app, session, "repository check", 0, 0, message, HostAdmissionClassForChat(&session, chat) == host_admission::WorkClass::Interactive);
+			session.repository_check_held = true;
+		}
+
 		bool AdmitTurnToComputePools(AppState& app, AcpSessionState& session, const ChatSession& chat, bool& status_changed)
 		{
 			if (session.compute_pool_admitted_turn_serial == session.turn_serial) return true;
@@ -142,6 +205,7 @@ namespace uam
 				session.compute_pool_wait_limit = limit;
 				session.compute_pool_wait_message = message;
 				session.compute_pool_wait_run_anyway = run_anyway;
+				session.repository_check_held = false;
 				// Time spent held is not time spent running: a sub-agent's run limit starts counting once it is admitted.
 				if (const auto deadline = app.agent_run_deadline_steady_ms.find(session.managed_agent_run_id); deadline != app.agent_run_deadline_steady_ms.end())
 					deadline->second += static_cast<std::int64_t>((now - previous_seen) * 1000.0);

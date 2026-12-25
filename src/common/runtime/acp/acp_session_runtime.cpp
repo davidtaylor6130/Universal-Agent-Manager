@@ -1636,7 +1636,10 @@ namespace uam
 		     iterator != app.remote_recovery_hydration_retry_not_before_by_chat_id.end();)
 		{
 			const ChatSession* chat = ChatDomainService().FindChatById(app, iterator->first);
-			if (chat == nullptr || !chat->remote_turn_reconnect_pending || chat->imported_read_only ||
+			// A prompt saved for delivery is recovered like a running turn; restore leaves it here until the chat can be read.
+			const bool recovery_pending = chat != nullptr && (chat->remote_turn_reconnect_pending ||
+			    (chat->acp_dispatched_queued_prompt_count == 1 && !chat->acp_queued_prompts.empty() && chat->acp_queued_prompts.front().prepared_for_delivery));
+			if (!recovery_pending || chat->imported_read_only ||
 			    chat->execution_host_id == uam::execution_hosts::kLocalHostId ||
 			    FindAcpSessionForChat(app, iterator->first) != nullptr)
 				iterator = app.remote_recovery_hydration_retry_not_before_by_chat_id.erase(iterator);
@@ -5477,6 +5480,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			if (routing.status == ExecutionRoutingStatus::Waiting || routing.status == ExecutionRoutingStatus::Invalid)
 			{
 				session.last_error.clear();
+				if (!session.running) HoldAcpStartForRepositoryCheck(app, session, chat, RepositoryCheckHeldForRouting(app, chat.id));
 				session.lifecycle_state = "waiting_routing";
 				session.reconnect_pending = !session.running;
 				session.reconnect_not_before_time_s = GetAppTimeSeconds() + 1.0;
