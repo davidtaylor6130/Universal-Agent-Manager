@@ -204,7 +204,7 @@ namespace uam::acp_detail
 			    session->remote_runner_protocol_version == scope.protocol &&
 			    (!chat->small_model_mode || CaptureGoalPromptReceiptScope(app, *session, *chat) == scope.goal_scope) &&
 			    (!scope.input || (session->turn_user_message_index == scope.user_index && scope.user_index >= 0 &&
-			     scope.user_index < static_cast<int>(chat->messages.size()) && chat->messages[scope.user_index] == *scope.input)) &&
+			     scope.user_index < static_cast<int>(chat->messages.size()) && SameUnsentMessage(chat->messages[scope.user_index], *scope.input))) &&
 			    (!scope.processing || (session->claude_quota_delivery_id == scope.owner.id && ValidateClaudeQuotaDelivery(app, *session, *chat))) &&
 			    !session->pending_prompt_delivery && !AcpSessionHasPendingRuntimeRequest(*session) &&
 			    LocalSessionReceiptOwnership(app, *session, *chat) == scope.runtime_scope;

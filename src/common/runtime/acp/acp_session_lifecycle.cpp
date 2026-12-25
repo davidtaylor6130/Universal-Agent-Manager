@@ -553,6 +553,15 @@ namespace
 		return LocalLaunchOwnership(app, session, chat, task.cold_quota.id.empty());
 	}
 
+	/** True while the queue this launch was bound to is unchanged, or only has newer messages behind it. */
+	bool ColdLaunchQueueOwned(const AcpSessionState& session, const ChatSession& chat, const PendingLocalAcpLaunch& task)
+	{
+		if (session.queued_user_prompts.size() < task.cold_raw.size() ||
+		    !std::equal(task.cold_raw.begin(), task.cold_raw.end(), session.queued_user_prompts.begin())) return false;
+		const std::size_t added = session.queued_user_prompts.size() - task.cold_raw.size();
+		return added <= chat.acp_queued_prompts.size() && ChatRepository::QueueAdmissionFingerprint(chat, added) == task.cold_queue;
+	}
+
 	/** Names the first ownership check a staged cold launch fails, or nullptr while the launch is still owned.
 	    The names are fixed words: they carry no chat content, path or identifier. */
 	const char* ColdLaunchOwnershipLoss(const AppState& app, const AcpSessionState& session, const ChatSession& chat,
@@ -618,9 +627,9 @@ namespace
 		if (session.turn_serial != task.cold_serial || session.processing != task.cold_processing ||
 		    session.queued_prompt != task.cold_prompt || session.prompt_request_id != task.cold_request ||
 		    session.pending_request_methods != task.cold_methods || ColdRuntimeRequests(session) != task.cold_runtime_requests) return "turn";
-		if (session.queued_user_prompts != task.cold_raw || ChatRepository::QueueAdmissionFingerprint(chat) != task.cold_queue) return "queue";
+		if (!ColdLaunchQueueOwned(session, chat, task)) return "queue";
 		if (!std::ranges::all_of(task.cold_rows, [&chat](const auto& row)
-		    { return row.first < chat.messages.size() && chat.messages[row.first] == row.second; })) return "transcript";
+		    { return row.first < chat.messages.size() && SameUnsentMessage(chat.messages[row.first], row.second); })) return "transcript";
 		return nullptr;
 	}
 
@@ -664,7 +673,7 @@ namespace
 					if (!task->cold_recovery && task->cold_processing && task->cold_input_first >= 0 &&
 					    row.first >= static_cast<std::size_t>(task->cold_input_first) &&
 					    row.first <= static_cast<std::size_t>(task->cold_input_last) &&
-					    row.first < chat.messages.size() && chat.messages[row.first] == row.second)
+					    row.first < chat.messages.size() && SameUnsentMessage(chat.messages[row.first], row.second))
 						chat.messages[row.first].acp_prompt_not_sent = chat.messages[row.first].interrupted = true;
 				if (!task->cold_recovery && task->cold_processing && chat.execution_host_id == execution_hosts::kLocalHostId &&
 				    session.managed_agent_run_id.empty() && session.processing && session.turn_serial == task->cold_serial)
@@ -1616,6 +1625,7 @@ void ResetAcpRuntimeState(AppState& app, AcpSessionState& session, ChatSession& 
 	session.turn_checkpoint_eligible = false;
 	session.turn_start_head_sha.clear();
 	session.turn_checkpoint_preflight_pending = false;
+	session.turn_checkpoint_preflight_due = true;
 	session.turn_checkpoint_commit_pending = false;
 	session.initialize_request_id = 0;
 	session.session_setup_request_id = 0;
@@ -2656,6 +2666,13 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	}
 #endif
 	ChatSession launch_chat = remote ? chat : LocalLaunchMetadata(chat);
+	// The local copy leaves out the messages. Say that the chat has replies, so a session Claude lost is not taken for
+	// one it never started; unanswered messages alone do not prove that a session existed.
+	if (!remote && chat.messages_loaded && std::ranges::any_of(std::as_const(chat.messages), [](const Message& message) { return message.role == MessageRole::Assistant; }))
+	{
+		launch_chat.messages_loaded = false;
+		launch_chat.persisted_message_count = std::as_const(chat.messages).size();
+	}
 	if (session.goal_internal_session)
 		launch_chat.native_session_id.clear();
 	launch_chat.computer_use_globally_enabled = app.settings.computer_use_globally_enabled;
@@ -3542,8 +3559,33 @@ bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, Ch
 		chat.remote_prompt_delivery_payload.clear();
 		chat.remote_prompt_delivery_input_ids.clear();
 	}
+	std::string replacement;
+	std::optional<AcpQueuedUserPromptState> saved_copy;
+	if (session.processing)
+	{
+		if (session.active_uam_agent_execution_capability == "uam-prompt-injected" && !session.active_uam_agent_instructions.empty() &&
+		    !prompt.starts_with("--- BEGIN UAM AGENT: "))
+			replacement = "--- BEGIN UAM AGENT: " + session.active_uam_agent_id + " ---\n" + session.active_uam_agent_instructions + "\n--- END UAM AGENT ---\n\n";
+		if (!context.empty()) replacement += std::string(kPriorConversationHeading) + context + "\n\n";
+		attached_skills::Shift(spans, replacement.size());
+		replacement += prompt;
+		// An SSH chat keeps a saved copy of a message until it is written, and delivery finds that copy by its text.
+		// Both change before the save below; a copy left with the old text would be sent a second time.
+		if (chat.acp_dispatched_queued_prompt_count == 1 && !chat.acp_queued_prompts.empty() &&
+		    chat.acp_queued_prompts.front().prepared_for_delivery && chat.acp_queued_prompts.front().text == prompt)
+		{
+			AcpQueuedUserPromptState& head = chat.acp_queued_prompts.front();
+			saved_copy = head;
+			head.text = replacement;
+			if (!previous_quota_delivery.empty()) head.claude_quota_continuation_id.clear();
+		}
+		if (!session.queued_prompt.empty()) session.queued_prompt = replacement;
+	}
 	if (!ClearSavedAcpResumeId(app, session, chat))
 	{
+		if (!replacement.empty() && session.queued_prompt == replacement) session.queued_prompt = prompt;
+		if (saved_copy && !chat.acp_queued_prompts.empty() && chat.acp_queued_prompts.front().text == replacement)
+			chat.acp_queued_prompts.front() = std::move(*saved_copy);
 		chat.provider_handoff_context = previous_context;
 		chat.provider_handoff_session_id = previous_handoff_session;
 		chat.last_prompt_agent_definition_hash = previous_agent_hash;
@@ -3560,14 +3602,7 @@ bool PrepareReplacementNativeSession(AppState& app, AcpSessionState& session, Ch
 	AppendAcpDiagnostic(session, "session", "conversation_missing_new_session", "", "", false, 0,
 	    std::string(RuntimeDisplayName(session)) + " no longer has this conversation. Continuing in a new session from the saved transcript.");
 	if (!session.processing) return true;
-
-	std::string prefix;
-	if (session.active_uam_agent_execution_capability == "uam-prompt-injected" && !session.active_uam_agent_instructions.empty() &&
-	    !prompt.starts_with("--- BEGIN UAM AGENT: "))
-		prefix = "--- BEGIN UAM AGENT: " + session.active_uam_agent_id + " ---\n" + session.active_uam_agent_instructions + "\n--- END UAM AGENT ---\n\n";
-	if (!context.empty()) prefix += std::string(kPriorConversationHeading) + context + "\n\n";
-	attached_skills::Shift(spans, prefix.size());
-	session.queued_prompt = prefix + prompt;
+	session.queued_prompt = std::move(replacement);
 	session.queued_skill_spans = std::move(spans);
 	session.prompt_request_id = 0;
 	return true;
@@ -4432,6 +4467,11 @@ static bool SendQueuedPromptIfReadyUnguarded(AppState& app, AcpSessionState& ses
 	{
 		return false;
 	}
+	if (session.turn_checkpoint_preflight_due)
+	{
+		(void)ScheduleTurnCheckpointPreflight(app, session, chat);
+		if (session.turn_checkpoint_preflight_due || session.turn_checkpoint_preflight_pending) return false;
+	}
 #if UAM_ENABLE_RUNTIME_OPENCODE_CLI
 	if (session.protocol_kind == provider_profile_constants::kProtocolOpenCodeAcp)
 	{
@@ -5267,6 +5307,12 @@ std::string RecordTurnStartHead(AcpSessionState& session, ChatSession& chat)
 	if (!head_sha.empty() && index >= 0 && index < static_cast<int>(chat.messages.size()) && chat.messages[static_cast<std::size_t>(index)].role == MessageRole::User)
 		chat.messages[static_cast<std::size_t>(index)].workspace_head_sha = head_sha;
 	return head_sha;
+}
+
+bool SameUnsentMessage(const Message& live, Message captured)
+{
+	captured.workspace_head_sha = live.workspace_head_sha;
+	return live == captured;
 }
 
 void CompletePromptTurn(AcpSessionState& session, std::string_view lifecycle_state)

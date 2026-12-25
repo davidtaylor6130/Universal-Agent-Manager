@@ -951,6 +951,8 @@ namespace uam
 		/// The isolated worktree's commit when this turn was sent; empty until its preflight finished.
 		std::string turn_start_head_sha;
 		bool turn_checkpoint_preflight_pending = false;
+		/// The process was replaced while a message waited: the worktree is read again before that message is sent.
+		bool turn_checkpoint_preflight_due = false;
 		bool turn_checkpoint_commit_pending = false;
 		int next_request_id = 1;
 		int initialize_request_id = 0;

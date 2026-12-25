@@ -7760,6 +7760,138 @@ UAM_TEST(AcpRemoteUnconfirmedReceiptReturnsThePromptUnsentWithoutAHeldQueue)
 	(void)uam::FlushPendingChatSaves(app, true);
 }
 
+UAM_TEST(AcpRemoteMessageSentInAReplacementClaudeSessionIsDeliveredOnce)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	// The message was still waiting to be written when Claude answered that it has no such conversation.
+	// A continuation after a usage limit is an ordinary message in the new session.
+	for (const bool after_limit : {false, true})
+	{
+		InjectedRemoteAdmissionFixture fixture;
+		auto& app = fixture.app;
+		auto& session = *fixture.session;
+		auto& chat = app.chats.front();
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		chat.provider_id = session.provider_id = "claude-cli";
+		session.protocol_kind = chat.remote_structured_protocol = "claude-code-stream-json";
+		chat.native_session_id = session.session_id = "77777777-7777-4777-8777-777777777777";
+		chat.messages.push_back({.role = MessageRole::Assistant, .content = "The door is blue."});
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+		std::string error;
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "Which door?", &error));
+		if (after_limit)
+		{
+			chat.claude_quota_continuation.id = session.claude_quota_delivery_id = "after-the-limit";
+			chat.claude_quota_continuation.state = "claimed";
+			chat.acp_queued_prompts.front().claude_quota_continuation_id = "after-the-limit";
+		}
+		const auto count = [](const std::string& text, std::string_view part)
+		{
+			std::size_t found = 0;
+			for (std::size_t at = text.find(part); at != std::string::npos; at = text.find(part, at + part.size())) ++found;
+			return found;
+		};
+		// What a restart sends by itself: a saved copy of a message is sent again, a message row is not.
+		const auto resent_after_crash = [&]() -> std::optional<std::string>
+		{
+			std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(app.data_root, chat.id, true);
+			UAM_ASSERT(saved.has_value());
+			uam::AppState restarted;
+			restarted.data_root = app.data_root;
+			restarted.provider_profiles = app.provider_profiles;
+			restarted.settings = app.settings;
+			restarted.settings.execution_hosts.clear(); // Nothing may start from this copy.
+			saved->remote_process_exists = false;
+			restarted.chats.push_back(std::move(*saved));
+			(void)uam::RestoreRemoteAcpSessionsAfterRestart(restarted, true);
+			const uam::AcpSessionState* restored = uam::FindAcpSessionForChat(restarted, chat.id);
+			if (restored == nullptr || restored->queued_prompt.empty()) return std::nullopt;
+			return restored->queued_prompt;
+		};
+
+		UAM_ASSERT(uam::acp_detail::PrepareReplacementNativeSession(app, session, chat));
+		UAM_ASSERT(chat.native_session_id.empty() && session.processing && session.prompt_request_id == 0);
+		// Before it is written again, a crash still sends it once, with the earlier conversation.
+		const std::optional<std::string> waiting = resent_after_crash();
+		UAM_ASSERT(waiting.has_value());
+		UAM_ASSERT_EQ(count(*waiting, "Which door?"), std::size_t{1});
+		UAM_ASSERT_EQ(count(*waiting, "The door is blue."), std::size_t{1});
+
+		fixture.AwaitInput(); // The new session reads it.
+		const std::string input = fixture.InputPayload();
+		UAM_ASSERT_EQ(count(input, "Which door?"), std::size_t{1});
+		UAM_ASSERT_EQ(count(input, "The door is blue."), std::size_t{1});
+		UAM_ASSERT(chat.acp_queued_prompts.empty());
+		UAM_ASSERT_EQ(chat.acp_dispatched_queued_prompt_count, std::size_t{0});
+
+		// The helper's receipt settles the delivery marker; this fixture has no output pipe to read it from.
+		chat.remote_prompt_delivery_session_id.clear();
+		chat.remote_prompt_delivery_id.clear();
+		chat.remote_prompt_delivery_payload.clear();
+		chat.remote_prompt_delivery_input_ids.clear();
+		const std::string native = "88888888-8888-4888-8888-888888888888";
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, chat, nlohmann::json{{"type", "assistant"}, {"session_id", native},
+		    {"message", {{"role", "assistant"}, {"content", {{{"type", "text"}, {"text", "The blue one."}}}}}}}.dump()));
+		UAM_ASSERT(uam::ProcessAcpLineForTests(app, session, chat, nlohmann::json{{"type", "result"}, {"subtype", "success"}, {"session_id", native}, {"result", "The blue one."}}.dump()));
+		UAM_ASSERT(!session.processing);
+		UAM_ASSERT_EQ(chat.native_session_id, native);
+		fixture.AwaitSave();
+		UAM_ASSERT(!resent_after_crash().has_value());
+
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "And the window?", &error));
+		UAM_ASSERT_EQ(error, std::string{});
+		UAM_ASSERT(session.processing);
+		UAM_ASSERT_EQ(count(session.queued_prompt, "And the window?"), std::size_t{1});
+		UAM_ASSERT(session.queued_prompt.find("Which door?") == std::string::npos);
+		fixture.AwaitSave();
+	}
+#endif
+}
+
+UAM_TEST(AcpRemoteMessageKeepsItsTextWhenTheReplacementSessionCannotBeSaved)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	for (const bool written : {false, true})
+	{
+		InjectedRemoteAdmissionFixture fixture;
+		auto& app = fixture.app;
+		auto& session = *fixture.session;
+		auto& chat = app.chats.front();
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		chat.provider_id = session.provider_id = "claude-cli";
+		session.protocol_kind = chat.remote_structured_protocol = "claude-code-stream-json";
+		chat.native_session_id = session.session_id = "77777777-7777-4777-8777-777777777777";
+		std::string error;
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "Which door?", &error));
+		const std::string waiting = session.queued_prompt;
+		UAM_ASSERT_EQ(chat.acp_queued_prompts.front().text, waiting);
+		if (written) // Claude refused it after it was written, so nothing is queued and only its text is kept.
+		{
+			session.resumed_prompt = std::exchange(session.queued_prompt, std::string{});
+			chat.acp_queued_prompts.clear();
+			chat.acp_dispatched_queued_prompt_count = 0;
+		}
+		const auto real_root = app.data_root;
+		app.data_root = fixture.temp.root / "blocked-storage";
+		UAM_ASSERT(uam::io::WriteTextFile(app.data_root, "This private storage root is a regular file."));
+		UAM_ASSERT(uam::acp_detail::PrepareReplacementNativeSession(app, session, chat));
+		UAM_ASSERT_EQ(chat.native_session_id, std::string("77777777-7777-4777-8777-777777777777"));
+		UAM_ASSERT(chat.provider_handoff_context.empty());
+		// The message and its saved copy agree, so whichever is sent next retires the other.
+		UAM_ASSERT(session.queued_prompt.empty() || session.queued_prompt == waiting);
+		for (const uam::AcpQueuedUserPromptState& prompt : chat.acp_queued_prompts) UAM_ASSERT_EQ(prompt.text, session.queued_prompt);
+		if (written)
+		{
+			// Its turn has ended, with the message left for Retry.
+			UAM_ASSERT(!session.processing && session.queued_prompt.empty());
+			UAM_ASSERT(chat.messages.back().acp_prompt_not_sent && chat.messages.back().interrupted);
+		}
+		app.data_root = real_root;
+		(void)uam::FlushPendingChatSaves(app, true);
+	}
+#endif
+}
+
 UAM_TEST(RestartReturnsAHeldUnwrittenRemotePromptAsUnsentWithoutAHeldQueue)
 {
 	// The shape a failed receipt saved before #1010: a held prepared head and an unsent row never marked interrupted.
@@ -8324,6 +8456,36 @@ UAM_TEST(AcpColdLaunchRevokesChangedAuthorityBeforeAndAfterFullReceipt)
 		fixture.AwaitSave();
 		UAM_ASSERT_EQ(attempts, 0);
 		if (mutation == "root") UAM_ASSERT(!fs::exists(AppPaths::UamChatFilePath(app.data_root, chat.id)));
+	}
+}
+
+UAM_TEST(AcpColdSshLaunchGoesOnWhenAMessageIsQueuedBehindIt)
+{
+	// The next message arrives while the start waits for its save, or once that save is on disk.
+	for (const bool after_receipt : {false, true})
+	{
+		InjectedRemoteAdmissionFixture fixture;
+		PrepareColdAuthority(fixture);
+		auto& app = fixture.app;
+		auto& chat = app.chats.front();
+		int attempts = 0;
+		UAM_ASSERT(uam::acp_detail::StageAcpColdLaunch(app, *fixture.session, chat,
+		    [&attempts](uam::AppState&, uam::AcpSessionState& native, ChatSession&) { ++attempts; return native.running = true; }));
+		BindColdInput(fixture);
+		if (after_receipt) fixture.AwaitSave();
+		std::string error;
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "Second message.", {}, {}, false, &error));
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "Third message.", {}, {}, false, &error));
+		fixture.AwaitSave();
+		UAM_ASSERT(uam::acp_detail::HasPendingAcpColdLaunch(*fixture.session));
+		UAM_ASSERT(uam::acp_detail::StartAcpProcessForChat(app, *fixture.session, chat));
+		UAM_ASSERT_EQ(attempts, 1);
+		UAM_ASSERT(!fixture.session->queue_held && !chat.acp_queue_held && fixture.session->processing);
+		UAM_ASSERT_EQ(fixture.session->queued_prompt, std::string("Retained cold launch input"));
+		const auto saved = ChatRepository::LoadLocalChat(app.data_root, chat.id);
+		UAM_ASSERT(saved && fixture.session->queued_user_prompts.size() == 2 && saved->acp_queued_prompts.size() == 2);
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.front().text, std::string("Second message."));
+		UAM_ASSERT_EQ(saved->acp_queued_prompts.back().text, std::string("Third message."));
 	}
 }
 
@@ -11400,7 +11562,10 @@ static void VerifyAutomaticRoutedRemoteSend(const AutomaticSendInterruption inte
 	    "  printf '%s\\n' \"$line\" >> \"" + provider_input.string() + "\"\n"
 	    "  case \"$line\" in *'\"initialize\"'*)\n"
 	    "    id=$(printf '%s' \"$line\" | sed -E -n 's/.*\"request_id\":(\"[^\"]*\"|[0-9]+).*/\\1/p')\n"
-	    "    printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":%s,\"response\":{}}}\\n' \"$id\" ;;\n"
+	    "    printf '{\"type\":\"control_response\",\"response\":{\"subtype\":\"success\",\"request_id\":%s,\"response\":{}}}\\n' \"$id\" ;;\n" +
+	    std::string(interruption != AutomaticSendInterruption::QueueChanged ? "" :
+	        "  *'Prompt on an automatic-routed chat.'*)\n"
+	        "    printf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"Done.\",\"session_id\":\"automatic-session\"}' ;;\n") +
 	    "  esac\n"
 	    "done\n"));
 	fs::permissions(provider_bin.root / "claude", fs::perms::owner_read | fs::perms::owner_write | fs::perms::owner_exec);
@@ -11478,25 +11643,36 @@ static void VerifyAutomaticRoutedRemoteSend(const AutomaticSendInterruption inte
 			return session != nullptr && uam::acp_detail::HasPendingAcpColdLaunch(*session);
 		};
 		UAM_ASSERT(poll_until(launch_pending));
-		const bool queue_changed = interruption == AutomaticSendInterruption::QueueChanged;
-		// Either change before the launch starts takes its ownership away, including after the drain's own removal.
-		if (queue_changed) UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "Second prompt queued during the launch.", &error));
-		else chat.acp_queue_held = true;
+		if (interruption == AutomaticSendInterruption::QueueChanged)
+		{
+			// A message sent behind the starting one leaves the launch alone; both are delivered in order.
+			const std::string first = "Prompt on an automatic-routed chat.", second = "Second prompt queued during the launch.";
+			UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, second, &error));
+			const auto received = [&] { return fs::exists(provider_input) ? ReadFile(provider_input) : std::string{}; };
+			const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+			while (received().find(second) == std::string::npos && std::chrono::steady_clock::now() < limit)
+			{
+				(void)uam::PollAllAcpSessions(app);
+				uam::FlushPendingChatSaves(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+			}
+			const std::string log = received();
+			UAM_ASSERT(log.find(first) != std::string::npos && log.find(second) != std::string::npos);
+			UAM_ASSERT(log.find(first) < log.find(second));
+			UAM_ASSERT_EQ(log.find(first), log.rfind(first));
+			UAM_ASSERT_EQ(log.find(second), log.rfind(second));
+			UAM_ASSERT(!chat.acp_queue_held && uam::RecoverableUnsentAcpMessageIndices(app, chat).empty());
+			(void)uam::StopAcpSession(app, chat.id);
+			UAM_ASSERT(poll_until([&] { return !uam::AcpStopInProgress(app, chat.id); }));
+			return;
+		}
+		// Holding the queue before the launch starts takes its ownership away, including after the drain's own removal.
+		chat.acp_queue_held = true;
 		UAM_ASSERT(poll_until([&] { return !launch_pending(); }));
 		uam::FlushPendingChatSaves(app);
 		const uam::AcpSessionState* given_up = uam::FindAcpSessionForChat(app, chat.id);
 		UAM_ASSERT(given_up != nullptr && given_up->last_error.find("abandoned before it started") != std::string::npos);
 		UAM_ASSERT(!fs::exists(provider_input));
-		if (queue_changed)
-		{
-			// The input behind it is kept and stays held; nothing is sent on its behalf.
-			UAM_ASSERT_EQ(chat.acp_queued_prompts.size(), std::size_t{1});
-			UAM_ASSERT_EQ(chat.acp_queued_prompts.front().text, std::string("Second prompt queued during the launch."));
-			UAM_ASSERT(chat.acp_queue_held && chat.acp_dispatched_queued_prompt_count == 0);
-			UAM_ASSERT(chat.messages.back().acp_prompt_not_sent);
-			(void)uam::StopAcpSession(app, chat.id);
-			return;
-		}
 		UAM_ASSERT(chat.acp_queued_prompts.empty() && chat.acp_dispatched_queued_prompt_count == 0 && !chat.acp_queue_held);
 		UAM_ASSERT(chat.messages.back().acp_prompt_not_sent);
 		UAM_ASSERT(uam::RecoverableUnsentAcpMessageIndices(app, chat) == std::vector<int>{0});
@@ -11544,7 +11720,7 @@ UAM_TEST(RetryDeliversARemoteSendHeldBecauseItsLaunchNeverStarted)
 	VerifyAutomaticRoutedRemoteSend(AutomaticSendInterruption::HoldRaised);
 }
 
-UAM_TEST(QueueChangeDuringARemoteLaunchStillGivesTheLaunchUpAndKeepsTheInput)
+UAM_TEST(MessageSentDuringARemoteLaunchIsDeliveredAfterTheFirst)
 {
 	VerifyAutomaticRoutedRemoteSend(AutomaticSendInterruption::QueueChanged);
 }
