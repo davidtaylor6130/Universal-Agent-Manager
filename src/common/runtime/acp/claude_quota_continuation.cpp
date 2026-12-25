@@ -600,9 +600,13 @@ namespace uam::acp_detail
 				if (!version->second.supported || !version->second.check_error.empty())
 				{
 					if (app.runtime_cli_version_check_task.running || !app.runtime_cli_version_check_queue.empty()) continue; // A newer answer may be on its way.
-					HoldQuotaContinuation(app, *chat, version->second.message);
-					changed = true;
-					continue;
+					// A check that failed says nothing about the CLI, so the chat continues with the version unknown, like any local launch.
+					if (version->second.check_error.empty())
+					{
+						HoldQuotaContinuation(app, *chat, version->second.message);
+						changed = true;
+						continue;
+					}
 				}
 			}
 			// A claim is made only once, so "not ready yet" keeps the wait. After a restart the baseline is read again, and an

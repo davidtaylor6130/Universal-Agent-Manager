@@ -2640,6 +2640,51 @@ UAM_TEST(ClaudeQuotaContinuationThatCannotRunSaysWhy)
 #endif
 }
 
+UAM_TEST(ClaudeQuotaContinuesAfterAVersionCheckThatFailed)
+{
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	const auto fail_version_check = [](uam::AppState& app)
+	{
+		uam::CliProviderVersionState& version = app.runtime_cli_versions_by_provider_id["claude-cli"];
+		version.checked = true;
+		version.supported = false;
+		version.installed_version.clear();
+		version.message = version.check_error = "Could not check Claude Code version.";
+	};
+	{
+		ClaudeQuotaFixture fixture;
+		PrepareAutomaticQuotaSink(fixture);
+		auto& app = fixture.app;
+		auto& chat = app.chats.front();
+		fail_version_check(app);
+		app.runtime_cli_version_check_queue.push_back({"claude-cli", "local"});
+		UAM_ASSERT(!uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60)); // A new check is still on its way.
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("waiting"));
+		app.runtime_cli_version_check_queue.clear();
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+		while (fixture.injected_input.Bytes().empty() && chat.claude_quota_continuation.state != "held" && std::chrono::steady_clock::now() < deadline)
+		{
+			(void)uam::acp_detail::PollClaudeQuotaContinuations(app, fixture.now + 60);
+			(void)uam::FlushPendingChatSaves(app);
+			(void)uam::acp_detail::SendQueuedPromptIfReady(app, *fixture.session, chat);
+			std::this_thread::sleep_for(std::chrono::milliseconds(2));
+		}
+		UAM_ASSERT_EQ(fixture.session->last_error, std::string());
+		UAM_ASSERT_EQ(chat.claude_quota_continuation.state, std::string("continued"));
+		UAM_ASSERT_EQ(QuotaUserLines(fixture.injected_input.Bytes()), std::size_t{1});
+	}
+#if !defined(_WIN32)
+	// After a restart the provider is stopped, and its one start-up check may have timed out on a busy machine.
+	ClaudeQuotaFixture stopped;
+	(void)PlaceQuotaChatInGit(stopped, false);
+	PrepareAutomaticQuotaSink(stopped);
+	stopped.app.acp_sessions.clear();
+	fail_version_check(stopped.app);
+	ContinueStoppedQuotaChat(stopped.app, stopped.temp.root, stopped.now + 60, false);
+#endif
+#endif
+}
+
 UAM_TEST(ClaudeQuotaShowsTheWaitHasEndedWhenAnotherAgentIsChosen)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
