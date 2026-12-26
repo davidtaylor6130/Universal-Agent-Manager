@@ -231,6 +231,15 @@ UAM_TEST(CompanionRepositoryReviewRequiresSavedChatAndLiteralRelativeFile)
 	request.payload["vcsType"] = "svn";
 	UAM_ASSERT(IsCompanionChatReviewRequest(request));
 	UAM_ASSERT(uam::companion::PrepareRequest(request.action, request.payload).Ok());
+#if UAM_ENABLE_VCS_ADAPTERS
+	// A phone may never start a VCS adapter or read a working copy through one.
+	for (const std::string action : {"getVcsFileDiff", "getVcsCommitStatus", "getInitialState"})
+	{
+		nlohmann::json adapter_payload = request.payload;
+		adapter_payload["adapterId"] = "adapter-1";
+		UAM_ASSERT_EQ(uam::companion::PrepareRequest(action, adapter_payload).status, 403);
+	}
+#endif
 	request.payload["vcsType"] = "perforce";
 	UAM_ASSERT(!IsCompanionChatReviewRequest(request));
 	UAM_ASSERT(!uam::companion::PrepareRequest(request.action, request.payload).Ok());
