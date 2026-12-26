@@ -53,7 +53,7 @@ namespace uam::vcs_adapter
 			if (!value.is_string()) return false;
 			const std::string& path = value.get_ref<const std::string&>();
 			if (path.empty() || path.front() == '/' || path.find('\\') != std::string::npos || path.find('\0') != std::string::npos ||
-			    (path.size() > 1 && path[1] == ':'))
+			    (path.size() > 1 && path[1] == ':' && std::isalpha(static_cast<unsigned char>(path[0]))))
 				return false;
 			for (std::size_t start = 0;;)
 			{
@@ -219,7 +219,9 @@ namespace uam::vcs_adapter
 			return "The action's file is not valid.";
 		if (IsNetworkPath(target)) return "The action's file is on a network path.";
 		const fs::path given = uam::paths::PathFromUtf8(target);
-		const fs::path root = uam::paths::LexicallyNormalPath(workspace);
+		// A folder saved with a trailing separator would otherwise end in an empty part no item inside it has.
+		fs::path root = uam::paths::LexicallyNormalPath(workspace);
+		if (!root.has_filename() && root.has_relative_path()) root = root.parent_path();
 		fs::path candidate;
 		if (given.is_absolute()) candidate = uam::paths::LexicallyNormalPath(given);
 		else if (given.has_root_name() || given.has_root_directory()) return "The action's file is outside the workspace.";
@@ -316,6 +318,18 @@ namespace uam::vcs_adapter
 		m_aborted = true;
 	}
 
+	void AdapterVcsProvider::SetWorkspaces(std::vector<fs::path> workspaces)
+	{
+		const std::lock_guard lock(m_mutex);
+		m_workspaces = std::move(workspaces);
+	}
+
+	std::string AdapterVcsProvider::Start()
+	{
+		const std::lock_guard lock(m_mutex);
+		return EnsureStartedLocked();
+	}
+
 	void AdapterVcsProvider::StopNowIfIdle()
 	{
 		const std::unique_lock lock(m_mutex, std::try_to_lock);
@@ -334,7 +348,7 @@ namespace uam::vcs_adapter
 			const std::string line = nlohmann::json{{"jsonrpc", "2.0"}, {"id", m_next_id++}, {"method", "shutdown"}}.dump() + "\n";
 			if (service.WriteToStdioProcess(m_process->fields, line.data(), line.size())) service.CloseStdioProcessInput(m_process->fields);
 			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
-			while (std::chrono::steady_clock::now() < deadline && !service.PollStdioProcessExited(m_process->fields))
+			while (!m_aborted && std::chrono::steady_clock::now() < deadline && !service.PollStdioProcessExited(m_process->fields))
 				std::this_thread::sleep_for(std::chrono::milliseconds(10));
 		}
 		// The platform stops the adapter's Job Object (Windows) or process group (macOS, Linux); a descendant that left
@@ -366,10 +380,16 @@ namespace uam::vcs_adapter
 		if (m_notice) m_notice(m_notices.back());
 	}
 
-	std::string AdapterVcsProvider::EnsureStartedLocked()
+	std::string AdapterVcsProvider::EndedReason() const
 	{
 		if (m_aborted) return "UAM is closing.";
 		if (m_retired) return "This version-control adapter changed in Settings. Refresh to use it again.";
+		return "";
+	}
+
+	std::string AdapterVcsProvider::EnsureStartedLocked()
+	{
+		if (std::string ended = EndedReason(); !ended.empty()) return ended;
 		if (m_remote) return "VCS adapters run only on this computer for now.";
 		if (m_turn_on_requested.exchange(false)) m_stops.clear();
 		if (m_turned_off) return "The " + m_adapter.name + " adapter is turned off for this workspace. Turn it back on in Settings.";
@@ -379,17 +399,23 @@ namespace uam::vcs_adapter
 		if (m_launch_overridden) launch = m_launch_override;
 		else
 		{
-			if (!IsApproved(m_adapter, {m_workspace})) return "Review and allow the " + m_adapter.name + " adapter in Settings first.";
+			// The same check Settings makes: an adapter inside any registered workspace is not started, not only this one.
+			std::vector<fs::path> workspaces = m_workspaces;
+			workspaces.push_back(m_workspace);
+			if (!IsApproved(m_adapter, workspaces)) return "Review and allow the " + m_adapter.name + " adapter in Settings first.";
+			// Hashing the adapter's folder takes a while; it may have been removed, or UAM closed, in that time.
+			if (std::string ended = EndedReason(); !ended.empty()) return ended;
+			const std::vector<std::pair<std::string, std::string>> environment = MinimalEnvironment(PlatformServicesFactory::Instance().process_service.ExecutableSearchDirectories());
 			if constexpr (uam::platform::kStartsThroughEnvCommand)
 			{
 				// `env -i` starts the adapter with only the minimal environment, never UAM's provider keys or proxy settings.
 				if (m_adapter.executable.find('=') != std::string::npos) return "The " + m_adapter.name + " adapter's program path cannot contain '='.";
 				launch.argv = {"/usr/bin/env", "-i"};
-				for (const auto& [name, value] : MinimalEnvironment()) launch.argv.push_back(name + "=" + value);
+				for (const auto& [name, value] : environment) launch.argv.push_back(name + "=" + value);
 			}
 			// ponytail: the platform launcher adds to UAM's own environment, so Windows adapters still inherit it; the
 			// minimal environment there needs a launcher option.
-			else launch.environment = MinimalEnvironment();
+			else launch.environment = environment;
 			launch.argv.push_back(m_adapter.executable);
 			launch.argv.insert(launch.argv.end(), m_adapter.arguments.begin(), m_adapter.arguments.end());
 		}
@@ -412,7 +438,14 @@ namespace uam::vcs_adapter
 		const Reply reply = CallLocked("initialize", {{"protocolVersion", 1}, {"client", {{"name", "UAM"}, {"version", std::string(uam::constants::kAppVersion).substr(1)}}},
 		    {"workspace", {{"path", uam::paths::Utf8PathString(m_workspace)}}},
 		    {"limits", {{"maxMessageBytes", kMaxMessageBytes}, {"requestTimeoutMs", kRequestTimeoutMs}}}}, kInitializeTimeoutMs);
-		if (!reply.ok) return reply.error;
+		if (!reply.ok)
+		{
+			// An adapter that answered with an error is still running but has declared nothing, so it is stopped and the
+			// next request starts it afresh. It answered, so this is not counted as a stop. At exit the process is left
+			// to the exit path.
+			if (!m_aborted) StopProcessLocked(false);
+			return reply.error;
+		}
 		AdapterHandshake handshake;
 		if (const std::string problem = ParseHandshake(reply.result, handshake); !problem.empty())
 		{
@@ -435,13 +468,14 @@ namespace uam::vcs_adapter
 			reply.error = "The " + m_adapter.name + " adapter stopped responding.";
 			return reply;
 		};
-		const auto closing = [&]
+		// Quitting UAM or removing the adapter is not a stop: nothing is counted or shown, and whoever ended it stops the
+		// process.
+		const auto ended = [&]
 		{
-			// Quitting is not a stop: nothing is counted or shown, and the process is left to the exit path.
-			reply.error = "UAM is closing.";
-			return reply;
+			reply.error = EndedReason();
+			return !reply.error.empty();
 		};
-		if (m_aborted) return closing();
+		if (ended()) return reply;
 		if (!m_process || !m_process->running) return stopped(kStoppedMessage);
 		IPlatformProcessService& service = PlatformServicesFactory::Instance().process_service;
 		const long long id = m_next_id++;
@@ -453,8 +487,8 @@ namespace uam::vcs_adapter
 		std::array<char, 64 * 1024> buffer{};
 		for (;;)
 		{
+			if (ended()) return reply;
 			// Standard error is drained so a chatty adapter never blocks; only the last 64 KiB is kept.
-			if (m_aborted) return closing();
 			// Each pass drains a bounded amount, so an adapter that writes standard error without pause cannot keep UAM
 			// from reading its answer or from the request limit; the limit is also checked between reads.
 			std::size_t drained = 0;
@@ -726,11 +760,30 @@ namespace uam::vcs_adapter
 		{
 			std::mutex mutex;
 			std::map<std::string, std::shared_ptr<AdapterVcsProvider>> providers;
+			/// Removed or replaced, and still being stopped: kept here so quitting reaches them too.
+			std::vector<std::shared_ptr<AdapterVcsProvider>> stopping;
 			std::set<std::string> cleaned_session_roots;
 			bool exiting = false;
 		};
 
 		Host& TheHost();
+
+		/// Every provider that may still own a process; the caller holds the host lock.
+		std::vector<std::shared_ptr<AdapterVcsProvider>> AllProviders(const Host& host)
+		{
+			std::vector<std::shared_ptr<AdapterVcsProvider>> providers = host.stopping;
+			for (const auto& entry : host.providers) providers.push_back(entry.second);
+			return providers;
+		}
+
+		/// Stops a provider already moved to `stopping`, for good, then drops it from there.
+		void Retire(const std::shared_ptr<AdapterVcsProvider>& provider)
+		{
+			provider->Shutdown(true);
+			Host& host = TheHost();
+			const std::lock_guard lock(host.mutex);
+			std::erase(host.stopping, provider);
+		}
 
 		/// At exit every request in flight returns, and each idle adapter is stopped with its tree and its session
 		/// folder removed. One still holding a request is left to close by itself when UAM's end of its input closes;
@@ -743,7 +796,7 @@ namespace uam::vcs_adapter
 				const std::unique_lock lock(host.mutex, std::try_to_lock);
 				if (!lock.owns_lock()) return;
 				host.exiting = true;
-				for (const auto& entry : host.providers) providers.push_back(entry.second);
+				providers = AllProviders(host);
 			}
 			for (const auto& provider : providers) provider->Abort();
 			for (const auto& provider : providers) provider->StopNowIfIdle();
@@ -762,8 +815,8 @@ namespace uam::vcs_adapter
 			return *host;
 		}
 
-
 		/// The providers for one adapter, copied under the host lock so no caller waits on a provider while holding it.
+		/// With `remove` each moves to `stopping`; the caller must Retire it.
 		std::vector<std::shared_ptr<AdapterVcsProvider>> ProvidersFor(std::string_view adapter_id, bool remove)
 		{
 			Host& host = TheHost();
@@ -774,6 +827,7 @@ namespace uam::vcs_adapter
 			{
 				if (!it->first.starts_with(prefix)) { ++it; continue; }
 				found.push_back(it->second);
+				if (remove) host.stopping.push_back(it->second);
 				it = remove ? host.providers.erase(it) : std::next(it);
 			}
 			return found;
@@ -792,7 +846,7 @@ namespace uam::vcs_adapter
 			Host& host = TheHost();
 			const std::lock_guard lock(host.mutex);
 			host.exiting = true;
-			for (const auto& entry : host.providers) providers.push_back(entry.second);
+			providers = AllProviders(host);
 		}
 		for (const auto& provider : providers) provider->Abort();
 	}
@@ -808,7 +862,8 @@ namespace uam::vcs_adapter
 		return choices;
 	}
 
-	std::shared_ptr<AdapterVcsProvider> AdapterFor(const fs::path& data_root, std::string_view adapter_id, const fs::path& workspace, bool remote, std::string& error)
+	std::shared_ptr<AdapterVcsProvider> AdapterFor(const fs::path& data_root, std::string_view adapter_id, const fs::path& workspace, bool remote, std::string& error,
+	    std::vector<fs::path> workspaces)
 	{
 		if (remote)
 		{
@@ -850,11 +905,16 @@ namespace uam::vcs_adapter
 			}
 			std::shared_ptr<AdapterVcsProvider>& slot = host.providers[AdapterKey(adapter_id, workspace)];
 			// A registration changed in Settings (command or approval) starts a fresh process on its next use.
-			if (slot && !(slot->Registration() == *adapter)) stale = std::exchange(slot, {});
+			if (slot && !(slot->Registration() == *adapter))
+			{
+				stale = std::exchange(slot, {});
+				host.stopping.push_back(stale);
+			}
 			if (!slot) slot = std::make_shared<AdapterVcsProvider>(*adapter, workspace, sessions_root, false);
 			provider = slot;
 		}
-		if (stale) stale->Shutdown(true);
+		if (stale) Retire(stale);
+		provider->SetWorkspaces(std::move(workspaces));
 		return provider;
 	}
 
@@ -871,6 +931,6 @@ namespace uam::vcs_adapter
 
 	void ForgetAdapter(std::string_view adapter_id)
 	{
-		for (const auto& provider : ProvidersFor(adapter_id, true)) provider->Shutdown(true);
+		for (const auto& provider : ProvidersFor(adapter_id, true)) Retire(provider);
 	}
 } // namespace uam::vcs_adapter

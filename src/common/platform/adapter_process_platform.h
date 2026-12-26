@@ -27,8 +27,11 @@ namespace uam::platform
 	/// <summary>Kills each process that still has the same start time; returns how many it killed.</summary>
 	std::size_t KillUnchangedProcesses(const std::vector<ProcessIdentity>& processes);
 
-	/// <summary>The minimal environment the adapter protocol allows, taken from this process.</summary>
-	std::vector<std::pair<std::string, std::string>> MinimalEnvironment();
+	/// <summary>The minimal environment the adapter protocol allows, taken from this process. `search_directories` are the
+	/// folders the platform's own launcher searches (on macOS more than an app opened from the Dock has in PATH); when
+	/// given they become the adapter's PATH. Python is told not to write bytecode, which would change the approved
+	/// folder.</summary>
+	std::vector<std::pair<std::string, std::string>> MinimalEnvironment(const std::vector<std::string>& search_directories = {});
 	/// <summary>True where `/usr/bin/env -i` can start a program with only the environment it is given.</summary>
 #if defined(_WIN32)
 	inline constexpr bool kStartsThroughEnvCommand = false;
