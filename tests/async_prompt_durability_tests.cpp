@@ -1307,6 +1307,42 @@ UAM_TEST(AcpNativeSteerReturnsBeforeStorageAndReleasesOneOwnedControl)
 	    { return item.method == "turn/steer" && item.reason == "sent"; }), std::ptrdiff_t{1});
 }
 
+UAM_TEST(AcpNativeSteerThatMeetsARunningSaveIsSavedAgainAtOnce)
+{
+	// The steer replaces the snapshot a save already took: while it is prepared, or while it is written.
+	for (const bool writing : {false, true})
+	{
+		PromptFixture fixture;
+		PrepareNativeSteer(fixture);
+		uam::AppState& app = fixture.app;
+		uam::AcpSessionState& session = *fixture.session;
+		ChatSession& chat = app.chats.front();
+		chat.messages[1].content += " and more";
+		uam::acp_detail::ScheduleChatSave(app, chat, 0.0);
+		uam::FlushPendingChatSaves(app);
+		if (writing)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(200));
+			uam::FlushPendingChatSaves(app);
+		}
+		UAM_ASSERT(app.pending_chat_save_at_by_chat_id.contains(chat.id));
+		std::string error;
+		UAM_ASSERT(uam::SteerAcpPrompt(app, chat.id, "Steer during a save", {}, {}, false, &error));
+		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+		while (session.pending_request_methods.empty() && std::chrono::steady_clock::now() < deadline)
+		{
+			uam::FlushPendingChatSaves(app);
+			// Judged by when the next save is due, so a busy machine can't fail or pass this by its speed.
+			if (const auto due = app.pending_chat_save_at_by_chat_id.find(chat.id); due != app.pending_chat_save_at_by_chat_id.end())
+				UAM_ASSERT(due->second <= uam::GetAppTimeSeconds() + 0.5);
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		UAM_ASSERT_EQ(session.pending_request_methods.size(), std::size_t{1});
+		UAM_ASSERT_EQ(chat.messages.back().content, std::string("Steer during a save"));
+		UAM_ASSERT(!chat.messages.back().acp_prompt_not_sent);
+	}
+}
+
 UAM_TEST(AcpNativeSteerAdmissionSurvivesContinuousParentOutput)
 {
 	PromptFixture fixture;

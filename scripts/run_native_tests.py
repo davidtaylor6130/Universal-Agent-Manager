@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -63,6 +64,32 @@ def temp_leftovers(folders):
         return set()
 
 
+def remove_unfinished_spool(folder):
+    """Remove the folder of a helper that a case stopped while it was starting or finishing; True when it is gone.
+
+    Only its lock file was missing or unfinished, so the test program leaves it alone. Any other content is a leak."""
+    if not re.fullmatch(r'uam-runner-spool-[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', folder.name):
+        return False
+    try:
+        if {entry.name for entry in folder.iterdir()} <= {'.owner-lock.pending'}:
+            (folder / '.owner-lock.pending').unlink(missing_ok=True)
+            folder.rmdir()
+            print(f'Removed the empty folder of a helper stopped while starting or finishing: {folder}')
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def describe_leftover(folder):
+    """The folder and up to 20 names in it, which tell what left it."""
+    try:
+        names = sorted(entry.name for entry in folder.iterdir())
+    except OSError as error:
+        return f'    {folder}: {error}'
+    return f'    {folder}: {", ".join(names[:20]) or "empty"}{f" and {len(names) - 20} more" if len(names) > 20 else ""}'
+
+
 def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=None, serial=frozenset(), shard=(1, 1), flaky_report=None):
     environment = os.environ.copy()
     if sys.platform == 'darwin':
@@ -100,12 +127,13 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
     def execute(batch):
         # A case may log damaged provider output, which is not valid text.
         return subprocess.run([str(binary), *batch], stdout=subprocess.PIPE,
-                              stderr=subprocess.STDOUT, text=True, errors='backslashreplace', timeout=600,
+                              stderr=subprocess.STDOUT, text=True, errors='backslashreplace', timeout=900,
                               cwd=workdir, env=environment)
 
-    # Small batches balance slow process/timeout fixtures without one process per tiny assertion. Cases with
+    # Small batches balance slow process/timeout fixtures without one process per tiny assertion, and keep every batch
+    # inside its fifteen minutes: some cases start hundreds of Git processes and take minutes on GitHub's Intel Macs. Cases with
     # tight wall-clock budgets then run one at a time, each in a fresh process with nothing else running.
-    phases = [([name for name in selected if name not in serial], jobs, 32),
+    phases = [([name for name in selected if name not in serial], jobs, 4),
               ([name for name in selected if name in serial], 1, 1)]
     for phase_names, workers, size in phases:
         batches = [phase_names[index:index + size] for index in range(0, len(phase_names), size)]
@@ -191,9 +219,9 @@ def run_tests(binary, jobs, requested=(), retry_failed_once=False, quarantine=No
             if name in quarantine:
                 print(f'QUARANTINED: {name} ({quarantine[name]})')
         failed = any(name not in quarantine for name in still_failing) or (failed and not still_failing)
-    leftovers = sorted(temp_leftovers(folders) - existing)
+    leftovers = sorted(path for path in temp_leftovers(folders) - existing if not remove_unfinished_spool(path))
     if leftovers:
-        print(f'Native cases left {len(leftovers)} temporary folder(s) behind (#751):', *(f'    {path}' for path in leftovers), sep='\n', file=sys.stderr)
+        print(f'Native cases left {len(leftovers)} temporary folder(s) behind (#751):', *map(describe_leftover, leftovers), sep='\n', file=sys.stderr)
         failed = True
     if retried_passes or flaky_exits:
         report_flaky([name for name in selected if name in retried_passes] + flaky_exits, first_failures, quarantine or {}, flaky_report)

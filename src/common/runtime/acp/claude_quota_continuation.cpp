@@ -10,6 +10,8 @@
 #include "app/execution_routing_integration.h"
 #include "app/goal_service.h"
 #include "app/provider_resolution_service.h"
+#include "app/vcs_commit_service.h"
+#include "app/worktree_launch_preparation_service.h"
 #include "common/chat/chat_repository.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/provider_availability.h"
@@ -53,12 +55,13 @@ namespace uam::acp_detail
 		/// A goal's own worker and review turns have no user message to continue from, so the goal keeps the reset time and
 		/// the stalled-loop resume starts its next turn then. The refused turn was the limit's doing, not a stall of the goal.
 		/// </summary>
-		void HoldGoalUntilReset(AppState& app, const AcpSessionState& session, const ChatSession& chat, int64_t reset_s)
+		void HoldGoalUntilReset(AppState& app, AcpSessionState& session, const ChatSession& chat, int64_t reset_s)
 		{
 			const ChatSession* owner = GoalOwner(app, chat);
 			Goal* goal = owner == nullptr ? nullptr : GoalService::FindActiveGoal(app, owner->id);
 			if (goal == nullptr || GoalService::IsProviderManaged(*goal) || session.goal_command_revision != owner->goal_command_revision) return;
 			goal->limit_resets_at_epoch_s = reset_s;
+			session.goal_limit_turn_serial = session.turn_serial;
 			goal->last_diagnostic = "Waiting for Claude's five-hour limit to reset.";
 			if (goal->unreviewed_resume_count > 0) --goal->unreviewed_resume_count;
 		}
@@ -91,7 +94,7 @@ namespace uam::acp_detail
 			return !app.managed_initial_shutdown && !AcpStopInProgress(app, chat.id) && !chat.side_cleanup_requested &&
 			    !chat.acp_queue_held && !chat.acp_queue_storage_error &&
 			    !chat.remote_turn_reconnect_pending && !chat.remote_stop_cleanup_pending && !chat.remote_restart_pending &&
-			    !app.worktree_operation_chat_ids.contains(chat.id) &&
+			    (!app.worktree_operation_chat_ids.contains(chat.id) || (session && OwnTurnCheckpointPreflightRunning(app, *session))) &&
 			    (!session || (session->provider_id == chat.provider_id && session->transport_ownership_error.empty() &&
 			     (!session->running || (session->session_id == chat.native_session_id && session->process_execution_host_id == chat.execution_host_id)) &&
 			     !AcpSessionHasPendingCancel(*session) && !AcpSessionIsWaitingForInput(*session) &&
@@ -187,9 +190,11 @@ namespace uam::acp_detail
 				    CaptureGoalPromptReceiptScope(app, absent, *chat) == scope.goal_scope) &&
 				    LocalSessionReceiptOwnership(app, absent, *chat) == scope.runtime_scope;
 			}
+			// A chat in its own worktree does not launch before this very save, which its launch reports as a wait without a cancellation.
+			const bool waits_for_this_save = scope.processing && !session->running && session->worktree_launch_pending && !session->worktree_launch_cancellation;
 			return (!session->running || (session->session_ready &&
 			    (chat->execution_host_id == execution_hosts::kLocalHostId || ValidateAcpRestartOwnership(app, *session, *chat, nullptr)))) &&
-			    session->prompt_request_id == 0 && session->worktree_launch_pending == scope.worktree_pending &&
+			    session->prompt_request_id == 0 && (session->worktree_launch_pending == scope.worktree_pending || waits_for_this_save) &&
 			    session->worktree_launch_cancellation == scope.worktree_cancellation &&
 			    (!scope.worktree_cancellation || !scope.worktree_cancellation->stop_requested()) &&
 			    session->reconnect_pending == scope.reconnect_pending && session->pending_local_launch == scope.launch &&
@@ -199,19 +204,29 @@ namespace uam::acp_detail
 			    session->remote_runner_protocol_version == scope.protocol &&
 			    (!chat->small_model_mode || CaptureGoalPromptReceiptScope(app, *session, *chat) == scope.goal_scope) &&
 			    (!scope.input || (session->turn_user_message_index == scope.user_index && scope.user_index >= 0 &&
-			     scope.user_index < static_cast<int>(chat->messages.size()) && chat->messages[scope.user_index] == *scope.input)) &&
+			     scope.user_index < static_cast<int>(chat->messages.size()) && SameUnsentMessage(chat->messages[scope.user_index], *scope.input))) &&
 			    (!scope.processing || (session->claude_quota_delivery_id == scope.owner.id && ValidateClaudeQuotaDelivery(app, *session, *chat))) &&
 			    !session->pending_prompt_delivery && !AcpSessionHasPendingRuntimeRequest(*session) &&
 			    LocalSessionReceiptOwnership(app, *session, *chat) == scope.runtime_scope;
 		}
 
-		void HoldQuotaPublication(AppState& app, const QuotaPublication& scope)
+		/// <summary>Ends the wait without a continuation. The chat says why, because it is not tried again.</summary>
+		void HoldQuotaContinuation(AppState& app, ChatSession& chat, const std::string& reason = {})
+		{
+			const bool already_held = std::exchange(chat.claude_quota_continuation.state, "held") == "held";
+			// A specific reason needs a session to carry it; without one the snapshot gives the general reason.
+			AcpSessionState* session = reason.empty() ? FindAcpSessionForChat(app, chat.id) : &EnsureAcpSessionForChat(app, chat);
+			if (session != nullptr && (!already_held || !reason.empty()))
+				session->last_error = strings::NonEmptyOrFallback(reason, kClaudeQuotaHeldReason);
+			ScheduleChatSave(app, chat, 0.0);
+		}
+
+		void HoldQuotaPublication(AppState& app, const QuotaPublication& scope, const std::string& reason = {})
 		{
 			auto* chat = ChatDomainService().FindChatById(app, scope.id);
 			if (!chat || app.data_root != scope.root || chat->metadata_incarnation != scope.incarnation ||
 			    chat->claude_quota_continuation != scope.owner) return;
-			chat->claude_quota_continuation.state = "held";
-			ScheduleChatSave(app, *chat, 0.0);
+			HoldQuotaContinuation(app, *chat, reason);
 		}
 
 		bool CanStageQuotaPublication(const AppState& app, const ChatSession& chat, const AcpSessionState* session)
@@ -237,15 +252,16 @@ namespace uam::acp_detail
 				// Even a root/metadata replacement must retire this exact unattempted runtime input;
 				// it must not rebase itself onto the next save once the failed task leaves the map.
 				auto* session = FindAcpSessionForChat(app, scope->id);
+				std::string reason;
 				if (scope->processing && session == scope->session && session->turn_serial == scope->serial &&
 				    session->prompt_request_id == 0 && session->queued_prompt == scope->prompt &&
 				    session->claude_quota_delivery_id == scope->owner.id)
 				{
-					session->last_error = "Native quota continuation lost its owned settlement receipt.";
+					reason = session->last_error = "Native quota continuation lost its owned settlement receipt.";
 					session->goal_resume_suppressed = true;
 					CompletePromptTurn(*session, kAcpLifecycleError);
 				}
-				HoldQuotaPublication(app, *scope);
+				HoldQuotaPublication(app, *scope, reason);
 			};
 			// This owns the newly admitted continuation, so a failed full save rejects that exact unsent turn.
 			if (BeginDurableAdmission(app, chat, owned, complete, DurableAdmissionFailurePurpose::Prompt) != DurableAdmissionState::Pending)
@@ -260,6 +276,9 @@ namespace uam::acp_detail
 			const auto root = app.data_root;
 			const auto claimed = chat.claude_quota_continuation;
 			bool sent = false;
+			std::string error;
+			const auto* before = FindAcpSessionForChat(app, id);
+			const std::string previous_error = before ? before->last_error : std::string{};
 			{
 				struct DispatchScope
 				{
@@ -268,16 +287,25 @@ namespace uam::acp_detail
 					~DispatchScope() { value = std::move(previous); }
 				} dispatch_scope{app.claude_quota_dispatch_id, app.claude_quota_dispatch_id};
 				app.claude_quota_dispatch_id = owner_id;
-				std::string error;
 				sent = StartClaudeQuotaContinuation(app, chat, &error);
 			}
 			auto* current = ChatDomainService().FindChatById(app, id);
 			if (!current || app.data_root != root || current->metadata_incarnation != incarnation ||
 			    current->claude_quota_continuation != claimed || current->native_session_id != claimed.native_session_id ||
 			    current->claude_quota_continuation.state != "claimed") return;
-			current->claude_quota_continuation.state = sent ? "continued" : "held";
-			if (sent) current->claude_quota_continuation.context = ClaudeQuotaContext(app, *current);
 			auto* native = FindAcpSessionForChat(app, id);
+			if (sent)
+			{
+				current->claude_quota_continuation.state = "continued";
+				current->claude_quota_continuation.context = ClaudeQuotaContext(app, *current);
+			}
+			else
+			{
+				// Some refusals are recorded only on the session.
+				if (error.empty() && native && native->last_error != previous_error) error = native->last_error;
+				HoldQuotaContinuation(app, *current, error);
+				native = FindAcpSessionForChat(app, id);
+			}
 			if (sent && native && HasPendingAcpColdLaunch(*native))
 				BindPendingAcpColdLaunch(app, *native, *current, true); // Settlement and cold authority share a full receipt.
 			else if (staged && CanStageQuotaPublication(app, *current, native))
@@ -286,8 +314,7 @@ namespace uam::acp_detail
 				{
 					native->last_error = "Quota launch configuration changed before settlement.";
 					CompletePromptTurn(*native, kAcpLifecycleError);
-					current->claude_quota_continuation.state = "held";
-					ScheduleChatSave(app, *current, 0.0);
+					HoldQuotaContinuation(app, *current, native->last_error);
 				}
 				else StageQuotaSettlement(app, *current);
 			}
@@ -318,7 +345,8 @@ namespace uam::acp_detail
 	{
 		if (chat.claude_quota_continuation.state == "waiting") return chat.claude_quota_continuation.resets_at_epoch_s;
 		// A goal waits only while the refused turn is the last thing that happened and its loop may still continue.
-		if (session == nullptr || !session->running || session->processing || session->goal_resume_suppressed || session->lifecycle_state != kAcpLifecycleError) return 0;
+		if (session == nullptr || !session->running || session->processing || session->goal_resume_suppressed || session->lifecycle_state != kAcpLifecycleError ||
+		    session->goal_limit_turn_serial != session->turn_serial) return 0;
 		const ChatSession* owner = GoalOwner(app, chat);
 		if (owner == nullptr) return 0;
 		for (const Goal& goal : owner->goals)
@@ -448,18 +476,22 @@ namespace uam::acp_detail
 		    owner.native_session_id == ResolvedAcpResumeIdForChat(app, chat);
 	}
 
+	/// <summary>Marks the wait as over in memory. The chat then shows what its session really does, and the refused turn's error.</summary>
+	static void EndClaudeQuotaWait(ChatSession& chat, AcpSessionState* session)
+	{
+		chat.claude_quota_continuation.state = "cancelled";
+		if (session == nullptr) return;
+		session->claude_quota_reset_epoch_s = 0;
+		session->claude_quota_evidence_turn_serial = 0;
+		if (session->lifecycle_state == "waiting_quota" || session->lifecycle_state == "quota_held")
+			session->lifecycle_state = session->running && session->session_ready ? kAcpLifecycleReady : kAcpLifecycleStopped;
+	}
+
 	bool CancelClaudeQuotaWait(AppState& app, ChatSession& chat)
 	{
-		ClaudeQuotaContinuation& owner = chat.claude_quota_continuation;
-		if (owner.state == "cancelled")
-			return SaveChatQuietly(app, chat);
+		const ClaudeQuotaContinuation& owner = chat.claude_quota_continuation;
 		if (owner.id.empty() || owner.state == "completed") return true;
-		owner.state = "cancelled";
-		if (AcpSessionState* session = FindAcpSessionForChat(app, chat.id))
-		{
-			session->claude_quota_reset_epoch_s = 0;
-			session->claude_quota_evidence_turn_serial = 0;
-		}
+		EndClaudeQuotaWait(chat, FindAcpSessionForChat(app, chat.id));
 		// Keep the in-memory tombstone on save failure; no wake is allowed while persistence is retried.
 		return SaveChatQuietly(app, chat);
 	}
@@ -482,12 +514,7 @@ namespace uam::acp_detail
 		    !app.claude_quota_dispatch_id.empty()) return CancelClaudeQuotaWait(app, chat);
 		// Local, ordinary v3 and separately goal-owned remote admission stage full input before dispatch.
 		// This tombstone stops the in-memory scheduler; the subsequent full receipt makes it durable.
-		chat.claude_quota_continuation.state = "cancelled";
-		if (session != nullptr)
-		{
-			session->claude_quota_reset_epoch_s = 0;
-			session->claude_quota_evidence_turn_serial = 0;
-		}
+		EndClaudeQuotaWait(chat, session);
 		ScheduleChatSave(app, chat, 0.0);
 		return true;
 	}
@@ -507,7 +534,7 @@ namespace uam::acp_detail
 				(void)ChatDomainService().ConsumeBranchPreparation(app, task->preparation->identity.chat_id, task->preparation->ownership);
 				if (chat != nullptr && chat->claude_quota_continuation.id == task->owner_id && chat->claude_quota_continuation.state == "waiting")
 				{
-					chat->claude_quota_continuation.state = "held";
+					HoldQuotaContinuation(app, *chat, *task->loaded ? std::string{} : "UAM could not read this chat's history to continue it after Claude's five-hour limit. Send a message to continue.");
 					(void)SaveChatQuietly(app, *chat);
 					changed = true;
 				}
@@ -560,18 +587,58 @@ namespace uam::acp_detail
 			}
 			const AcpSessionState* session = FindAcpSessionForChat(app, id);
 			if (app.pending_chat_save_at_by_chat_id.contains(id) || !QuotaRuntimeAvailable(app, *chat, session)) continue;
-			if (chat->execution_host_id == execution_hosts::kLocalHostId)
-			{
-				const std::unordered_map<std::string, CliProviderVersionState>::const_iterator version = app.runtime_cli_versions_by_provider_id.find("claude-cli");
-				if (version == app.runtime_cli_versions_by_provider_id.end() || !version->second.checked ||
-				    !version->second.supported || !version->second.check_error.empty()) continue;
-			}
 			if (AcpStopInProgress(app, id) || (session != nullptr && (session->processing || !session->queued_prompt.empty() ||
 			    AcpSessionHasPendingRuntimeRequest(*session) || AcpSessionIsWaitingForInput(*session) ||
 			    session->remote_stop_pending || session->remote_stop_unconfirmed ||
 			    !session->claude_live_background_task_ids.empty() || session->claude_self_started_turn || session->queue_held ||
 			    (session->running && (!session->session_ready || session->session_id != owner.native_session_id))))) continue;
 			if (chat->remote_turn_reconnect_pending || chat->remote_stop_cleanup_pending || chat->remote_restart_pending || chat->acp_queue_held) continue;
+			// Checked first: a provider that is switched off is skipped by the version check, so its answer would never come.
+			if (!provider_availability::IsEnabled(app.settings, chat->provider_id, chat->execution_host_id))
+			{
+				HoldQuotaContinuation(app, *chat, provider_availability::DisabledReason());
+				changed = true;
+				continue;
+			}
+			if (chat->execution_host_id == execution_hosts::kLocalHostId)
+			{
+				const std::unordered_map<std::string, CliProviderVersionState>::const_iterator version = app.runtime_cli_versions_by_provider_id.find("claude-cli");
+				if (version == app.runtime_cli_versions_by_provider_id.end() || !version->second.checked) continue;
+				if (!version->second.supported || !version->second.check_error.empty())
+				{
+					if (app.runtime_cli_version_check_task.running || !app.runtime_cli_version_check_queue.empty()) continue; // A newer answer may be on its way.
+					// A check that failed says nothing about the CLI, so the chat continues with the version unknown, like any local launch.
+					if (version->second.check_error.empty())
+					{
+						HoldQuotaContinuation(app, *chat, version->second.message);
+						changed = true;
+						continue;
+					}
+				}
+			}
+			// A claim is made only once, so "not ready yet" keeps the wait. After a restart the baseline is read again, and an
+			// SSH worktree is checked again before any turn, also when its provider is still running.
+			std::string error;
+			bool failed = false;
+			if (session == nullptr || !session->running)
+			{
+				const ChatBaselineReadiness baseline = PrepareChatRepositoryBaseline(app, *chat, &error);
+				if (baseline == ChatBaselineReadiness::Pending) continue;
+				failed = baseline == ChatBaselineReadiness::Failed;
+			}
+			if (!failed && paths::IsGitWorktreeIsolated(*chat))
+			{
+				const WorktreeLaunchPreparationResult workspace = PrepareWorktreeForLaunch(app, *chat);
+				if (workspace.state == WorktreeLaunchPreparationState::Pending) continue;
+				failed = workspace.state == WorktreeLaunchPreparationState::Failed;
+				error = workspace.error;
+			}
+			if (failed)
+			{
+				HoldQuotaContinuation(app, *chat, error);
+				changed = true;
+				continue;
+			}
 			const bool staged = CanStageQuotaPublication(app, *chat, session);
 			const std::string owner_id = owner.id;
 			chat->claude_quota_continuation.state = "claimed";

@@ -11,6 +11,8 @@
 #include "app/chat_domain_service.h"
 #include "app/computer_use_service.h"
 #include "app/git_worktree_service.h"
+#include "app/managed_subagent_control_service.h"
+#include "app/vcs_commit_service.h"
 #include "app/vcs_provider.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/persistence_coordinator.h"
@@ -30,6 +32,7 @@
 #include "common/paths/app_paths.h"
 #include "common/paths/workspace_root.h"
 #include "common/provider/custom_acp_chat.h"
+#include "common/provider/excluded_provider_data.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/provider_runtime.h"
 #include "app/execution_routing_integration.h"
@@ -75,6 +78,8 @@ namespace
 	struct DeletionLookup
 	{
 		std::unordered_map<std::string, const ChatSession*> chats_by_id;
+		/// Finished sub-agents' transcripts. They are not in the chat list and only go together with their root chat.
+		std::unordered_map<std::string, const ChatSession*> archived_agents_by_id;
 		std::unordered_map<std::string, std::vector<std::string>> dependents_by_owner;
 		std::unordered_map<std::string, std::vector<const ChatSession*>> chats_by_folder;
 		std::unordered_set<std::string> folder_ids;
@@ -230,6 +235,14 @@ namespace
 		return roots;
 	}
 
+	/// <summary>A chat, or a finished sub-agent's transcript that is deleted with its root chat.</summary>
+	const ChatSession* FindDeletionTarget(const DeletionLookup& lookup, const std::string& id)
+	{
+		for (const std::unordered_map<std::string, const ChatSession*>* chats : {&lookup.chats_by_id, &lookup.archived_agents_by_id})
+			if (const auto found = chats->find(id); found != chats->end()) return found->second;
+		return nullptr;
+	}
+
 	DeletionLookup BuildDeletionLookup(const uam::AppState& app)
 	{
 		DeletionLookup lookup;
@@ -243,13 +256,23 @@ namespace
 			const std::string parent = uam::strings::Trim(chat.temporary_parent_chat_id);
 			if (!parent.empty() && parent != owner) lookup.dependents_by_owner[parent].push_back(chat.id);
 		}
+		if (app.hidden_agent_chat_ownership.data_root == app.data_root)
+			for (const ChatSession& chat : app.hidden_agent_chat_ownership.chats)
+			{
+				if (lookup.chats_by_id.contains(chat.id) || uam::excluded_provider_data::IsExcluded(chat.provider_id)) continue;
+				lookup.archived_agents_by_id.emplace(chat.id, &chat);
+				// The link saved in the transcript names its root once the run's own record is gone.
+				const auto root = lookup.chats_by_id.find(chat.managed_root_chat_id);
+				if (root != lookup.chats_by_id.end() && uam::ManagedSubagentControlService::SavedRootLinkMatches(*root->second, chat))
+					lookup.dependents_by_owner[root->first].push_back(chat.id);
+			}
 		for (const AgentRun& run : app.agent_runs)
 		{
 			if (!IsTerminalAgentRun(run)) lookup.active_runs.push_back(&run);
 			const std::string owner = uam::strings::Trim(run.root_chat_id);
-			const std::unordered_map<std::string, const ChatSession*>::const_iterator transcript = lookup.chats_by_id.find(uam::strings::Trim(run.transcript_chat_id));
-			if (!owner.empty() && transcript != lookup.chats_by_id.end() && uam::strings::TrimmedEquals(transcript->second->agent_run_id, run.id))
-				lookup.dependents_by_owner[owner].push_back(transcript->second->id);
+			const ChatSession* transcript = FindDeletionTarget(lookup, uam::strings::Trim(run.transcript_chat_id));
+			if (!owner.empty() && transcript != nullptr && uam::strings::TrimmedEquals(transcript->agent_run_id, run.id))
+				lookup.dependents_by_owner[owner].push_back(transcript->id);
 		}
 		for (const ChatFolder& folder : app.folders) lookup.folder_ids.insert(uam::strings::Trim(folder.id));
 		lookup.unconfirmed_roots = UnconfirmedInitialRoots(app);
@@ -338,7 +361,7 @@ namespace
 		ExpandDependentChatIds(lookup, target_chat_ids, selection.ids);
 		selection.chats.reserve(target_chat_ids.size());
 		for (const std::string& id : target_chat_ids)
-			if (const ChatSession* chat = FindChat(lookup, id)) selection.chats.push_back(chat);
+			if (const ChatSession* chat = FindDeletionTarget(lookup, id)) selection.chats.push_back(chat);
 		return selection;
 	}
 
@@ -949,6 +972,8 @@ namespace
 			if (const ChatSession& chat = std::as_const(app.chats)[index]; !chat.messages.empty() && deleted_ids.contains(chat.id))
 				released.push_back(std::move(app.chats[index].messages));
 		app.chats.erase_if([&deleted_ids](const ChatSession& chat) { return deleted_ids.contains(chat.id); });
+		if (app.hidden_agent_chat_ownership.data_root == app.data_root)
+			std::erase_if(app.hidden_agent_chat_ownership.chats, [&deleted_ids](const ChatSession& chat) { return deleted_ids.contains(chat.id); });
 		ChatBranching::Normalize(app.chats);
 		std::vector<uam::RelinkedChatSave> relinked;
 		for (std::size_t index = 0; index < app.chats.size(); ++index)
@@ -1053,6 +1078,7 @@ namespace
 		};
 		for (const std::string& id : intent.chat_ids)
 		{
+			uam::DeleteChatRepositoryBaseline(app, id);
 			const ChatStorageDeleteResult result = ChatRepository::DeleteChatStorageFiles(app.data_root, id, storage_reason);
 			if (!result.Failed()) continue;
 			std::error_code reason;
@@ -2741,9 +2767,14 @@ namespace
 		bool remote_stop_started = false;
 		for (const ChatSession* chat : deleted.chats)
 		{
+			if (uam::VcsWorkingCopyBeingSwitched(app, *chat))
+			{
+				app.status_line = "Wait for the chat worktree operation to finish.";
+				return false;
+			}
 			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
 			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.IdleBesidesSwitches())
 			{
 				app.status_line = "Wait for the workspace operation to finish.";
 				return false;
@@ -2774,6 +2805,7 @@ namespace
 			const std::string id = uam::strings::Trim(requested_id);
 			if (!id.empty() && deleted.ids.insert(id).second) target_chat_ids.push_back(id);
 		}
+		const std::size_t requested_count = target_chat_ids.size();
 		ExpandDependentChatIds(lookup, target_chat_ids, deleted.ids);
 		if (target_chat_ids.empty())
 		{
@@ -2790,9 +2822,10 @@ namespace
 			app.status_line = "Wait for the selected managed agent run to finish or cancel it first.";
 			return false;
 		}
-		for (const std::string& id : target_chat_ids)
+		for (std::size_t index = 0; index < target_chat_ids.size(); ++index)
 		{
-			const ChatSession* chat = FindChat(lookup, id);
+			const std::string& id = target_chat_ids[index];
+			const ChatSession* chat = index < requested_count ? FindChat(lookup, id) : FindDeletionTarget(lookup, id);
 			if (chat == nullptr)
 			{
 				app.status_line = "A selected chat no longer exists.";
@@ -2801,7 +2834,7 @@ namespace
 			deleted.chats.push_back(chat);
 			CancelWorktreeLaunchPreparation(app, id);
 			CancelGitPortRequest(app, id);
-			if (app.worktree_operation_chat_ids.contains(id))
+			if (app.worktree_operation_chat_ids.contains(id) || uam::VcsWorkingCopyBeingSwitched(app, *chat))
 			{
 				app.status_line = "Wait for the chat worktree operation to finish.";
 				return false;
@@ -2829,7 +2862,7 @@ namespace
 			}
 			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
 			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.IdleBesidesSwitches())
 			{
 				app.status_line = "Wait for the workspace operation to finish.";
 				return false;
@@ -2851,7 +2884,15 @@ namespace
 		task.snapshot.settings = app.settings;
 		task.snapshot.provider_profiles = app.provider_profiles;
 		task.snapshot.folders = app.folders;
-		task.snapshot.chats = TakeDeletedChats(app, task.deleted_ids);
+		std::vector<ChatSession> deleted = TakeDeletedChats(app, task.deleted_ids);
+		if (app.hidden_agent_chat_ownership.data_root == app.data_root)
+			for (const ChatSession& chat : app.hidden_agent_chat_ownership.chats)
+				if (task.deleted_ids.contains(chat.id) && std::ranges::find(deleted, chat.id, &ChatSession::id) == deleted.end())
+				{
+					CaptureDeletionChatLocation(app, deleted.emplace_back(chat));
+					task.archived_agent_ids.insert(chat.id);
+				}
+		task.snapshot.chats = std::move(deleted);
 		task.ownership = CaptureDeletionOwnership(app, task.deleted_ids, task.folder_ids);
 	}
 
@@ -3114,6 +3155,16 @@ bool uam::StageWorkspaceDeletion(WorkspaceDeletionTask& task)
 		if (!intent.ownership_finalized) RetainUnresolvedNativeSessions(task.snapshot, task.snapshot.chats, task.retained_native_owners, task.retained_native_keys, native_stores_by_directory);
 		return true;
 	}
+	// UAM keeps only the session and place of a finished sub-agent in memory; its file holds the rest of its record.
+	for (ChatSession& chat : task.snapshot.chats.EditAll())
+	{
+		if (!task.archived_agent_ids.contains(chat.id)) continue;
+		std::optional<ChatSession> saved = ChatRepository::LoadLocalChatSummaryReadOnly(task.snapshot.data_root, chat.id);
+		if (!saved) continue;
+		saved->native_session_id = chat.native_session_id;
+		saved->workspace_directory = chat.workspace_directory;
+		chat = std::move(*saved);
+	}
 	ResolveDeletionOwnership(task);
 	if (!BeginDeletionTransaction(task.snapshot, task.snapshot.chats, task.folder_ids, task.retained_native_keys, task.retained_native_owners))
 	{
@@ -3240,7 +3291,6 @@ bool uam::PersistCommittedDeletion(WorkspaceDeletionTask& task)
 	else task.relinked_saves.clear();
 	if (!task.relinked_saves.empty()) return false;
 	task.metadata_persisted = true;
-	for (const std::string& id : task.deleted_ids) DeleteChatRepositoryBaseline(task.snapshot, id);
 	// Cleanup staging can resolve a chat's workspace through its folder, which the snapshot still holds.
 	if (failures.empty()) (void)StageDeletedChatContexts(task.snapshot, task.snapshot.chats, task.context_in_use_ids, task.kept_attachments, failures);
 	for (ChatSession& chat : task.snapshot.chats.EditAll())
@@ -3387,6 +3437,13 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 	if (directory_changed && HasOtherWorkspaceOwner(app, input, target_folder_id))
 	{
 		app.status_line = "A workspace folder already exists for this directory on the selected computer.";
+		return false;
+	}
+	// Remapping either way would give the files a switch is replacing another user, or none.
+	if (directory_changed && (uam::VcsFolderBeingSwitched(app, original.execution_host_id, uam::paths::PathFromUtf8(original.directory)) ||
+	                          uam::VcsFolderBeingSwitched(app, input.execution_host_id, uam::paths::PathFromUtf8(input.directory))))
+	{
+		app.status_line = "A branch switch is running in this directory. Wait for it to finish, or cancel it, before changing the folder.";
 		return false;
 	}
 	if (directory_changed && FolderHasRunningChat(app, target_folder_id))

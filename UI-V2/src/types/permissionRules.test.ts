@@ -37,6 +37,24 @@ describe('permission rules', () => {
     expect(permissionRuleError({ action: 'deny', tool: 'command', pattern: 'rm', workspace: 'C:\\work' })).toBe('')
   })
 
+  it('reads quotes and escapes like the native check', () => {
+    const error = (pattern: string, action: 'allow' | 'deny' = 'deny') => permissionRuleError({ action, tool: 'command', pattern })
+    for (const pattern of ['git commit -m "a;b"', 'rg "foo|bar" **', 'echo "a > b"', 'echo "it\'s (ok)"', 'echo "a\\"; b"', "echo 'a\"; b'", 'echo a\\;b', 'echo "$X; b"', 'echo "\\$(x)"', 'echo "\\`"', 'echo ${X;-y}']) {
+      expect(error(pattern), pattern).toBe('')
+      expect(error(pattern, 'allow'), pattern).toBe('')
+      expect(agentCommandListError([pattern], false), pattern).toBe('')
+    }
+    for (const pattern of ['echo "a', "echo 'a", 'echo "a\\"', `echo "a" 'b`, 'echo "a\' b']) expect(error(pattern), pattern).toBe('Close every quote in the pattern.')
+    for (const pattern of ['echo "a";b', 'echo "$(rm)"', 'echo "`rm`"', 'echo a\\\\;b', `echo "it's" ; echo "it's"`, 'echo "a" > b', '\\']) expect(error(pattern), pattern).toContain('A pattern is one command')
+    // The program name is what the quotes hold.
+    expect(error('n\\pm test', 'allow')).toBe('')
+    for (const pattern of ['"my tool/run"', '"**" test']) expect(error(pattern, 'allow'), pattern).toBe('An allow pattern must start with a program name.')
+    expect(error('"@team" x')).toBe('')
+    // Native counts bytes.
+    expect(error('é'.repeat(256))).toBe('')
+    expect(error('é'.repeat(257))).toContain('at most 512')
+  })
+
   it('accepts only whole known command groups', () => {
     for (const action of ['allow', 'deny'] as const) expect(permissionRuleError({ action, tool: 'command', pattern: '@svn-write' })).toBe('')
     for (const pattern of ['@git', '@git-write push']) expect(permissionRuleError({ action: 'deny', tool: 'command', pattern })).toContain('Unknown command group.')

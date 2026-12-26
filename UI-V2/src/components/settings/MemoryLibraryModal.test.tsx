@@ -273,6 +273,28 @@ describe('MemoryLibraryModal all memory scope', () => {
     host.remove()
   })
 
+  it('takes no typing while a memory saves, so nothing typed is thrown away, and keeps the text when it fails', async () => {
+    let finish!: (ok: boolean) => void
+    const createMemoryEntry = vi.fn(() => new Promise<boolean>((resolve) => { finish = resolve }))
+    const { host, root } = renderModal({ createMemoryEntry })
+    clickButton(document.body, 'New memory')
+    const title = document.getElementById('memory-draft-title') as HTMLInputElement
+    const memory = document.getElementById('memory-draft-memory') as HTMLTextAreaElement
+    changeInput(title, 'Remember this')
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')?.set?.call(memory, 'All of it')
+      memory.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    expect([title, memory].map((field) => field.matches(':disabled'))).toEqual([false, false])
+    clickButton(document.body, 'Save memory')
+    expect([title, memory].map((field) => field.matches(':disabled'))).toEqual([true, true])
+    await act(async () => finish(false))
+    expect([title, memory].map((field) => field.matches(':disabled'))).toEqual([false, false])
+    expect([title.value, memory.value]).toEqual(['Remember this', 'All of it'])
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('dismisses nested UI before the library and preserves a dirty add draft', () => {
     const { host, root } = renderModal()
     const closeMemoryLibrary = useAppStore.getState().closeMemoryLibrary as ReturnType<typeof vi.fn>

@@ -19,6 +19,7 @@ import type { Provider } from '../../types/provider'
 import type { MemoryLevel } from '../../types/memory'
 import type { WindowsPowerShellPreference, CreateSessionOptions, VoiceInputMode, VcsStorageSettings, WorktreeCleanupAnswer, WorktreeCleanupQuestion, SvnMirrorPublishResult, SvnMirrorPullResult, SvnMirrorState, ChatFileChangeReceiptsResponse, McpServerConfiguration } from '../cpp/types'
 import type { CEFResponse } from '../../ipc/cefBridge'
+import { startSvnSwitch } from '../svnSwitches'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import {
@@ -1018,11 +1019,13 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         console.error('[UAM] createSession requires a workspace folder')
         return false
       }
-      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'svnBranch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
+      if (!isRecord(options) || Object.keys(options).some((key) => !['gitBaseBranch', 'svnBranch', 'onSvnSwitch', 'sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].includes(key))) return false
       const svnBranch = options.svnBranch
       // An SVN starting branch is a guarded switch of an explicitly chosen workspace's working copy, never a Git override.
       if (svnBranch !== undefined && (!isRecord(svnBranch) || typeof svnBranch.path !== 'string' || !svnBranch.path.startsWith('^/') || !isRecord(svnBranch.context) ||
         !isCefContext() || routingMode !== 'explicit' || !selectedFolder || !current.svnEnabled || options.gitBaseBranch !== undefined || options.sourceChatId !== undefined)) return false
+      const { onSvnSwitch, svnBranch: startingBranch } = options as CreateSessionOptions
+      const startingRevision = startingBranch?.context.revision ?? ''
       const hasWorktreeContext = ['sourceChatId', 'expectedWorkspaceDirectory', 'expectedExecutionHostId'].some((key) => options[key as keyof CreateSessionOptions] !== undefined)
       if (hasWorktreeContext) {
         const source = current.sessions.find((session) => session.id === options.sourceChatId)
@@ -1080,8 +1083,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           // Switch before the view mode applies: CLI View starts its terminal on mount, and a running terminal would both
           // refuse the switch and work in the working copy before it moved. Branch choice never blocks creation: the chat
           // exists either way, and a refused switch is reported.
-          const switched = await sendToCEF({ action: 'switchChatBranch', payload: { chatId, vcsType: 'svn', branch: svnBranch.path, svnContext: svnBranch.context }, requestId: createRequestId('new-chat-svn-branch') })
-          if (!switched.ok) reportAppFailure(`The new chat stayed on the working copy's current branch. ${switched.error || `It could not switch to ${svnBranch.path}.`}`, '')
+          const switching = startSvnSwitch(chatId, startingRevision, { branch: svnBranch.path, svnContext: svnBranch.context }, createRequestId('new-chat-svn-branch'))
+          onSvnSwitch?.(chatId)
+          const switched = await switching
+          if (!switched.ok) reportAppFailure(`The new chat was created, but not switched to ${svnBranch.path}. ${switched.error || 'Try again from its branch control.'}`, '')
         }
 		if (chatId) writeChatViewMode(chatId, viewMode)
         let appliedViewMode = viewMode === 'chat'
@@ -2761,6 +2766,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return memorySettingsWrites.overlay(projection)
     },
     setMemorySettings: memorySettingsWrites.save,
+    discardUnconfirmedMemorySettings: memorySettingsWrites.discardUnconfirmed,
 
     setUpdateSettings: async (settings: Partial<Pick<AppState, 'automaticProviderUpdates' | 'updateChecksEnabled' | 'updateLastCheckedAt' | 'dismissedUpdateVersions'>>): Promise<boolean> => {
       const previous = {
@@ -2863,12 +2869,13 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       set({ mcpServers: servers })
       if (!isCefContext()) return { ok: true }
 
-      const response = await sendToCEF({
+      const response = await sendToCEF<{ servers?: McpServerConfiguration[] }>({
         action: 'setMcpServers',
         payload: withSettingsScope({ servers }, scopeExecutionHostId),
         requestId: createRequestId('setMcpServers'),
       })
-      if (!response.ok) set(latestOptimisticRollback({ mcpServers: previous }, optimisticRevision))
+      // UAM tidies what it saves (such as a folder's trailing slash), so the saved servers replace the sent ones.
+      set(latestOptimisticRollback({ mcpServers: response.ok ? response.data?.servers ?? servers : previous }, optimisticRevision))
       return { ok: response.ok, error: response.error }
     },
 

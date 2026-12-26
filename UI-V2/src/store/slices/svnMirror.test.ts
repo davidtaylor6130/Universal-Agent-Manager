@@ -12,7 +12,7 @@ describe('SVN through Git bridge actions', () => {
   it('reads the mirror state and drops malformed commits', async () => {
     vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42,
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c', 3, ''] }, { subject: 'no id' }, 'junk'] } as never)
-    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42, rebaseRequired: false,
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toEqual({ ok: true, error: '', mirror: true, svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', branch: 'uam/chat-1', revision: 42, rebaseRequired: false, rebaseCommand: '',
       commits: [{ commit: 'a1', subject: 'Fix the parser', files: ['src/a.c'] }] })
     expect(sendToCEF).toHaveBeenLastCalledWith({ action: 'getSvnMirrorState', payload: { chatId: 'chat-1' } }, false)
   })
@@ -20,6 +20,14 @@ describe('SVN through Git bridge actions', () => {
   it('reads rebaseRequired and then lists no commits', async () => {
     vi.mocked(sendToCEF).mockResolvedValueOnce({ ok: true, mirror: true, svnPath: 'branches/feat', revision: 9, rebaseRequired: true, commits: [{ commit: 'a1', subject: 's', files: [] }] } as never)
     await expect(actions().getSvnMirrorState('chat-1')).resolves.toMatchObject({ ok: true, mirror: true, rebaseRequired: true, commits: [] })
+  })
+
+  it('reads the rebase command, and names the upstream when an older native side sends none', async () => {
+    const reply = { ok: true, mirror: true, svnPath: 'trunk', upstream: 'svn/trunk', revision: 9, rebaseRequired: true, commits: [] }
+    vi.mocked(sendToCEF).mockResolvedValueOnce({ ...reply, rebaseCommand: 'git rebase --onto svn/trunk 4f2a' } as never)
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toMatchObject({ rebaseCommand: 'git rebase --onto svn/trunk 4f2a' })
+    vi.mocked(sendToCEF).mockResolvedValueOnce(reply as never)
+    await expect(actions().getSvnMirrorState('chat-1')).resolves.toMatchObject({ rebaseCommand: 'git rebase svn/trunk' })
   })
 
   it('reports a refused state read as not in this mode, with native wording', async () => {

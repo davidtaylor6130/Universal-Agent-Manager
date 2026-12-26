@@ -18,6 +18,10 @@ namespace uam::cef
 	// default (Chrome turns it on only through a field trial), so UAM enables it in the Windows browser process.
 	inline constexpr const char* kNetworkServiceSandboxFeature = "NetworkServiceSandbox";
 
+	// Chromium feature that keeps a page in a sandboxed frame from taking keyboard focus until the person clicks or tabs into
+	// it. Off by default before Chromium 158, where an HTML view could take the cursor from the composer.
+	inline constexpr const char* kFrameFocusFeature = "BlockingFocusWithoutUserActivation";
+
 	// Adds a feature to a comma-separated Chromium feature list such as an --enable-features value, keeping existing entries.
 	// Returns the list unchanged when an entry already names the feature, with or without a "*" prefix or a trial/parameter suffix.
 	std::string AddFeatureToList(const std::string& feature_list, const std::string& feature);

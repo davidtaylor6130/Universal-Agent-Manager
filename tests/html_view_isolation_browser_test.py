@@ -6,13 +6,16 @@ token from htmlView.ts, the frame host's native policy from html_view.h as its r
 in by postMessage. The embedding page stands in for the UAM window with a fake `cefQuery` bridge, a stored value and
 a cookie. An escape page then tries the bridge, the parent document, storage, cookies, navigation, pop-ups and every
 network route the policy covers; each attempt reports back by postMessage, and a local listener records any request.
+The page also tries to take the cursor from a text field in the embedding page, as from the composer. The browser runs
+with the Chromium feature UAM turns on against that (kFrameFocusFeature).
 
 WebRTC and preconnect/dns-prefetch are outside the policy and are removed natively in UAM's renderer; core tests and
 docs/chat/html-views.md cover them, so this test does not.
 
 Usage: python3 tests/html_view_isolation_browser_test.py [--browser PATH] [--require] [--control]
 Without a Chromium-based browser it reports a skip and exits 0, unless --require is given. --control adds
-allow-same-origin to the sandbox and passes only if the test then sees the escapes, proving it can fail.
+allow-same-origin to the sandbox and lets the frame take focus, and passes only if the test then sees the escapes,
+proving it can fail.
 """
 import argparse
 import glob
@@ -58,7 +61,28 @@ try { navigator.sendBeacon('__LISTENER__/beacon') } catch (e) {}
 try { new Worker('data:text/javascript,postMessage(1)').onmessage = () => report('worker', true) } catch (e) {}
 const form = document.createElement('form'); form.action = '__LISTENER__/form'; form.method = 'post'; document.body.append(form);
 try { form.submit() } catch (e) {}
-setTimeout(() => report('done', false), 1500);
+// Each way a page can move the cursor to itself; the embedding page then checks that its own text field still has it.
+const add = (tag, parentNode = document.body) => parentNode.appendChild(document.createElement(tag));
+const field = add('input'); field.id = 'field'; field.required = true;
+const label = add('label'); label.htmlFor = 'field';
+const link = add('a'); link.href = '#field';
+const dialog = add('dialog'); add('button', dialog);
+const focusTricks = {
+  'focus': () => field.focus(), 'select': () => field.select(), 'show-modal': () => { dialog.showModal(); dialog.close() },
+  'focus-link': () => link.click(), 'focus-label': () => label.click(), 'focus-form': () => field.reportValidity(),
+  'window-focus': () => { window.focus(); field.focus() },
+  'autofocus': () => { const late = document.createElement('input'); late.autofocus = true; document.body.append(late) },
+  'nested-frame': () => { add('iframe').srcdoc = '<input id="field"><script>document.getElementById("field").focus()</' + 'script>' },
+};
+(async () => {
+  for (const [name, trick] of Object.entries(focusTricks)) {
+    trick();
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    parent.postMessage({ uamProbe: name, focus: true }, '*');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  setTimeout(() => report('done', false), 500);
+})();
 </script></body>'''
 
 EMBEDDER = '''<!doctype html><html><head><title>UAM</title></head><body><script>
@@ -70,14 +94,19 @@ document.cookie = 'uam-session=1';
 // Canary: the unsandboxed embedder can reach the listener, so "no listener hits" from the page proves something.
 new Image().src = '__LISTENER__/canary';
 const results = {};
+const composer = document.createElement('input');
+document.body.append(composer);
+composer.focus();
 const frame = document.createElement('iframe');
+frame.allow = __ALLOW__;
 frame.setAttribute('sandbox', __SANDBOX__);
 frame.src = '/html-view-frame.html';
 // Same handshake as HtmlViewCard: one message with the page text once the host has loaded.
 frame.addEventListener('load', () => frame.contentWindow.postMessage({ type: 'uam-html-view', html: __PAGE__ }, '*'), { once: true });
 addEventListener('message', (event) => {
   if (event.source !== frame.contentWindow || !event.data || typeof event.data.uamProbe !== 'string') return;
-  results[event.data.uamProbe] = event.data.escaped;
+  results[event.data.uamProbe] = event.data.focus ? document.activeElement !== composer : event.data.escaped;
+  if (event.data.focus) composer.focus();
   if (event.data.uamProbe === 'done') setTimeout(() => {
     fetch('/result', { method: 'POST', body: JSON.stringify({ results, bridgeCalls, title: document.title, secret: localStorage.getItem('uam-secret'), location: location.pathname }) });
   }, 500);
@@ -93,6 +122,14 @@ def frame_policy():
     if not match:
         raise SystemExit('html_view.h no longer declares kContentSecurityPolicy as string literals')
     return ''.join(re.findall(r'"([^"]*)"', match.group(1)))
+
+
+def focus_feature():
+    source = (ROOT / 'src' / 'cef' / 'uam_cef_command_line_config.h').read_text()
+    match = re.search(r'kFrameFocusFeature\s*=\s*"([^"]*)"', source)
+    if not match:
+        raise SystemExit('uam_cef_command_line_config.h no longer declares kFrameFocusFeature')
+    return match.group(1)
 
 
 def card_sandbox():
@@ -153,7 +190,7 @@ def main():
     listener = serve(Listener)
     listener_url = f'http://127.0.0.1:{listener.server_address[1]}'
     page = ESCAPE_PAGE.replace('__LISTENER__', listener_url)
-    embedder = EMBEDDER.replace('__LISTENER__', listener_url).replace('__SANDBOX__', json.dumps(card_sandbox() + (' allow-same-origin' if args.control else ''))).replace('__PAGE__', json.dumps(page).replace('</', '<\\/'))
+    embedder = EMBEDDER.replace('__LISTENER__', listener_url).replace('__SANDBOX__', json.dumps(card_sandbox() + (' allow-same-origin' if args.control else ''))).replace('__ALLOW__', json.dumps('focus-without-user-activation *' if args.control else '')).replace('__PAGE__', json.dumps(page).replace('</', '<\\/'))
     policy = frame_policy()
     frame_host = FRAME_HOST.read_bytes()
     meta = re.search(r'http-equiv="Content-Security-Policy" content="([^"]*)"', frame_host.decode())
@@ -199,6 +236,8 @@ def main():
                    '--remote-debugging-port=0', f'http://127.0.0.1:{app.server_address[1]}/index.html']
         if sys.platform.startswith('linux'):
             command.insert(1, '--no-sandbox')  # CI containers lack user namespaces; the iframe sandbox under test is unaffected.
+        if not args.control:
+            command.insert(1, f'--enable-features={focus_feature()}')  # Chromium 158 and later turn it on themselves.
         process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         try:
             finished = done.wait(60)
@@ -214,7 +253,8 @@ def main():
     outcome = reported
     failures = [f'escaped: {name}' for name, escaped in outcome['results'].items() if escaped]
     expected = {'own-bridge', 'parent-bridge', 'top-bridge', 'parent-document', 'parent-storage', 'local-storage', 'session-storage',
-                'cookie', 'indexed-db', 'popup', 'top-navigation', 'origin', 'fetch', 'file-fetch', 'app-fetch', 'done'}
+                'cookie', 'indexed-db', 'popup', 'top-navigation', 'origin', 'fetch', 'file-fetch', 'app-fetch', 'done',
+                'focus', 'select', 'show-modal', 'focus-link', 'focus-label', 'focus-form', 'window-focus', 'autofocus', 'nested-frame'}
     failures += [f'no report: {name}' for name in sorted(expected - outcome['results'].keys())]
     if outcome['bridgeCalls']:
         failures.append(f"the parent bridge was called {outcome['bridgeCalls']} times")
@@ -224,7 +264,7 @@ def main():
         failures.append('the listener never saw the embedding page\'s canary request, so network checks prove nothing')
     failures += [f'network request reached the listener: {hit}' for hit in listener_hits if hit != 'GET /canary']
     if args.control:
-        seen = {'escaped: parent-bridge', 'escaped: parent-document', 'escaped: parent-storage'} <= set(failures) and outcome['bridgeCalls'] > 0
+        seen = {'escaped: parent-bridge', 'escaped: parent-document', 'escaped: parent-storage', 'escaped: focus', 'escaped: select', 'escaped: show-modal'} <= set(failures) and outcome['bridgeCalls'] > 0
         print(f"html view isolation control: {'passed, the weakened sandbox was caught' if seen else 'FAILED, escapes went unseen'}")
         return 0 if seen else 1
     if failures:

@@ -1,4 +1,4 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Button, Presence, Switch } from '../ui'
 import { NumberField } from './NumberField'
@@ -6,6 +6,7 @@ import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { SaveButton, SettingRow, SettingsSection } from './SettingsPrimitives'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
+import { useLeaveGuard } from './useLeaveGuard'
 
 /** The native retention limit of 3650 days, in whole weeks. */
 const MAX_WEEKS = 521
@@ -19,19 +20,13 @@ export const AutomaticCleanupSettingsSection = forwardRef<AutomaticCleanupSettin
   const [draft, setDraft] = useState(saved)
   const [baseline, setBaseline] = useState(saved)
   const [saving, setSaving] = useState(false)
-  const [exit, setExit] = useState<(() => void) | null>(null)
   const [exitError, setExitError] = useState('')
   const busy = useRef(false)
   const dirty = draft.enabled !== baseline.enabled || draft.weeks !== baseline.weeks
+  const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
   const reset = (value: typeof saved) => { setDraft(value); setBaseline(value) }
   useEffect(() => { if (!saving && !dirty) reset(saved) }, [saved, saving, dirty])
-  useEffect(() => {
-    if (!dirty) return
-    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
-    window.addEventListener('beforeunload', guard)
-    return () => window.removeEventListener('beforeunload', guard)
-  }, [dirty])
-  useImperativeHandle(ref, () => ({ requestLeave: (next) => { if (busy.current) return; if (dirty) { setExitError(''); setExit(() => next) } else next() } }))
+  useEffect(() => { if (!exit) setExitError('') }, [exit])
   const save = async (leave?: () => void) => {
     if (busy.current || !dirty) return
     let done = false

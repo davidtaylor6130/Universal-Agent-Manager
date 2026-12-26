@@ -1737,6 +1737,7 @@ export function stringList(value: unknown): string[] {
 export function sanitizeSvnMirrorState(value: unknown, fallbackError = ''): SvnMirrorState {
   const record = isRecord(value) ? value : {}
   const ok = record.ok !== false
+  const rebaseRequired = ok && record.rebaseRequired === true
   return {
     ok,
     error: ok ? '' : stringOr(record.error) || fallbackError,
@@ -1745,7 +1746,9 @@ export function sanitizeSvnMirrorState(value: unknown, fallbackError = ''): SvnM
     upstream: stringOr(record.upstream),
     branch: stringOr(record.branch),
     revision: svnRevisionNumber(record.revision),
-    rebaseRequired: ok && record.rebaseRequired === true,
+    rebaseRequired,
+    // An older native side names only the upstream.
+    rebaseCommand: rebaseRequired ? stringOr(record.rebaseCommand) || `git rebase ${stringOr(record.upstream)}` : '',
     commits: record.rebaseRequired === true ? [] : Array.isArray(record.commits) ? record.commits.flatMap((commit): SvnMirrorCommit[] => {
       if (!isRecord(commit) || typeof commit.commit !== 'string' || !commit.commit) return []
       return [{ commit: commit.commit, subject: stringOr(commit.subject), files: stringList(commit.files) }]
@@ -2293,7 +2296,7 @@ export function sanitizeCppSettings(value: unknown): CppSettings {
         if (transport !== 'stdio' && transport !== 'http' && transport !== 'sse') return []
         const references = (input: unknown) => Array.isArray(input)
           ? input.flatMap((reference) => isRecord(reference)
-            ? [{ name: stringOr(reference.name), environmentVariable: stringOr(reference.environmentVariable) }]
+            ? [{ name: stringOr(reference.name), environmentVariable: stringOr(reference.environmentVariable), ...(typeof reference.value === 'string' ? { value: reference.value } : {}) }]
             : [])
           : []
         return [{

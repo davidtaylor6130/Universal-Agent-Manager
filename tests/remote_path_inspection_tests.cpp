@@ -104,6 +104,42 @@ UAM_TEST(RemotePathInspectionRejectsAmbiguousAndSpecialNativePaths)
 #endif
 }
 
+UAM_TEST(RemotePathInspectionWorksBelowAFolderThatCannotBeListed)
+{
+#if !defined(_WIN32)
+	TempDir temp("uam-path-inspection-unlisted");
+	const fs::path closed = fs::canonical(temp.root) / "closed";
+	const fs::path workspace = closed / "workspace";
+	fs::create_directories(workspace / ".svn");
+	struct Restore
+	{
+		const fs::path& folder;
+		~Restore() { std::error_code error; fs::permissions(folder, fs::perms::owner_all, error); }
+	} restore{closed};
+	fs::permissions(closed, fs::perms::owner_exec);
+	std::error_code denied;
+	(void)fs::directory_iterator(closed, denied);
+	if (!denied)
+	{
+		std::fprintf(stderr, "SKIP unlisted-folder case: this account can list every folder\n");
+		return;
+	}
+	uam::remote::RunnerState state;
+	const nlohmann::json found = Inspect(state, uam::paths::Utf8PathString(workspace / ".svn"));
+	UAM_ASSERT(found.value("ok", false) && found["result"].value("directory", false));
+	for (const fs::path& folder : {workspace, closed})
+	{
+		const nlohmann::json missing = Inspect(state, uam::paths::Utf8PathString(folder / ".git"), true);
+		UAM_ASSERT(missing.value("ok", false) && !missing["result"].value("exists", true));
+	}
+	// Links are still refused below it, and so is a folder that cannot be entered at all.
+	fs::create_directory_symlink(workspace, workspace / "linked");
+	UAM_ASSERT(!Inspect(state, uam::paths::Utf8PathString(workspace / "linked" / ".svn")).value("ok", true));
+	fs::permissions(closed, fs::perms::owner_read);
+	UAM_ASSERT(!Inspect(state, uam::paths::Utf8PathString(workspace)).value("ok", true));
+#endif
+}
+
 UAM_TEST(RemotePathInspectionClientUsesThePrivateRunnerAndHonorsCancellation)
 {
 	TempDir temp("uam-path-inspection-client");

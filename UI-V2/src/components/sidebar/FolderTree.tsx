@@ -1375,7 +1375,7 @@ export function FolderTree({ searchQuery, deepSearchSessionIds, filters, onSessi
               role="menu"
               aria-label="Unsorted actions"
               align="end"
-              
+              onRequestClose={() => { setUnsortedMenuPoint(null); unsortedMenuTriggerRef.current?.focus() }}
               style={{ minWidth: 220 }}
             >
               

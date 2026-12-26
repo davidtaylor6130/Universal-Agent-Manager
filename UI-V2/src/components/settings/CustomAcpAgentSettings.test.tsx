@@ -207,6 +207,18 @@ describe('Custom ACP agent settings', () => {
     expect(host.textContent).toContain('Runs /opt/other/python3.')
   })
 
+  it('keeps showing the saved name after Save and leave from the agent\'s own row', async () => {
+    act(() => row('Fixture').click())
+    const name = () => host.querySelector<HTMLInputElement>('#custom-acp-name')!
+    setValue(name(), 'Renamed')
+    act(() => row('Fixture').click())
+    await act(async () => { button('Save and leave').click() })
+    await flush()
+    expect(agents[0].displayName).toBe('Renamed')
+    expect(name().value).toBe('Renamed')
+    expect(button('Save agent').disabled).toBe(true)
+  })
+
   it('does not save a new agent without a command, from the page or when leaving', async () => {
     await act(async () => { button('Add agent').click() })
     setValue(host.querySelector<HTMLInputElement>('#custom-acp-name')!, 'Half done')

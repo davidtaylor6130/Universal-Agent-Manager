@@ -117,6 +117,9 @@ describe('Automation schedule webhooks', () => {
 
   it('never drops an uncopied secret without asking', async () => {
     await saveSignedWebhook()
+    const closing = new Event('beforeunload', { cancelable: true })
+    act(() => { window.dispatchEvent(closing) })
+    expect(closing.defaultPrevented).toBe(true)
     act(() => { secretField()!.closest('[role="dialog"]')!.parentElement!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true })) })
     expect(secretField()?.value).toBe('uamwh_once')
     expect(question()).toBeNull()

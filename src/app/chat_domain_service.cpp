@@ -1148,7 +1148,7 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 	if (branch_from_git_worktree)
 	{
 		// Newest first: where the worktree was when this message was sent, or else when the turn before it finished. Anything
-		// older can miss commits, so the branch then says so.
+		// but the first can miss commits, so the branch then says so.
 		std::vector<std::string> starts;
 		std::size_t exact_starts = 0;
 		bool passed_a_turn = false;
@@ -1159,8 +1159,8 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 			if (finished_turn && index == message_index) continue;
 			const std::string& recorded = !message.workspace_head_sha.empty() || !finished_turn ? message.workspace_head_sha : message.checkpoint_sha;
 			if (!recorded.empty()) starts.push_back(recorded);
-			if (!passed_a_turn) exact_starts = starts.size();
 			passed_a_turn = passed_a_turn || finished_turn;
+			if (!passed_a_turn) exact_starts = starts.size();
 		}
 		starts.push_back(source.workspace_base_ref);
 		if (!passed_a_turn) exact_starts = starts.size();

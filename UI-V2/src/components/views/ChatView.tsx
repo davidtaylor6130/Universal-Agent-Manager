@@ -58,6 +58,7 @@ import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, Compose
 import { MenuItem, Notice, ViewportMenu, type NoticeTone } from '../ui'
 import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
+import { runningSvnSwitch } from '../../store/svnSwitches'
 import { composerWorkspaceName } from '../../utils/workspacePresentation'
 import { AlertTriangle, ArrowDown, AtSign, CircleAlert, FolderGit2, CornerUpLeft, GitBranch, Brain, BookOpen, ChevronRight, CornerUpRight, Cpu, Eye, FileText, History, LoaderCircle, MessageSquare, MessageSquareDashed, MousePointer2, Paperclip, Pause, Pencil, Play, Shield, Square, Target, X } from 'lucide-react'
 import { MEMORY_LEVEL_OPTIONS, memoryLevelInForce, memoryLevelLabel, type MemoryLevel } from '../../types/memory'
@@ -2156,7 +2157,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // runs natively through its host's runner, off the UI thread, so a fresh SSH chat shows its branch too.
     void getVcsCommitStatus(session.id, 'git', { includeLineStats: false, contextOnly: true, requestId: `composer-branch:${composerBranchScope}` }).then((status) => {
       if (cancelled) return
-      setComposerVcsBranch({ scope: composerBranchScope, status })
+      // Native refuses this read while the chat's SVN switch runs; the branch control stays, to show and stop it.
+      const switching = status ? undefined : runningSvnSwitch(session.id)
+      setComposerVcsBranch({ scope: composerBranchScope, status: switching ? { available: true, activeVcsType: 'svn', branchOrRevision: switching.revision } : status })
     })
     return () => { cancelled = true }
   }, [composerBranchScope, getVcsCommitStatus, session.id, vcsFollowKey, workspaceDirectory])
@@ -4323,9 +4326,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             event.preventDefault()
             questionSubmitRef.current?.()
           }}
-          className={showComposer ? "flex-shrink-0" : "contents"}
+          className={showComposer ? "flex min-h-0 flex-col justify-end" : "contents"}
         >
-            <div className={showComposer ? "uam-chat-content uam-composer-region flex flex-col p-3" : "uam-chat-content flex shrink-0 flex-col"}>
+            <div className={showComposer ? "uam-chat-content uam-composer-region flex flex-col p-3" : "uam-chat-content flex min-h-0 flex-col"}>
             <ConfirmDialog
               open={confirmYolo}
               title="Enable YOLO?"
@@ -4362,6 +4365,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             >
               This deletes the worktree and its branch{session.workspaceBranchName ? <> <span className="font-mono">{session.workspaceBranchName}</span></> : null}, with every uncommitted file and every commit made only there. The chat then works in its original folder again. This cannot be undone.
             </ConfirmDialog>
+            {/* Scrolls when the pane is too short for every notice, so each button stays in reach above the message box. */}
+            <div className="uam-composer-notices">
             {!providerSupported && (
               <Notice key={`unsupported:${currentProviderId}`} tone="warning" title="Provider unavailable" dismissLabel="Dismiss unsupported provider warning">
                 {unsupportedProviderMessage}
@@ -4456,6 +4461,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                 onStopRuntime={stopLiveRuntime}
               />
             )}
+            </div>
             {(showComposer || editTabMounted || questionTabMounted) && <div className="uam-composer-tabs" data-workspace={showComposer ? 'true' : undefined}>
             {showComposer && <div className="uam-composer-workspace-tab" data-worktree={isGitWorktree || undefined}>
               <>

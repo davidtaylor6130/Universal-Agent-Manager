@@ -168,6 +168,23 @@ describe('UpdatesPanel', () => {
       expect(document.querySelector('[role="alertdialog"]')!.textContent).toContain('Did you use Codex CLI’s own installer?')
     }))
 
+    it('runs every confirmed update when both CLIs have running sessions', () => show({
+      updates: [...monitor().updates, { ...monitor().updates[0], id: 'claude-cli', providerId: 'claude-cli', name: 'Claude Code' }],
+      providerStates: [{ ...state, blockingChatIds: ['chat'] }, { ...state, providerId: 'claude-cli', ownUpdateCommand: 'claude update', blockingChatIds: ['other'] }],
+    }, async (host, current) => {
+      const question = () => [...document.querySelectorAll('[role="alertdialog"]')].map((dialog) => dialog.querySelector('h2')!.textContent)
+      await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Update everything"]')!.click())
+      await act(async () => dialogButton('Yes, update it')!.click())
+      // One question at a time: Claude Code is only asked about once Codex CLI is answered.
+      expect(question()).toEqual(['Codex CLI sessions are running'])
+      await act(async () => dialogButton('Stop session and install update')!.click())
+      expect(question()).toEqual(['Did you use Claude Code’s own installer?'])
+      await act(async () => dialogButton('Yes, update it')!.click())
+      await act(async () => dialogButton('Stop session and install update')!.click())
+      expect(question()).toEqual([])
+      expect(vi.mocked(current.stopSessionsAndUpdate).mock.calls).toEqual([['codex-cli', '0.130.0', undefined, true], ['claude-cli', '0.130.0', undefined, true]])
+    }))
+
     it('puts focus back on the safe answer for each question', () => show({
       updates: [...monitor().updates, { ...monitor().updates[0], id: 'claude-cli', providerId: 'claude-cli', name: 'Claude Code' }],
       providerStates: [state, { ...state, providerId: 'claude-cli', ownUpdateCommand: 'claude update' }],

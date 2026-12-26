@@ -12,6 +12,7 @@ type Phase = 'closed' | 'open' | 'closing'
 /** Submenu row for chat/folder context menus: hover-intent open, ArrowRight/ArrowLeft and Escape, edge-aware placement. */
 export function RowSubmenu({ label, ariaLabel, icon, children }: { label: string; ariaLabel: string; icon: ReactNode; children: ReactNode }) {
   const [phase, setPhase] = useState<Phase>('closed')
+  const [takesFocus, setTakesFocus] = useState(false) // resting the pointer on the row must not move the keyboard
   const triggerRef = useRef<HTMLButtonElement>(null)
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const clearTimer = () => {
@@ -22,7 +23,7 @@ export function RowSubmenu({ label, ariaLabel, icon, children }: { label: string
     clearTimer()
     timerRef.current = setTimeout(action, ms)
   }
-  const open = () => { clearTimer(); setPhase('open') }
+  const open = (withFocus: boolean) => { clearTimer(); setTakesFocus(withFocus); setPhase('open') }
   const close = (restoreFocus = false) => {
     clearTimer()
     if (restoreFocus) triggerRef.current?.focus()
@@ -38,7 +39,7 @@ export function RowSubmenu({ label, ariaLabel, icon, children }: { label: string
     if (event.key !== 'ArrowRight' && event.key !== 'Enter' && event.key !== ' ') return
     event.preventDefault()
     event.stopPropagation()
-    open()
+    open(true)
   }
   const onSubmenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
     if (event.key !== 'ArrowLeft') return
@@ -57,9 +58,9 @@ export function RowSubmenu({ label, ariaLabel, icon, children }: { label: string
         icon={icon}
         label={label}
         trailing={<ChevronRight size={13} aria-hidden />}
-        onClick={open}
+        onClick={() => open(true)}
         onKeyDown={onTriggerKeyDown}
-        onMouseEnter={() => { if (phase === 'open') clearTimer(); else later(HOVER_OPEN_DELAY, open) }}
+        onMouseEnter={() => { if (phase === 'open') clearTimer(); else later(HOVER_OPEN_DELAY, () => open(false)) }}
         onMouseLeave={() => { if (phase === 'closed') clearTimer(); else scheduleClose() }}
       />
       {phase !== 'closed' && (
@@ -71,6 +72,8 @@ export function RowSubmenu({ label, ariaLabel, icon, children }: { label: string
           data-state={phase}
           className="uam-sb-submenu"
           style={{ minWidth: 170 }}
+          manageFocus={takesFocus}
+          onFocus={() => setTakesFocus(true)}
           onRequestClose={() => close(true)}
           onKeyDown={onSubmenuKeyDown}
           onMouseEnter={clearTimer}

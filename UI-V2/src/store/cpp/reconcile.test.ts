@@ -195,6 +195,15 @@ describe('unsent prompt native authority', () => {
     expect(admitted.processingStartedAtMs).toBeGreaterThan(1000)
   })
 
+  it('does not show work for a chat UAM did not continue after a limit, and keeps the reason', () => {
+    const reason = 'Send a message to continue.'
+    const binding = (fields: object) => acpBindingFromCppChat({ id: 'chat', providerId: 'claude-cli', acpSession: sanitizeCppAcpSession({ processing: true, turnSerial: 4, lastError: reason, ...fields }) } as CppChat, undefined)
+    expect(binding({ lifecycleState: 'quota_held', running: false })).toMatchObject({ lifecycleState: 'stopped', processing: false, processingStartedAtMs: null, lastError: reason })
+    expect(binding({ lifecycleState: 'quota_held', running: true })).toMatchObject({ lifecycleState: 'ready', processing: false, lastError: reason })
+    // Still waiting for the reset, the chat keeps its Stop.
+    expect(binding({ lifecycleState: 'waiting_quota', running: true })).toMatchObject({ lifecycleState: 'waiting_quota', processing: true })
+  })
+
   it('keeps valid real queue references and invalidates binding reuse when their raw index changes', () => {
     const queued = { id: 'held', revision: 1, text: 'Original', existingUserMessageIndex: 23 }
     const session = sanitizeCppAcpSession({ queuedPrompts: [queued] })!

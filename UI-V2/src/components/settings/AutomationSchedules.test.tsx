@@ -227,6 +227,17 @@ describe('Automation schedules', () => {
     expect(send).not.toHaveBeenCalledWith(expect.objectContaining({ action: 'saveAutomationSchedule' }))
   })
 
+  it('asks before closing the window drops a typed schedule', () => {
+    const closing = () => { const event = new Event('beforeunload', { cancelable: true }); act(() => { window.dispatchEvent(event) }); return event.defaultPrevented }
+    act(() => button('New schedule').click())
+    expect(closing()).toBe(false)
+    setValue(promptField()!, 'Check the overnight build.')
+    expect(closing()).toBe(true)
+    clickOutside()
+    act(() => button('Discard').click())
+    expect(closing()).toBe(false)
+  })
+
   it('saves an edited schedule from the question', async () => {
     act(() => button('Edit Nightly triage').click())
     setValue(promptField()!, 'Summarise every failure.')

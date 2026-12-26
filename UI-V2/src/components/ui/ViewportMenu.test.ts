@@ -1,6 +1,9 @@
+import { readFileSync, readdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { act, createElement } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { refuseHiddenFocus } from '../../test/hiddenFocus'
 import { placeViewportMenu, VIEWPORT_MENU_Z_INDEX, ViewportMenu } from './ViewportMenu'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -120,6 +123,73 @@ describe('placeViewportMenu', () => {
     act(() => root.unmount())
     anchorRef.current.remove()
     host.remove()
+  })
+})
+
+describe('ViewportMenu keyboard', () => {
+  const setUp = () => {
+    refuseHiddenFocus()
+    const host = document.createElement('div')
+    host.innerHTML = '<span><button>Open</button></span><input><div></div>'
+    document.body.appendChild(host)
+    const trigger = host.querySelector('button')!
+    trigger.focus()
+    const root = createRoot(host.querySelector('div')!)
+    // An inline anchor object is new on every render, as Settings passes it.
+    const render = (menu: Record<string, unknown> | null) => act(() => root.render(menu && createElement(ViewportMenu, { role: 'menu', ...menu },
+      createElement('button', { role: 'menuitem' }, 'First'), createElement('button', { role: 'menuitem' }, 'Second'))))
+    return { host, trigger, render, press: (key: string) => act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true })) }), done: () => { act(() => root.unmount()); host.remove() } }
+  }
+
+  it.each(['on', 'off'])('takes the keyboard as it opens and gives it back when it closes, with motion %s', (motion) => {
+    if (motion === 'off') document.documentElement.setAttribute('data-motion', 'off')
+    const { trigger, render, press, done } = setUp()
+    try {
+      render({ anchorRef: { current: trigger } })
+      expect(document.activeElement?.textContent).toBe('First')
+      press('ArrowDown')
+      render({ anchorRef: { current: trigger } })
+      expect(document.activeElement?.textContent).toBe('Second')
+      render(null)
+      expect(document.activeElement).toBe(trigger)
+    } finally { done(); document.documentElement.removeAttribute('data-motion') }
+  })
+
+  it('returns to the control that opened it when it has no anchor or a box that cannot take focus', () => {
+    const { host, trigger, render, press, done } = setUp()
+    try {
+      const onRequestClose = vi.fn()
+      // The sidebar passes a row's Actions button too; a right-click still returns to the row.
+      render({ point: { x: 10, y: 10 }, anchorRef: { current: host.querySelector('input') }, onRequestClose })
+      press('Escape')
+      expect(onRequestClose).toHaveBeenCalledTimes(1)
+      expect(document.activeElement).toBe(trigger)
+      render(null)
+      render({ anchorRef: { current: host.querySelector('span') } })
+      expect(document.activeElement?.textContent).toBe('First')
+      render(null)
+      expect(document.activeElement).toBe(trigger)
+    } finally { done() }
+  })
+
+  it('is told how to close by every action menu, so its Escape reaches nothing behind it', () => {
+    const files = readdirSync('src/components', { recursive: true, encoding: 'utf8' }).filter((file) => file.endsWith('.tsx') && !file.endsWith('.test.tsx'))
+    const menus = files.flatMap((file) => [...readFileSync(join('src/components', file), 'utf8').matchAll(/<ViewportMenu\b(.*?[^=]>)\n/gs)].map(([, props]) => ({ file, props })))
+      .filter(({ props }) => props.includes('role="menu"') && !props.includes('manageFocus={false}'))
+    expect(menus.length).toBeGreaterThan(8)
+    expect(menus.filter(({ props }) => !props.includes('onRequestClose')).map(({ file }) => file)).toEqual([])
+  })
+
+  it('leaves the keyboard where the chosen action put it, and takes it again when reopened while closing', () => {
+    const { host, trigger, render, done } = setUp()
+    try {
+      render({ anchorRef: { current: trigger }, 'data-state': 'open' })
+      host.querySelector('input')!.focus()
+      render({ anchorRef: { current: trigger }, 'data-state': 'closed' })
+      expect(document.activeElement).toBe(host.querySelector('input'))
+      render({ anchorRef: { current: trigger }, 'data-state': 'open' })
+      expect(document.activeElement?.textContent).toBe('First')
+    } finally { done() }
   })
 })
 

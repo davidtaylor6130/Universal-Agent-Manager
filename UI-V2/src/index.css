@@ -345,6 +345,26 @@
   pointer-events: none;
   /* Own layer: scrolling the transcript underneath only recomposites, never repaints the composer. */
   will-change: transform;
+  /* Never taller than the pane: the notices give way, the message box keeps its place at the bottom. */
+  max-height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+}
+
+.uam-composer-dock > form > .uam-composer-region { min-height: 0; justify-content: flex-end; }
+.uam-composer-notices {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.uam-composer-notices > *,
+.uam-composer-notices ~ * { flex-shrink: 0; }
+/* A short pane keeps room for the notices above a long draft. */
+@container (max-height: 400px) {
+  .uam-composer-notices:not(:empty) ~ .uam-composer-surface .uam-composer-input { max-height: 72px !important; }
 }
 
 .uam-composer-dock > :not(form),

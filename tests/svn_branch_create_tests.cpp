@@ -33,6 +33,8 @@ namespace
 		bool copy_ok = true, copy_records = true, log_matches = true, switch_ok = true, list_ok = true, commit_despite_failure = false;
 		/// Repository paths that commits after the working copy's revision deleted.
 		std::vector<std::string> later_deletions;
+		/// `<path>` entries of one more commit, before the one that deleted `later_deletions`.
+		std::string later_changes;
 		std::string printed_revision;
 		/// Repository paths whose svn:externals are set.
 		std::set<std::string> externals;
@@ -76,7 +78,7 @@ namespace
 				commands.push_back(args);
 				// Reads stay within a probe's 10 seconds; the commit, the switch and reads of every file get longer.
 				const bool tree = args[0] == "svnversion" || args[0] == "status" || args[0] == "propget" || (args[0] == "info" && args[4] == "--depth" && args[5] == "infinity");
-				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : args[0] == "copy" || tree ? 120000 : 10000), "command timeout is bounded");
+				Check(timeout > 0 && timeout <= (args[0] == "switch" ? 60 * 60 * 1000 : args[0] == "copy" || tree ? 120000 : args[0] == "cleanup" ? 60000 : 10000), "command timeout is bounded");
 				output.clear();
 				const std::string target = args.back();
 				const bool local = !target.starts_with("file:");
@@ -125,6 +127,7 @@ namespace
 					output = "<?xml version=\"1.0\"?><status><target path=\"copy\">" + status_entry + "</target></status>";
 					return true;
 				}
+				if (args[0] == "cleanup") return true;
 				if (args[0] == "propget")
 				{
 					const bool set = externals.contains(local ? std::string("local") : RepositoryPath(target));
@@ -165,7 +168,7 @@ namespace
 				if (args[0] == "log" && !Has(args, "--stop-on-copy"))
 				{
 					Check(Has(args, "--verbose") && Has(args, revision.empty() ? "" : std::to_string(std::stoi(revision) + 1) + ":" + std::to_string(head)), "deletions are read from the commits after the working copy's revision");
-					output = "<?xml version=\"1.0\"?><log><logentry revision=\"6\"><paths>";
+					output = "<?xml version=\"1.0\"?><log>" + (later_changes.empty() ? "" : "<logentry revision=\"6\"><paths>" + later_changes + "</paths></logentry>") + "<logentry revision=\"7\"><paths>";
 					for (const auto& path : later_deletions) output += "<path action=\"D\" kind=\"file\">" + path + "</path>";
 					output += "</paths></logentry></log>";
 					return true;
@@ -322,6 +325,25 @@ namespace
 			Check(r.Create("feature").ok, "someone else's later deletion, still on disk here, does not refuse");
 		}
 		{
+			// A file, or a folder's file, that a later commit added first was never in this working copy's revision.
+			for (const std::string& added : {"/trunk/new.txt", "/trunk/new", "/trunk/replaced"})
+			{
+				Repository r;
+				if (added == "/trunk/replaced") std::ofstream(r.directory / "replaced") << "still here";
+				r.later_changes = "<path action=\"" + std::string(added == "/trunk/replaced" ? "R" : "A") + "\" kind=\"file\">" + added + "</path>";
+				r.later_deletions = {added == "/trunk/new.txt" ? added : added + "/file.txt"};
+				const auto created = r.Create("feature");
+				Check(created.ok, "a file someone else added and deleted later does not refuse: " + created.error);
+			}
+			Repository r;
+			r.later_changes = "<path action=\"D\" kind=\"file\">/trunk/gone</path><path action=\"A\" kind=\"file\">/trunk/gone-too</path>";
+			r.later_deletions = {"/trunk/gone-too"};
+			Check(!r.Create("feature").ok && r.copies == 0, "a file of this revision that was deleted still refuses");
+			r.later_changes = "<path action=\"A\" kind=\"dir\">/trunk</path>";
+			r.later_deletions = {"/trunk/gone"};
+			Check(!r.Create("feature").ok && r.copies == 0, "a commit that added the copied folder itself hides no deletion in it");
+		}
+		{
 			Repository r;
 			r.later_deletions = {"/trunk/gone"};
 			Check(r.Create("feature", uam::SvnBranchSource::MainLine).ok, "the main line copies the repository's newest state regardless");
@@ -457,8 +479,35 @@ namespace
 			Repository r;
 			r.switch_ok = false;
 			const auto refused = r.Create("feature");
-			Check(!refused.ok && r.copies == 1 && refused.error.starts_with("Created ^/branches/feature r8 from ^/trunk r5, but the working copy was not switched."), "a failed switch after creation names the created branch: " + refused.error);
+			Check(!refused.ok && r.copies == 1 && refused.error == "Created ^/branches/feature r8 from ^/trunk r5, but SVN did not confirm switching to it. Nothing was rolled back. The working copy is still on ^/trunk.", "a failed switch after creation names the created branch and where the working copy is: " + refused.error);
 			Check(refused.branches.size() == 1 && !refused.branches[0].current && refused.outcome == uam::SvnBranchCreateOutcome::CreatedNotSwitched, "a committed but unswitched branch is reported as created, not current");
+		}
+		// The working copy reached the new branch: `finished` although svn reported a failure, `dirty` with a file that
+		// appeared meanwhile, or only in part: `unfinished` as the cleanup leaves it.
+		const std::string picker = "choose ^/branches/feature in the branch picker, or the previous folder to go back. Outside UAM, ";
+		for (const std::string& state : {"finished", "dirty", "partial", "unfinished"})
+		{
+			Repository r;
+			const uam::SvnBranchRunner base = r.Runner();
+			const uam::SvnBranchRunner runner = [&](const std::vector<std::string>& args, int timeout, std::string& output, auto&&... rest)
+			{
+				const bool ok = base(args, timeout, output, rest...);
+				if (args[0] != "switch") return ok;
+				if (state == "dirty") r.status_entry = "<entry path=\"file\"><wc-status item=\"unversioned\"/></entry>";
+				if (state == "partial") r.status_entry = "<entry path=\"file\"><wc-status item=\"normal\" switched=\"true\"/></entry>";
+				if (state == "unfinished") r.status_entry = "<entry path=\"copy\"><wc-status item=\"incomplete\"/></entry><entry path=\"copy/file\"><wc-status item=\"normal\" switched=\"true\"/></entry>";
+				return state == "dirty";
+			};
+			const auto created = uam::CreateSvnBranch(r.scope, r.Expected(), {"feature", uam::SvnBranchSource::WorkingCopy, "m"}, {}, runner);
+			Check(!created.ok && r.switches == 1 && created.error.starts_with("Created ^/branches/feature r8 from ^/trunk r5, but SVN ") && created.error.find("not switched") == std::string::npos, "an unconfirmed switch is not reported as none: " + created.error);
+			Check(created.error.ends_with(state == "finished" ? "The working copy is now on ^/branches/feature." : state == "dirty" ? "The working copy is now on ^/branches/feature and has changes or conflicts to resolve." : (state == "partial" ? "To finish it, " : "To finish it, " + picker) + "in the working copy, run svn cleanup and then svn switch \"file:///repo/branches/feature\"."), "it says where the working copy is: " + created.error);
+			const bool whole = state == "finished" || state == "dirty";
+			Check(created.branches.size() == 1 && created.branches[0].current == whole && created.outcome == (whole ? uam::SvnBranchCreateOutcome::CreatedAndSwitched : uam::SvnBranchCreateOutcome::CreatedNotSwitched), "the branch is current only when all of the working copy is on it");
+			if (!whole)
+			{
+				const auto refused = r.Create("another");
+				Check(!refused.ok && r.copies == 1 && refused.error.starts_with("This working copy is locked, incomplete") && refused.error.ends_with((state == "partial" ? "using it, " : "using it, " + picker) + "in the working copy, run svn cleanup and then svn switch \"file:///repo/branches/feature\"."), "a half-switched working copy names the steps before another creation: " + refused.error);
+			}
 		}
 	}
 

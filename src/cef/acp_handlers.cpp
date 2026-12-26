@@ -1190,6 +1190,12 @@ void UamQueryHandler::HandleSetAcpConfigOption(CefRefPtr<CefBrowser> browser, co
 		cb->Failure(400, "A valid chat, config option, and value are required.");
 		return;
 	}
+	// The provider's model option is the chat's own model, so it is saved and applied as that.
+	if (uam::ChatSettingOfAcpConfigOption(m_app, chat_id, config_id) == uam::AcpChatSetting::Model)
+	{
+		HandleSetChatModel(browser, {{"chatId", chat_id}, {"modelId", value}}, cb);
+		return;
+	}
 	std::string error;
 	if (!uam::SetAcpSessionConfigOption(m_app, chat_id, config_id, value, &error))
 	{

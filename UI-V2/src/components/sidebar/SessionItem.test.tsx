@@ -286,6 +286,22 @@ describe('SessionItem status icons', () => {
     } finally { delete window.cefQuery; act(() => root.unmount()) }
   })
 
+  it.each([['More actions for Chat 1', false], ['Snooze Chat 1', true]])('closes only the menu of %s on Escape', (name, activityLayout) => {
+    const behind = vi.fn()
+    const { host, root } = renderSessionItem(activityLayout)
+    document.addEventListener('keydown', behind)
+    try {
+      const trigger = host.querySelector<HTMLButtonElement>(`[aria-label="${name}"]`)!
+      trigger.focus()
+      act(() => trigger.click())
+      expect(document.activeElement?.closest('[role="menu"]')).toBeTruthy()
+      act(() => { document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
+      expect(document.body.querySelector('[role="menu"]')).toBeNull()
+      expect(document.activeElement).toBe(trigger)
+      expect(behind).not.toHaveBeenCalled()
+    } finally { document.removeEventListener('keydown', behind); act(() => root.unmount()); host.remove() }
+  })
+
   it.each([false, true])('regenerates titles without duplicate requests or an optimistic rename (activity=%s)', async (activityLayout) => {
     let finish: ((response: string) => void) | undefined
     const requests: unknown[] = []

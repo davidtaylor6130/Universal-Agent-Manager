@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { act, createRef } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
@@ -242,6 +243,32 @@ describe('SettingsModal memory settings', () => {
       expect(useAppStore.getState().memorySettingsUnconfirmedFields).toEqual(['memoryIdleDelaySeconds'])
       expect(useAppStore.getState().setMemorySettings).not.toHaveBeenCalled()
     } finally { act(() => reopened.root.unmount()); reopened.host.remove() }
+  })
+
+  it('gives no settings page a column that can grow wider than the window', () => {
+    const style = document.createElement('style')
+    // Only the column rules: matching the whole sheet on every page is slow in jsdom.
+    style.textContent = readFileSync('src/components/settings/settings-shell.css', 'utf8').split('\n').filter((line) => line.includes('grid-template-columns')).join('\n')
+    document.head.appendChild(style)
+    const { host, root } = renderModal()
+    try {
+      const pages = Array.from(host.querySelectorAll<HTMLButtonElement>('nav[aria-label="Settings pages"] button'), (button) => button.getAttribute('aria-label')!)
+      expect(pages).toEqual(expect.arrayContaining(['Version control', 'Central setup', 'Agents', 'Voice input', 'Memory store']))
+      // jsdom has no layout. A grid column without minmax(0, …) takes the width of its longest line.
+      const growing: string[] = []
+      let checked = 0
+      for (const page of pages) {
+        act(() => host.querySelector<HTMLButtonElement>(`nav button[aria-label="${page}"]`)!.click())
+        for (const item of host.querySelectorAll<HTMLElement>('.uam-settings-page:not(.uam-settings-page--leaving) :is(.grid, .uam-set-section, .uam-set-field)')) {
+          if (item.className.includes('grid-cols-')) continue
+          checked += 1
+          const { gridTemplateColumns } = getComputedStyle(item)
+          if (gridTemplateColumns !== 'minmax(0, 1fr)') growing.push(`${page}: ${item.className}: ${gridTemplateColumns}`)
+        }
+      }
+      expect(growing).toEqual([])
+      expect(checked).toBeGreaterThan(pages.length)
+    } finally { act(() => root.unmount()); host.remove(); style.remove() }
   })
 
   it('keeps the shared warning visible while the theme editor replaces normal section content', () => {
@@ -3942,6 +3969,44 @@ describe('SettingsModal memory settings', () => {
         await click('Keep editing')
         expect(input('Recall budget (bytes)').value).toBe('8192')
         expect(button('Save memory settings').disabled).toBe(false)
+      } finally { done() }
+    })
+
+    it.each(['Save', 'Save and leave', 'Discard'] as const)('counts memory values whose save was not confirmed as unsaved, so %s works', async (way) => {
+      const saved = { memoryEnabledDefault: true, memoryLevelDefault: 'strict', memoryIdleDelaySeconds: 60, memoryRecallBudgetBytes: 2048, goalMaxLoopIterations: 200, goalTokenBudget: 0, acpSetupInactivityTimeoutSeconds: 600,
+        acpTurnOutputLimitMiB: 1024, activeTurnInactivityTimeoutSeconds: 1800, toolCallTimeoutSeconds: 7200, streamLoopRepeatLimit: 20, memoryWorkerBindings: {}, permissionReviewerProviderId: '', permissionReviewerModelId: '' }
+      const scope = '11111111-1111-4111-8111-111111111111'
+      const sent: Record<string, unknown>[] = []
+      let busy = true
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { action, payload } = JSON.parse(request)
+        if (action === 'getMemorySettings') { onSuccess(JSON.stringify({ scope, revision: 0, primaryValidated: true, values: saved })); return }
+        if (action !== 'setMemorySettings') { onSuccess('{}'); return }
+        sent.push(payload)
+        onSuccess(JSON.stringify({ memoryRequestId: payload.memoryRequestId, scope, revision: busy ? 0 : 1, ...(busy ? { outcome: 'unknown', primaryValidated: false }
+          : { outcome: 'committed', primaryValidated: true, values: { ...saved, memoryIdleDelaySeconds: payload.idleDelaySeconds, memoryWorkerBindings: payload.workerBindings } }) }))
+      }
+      useAppStore.setState({ ...saved, memoryLevelDefault: 'strict', memorySettingsUnconfirmedFields: [], setMemorySettings: original.setMemorySettings })
+      const { page, done } = show('Memory settings')
+      try {
+        type('Idle delay (seconds)', '900')
+        await choose('Gemini memory worker provider', 'Codex')
+        await close(page)
+        await click('Save and leave')
+        expect(useAppStore.getState().memorySettingsUnconfirmedFields).toEqual(['memoryIdleDelaySeconds', 'memoryWorkerBindings'])
+        // The value is still waiting to be saved, so the page can neither be left silently nor lose it.
+        expect(prompt('Unsaved memory settings')).toBeTruthy()
+        busy = false
+        if (way !== 'Save and leave') await click('Keep editing')
+        expect(input('Idle delay (seconds)').value).toBe('900')
+        expect(button('Discard').disabled).toBe(false)
+        await click(way === 'Save' ? 'Save memory settings' : way)
+        const request = expect.objectContaining({ idleDelaySeconds: 900, workerBindings: { 'gemini-cli': { workerProviderId: 'codex-cli', workerModelId: '' } } })
+        expect(sent).toEqual(way === 'Discard' ? [request] : [request, request])
+        expect(useAppStore.getState()).toMatchObject({ memoryIdleDelaySeconds: way === 'Discard' ? 60 : 900, memorySettingsUnconfirmedFields: [] })
+        if (way === 'Save and leave') { expect(prompt('Unsaved memory settings')).toBeNull(); return }
+        expect(input('Idle delay (seconds)').value).toBe(way === 'Discard' ? '60' : '900')
+        expect(button('Save memory settings').disabled).toBe(true)
       } finally { done() }
     })
 

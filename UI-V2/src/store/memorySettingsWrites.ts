@@ -106,7 +106,7 @@ export function parseMemorySettingsResult(value: unknown, expected: { memoryRequ
   return { ...snapshot, memoryRequestId: expected.memoryRequestId, outcome, ...(outcome === 'unknown' ? { primaryValidated: false, values: undefined } : {}) }
 }
 
-function normalizeRequested(partial: Partial<MemorySettingsValues>, previous: MemorySettingsValues): Partial<MemorySettingsValues> {
+function normalizeRequested(partial: Partial<MemorySettingsValues>, previous: MemorySettingsValues, resend: (bindingKey: string) => boolean): Partial<MemorySettingsValues> {
   const next: Partial<MemorySettingsValues> = {}
   if (partial.memoryEnabledDefault !== undefined || partial.memoryLevelDefault !== undefined) {
     const level = normalizeMemoryLevel(partial.memoryLevelDefault ?? (partial.memoryEnabledDefault ? 'strict' : 'off'), true, false) as MemorySettingsValues['memoryLevelDefault']
@@ -125,11 +125,11 @@ function normalizeRequested(partial: Partial<MemorySettingsValues>, previous: Me
   if (partial.permissionReviewerModelId !== undefined) next.permissionReviewerModelId = partial.permissionReviewerModelId
   if (partial.memoryWorkerBindings !== undefined) {
     // Existing native semantics merge entries; omitted keys are not deletions.
-    next.memoryWorkerBindings = Object.fromEntries(Object.entries(partial.memoryWorkerBindings).filter(([key, binding]) => !bindingEqual(previous.memoryWorkerBindings[key], binding)).map(([key, binding]) => [key, { ...binding }]))
+    next.memoryWorkerBindings = Object.fromEntries(Object.entries(partial.memoryWorkerBindings).filter(([key, binding]) => resend(key) || !bindingEqual(previous.memoryWorkerBindings[key], binding)).map(([key, binding]) => [key, { ...binding }]))
   }
   return next
 }
-interface Intent { sequence: number; id: string; fields: Partial<MemorySettingsValues>; resolve: (success: boolean) => void }
+interface Intent { sequence: number; id: string; fields: Partial<MemorySettingsValues>; resolve: (success: boolean) => void; /** Shows what is saved without writing. */ readOnly?: boolean }
 interface Draft { sequence: number; value: unknown; unknown: boolean }
 
 /** Per-store controller. Its sequence owns local drafts, never native publication order. */
@@ -263,6 +263,7 @@ export function createMemorySettingsWrites(deps: MemorySettingsWriteDependencies
           if (read?.primaryValidated && read.values) {
             canonicalBase = read.values; baselineValues = read.values
             project() // A read never retires Pending or Unknown local drafts.
+            if (intent.readOnly) continue
             const payload: Record<string, unknown> = {
               expectedSettingsScope: read.scope, expectedSettingsRevision: read.revision, memoryRequestId: intent.id,
             }
@@ -285,13 +286,14 @@ export function createMemorySettingsWrites(deps: MemorySettingsWriteDependencies
         if (!dispatched) { retireNotSent(intent); outcome = 'not-sent' }
         else if (outcome === 'unknown') retainUnknown(intent)
         publishUnconfirmedFields()
-        if (!success) report(outcome === 'rejected' ? 'rejected' : outcome === 'not-sent' ? 'not-sent' : 'unknown')
+        if (!success && !intent.readOnly) report(outcome === 'rejected' ? 'rejected' : outcome === 'not-sent' ? 'not-sent' : 'unknown')
         intent.resolve(success)
       }
     } finally { running = false }
   }
-  function save(partial: Partial<MemorySettingsValues>): Promise<boolean> {
-    const requested = normalizeRequested(partial, deps.readValues())
+  /** An unconfirmed worker entry is already displayed, so it is only sent again when `resendUnconfirmed` asks for it. */
+  function save(partial: Partial<MemorySettingsValues>, resendUnconfirmed = false): Promise<boolean> {
+    const requested = normalizeRequested(partial, deps.readValues(), (key) => resendUnconfirmed && Boolean(drafts.get(bindingSlot(key))?.some((draft) => draft.unknown)))
     if (!deps.isNative()) {
       deps.applyValues({ ...requested, ...(requested.memoryWorkerBindings ? { memoryWorkerBindings: { ...deps.readValues().memoryWorkerBindings, ...requested.memoryWorkerBindings } } : {}) })
       return Promise.resolve(true)
@@ -301,5 +303,23 @@ export function createMemorySettingsWrites(deps: MemorySettingsWriteDependencies
       remember(intent); deps.applyValues(overlay(deps.readValues())); publishUnconfirmedFields(); queue.push(intent); void run()
     })
   }
-  return { save, overlay, observeProjection }
+  /** Drops the retained unconfirmed values of these fields, shows what the app last reported, then reads what is saved. */
+  function discardUnconfirmed(names: readonly string[]) {
+    const dropped: Partial<MemorySettingsValues> = {}
+    const slot = bindingSlot('')
+    for (const [key, history] of drafts) {
+      const field = key.startsWith(slot) ? 'memoryWorkerBindings' : key
+      const unknown = history.find((draft) => draft.unknown)
+      if (!unknown || !names.includes(field)) continue
+      if (field === key) Object.assign(dropped, { [field]: unknown.value })
+      else dropped.memoryWorkerBindings = { ...dropped.memoryWorkerBindings, [key.slice(slot.length)]: unknown.value as MemoryWorkerBinding }
+      const retained = history.filter((draft) => !draft.unknown)
+      if (retained.length) drafts.set(key, retained)
+      else drafts.delete(key)
+    }
+    if (!Object.keys(dropped).length) return
+    const intent: Intent = { sequence: ++sequence, id: deps.requestId(), fields: dropped, resolve: () => {}, readOnly: true }
+    retireNotSent(intent); publishUnconfirmedFields(); queue.push(intent); void run()
+  }
+  return { save, overlay, observeProjection, discardUnconfirmed }
 }

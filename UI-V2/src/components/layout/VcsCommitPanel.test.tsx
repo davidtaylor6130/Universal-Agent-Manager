@@ -774,6 +774,49 @@ describe('SVN merge', () => {
     expect(notice).not.toContain('unversioned')
   })
 
+  it('clears the message UAM offered once its merge is aborted or gone, and never one the person wrote', async () => {
+    const summary = () => host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    const type = (value: string) => act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary(), value)
+      summary().dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    const mergeFrom = async () => {
+      await act(async () => button('Merge')!.click())
+      await act(async () => dialogButton('Preview')!.click())
+      await act(async () => dialogButton('Merge branch')!.click())
+    }
+    const abort = async () => {
+      await act(async () => button('Abort merge')!.click())
+      await act(async () => dialogButton('Abort merge')!.click())
+    }
+    let source = '/trunk'
+    svnMerge({})
+    const plain = useAppStore.getState().mergeVcsBranch
+    useAppStore.setState({ mergeVcsBranch: (async (...args: Parameters<typeof plain>) => ({ ...await plain(...args), ...('sources' in args[2] ? { sources: [{ path: source, reintegrate: false, eligible: 1, blocked: '' }] } : {}) })) as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await mergeFrom()
+    expect(summary().value).toBe('Merge ^/trunk into ^/branches/feature')
+    await abort()
+    expect(summary().value).toBe('')
+    // The next merge gets its own message, also when the last one ended after a visit to another chat.
+    source = '/branches/other'
+    await mergeFrom()
+    expect(summary().value).toBe('Merge ^/branches/other into ^/branches/feature')
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    await act(async () => useAppStore.setState({ activeSessionId: 'chat-a' }))
+    expect(summary().value).toBe('Merge ^/branches/other into ^/branches/feature')
+    await abort()
+    expect(summary().value).toBe('')
+    // Changed by the person, or typed before the merge: kept.
+    await mergeFrom()
+    await type('Merge ^/branches/other, reviewed')
+    await abort()
+    expect(summary().value).toBe('Merge ^/branches/other, reviewed')
+    await mergeFrom()
+    await abort()
+    expect(summary().value).toBe('Merge ^/branches/other, reviewed')
+  })
+
   it('does not call a merge complete when SVN left paths out, and holds its commit until it is aborted', async () => {
     svnMerge({ skipped: ['n.txt', 'd/x.txt'] })
     await startMerge()
@@ -1167,7 +1210,7 @@ describe('SVN through Git', () => {
     { commit: 'c1', subject: 'Add the parser', files: ['src/parser.c', 'src/parser.h'] },
     { commit: 'c2', subject: 'Wire the parser in', files: Array.from({ length: 11 }, (_, index) => `src/file${index}.c`) },
   ]
-  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', upstream: 'svn/trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, ...patch })
+  const state = (patch: Partial<MirrorState> = {}): MirrorState => ({ ok: true, error: '', mirror: true, svnPath: 'trunk', upstream: 'svn/trunk', branch: 'uam/a', revision: 42, commits, rebaseRequired: false, rebaseCommand: '', ...patch })
   const original = useAppStore.getState()
   afterEach(() => { useAppStore.setState({ getSvnMirrorState: original.getSvnMirrorState, pullSvnMirror: original.pullSvnMirror, publishSvnMirror: original.publishSvnMirror }) })
   const buttonByText = (text: string, scope: ParentNode = host) => [...scope.querySelectorAll<HTMLButtonElement>('button')].find((button) => visibleText(button).trim() === text)
@@ -1323,7 +1366,7 @@ describe('SVN through Git', () => {
     useAppStore.setState({ getSvnMirrorState: getState, publishSvnMirror: vi.fn(async (): Promise<PublishResult> => ({ ok: false, error: '', published: [], changed: true })) })
     await act(async () => root.render(<VcsCommitPanel />))
     await act(async () => buttonByText('Publish to SVN')!.click())
-    getState.mockImplementation(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] }))
+    getState.mockImplementation(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, rebaseCommand: 'git rebase svn/branches/rel-1%2E0', commits: [] }))
     await act(async () => buttonByText('Publish 2 commits', dialog()!)!.click())
     expect(dialog()).toBeNull()
     expect(host.querySelector('[role="status"].uam-notice')!.textContent).toBe('Warning The branch changed. Pull from SVN, then rebase onto branches/rel-1.0.')
@@ -1350,7 +1393,7 @@ describe('SVN through Git', () => {
   })
 
   it('says to pull and rebase instead of offering a Publish list when the branch needs it', async () => {
-    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, commits: [] })) })
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ svnPath: 'branches/rel-1.0', upstream: 'svn/branches/rel-1%2E0', rebaseRequired: true, rebaseCommand: 'git rebase svn/branches/rel-1%2E0', commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
     const publishButton = buttonByText('Publish to SVN')!
     expect(publishButton.disabled).toBe(true)
@@ -1366,9 +1409,18 @@ describe('SVN through Git', () => {
   })
 
   it('does not explain codes when the rebase command has none', async () => {
-    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ rebaseRequired: true, commits: [] })) })
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ rebaseRequired: true, rebaseCommand: 'git rebase svn/trunk', commits: [] })) })
     await act(async () => root.render(<VcsCommitPanel />))
     expect(host.querySelector('[data-svn-mirror-rebase]')!.textContent).toBe('Pull from SVN, then rebase onto trunk: git rebase svn/trunk')
+  })
+
+  it('shows the command that moves only the chat\'s own commits when the chat started from a newer checkout', async () => {
+    const command = `git rebase --onto svn/trunk ${'4f'.repeat(20)}`
+    useAppStore.setState({ getSvnMirrorState: vi.fn(async () => state({ rebaseRequired: true, rebaseCommand: command, commits: [] })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    const line = host.querySelector<HTMLElement>('[data-svn-mirror-rebase]')!
+    expect(line.querySelector('code')!.textContent).toBe(command)
+    expect(line.textContent).toBe(`Pull from SVN, then rebase onto trunk: ${command}`)
   })
 
   it('keeps the shown row when a later state read fails, and hides it only when native says the chat left the mode', async () => {

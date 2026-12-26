@@ -285,6 +285,21 @@ it('keeps new agent Save disabled for invalid names and allows a valid new draft
   expect(save.disabled).toBe(true)
   change('reviewer')
   expect(save.disabled).toBe(false)
+  // agent_command_limits_tests.cpp checks the same names against the native save.
+  for (const accepted of ['a', '7', 'a-b', 'a--b', 'a'.repeat(64)]) {
+    change(accepted)
+    expect(save.disabled, accepted).toBe(false)
+  }
+  const rule = 'Use up to 64 lowercase letters, numbers or dashes, with no dash at either end.'
+  for (const refused of ['a_b', 'a-', '-a', 'a b', 'a'.repeat(65)]) {
+    change(refused)
+    expect(save.disabled, refused).toBe(true)
+    expect(save.parentElement!.querySelector('[role="status"]')!.textContent).toBe(rule)
+  }
+  expect(name.closest('.uam-set-field')!.textContent).toContain(rule)
+  // Built in, so also refused while the saved agents cannot be read.
+  change('plan')
+  expect(save.disabled).toBe(true)
 })
 
 it('keeps file changes unavailable for an agent imported from a read-only source', async () => {
@@ -419,6 +434,20 @@ it('fills an agent from a ready-made choice and keeps its limits visible and edi
   await pick('AI Review may approve')
   await click('Save agent')
   expect(savedAgent()).toMatchObject({ id: 'helper', workspaceAccess: 'write', allowCommands: ['@svn-read', '@svn-write'], denyCommands: ['svn delete'], outsideReads: 'review', isNew: false })
+})
+
+it('edits an agent whose saved commands hold a symbol inside double quotes', async () => {
+  vi.mocked(bridge.sendToCEF).mockResolvedValue({ ok: true, data: { agents: [{ ...customAgent, allowCommands: ['rg "foo|bar" **'], denyCommands: ['git commit -m "a;b"'] }], errors: [], commandLimitsRunHere: true } })
+  await act(async () => root.render(<CentralProviderSettings ref={handle} />))
+  await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Edit helper"]')!.click())
+  typeInto('[aria-label="Agent description"]', 'Helps more')
+  const save = [...document.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === 'Save agent')!
+  expect(save.disabled).toBe(false)
+  typeInto('textarea[aria-label="Denied commands"]', 'git commit -m "a')
+  expect(save.disabled).toBe(true)
+  typeInto('textarea[aria-label="Denied commands"]', 'git commit -m "a;b"')
+  await click('Save agent')
+  expect(savedAgent()).toMatchObject({ description: 'Helps more', allowCommands: ['rg "foo|bar" **'], denyCommands: ['git commit -m "a;b"'] })
 })
 
 it('brings typed limits back after a ready-made choice replaced them', async () => {
@@ -584,7 +613,7 @@ it('walks through a first agent one question at a time', async () => {
   expect(next().disabled).toBe(true)
   expect(missing()).toBe('Enter a name.')
   typeInto('[aria-label="Agent name"]', 'My reader')
-  expect(missing()).toBe('Use lowercase letters, numbers, - or _.')
+  expect(missing()).toBe('Use up to 64 lowercase letters, numbers or dashes, with no dash at either end.')
   typeInto('[aria-label="Agent name"]', 'reader')
   expect(next().disabled).toBe(true)
   expect(missing()).toBe('Enter a description.')

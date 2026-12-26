@@ -13,7 +13,9 @@ import { ChipAdd, ChipList, type ChipOption } from './ChipPicker'
 import { agentCommandListError, agentPermissionSummary, agentStartProblem, cleanCommandList, type AgentPermissions } from '../../types/permissionRules'
 import type { AgentDefinitionScope } from '../../store/useAppStore'
 
-const AGENT_NAME = /^[a-z0-9][a-z0-9_-]*$/
+/** The names UAM saves (ValidId in agent_definition_service.cpp), and the same rule in words. */
+const AGENT_NAME = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/
+const AGENT_NAME_RULE = 'Use up to 64 lowercase letters, numbers or dashes, with no dash at either end.'
 const same = (left: unknown, right: unknown) => JSON.stringify(left) === JSON.stringify(right)
 
 type Agent = AgentDefinition
@@ -122,7 +124,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
   const startEditing = (next: { draft: Agent; isNew: boolean; guideStep?: number } | null) => { editingOriginal.current = next ? { ...next.draft } : null; setAgentExitPrompt(false); setEditing(next) }
   const draftId = editing ? editing.draft.id.trim().toLowerCase() : ''
   // New agents are saved for all workspaces; a workspace agent with the same name keeps overriding it in that workspace.
-  const nameError = !editing?.isNew ? '' : !draftId ? 'Enter a name.' : !AGENT_NAME.test(draftId) ? 'Use lowercase letters, numbers, - or _.' : agents.some(agent => agent.scope === 'global' && agent.id === draftId) ? `An agent named ${draftId} already exists.` : ''
+  const nameError = !editing?.isNew ? '' : !draftId ? 'Enter a name.' : !AGENT_NAME.test(draftId) ? AGENT_NAME_RULE : ['build', 'plan'].includes(draftId) || agents.some(agent => agent.scope === 'global' && agent.id === draftId) ? `An agent named ${draftId} already exists.` : ''
   const commandError = editing ? agentCommandListError(editing.draft.allowCommands, true) || agentCommandListError(editing.draft.denyCommands, false) : ''
   // An agent no chat could start is not saved; one saved earlier still opens so it can be fixed.
   // Saving Defaults turns Central setup on, which ends the listed answer, so it is read again each time.
@@ -385,7 +387,7 @@ export const CentralProviderSettings = forwardRef<CentralProviderSettingsHandle,
               </Reveal>
             </>}>
               {(!guided || guideStep === 0) && <>
-                <SettingsField label="Name" hint="Lowercase letters, numbers, - or _. Cannot be changed after saving.">
+                <SettingsField label="Name" hint={`${AGENT_NAME_RULE} Cannot be changed after saving.`}>
                   <input autoFocus={isNew} className={field} aria-label="Agent name" value={draft.id} placeholder="reviewer" disabled={busy || builtIn || !isNew} onChange={event => set({ id: event.currentTarget.value })} />
                 </SettingsField>
                 <SettingsField label="Description">

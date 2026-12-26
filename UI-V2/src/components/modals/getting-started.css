@@ -5,7 +5,7 @@
 .uam-setup-steps > [data-state='done'], .uam-setup-steps > [data-state='current'] { border-top-color: var(--accent); }
 .uam-setup-steps > [data-state='current'] { font-weight: var(--fw-semibold); color: var(--text); }
 .uam-setup-title:focus { outline: none; }
-.uam-setup-step { display: grid; align-content: start; gap: var(--sp-3); font-size: var(--fs-base); }
+.uam-setup-step { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--sp-3); font-size: var(--fs-base); }
 .uam-setup-step .uam-set-section { margin-bottom: 0; }
 .uam-setup-step .uam-notice { margin-bottom: 0; }
 @media (forced-colors: active) {

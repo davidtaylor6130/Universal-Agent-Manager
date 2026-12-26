@@ -37,11 +37,13 @@ struct ChatSettingsView: View
                         }.disabled(chat.processing || chat.readOnly || !model.connected || !model.supports("setChatModel") || !model.supports("setChatProvider"))
                             .accessibilityIdentifier("nativeProviderModelPicker")
                     }
-                    if !chat.runtime.objects("configOptions").isEmpty
+                    // Model and mode are the chat's own settings, chosen above and below.
+                    let providerOptions = chat.runtime.objects("configOptions").filter { !["model", "mode"].contains($0.text("id")) && !["model", "mode"].contains($0.text("category")) }
+                    if !providerOptions.isEmpty
                     {
                         Section("Provider options")
                         {
-                            ForEach(chat.runtime.objects("configOptions"), id: \.selfID) { option in
+                            ForEach(providerOptions, id: \.selfID) { option in
                                 Menu
                                 {
                                     ForEach(option.objects("options"), id: \.choiceValue) { choice in

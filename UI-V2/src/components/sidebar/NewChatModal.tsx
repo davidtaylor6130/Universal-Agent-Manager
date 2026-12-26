@@ -20,6 +20,7 @@ import { ModelPickerContent } from '../chat/ModelPickerContent'
 import { isAbsoluteRemoteWorkspace, isSshHost } from '../../utils/remoteWorkspace'
 import { RemoteDirectoryBrowser } from './RemoteDirectoryBrowser'
 import { focusableRowWith } from '../../utils/modalFocus'
+import { stopSvnSwitch } from '../../store/svnSwitches'
 import { NewChatBranchPicker, type SvnStartingBranch } from './NewChatBranchPicker'
 
 const AUTOMATIC_HOST_OPTION = 'uam:auto-routing'
@@ -106,6 +107,8 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
   const [modelId, setModelId] = useState(initialDefaults.providerChatDefaults[initialProviderId]?.modelId ?? '')
   const [reasoningEffort, setReasoningEffort] = useState(initialDefaults.providerChatDefaults[initialProviderId]?.reasoningEffort ?? '')
   const [creatingChat, setCreatingChat] = useState(false)
+  /** The created chat whose SVN working copy is still switching to its starting branch. */
+  const [switchingChatId, setSwitchingChatId] = useState('')
   const [chatError, setChatError] = useState('')
   const [creatingWorkspace, setCreatingWorkspace] = useState(false)
   const [workspaceError, setWorkspaceError] = useState('')
@@ -271,7 +274,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
       const created = routingMode === 'automatic'
         ? await addSession(n, selectedFolder?.id ?? null, providerId, undefined, undefined, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace, 'automatic')
         : isRemote && selectedSvnBranch
-        ? await addSession(n, selectedFolder?.id ?? null, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace, 'explicit', { svnBranch: selectedSvnBranch })
+        ? await addSession(n, selectedFolder?.id ?? null, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace, 'explicit', { svnBranch: selectedSvnBranch, onSvnSwitch: setSwitchingChatId })
         : isRemote
         ? await addSession(n, selectedFolder?.id ?? null, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', executionHostId, selectedWorkspace)
         : newChatWorktreeContext
@@ -279,7 +282,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
         : selectedGitBaseBranch !== undefined
         ? await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', 'local', '', 'explicit', { gitBaseBranch: selectedGitBaseBranch })
         : selectedSvnBranch
-        ? await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', 'local', '', 'explicit', { svnBranch: selectedSvnBranch })
+        ? await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat', 'local', '', 'explicit', { svnBranch: selectedSvnBranch, onSvnSwitch: setSwitchingChatId })
         : await addSession(n, selectedFolder!.id, providerId, selectedModelId, effort, terminalFallback ? 'cli' : 'chat')
       if (created) {
         onCreated?.()
@@ -291,6 +294,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
     }
     creatingChatRef.current = false
     setCreatingChat(false)
+    setSwitchingChatId('')
   }
 
 	const workspaceKey = (value: string | undefined) => newChatWorkspaceKey(selectedExecutionHost?.platform, value)
@@ -603,7 +607,9 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
         <FieldError className="px-4 pt-3">{chatError}</FieldError>
         <footer className="uam-dialog__footer">
           {createBlockedReason && <p id="new-chat-create-blocked" role={createBlockedFault ? 'alert' : 'status'} className="mr-auto flex min-w-0 items-center gap-1.5 text-xs" style={{ color: createBlockedFault ? 'var(--error)' : 'var(--text-2)' }}>{createBlockedFault && <CircleAlert size={12} aria-hidden className="shrink-0" />}{createBlockedReason}</p>}
-          <Button variant="secondary" size="sm" disabled={creatingChat} onClick={requestClose}>Cancel</Button>
+          {switchingChatId
+            ? <Button variant="secondary" size="sm" onClick={() => stopSvnSwitch(switchingChatId)}>Stop switching</Button>
+            : <Button variant="secondary" size="sm" disabled={creatingChat} onClick={requestClose}>Cancel</Button>}
           <Button
             variant="primary"
             size="sm"
@@ -612,7 +618,7 @@ export function NewChatModal({ onCreated }: { onCreated?: () => void }) {
             disabledReason={createBlockedReason || undefined}
             aria-busy={creatingChat || undefined}
           >
-            {creatingChat ? 'Creating…' : 'Create chat'}
+            {switchingChatId ? 'Switching…' : creatingChat ? 'Creating…' : 'Create chat'}
           </Button>
         </footer>
       </div>

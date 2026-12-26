@@ -1529,7 +1529,9 @@ namespace uam::remote
 			                                 poll_channel == &poll_client ? stop_while_polling
 			                                                              : std::function<bool()>{},
 			                                 &poll_interrupted,
-			                                 has_latest_cursor ? &latest_cursor : nullptr);
+			                                 // After a reattach the app's saved position can be ahead of the runner's, until the
+			                                 // next acknowledgement: a first poll without output must not fall back to the older one.
+			                                 has_latest_cursor ? &latest_cursor : delivered_cursor ? &*delivered_cursor : nullptr);
 			if (!polled_ok)
 			{
 				if (poll_interrupted && stop_completed) return 0;

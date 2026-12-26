@@ -9,6 +9,7 @@ import { WEBHOOKS_ENABLED } from '../../config/buildFeatures'
 import { Button, Chip, ConfirmDialog, Dialog, IconButton, MenuSelect, Notice, Presence, Switch } from '../ui'
 import { LoadFailure, SettingRow, SettingsField, SettingsLoadingRows, SettingsSection } from './SettingsPrimitives'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
+import { useLeaveGuard } from './useLeaveGuard'
 
 export type ScheduleTrigger = { kind: 'interval'; minutes: number } | { kind: 'weekly'; days: number[]; time: string } | { kind: 'webhook'; allowUnsigned: boolean }
 
@@ -261,11 +262,14 @@ export function AutomationSchedules({ endpointOrigin = '' }: { endpointOrigin?: 
     setEditing(schedule)
   }
   const dirty = JSON.stringify(draft) !== JSON.stringify(openedDraft)
+  // Typed text, or a secret that cannot be shown again. Closing the window asks too.
+  const unsaved = editing !== null && (revealed ? !secretCopied : dirty)
+  useLeaveGuard(null, unsaved, busy)
   const close = () => { setLeaving(false); setEditing(null); setRevealed(null); setCopied(''); setSecretCopied(false) }
   /** Every way out except Save and Done: typed text and a secret that cannot be shown again are never dropped without asking. */
   const requestClose = () => {
     if (busy) return
-    if (revealed ? !secretCopied : dirty) setLeaving(true)
+    if (unsaved) setLeaving(true)
     else close()
   }
   const copy = async (label: 'address' | 'secret', text: string) => {

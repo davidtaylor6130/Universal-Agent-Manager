@@ -1,4 +1,4 @@
-"""Pushes to release branches start the platform checks that docs/building.md promises (needs PyYAML)."""
+"""The committed workflows pass the local check that docs/building.md describes, and the check finds what it should (needs PyYAML)."""
 from pathlib import Path
 import sys
 import tempfile
@@ -30,9 +30,21 @@ class WorkflowChecksTests(unittest.TestCase):
             with self.subTest(trigger=trigger):
                 self.assertEqual(self.release_branch_problems(trigger), [])
 
+    def test_configuring_needs_the_fetched_sources_restored_first(self):
+        configure = '      - run: cmake -S . -B Builds/one -DX=ON\n'
+        restore = '      - uses: actions/cache/restore@v4\n        with:\n          path: Builds/one/_deps\n'
+        save = restore.replace('/restore@', '/save@')
+        for steps, restored in ((restore + configure, True), (restore + configure + save, True), (configure, False), (configure + restore, False), (save + configure, False)):
+            with self.subTest(steps=steps), tempfile.TemporaryDirectory() as folder:
+                (Path(folder) / 'example.yml').write_text('on: push\njobs:\n  one:\n    runs-on: ubuntu-latest\n    steps:\n' + steps)
+                found = check_workflows.problems(Path(folder))
+                self.assertEqual(['before restoring Builds/one/_deps' in line for line in found], [] if restored else [True])
+
+    def test_the_repositorys_own_workflows_pass(self):
+        self.assertEqual(check_workflows.problems(ROOT / '.github/workflows'), [])
+
     def test_platform_check_workflows_cover_release_branches(self):
         workflows = ROOT / '.github/workflows'
-        self.assertEqual([line for line in check_workflows.problems(workflows) if 'release branches' in line], [])
         for name in ('ci.yml', 'build-flag-leaks.yml', 'computer-use-companion.yml'):
             with self.subTest(workflow=name):
                 workflow = check_workflows.yaml.safe_load((workflows / name).read_text(encoding='utf-8'))

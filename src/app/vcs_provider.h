@@ -146,7 +146,7 @@ namespace uam
 		virtual VcsBranchListing ListBranches(const AppState& snapshot, const ChatSession& chat, const std::string& parent, std::stop_token stop = {}) const = 0;
 		/// <summary>Checks a choice when the picker submits it, before any runtime is stopped.</summary>
 		virtual VcsBranchOutcome CheckBranchSelection(const AppState& snapshot, const ChatSession& chat, const VcsBranchSelection& selection, std::stop_token stop = {}) const = 0;
-		/// <summary>Rechecks the workspace under the exclusive workspace lease, after the chat's runtime has settled.</summary>
+		/// <summary>Rechecks the workspace once it is closed to other chats, after the chat's runtime has settled.</summary>
 		virtual VcsBranchOutcome CheckBranchSwitch(const AppState& snapshot, const ChatSession& chat, const VcsBranchSelection& selection, std::stop_token stop = {}) const = 0;
 		/// <summary>Switches, or creates and switches. `chat` is updated in place when the system records the branch on the chat.</summary>
 		virtual VcsBranchOutcome SwitchBranch(AppState& snapshot, ChatSession& chat, const VcsBranchSelection& selection, std::stop_token stop = {}) const = 0;

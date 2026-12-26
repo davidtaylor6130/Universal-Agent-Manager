@@ -40,6 +40,8 @@ namespace uam::acp_detail
 		constexpr std::uint64_t kBytesPerMiB = 1024ull * 1024;
 		constexpr double kFatalTransportReconnectDelaySeconds = 0.25;
 		constexpr std::string_view kRemoteAttachedMethod = "uam/remoteAttached";
+		// The proxy writes this line itself, so it is not part of the provider's output.
+		constexpr std::string_view kRemoteAttachedLine = R"({"jsonrpc":"2.0","method":"uam/remoteAttached"})";
 
 		void SettleRemoteMaintenance(AppState& app, AcpSessionState& session, ChatSession& chat)
 		{
@@ -132,6 +134,8 @@ namespace uam::acp_detail
 			// An undelivered turn waits for the fresh transport as the same turn: its own messages, attachments and,
 			// for a goal review, the same private review.
 			const AcpTurnSnapshot turn = CaptureAcpTurn(session);
+			// A sub-agent is never started again, so its turn ends here.
+			const bool restore_turn = turn.undelivered && session.managed_agent_run_id.empty();
 			const bool model_discovery_only = session.model_discovery_only;
 			std::deque<AcpQueuedUserPromptState> queued_prompts = std::move(session.queued_user_prompts);
 			(void)FinalizeActiveAcpToolCallsAsFailed(chat, session);
@@ -144,7 +148,7 @@ namespace uam::acp_detail
 			if (session.restart_marker_save_pending)
 			{
 				session.queued_user_prompts = std::move(queued_prompts);
-				if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
+				if (restore_turn) RestoreAcpTurn(session, chat, turn);
 				session.last_error = message;
 				session.lifecycle_state = kAcpLifecycleError;
 				MarkAcpChatUnseenIfBackground(app, chat);
@@ -164,7 +168,7 @@ namespace uam::acp_detail
 				}
 			}
 			session.queued_user_prompts = std::move(queued_prompts);
-			if (turn.undelivered) RestoreAcpTurn(session, chat, turn);
+			if (restore_turn) RestoreAcpTurn(session, chat, turn);
 			session.last_error = message;
 			session.lifecycle_state = kAcpLifecycleError;
 			if (!hold_for_explicit_recovery && (turn.undelivered || !session.queued_user_prompts.empty()) && session.managed_agent_run_id.empty() &&
@@ -306,6 +310,18 @@ namespace uam::acp_detail
 			return std::string(line);
 		}
 
+		/// <summary>Counts handled provider output. Outside a turn its position is kept on the chat at once: if the connection
+		/// drops before the marker is acknowledged, the helper must not send a finished answer again into the next turn.</summary>
+		void RecordRemoteOutputPosition(AcpSessionState& session, ChatSession& chat, std::size_t bytes)
+		{
+			if (session.remote_output_delivery_token.empty() || !chat.remote_process_exists) return;
+			session.remote_consumed_stdout_cursor += bytes;
+			// A waiting request is still replayed on purpose, and an unfinished turn is replayed up to its saved position.
+			if (session.processing || session.prompt_request_id != 0 || uam::AcpSessionIsWaitingForInput(session) ||
+			    session.claude_self_started_turn || session.remote_source_exit_reported) return;
+			chat.remote_delivered_stdout_cursor = std::max(chat.remote_delivered_stdout_cursor, session.remote_consumed_stdout_cursor);
+		}
+
 		BufferedStdoutResult ProcessBufferedAcpStdout(
 		    AppState& app,
 		    AcpSessionState& session,
@@ -341,6 +357,7 @@ namespace uam::acp_detail
 					result.changed = ProcessAcpLine(app, session, chat, body, browser) || result.changed;
 					if (was_running && !session.running)
 						break;
+					if (body != kRemoteAttachedLine) RecordRemoteOutputPosition(session, chat, frame.consumed_bytes);
 					continue;
 				}
 				const std::size_t newline_pos = FindBufferedAcpNewline(session, consumed);
@@ -356,6 +373,7 @@ namespace uam::acp_detail
 				if (const std::optional<RemoteOutputMarker> marker =
 				        ParseRemoteOutputMarker(session, line))
 				{
+					session.remote_consumed_stdout_cursor = marker->stdout_cursor;
 					session.pending_remote_stdout_cursor = marker->stdout_cursor;
 					session.pending_remote_stderr_cursor = marker->stderr_cursor;
 					session.pending_remote_output_ack_line = marker->ack_line;
@@ -406,6 +424,7 @@ namespace uam::acp_detail
 				{
 					break;
 				}
+				if (line != kRemoteAttachedLine) RecordRemoteOutputPosition(session, chat, line.size() + 1);
 			}
 
 			if (consumed != 0)
@@ -609,6 +628,15 @@ bool ProcessAcpLine(AppState& app, AcpSessionState& session, ChatSession& chat, 
 			session.recovering_remote_turn = false;
 			session.recovering_remote_process = false;
 			(void)uam::StopAcpSession(app, chat.id);
+			return true;
+		}
+		if (session.remote_setup_unfinished)
+		{
+			session.recovering_remote_turn = false;
+			session.recovering_remote_process = false;
+			AppendAcpDiagnostic(session, "reconnect", "remote_setup_restarted", "", "", false, 0,
+			                    "The connection dropped during provider setup; replacing the half-started process.");
+			(void)StopAcpProcessForRestart(app, session, chat);
 			return true;
 		}
 		if (remote_process_attach_pending) session.last_error.clear();
@@ -1075,6 +1103,11 @@ void MarkAcpProcessExited(AcpSessionState& session, ChatSession* chat,
 	{
 		(void)SettleClaudeBackgroundTasks(session, chat, uam::acp_statuses::kFailed);
 	}
+	// Nothing was given to a process that had not finished its setup, so it holds no turn that a reattach could continue.
+	if (remote_process && chat != nullptr && !session.session_ready && !session.remote_source_exit_reported &&
+	    !session.recovering_remote_turn && !session.recovering_remote_process &&
+	    session.prompt_request_id == 0 && chat->remote_prompt_delivery_id.empty() && !chat->remote_turn_reconnect_pending)
+		session.remote_setup_unfinished = true;
 	session.running = false;
 	session.initialized = false;
 	session.session_ready = false;

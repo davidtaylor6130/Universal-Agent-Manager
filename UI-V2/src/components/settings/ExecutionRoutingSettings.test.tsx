@@ -206,6 +206,24 @@ describe('SSH Routing settings page', () => {
     expect(leave).toHaveBeenCalledOnce()
   })
 
+  it('asks about a limit still being typed before leaving the page or closing the window', () => {
+    useAppStore.setState({ executionRouting: { enabled: true, hosts: [{ hostId: 'ssh-a', enabled: true, maxActiveTurns: 1, workspaceMappings: [], providers: [] }] } })
+    const handle = createRef<ExecutionRoutingSettingsHandle>()
+    const leave = vi.fn()
+    mount(<ExecutionRoutingSettings ref={handle} variant="page" />)
+    const field = document.body.querySelector<HTMLInputElement>('[aria-label="Concurrent sessions on Server A"]')!
+    act(() => field.focus())
+    act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '4'); field.dispatchEvent(new Event('input', { bubbles: true })) })
+    const closing = new Event('beforeunload', { cancelable: true })
+    act(() => { window.dispatchEvent(closing) })
+    expect(closing.defaultPrevented).toBe(true)
+    act(() => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(field, '5'); field.dispatchEvent(new Event('input', { bubbles: true })) })
+    act(() => handle.current!.requestLeave(leave))
+    expect(leave).not.toHaveBeenCalled()
+    expect(document.body.querySelector('[role="alertdialog"]')?.textContent).toContain('Unsaved routing settings')
+    expect(field.value).toBe('5')
+  })
+
   it('asks before leaving with unsaved edits and stays when the user keeps editing', () => {
     const handle = createRef<ExecutionRoutingSettingsHandle>()
     const leave = vi.fn()

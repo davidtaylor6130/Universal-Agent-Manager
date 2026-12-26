@@ -2803,7 +2803,7 @@ void UamQueryHandler::HandleMoveChatWorkspace(CefRefPtr<CefBrowser> browser, con
 		    const ChatFolder* folder = ChatDomainService().FindFolderById(m_app, folder_id);
 		    const ExecutionHost* host = uam::execution_hosts::Find(m_app.settings.execution_hosts, observed_host.id);
 		    if (current == nullptr || folder == nullptr || host == nullptr || current->workspace_directory != original_workspace ||
-		        current->execution_host_id != observed_host.id || folder->execution_host_id != observed_host.id ||
+		        m_app.worktree_operation_chat_ids.contains(chat_id) || current->execution_host_id != observed_host.id || folder->execution_host_id != observed_host.id ||
 		        folder->directory != destination || !uam::execution_hosts::SameConnection(*host, observed_host))
 		    { result = uam::query_handler_async::AsyncFailure(409, "The chat or workspace changed during remote validation."); return; }
 		    if (!ChatHistorySyncService().MoveChatToFolder(m_app, *current, folder_id))

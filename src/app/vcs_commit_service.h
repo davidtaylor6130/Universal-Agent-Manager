@@ -328,6 +328,10 @@ namespace uam
 	std::string VcsMergeRefusal(const AppState& app, const ChatSession& chat, VcsType type);
 	/// <summary>Whether two workspace folders are or contain one another, with the chat's host's case rule.</summary>
 	bool VcsWorkspacesOverlap(const AppState& app, const ChatSession& chat, const std::filesystem::path& left, const std::filesystem::path& right);
+	/// <summary>True while a branch switch replaces files in `directory` on that computer (AppState::branch_switch_folders).
+	/// Chats created or moved into it meanwhile wait for the switch; every other folder stays usable.</summary>
+	bool VcsFolderBeingSwitched(const AppState& app, std::string_view execution_host_id, const std::filesystem::path& directory);
+	bool VcsWorkingCopyBeingSwitched(const AppState& app, const ChatSession& chat);
 	/// <summary>The chat and every other chat whose workspace is or overlaps `workspace`, the working copy an operation
 	/// rewrites files in, go into `fenced`; returns a refusal when one of them is working or already inside another
 	/// operation, or a chat isolated in a snapshot of it is porting back. `action` completes "stop it before …".</summary>

@@ -15,6 +15,7 @@
 #include "app/attachment_preview_service.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/provider_availability.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/provider/native_agent_history.h"
 #include "common/chat/chat_branching.h"
@@ -85,6 +86,10 @@ struct ChatIconHandlerTestAccess
 	static void SaveComputerUseSettings(UamQueryHandler& handler, const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
 		handler.HandleSetComputerUseSettings(nullptr, payload, callback);
+	}
+	static void SaveVcsSettings(UamQueryHandler& handler, const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
+	{
+		handler.HandleSetVcsSettings(nullptr, payload, callback);
 	}
 	static void GetComputerUseSettings(UamQueryHandler& handler, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
@@ -1046,6 +1051,130 @@ UAM_TEST(RemoteHelperInstallLeavesSharedQueueFreeAndStopsOnCancelOrShutdown)
 #endif
 }
 
+/// The real bridge route with a switch that never ends by itself, as a large download or a slow server holds it.
+UAM_TEST(BranchSwitchLeavesOtherChatsUsableAndStopsOnCancelOrQuit)
+{
+#if !defined(_WIN32)
+	if (!RealSvnAvailable()) return;
+	TempDir temp("uam-branch-switch-handler");
+	const fs::path root = fs::canonical(temp.root), repository = root / "repository", bin = root / "bin", pids = root / "switch.pids", cleanups = root / "cleanups";
+	const fs::path switching = root / "switching", elsewhere = root / "elsewhere";
+	fs::create_directories(bin);
+	fs::create_directories(root / "unrelated");
+	const std::string url = SvnFileUrlForTest(repository);
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	UAM_ASSERT(RunTestCommand("svn mkdir --non-interactive -m layout " + url + "/trunk " + url + "/branches " + url + "/branches/next"));
+	for (const fs::path& checkout : {switching, elsewhere}) UAM_ASSERT(RunTestCommand("svn checkout --non-interactive " + url + "/trunk " + ShellQuoteForTest(checkout.string())));
+	const ProcessExecutionResult found = PlatformServicesFactory::Instance().process_service.ExecuteCommand("command -v svn", 20000);
+	std::string client = found.output;
+	while (!client.empty() && std::isspace(static_cast<unsigned char>(client.back()))) client.pop_back();
+	UAM_ASSERT(!client.empty());
+	UAM_ASSERT(uam::io::WriteTextFile(bin / "svn", "#!/bin/sh\ncase \" $* \" in\n*' switch '*) echo $$ >> " + ShellQuoteForTest(pids.string()) + "; exec sleep 120 ;;\n*' cleanup '*) echo done >> " + ShellQuoteForTest(cleanups.string()) + " ;;\nesac\nexec " + ShellQuoteForTest(client) + " \"$@\"\n"));
+	fs::permissions(bin / "svn", fs::perms::owner_all, fs::perm_options::replace);
+	const char* inherited_path = std::getenv("PATH");
+	ScopedEnvVar path("PATH", bin.string() + ":" + (inherited_path ? inherited_path : ""));
+
+	uam::AppState app;
+	app.data_root = root / "data";
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.svn_enabled = true;
+	for (const fs::path& directory : {switching, elsewhere})
+	{
+		const std::string id = directory.filename().string();
+		app.folders.push_back({.id = "folder-" + id, .title = id, .directory = directory.string(), .execution_host_id = "local"});
+		ChatSession chat = HandlerChat(id);
+		chat.folder_id = "folder-" + id;
+		chat.workspace_directory = directory.string();
+		app.chats.push_back(chat);
+		UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	}
+	std::unique_ptr<UamQueryHandler> handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	const auto invoke = [&](const char* action, const nlohmann::json& payload)
+	{
+		CefRefPtr<RecordingInstructionCallback> callback = new RecordingInstructionCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler, action, payload, callback));
+		return callback;
+	};
+	const auto await = [](const CefRefPtr<RecordingInstructionCallback>& callback)
+	{
+		RunCreationLoopUntil([callback]() { return callback->successes + callback->failures > 0; }, std::chrono::seconds(60));
+		UAM_ASSERT_EQ(callback->successes + callback->failures, 1);
+	};
+	const auto succeeds = [&](const char* action, const nlohmann::json& payload)
+	{
+		const CefRefPtr<RecordingInstructionCallback> callback = invoke(action, payload);
+		await(callback);
+		if (callback->successes != 1) throw TestFailure(std::string(action) + ": " + callback->body);
+		return callback->body;
+	};
+	const auto start_switch = [&](const std::size_t count)
+	{
+		const nlohmann::json listing = nlohmann::json::parse(succeeds("listChatBranches", {{"chatId", "switching"}, {"vcsType", "svn"}, {"svnParent", "^/branches"}}));
+		const CefRefPtr<RecordingInstructionCallback> callback = invoke("switchChatBranch", {{"chatId", "switching"}, {"vcsType", "svn"}, {"branch", "^/branches/next"}, {"svnContext", listing.at("svnContext")}});
+		std::vector<pid_t> started;
+		RunCreationLoopUntil([&]()
+		{
+			started.clear();
+			std::istringstream lines(fs::exists(pids) ? ReadFile(pids) : std::string());
+			for (pid_t pid = 0; lines >> pid;) started.push_back(pid);
+			return started.size() >= count || callback->failures != 0;
+		}, std::chrono::seconds(60));
+		if (started.size() != count) throw TestFailure("the switch did not start: " + callback->body);
+		return std::pair{callback, started.back()};
+	};
+	const auto gone = [](const pid_t pid)
+	{
+		RunCreationLoopUntil([pid]() { return ::kill(pid, 0) != 0 && errno == ESRCH; }, std::chrono::seconds(10));
+		return ::kill(pid, 0) != 0 && errno == ESRCH;
+	};
+
+	const auto [canceled, first] = start_switch(1);
+	UAM_ASSERT(uam::io::WriteTextFile(elsewhere / "new.txt", "elsewhere\n"));
+	succeeds("commitVcsChanges", {{"chatId", "elsewhere"}, {"vcsType", "svn"}, {"message", "elsewhere"}, {"files", {"new.txt"}}});
+	succeeds("updateVcsWorkspace", {{"chatId", "elsewhere"}, {"vcsType", "svn"}, {"requestId", "update"}});
+	succeeds("createSession", {{"folderId", "folder-elsewhere"}, {"providerId", "codex-cli"}, {"title", "Meanwhile"}});
+	UAM_ASSERT_EQ(app.chats.size(), std::size_t{3});
+	// Folders and chats elsewhere can be deleted too, but nothing of the switched folder.
+	succeeds("createFolder", {{"title", "Unrelated"}, {"directory", (root / "unrelated").string()}});
+	const std::string unrelated = app.folders.back().id;
+	succeeds("deleteSession", {{"chatId", "elsewhere"}});
+	succeeds("deleteFolder", {{"folderId", unrelated}});
+	UAM_ASSERT(ChatDomainService().FindFolderById(app, unrelated) == nullptr);
+	UAM_ASSERT_EQ(app.chats.size(), std::size_t{2});
+	{
+		const CefRefPtr<RecordingInstructionCallback> refused = invoke("deleteFolder", {{"folderId", "folder-switching"}});
+		await(refused);
+		UAM_ASSERT_EQ(refused->body, std::string("Wait for the chat worktree operation to finish."));
+	}
+	// The folder being switched stays closed, also to a chat made in it meanwhile.
+	succeeds("createSession", {{"folderId", "folder-switching"}, {"providerId", "codex-cli"}, {"title", "Below"}});
+	for (const std::string& id : {std::string("switching"), app.chats.back().id})
+	{
+		const CefRefPtr<RecordingInstructionCallback> refused = invoke("commitVcsChanges", {{"chatId", id}, {"vcsType", "svn"}, {"message", "mixed"}, {"files", {"new.txt"}}});
+		UAM_ASSERT_EQ(refused->status, 409);
+	}
+	UAM_ASSERT_EQ(canceled->successes + canceled->failures, 0);
+	app.chats.pop_back(); // A second chat in the folder would refuse the next switch.
+
+	succeeds("cancelVcsRequest", {{"requestId", "switch:switching"}});
+	await(canceled);
+	UAM_ASSERT_EQ(canceled->status, 499);
+	UAM_ASSERT(canceled->body.find("Canceled. Nothing was rolled back.") != std::string::npos);
+	UAM_ASSERT(gone(first));
+	UAM_ASSERT_EQ(ReadFile(cleanups), std::string("done\n"));
+	UAM_ASSERT(app.branch_switch_folders.empty() && app.worktree_operation_chat_ids.empty());
+	UAM_ASSERT(static_cast<bool>(app.worktree_retention_gate.TryAcquireCleanup()));
+
+	const auto [unanswered, second] = start_switch(2);
+	const std::chrono::steady_clock::time_point quitting = std::chrono::steady_clock::now();
+	handler.reset();
+	UAM_ASSERT(gone(second));
+	UAM_ASSERT(std::chrono::steady_clock::now() - quitting < std::chrono::seconds(60));
+	UAM_ASSERT_EQ(ReadFile(cleanups), std::string("done\ndone\n"));
+	UAM_ASSERT_EQ(unanswered->successes + unanswered->failures, 0);
+#endif
+}
+
 UAM_TEST(RemoteHelperReinstallKeepsTheSavedHostIconAndOptions)
 {
 #if !defined(_WIN32)
@@ -1615,7 +1744,7 @@ int main(int argc, char** argv)
 		const bool window_chrome = test.name.rfind("WindowChrome", 0) == 0;
 		const bool companion_live = test.name.rfind("CompanionLive", 0) == 0;
 		const bool native_lineage = test.name.rfind("NativeChildLineageHandler", 0) == 0;
-		const bool remote_history = test.name.rfind("RemoteNativeHistoryHandler", 0) == 0 || test.name.rfind("RemoteHelperInstall", 0) == 0;
+		const bool remote_history = test.name.rfind("RemoteNativeHistoryHandler", 0) == 0 || test.name.rfind("RemoteHelperInstall", 0) == 0 || test.name.rfind("BranchSwitch", 0) == 0;
 		if (icon) ++icon_selected;
 		if (creation) ++create_selected;
 		if (retry) ++retry_selected;
@@ -2226,6 +2355,37 @@ UAM_TEST(ChoosingAModelThatNamesItsEffortForgetsTheSavedEffort)
 	choose("vendor/family/two/high");
 	UAM_ASSERT(app.chats.front().provider_option_choices.empty());
 	UAM_ASSERT(ChatRepository::LoadLocalChats(temp.root).front().provider_option_choices.empty());
+}
+
+UAM_TEST(ChoosingTheProvidersModelOptionSetsTheChatsOwnModel)
+{
+	// The phone's provider options also list the model, by the ID the provider gave it.
+	for (const bool known : {true, false})
+	{
+		TempDir temp("uam-model-option");
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession chat = HandlerChat("opencode-model-option");
+		chat.provider_id = uam::provider_ids::kOpenCodeCli;
+		chat.model_id = "vendor/one";
+		app.chats.push_back(chat);
+		if (known)
+		{
+			auto session = std::make_unique<uam::AcpSessionState>();
+			session->chat_id = chat.id;
+			session->provider_id = chat.provider_id;
+			session->available_config_options.push_back({.id = "llm", .category = "model", .current_value = "vendor/one", .choices = {{"vendor/one", "One", ""}, {"vendor/two", "Two", ""}}});
+			app.acp_sessions.push_back(std::move(session));
+		}
+		auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler, "setAcpConfigOption", {{"chatId", chat.id}, {"configId", known ? "llm" : "model"}, {"value", "vendor/two"}}, callback));
+		UAM_ASSERT_EQ(callback->successes, 1);
+		const ChatSession saved = ChatRepository::LoadLocalChats(temp.root).front();
+		UAM_ASSERT_EQ(saved.model_id, std::string("vendor/two"));
+		UAM_ASSERT(saved.provider_option_choices.empty());
+	}
 }
 
 // Native child lineage handler packet: existing tests above remain unchanged.
@@ -6537,4 +6697,27 @@ UAM_TEST(BridgeRequestsWaitForStartupChatsAndDropCancelledOnes)
 	UAM_ASSERT_EQ(parked[2]->failures, 1);
 	handler.ResumeParkedQueries();
 	UAM_ASSERT_EQ(parked[0]->failures, 1);
+}
+
+UAM_TEST(VcsSettingsHandlerSavesTheNewChoiceInPlaceOfTheOlderOne)
+{
+	TempDir temp("uam-vcs-choice-handler");
+	const fs::path folder = temp.root / "repo";
+	fs::create_directories(folder / "src");
+	const std::string path = uam::paths::Utf8PathString(folder);
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	// The same folder written another way, which the screen compares as text and therefore sends back.
+	app.settings.vcs_workspace_choices = {{"local", uam::paths::Utf8PathString(folder / "src" / ".."), "git"}, {"build-box", path, "git"}};
+	auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	std::vector<VcsWorkspaceChoice> sent = app.settings.vcs_workspace_choices;
+	sent.push_back({"local", path, "svn"});
+	CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+	ChatIconHandlerTestAccess::SaveVcsSettings(*handler, {{"gitEnabled", true}, {"svnEnabled", true}, {"vcsWorkspaceChoices", uam::vcs_choice::ToJson(sent)}}, callback);
+	UAM_ASSERT_EQ(callback->successes, 1);
+	const std::vector<VcsWorkspaceChoice> expected = {{"build-box", path, "git"}, {"local", path, "svn"}};
+	UAM_ASSERT(app.settings.vcs_workspace_choices == expected);
+	AppSettings stored;
+	UAM_ASSERT(SettingsStore::LoadPrimary(AppPaths::SettingsFilePath(app.data_root), stored).loaded);
+	UAM_ASSERT(stored.vcs_workspace_choices == expected);
 }

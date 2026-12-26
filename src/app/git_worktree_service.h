@@ -22,6 +22,12 @@ namespace uam
 	bool SettleGitWorktreeCleanupRequest(AppState& app, const std::string& chat_id,
 	    const std::shared_ptr<AppState::GitPortRequest>& request);
 
+	/// SVN's ignore rules tell `build` from `Build`. Git does not on a disk that ignores case, the usual one on macOS and Windows,
+	/// so in UAM's copy of an SVN working copy it would leave out a new `Build` without a word. Records what only Git ignores as
+	/// exceptions to the copy's rules, for UAM and for the agent's own Git; does nothing for any other folder. Call it before
+	/// new files are looked for. False, with the reason, when they could not be checked.
+	bool ShowNewFilesOnlyGitIgnores(const std::filesystem::path& worktree, std::string* error_out, std::stop_token stop = {});
+
 	enum class GitWorktreeCleanupStage { BeforeWorktreeRemoval, AfterWorktreeRemoval, AfterBranchRemoval, AfterMetadataPublication };
 
 	struct GitChatBranch
@@ -46,6 +52,9 @@ namespace uam
 	/// it needs no Git or SVN client on the host. `directory` is absolute; false with `error` when the host could not say.
 	bool DecideRemoteVcs(remote::RunnerClient& client, const ExecutionHost& host, const AppSettings& settings, const std::string& directory,
 	    RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {});
+
+	/// The system followed now for roots DecideRemoteVcs already read, without asking the host again.
+	vcs_choice::Follow FollowedRemoteSystem(const ExecutionHost& host, const AppSettings& settings, const RemoteVcsDecision& decision);
 
 	struct GitWorktreeStatus
 	{
@@ -169,6 +178,8 @@ namespace uam
 		std::string files_tree;
 		std::string staged_tree;
 		std::string saved_at;
+		/// Names the worktree it was saved from, in case another one has stood in the same folder.
+		std::string worktree_token;
 		std::vector<std::string> files;
 		std::size_t file_count = 0;
 	};
@@ -177,7 +188,7 @@ namespace uam
 	std::optional<SavedWorktreeChanges> SavedChangesInPlaceOfWorktree(const std::filesystem::path& data_root, const ChatSession& chat);
 	/// Deletes the saved copy and the ref that keeps its commit.
 	bool RemoveSavedWorktreeChanges(const SavedWorktreeChanges& saved);
-	/// Deletes checkouts a save or restore left behind when it was interrupted more than a day ago. Never a finished copy.
+	/// Deletes what a save, a restore or the removal of a copy left behind when it was interrupted more than a day ago. Never a finished copy.
 	void RemoveAbandonedSavedWorktreeWork(const std::filesystem::path& data_root, std::stop_token stop_token = {});
 	inline constexpr std::string_view kWorktreeReducedMessage = "This chat's worktree folder was removed and only its changed files were kept. Choose Restore worktree in the chat to put it back first.";
 

@@ -34,6 +34,7 @@ void ResetAcpTurnStreamState(AcpSessionState& session)
 	session.claude_quota_usage_error = false;
 	session.claude_quota_reset_epoch_s = 0;
 	session.claude_quota_evidence_turn_serial = 0;
+	session.goal_limit_turn_serial = 0;
 	session.pending_assistant_thoughts.clear();
 	session.tool_calls.clear();
 	session.tool_call_message_indices.clear();
@@ -112,6 +113,19 @@ void ClearAcpModelChangeRequest(AcpSessionState& session)
 	session.model_change_previous_id.clear();
 	session.model_change_previous_chat_id.reset();
 	session.model_change_requested_id.clear();
+}
+
+void ClearAcpSetupRequests(AcpSessionState& session)
+{
+	session.initialize_request_id = 0;
+	session.session_setup_request_id = 0;
+	ClearAcpStartupModelRequest(session);
+	ClearAcpReasoningChangeRequest(session);
+	ClearAcpConfigOptionChangeRequest(session);
+	ClearAcpModeChangeRequest(session);
+	ClearAcpModelChangeRequest(session);
+	session.awaiting_model_config_options = false;
+	session.pending_request_methods.clear();
 }
 
 void BeginAcpPendingWait(AcpSessionState& session, std::string_view lifecycle_state)

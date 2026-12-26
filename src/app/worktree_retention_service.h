@@ -53,6 +53,8 @@ namespace uam
 		static bool StillAsShown(const AnswerTask& task);
 		static void Finish(AppState& app, const AnswerTask& task, bool done);
 		static bool RefreshSavedWorktrees(AppState& app);
+		/// Brings who works in each asked-about worktree in line with the chats that exist now. True when a question changed.
+		static bool RefreshQuestionChats(AppState& app);
 
 	  private:
 		struct ChatWorktree
@@ -111,6 +113,7 @@ namespace uam
 		std::uint64_t m_workerRevision = 0;
 		std::uint64_t m_workerAnswers = 0;
 		bool m_removing = false;
+		std::size_t m_chatCount = 0;
 		std::chrono::steady_clock::time_point m_nextScan = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 		// Capture walks every chat on the UI thread. A refused one (an orphaned session, a live import) is not
 		// repeated on every poll: it waits until the counts it checks change or the retry interval ends.

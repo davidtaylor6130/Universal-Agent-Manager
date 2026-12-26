@@ -54,6 +54,13 @@ struct RemoteVcsQueuedWork
 		lease = activity->Hold();
 		return lease != nullptr;
 	}
+	/// The same for a branch switch, beside which chats outside its folder can still be deleted.
+	bool HoldForSwitch(std::shared_ptr<void>& lease) const
+	{
+		if (!activity) return true;
+		lease = activity->HoldForSwitch();
+		return lease != nullptr;
+	}
 };
 
 inline RemoteVcsQueuedWork QueueRemoteVcsWork(uam::AppState& app, const std::string& host_id)

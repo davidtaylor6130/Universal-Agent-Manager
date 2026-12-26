@@ -62,6 +62,48 @@ namespace uam::vcs_choice
 		return value;
 	}
 
+	/// Whether two paths lead to one folder on this computer; a link and its target do.
+	inline bool SameLocalFolder(const std::filesystem::path& left, const std::filesystem::path& right)
+	{
+		std::error_code error;
+		return left.lexically_normal() == right.lexically_normal() || std::filesystem::equivalent(left, right, error);
+	}
+
+	/// Whether `folder` is `parent` or inside it once links are followed.
+	inline bool IsInsideRealFolder(const std::filesystem::path& folder, const std::filesystem::path& parent)
+	{
+		std::error_code folder_error, parent_error;
+		const std::filesystem::path relative = std::filesystem::canonical(folder, folder_error).lexically_relative(std::filesystem::canonical(parent, parent_error));
+		return !folder_error && !parent_error && !relative.empty() && *relative.begin() != "..";
+	}
+
+	/// Removes older answers for a folder on this computer that was just answered again. `previous` is what was saved before,
+	/// so an answer it lacks is the new one. An older one may name the folder by another path, such as a link, which the
+	/// screens cannot see. Reads the disk only when there is a new answer.
+	inline void DropReplacedAnswers(const AppSettings& previous, AppSettings& settings)
+	{
+		const std::vector<VcsWorkspaceChoice> choices = settings.vcs_workspace_choices;
+		const std::vector<std::string> mirrored = settings.svn_git_mirror_workspaces;
+		const auto older_choice = [&](const VcsWorkspaceChoice& choice)
+		{ return choice.execution_host_id == execution_hosts::kLocalHostId && std::ranges::find(previous.vcs_workspace_choices, choice) != previous.vcs_workspace_choices.end(); };
+		const auto older_mirror = [&](const std::string& directory)
+		{ return std::ranges::find(previous.svn_git_mirror_workspaces, directory) != previous.svn_git_mirror_workspaces.end(); };
+		for (const VcsWorkspaceChoice& choice : choices)
+		{
+			if (choice.execution_host_id != execution_hosts::kLocalHostId || older_choice(choice)) continue;
+			const std::filesystem::path answered = paths::PathFromUtf8(choice.directory);
+			std::erase_if(settings.vcs_workspace_choices, [&](const VcsWorkspaceChoice& other) { return older_choice(other) && SameLocalFolder(paths::PathFromUtf8(other.directory), answered); });
+			std::erase_if(settings.svn_git_mirror_workspaces, [&](const std::string& other) { return older_mirror(other) && IsInsideRealFolder(paths::PathFromUtf8(other), answered); });
+		}
+		for (const std::string& directory : mirrored)
+		{
+			if (older_mirror(directory)) continue;
+			std::erase_if(settings.svn_git_mirror_workspaces, [&](const std::string& other) { return older_mirror(other) && SameLocalFolder(paths::PathFromUtf8(other), paths::PathFromUtf8(directory)); });
+			// A plain choice for the working copy around the folder would win over SVN through Git.
+			std::erase_if(settings.vcs_workspace_choices, [&](const VcsWorkspaceChoice& other) { return older_choice(other) && IsInsideRealFolder(paths::PathFromUtf8(directory), paths::PathFromUtf8(other.directory)); });
+		}
+	}
+
 	/// The Git and SVN files that both claim one folder. `directory` is the SVN working copy, the key of the saved choice.
 	struct Conflict
 	{
@@ -106,13 +148,14 @@ namespace uam::vcs_choice
 
 	inline bool FollowsSvn(const Follow follow) { return follow == Follow::Svn || follow == Follow::SvnThroughGit; }
 
-	/// The saved choice for a folder on one computer; `same` compares a saved folder with the working copy's.
+	/// The saved choice for a folder on one computer; `same` compares a saved folder with the working copy's. Two rows can name
+	/// one folder by different paths, and the later row is the newer choice.
 	template <typename Same>
 	inline Follow SavedChoice(const std::vector<VcsWorkspaceChoice>& choices, std::string_view host_id, const Same& same)
 	{
-		const auto found = std::ranges::find_if(choices, [&](const VcsWorkspaceChoice& choice)
+		const auto found = std::find_if(choices.rbegin(), choices.rend(), [&](const VcsWorkspaceChoice& choice)
 		    { return choice.execution_host_id == host_id && same(choice.directory); });
-		return found == choices.end() ? Follow::Undecided : found->vcs_type == kGit ? Follow::Git : Follow::Svn;
+		return found == choices.rend() ? Follow::Undecided : found->vcs_type == kGit ? Follow::Git : Follow::Svn;
 	}
 
 	struct Decision
@@ -134,14 +177,12 @@ namespace uam::vcs_choice
 		}
 		const std::filesystem::path& directory = decision.conflict->directory;
 		decision.follow = SavedChoice(settings.vcs_workspace_choices, execution_hosts::kLocalHostId, [&](const std::string& saved)
-		{
-			std::error_code error;
-			const std::filesystem::path path = paths::PathFromUtf8(saved);
-			return path.lexically_normal() == directory.lexically_normal() || std::filesystem::equivalent(path, directory, error);
-		});
-		// The working copy itself counts too: a workspace opened through a link has a different path.
+		{ return SameLocalFolder(paths::PathFromUtf8(saved), directory); });
+		// The working copy itself counts too: a workspace opened through a link has a different path, on either side.
 		if (decision.follow == Follow::Undecided && (svn_git_mirror::UsesMirror(settings.svn_git_mirror_workspaces, source) ||
-		    svn_git_mirror::UsesMirror(settings.svn_git_mirror_workspaces, directory))) decision.follow = Follow::SvnThroughGit;
+		    svn_git_mirror::UsesMirror(settings.svn_git_mirror_workspaces, directory) ||
+		    std::ranges::any_of(settings.svn_git_mirror_workspaces, [&](const std::string& saved) { return IsInsideRealFolder(source, paths::PathFromUtf8(saved)); })))
+			decision.follow = Follow::SvnThroughGit;
 		return decision;
 	}
 

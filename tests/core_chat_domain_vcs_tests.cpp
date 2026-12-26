@@ -2896,6 +2896,45 @@ UAM_TEST(AcpStopKeepsAFinishedRepositoryBaselineReadyForTheImmediateRestart)
 	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, app.chats.front(), &error, nullptr, true) == uam::ChatBaselineReadiness::Ready);
 }
 
+UAM_TEST(VcsChoiceForAnotherFolderKeepsAFinishedRepositoryBaselineReady)
+{
+	// A goal's next turn is refused while the baseline is Pending, so only this folder's own choice may prepare it again.
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-other-choice-keeps-baseline");
+	const fs::path repo = temp.root / "repo";
+	fs::create_directories(repo / ".svn");
+	fs::create_directories(temp.root / "other");
+	UAM_ASSERT(RunTestCommand("git init " + ShellQuoteForTest(uam::paths::Utf8PathString(repo))));
+	UAM_ASSERT(uam::io::WriteTextFile(repo / "prior.txt", "preexisting\n"));
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	std::vector<VcsWorkspaceChoice>& choices = app.settings.vcs_workspace_choices;
+	choices = {{"local", uam::paths::Utf8PathString(repo), "git"}};
+	ChatSession owner;
+	owner.id = "goal-owner-baseline";
+	owner.workspace_directory = uam::paths::Utf8PathString(repo);
+	app.chats.push_back(owner);
+	ChatSession reviewer = owner;
+	reviewer.id = "goal-reviewer-baseline";
+	reviewer.goal_owner_chat_id = owner.id;
+	std::string error;
+	const auto settled = [&] { return uam::WaitForChatRepositoryBaseline(app.repository_baseline_preparations.at(owner.id), {}, &error); };
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, app.chats.front(), &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Ready);
+	app.chats.front().persisted_message_count = 2; // The first worker turn has run.
+	choices.push_back({"local", uam::paths::Utf8PathString(temp.root / "other"), "svn"});
+	choices.push_back({"build-box", uam::paths::Utf8PathString(repo), "svn"});
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, app.chats.front(), &error) == uam::ChatBaselineReadiness::Ready);
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, reviewer, &error) == uam::ChatBaselineReadiness::Ready);
+	// The folder's own new choice still takes effect: Git's baseline is not kept for SVN.
+	choices.front().vcs_type = "svn";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, app.chats.front(), &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Unavailable);
+	choices.front().vcs_type = "git";
+	UAM_ASSERT(uam::PrepareChatRepositoryBaseline(app, app.chats.front(), &error) == uam::ChatBaselineReadiness::Pending);
+	UAM_ASSERT(settled() == uam::ChatBaselineReadiness::Ready);
+}
+
 UAM_TEST(AcpRepositoryBaselineFailureRetriesTheExistingDurableQueueOnce)
 {
 	if (!GitAvailableForTests()) return;

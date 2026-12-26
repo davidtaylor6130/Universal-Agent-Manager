@@ -199,6 +199,28 @@ UAM_TEST(UamControlChatCreateInheritsCallerDefaultsAndRecordsProvenance)
 	UAM_ASSERT_EQ(claude->approval_mode, std::string("acceptEdits"));
 }
 
+UAM_TEST(UamControlChatCreateKeepsTheProviderOptionsOfTheSameModel)
+{
+	// OpenCode's effort is saved as a provider option, not in the chat's own effort field.
+	ChatCreateFixture fixture;
+	fixture.app.chats.front().provider_option_choices["effort"] = "high";
+	const auto created = [&](const char* request_id, const nlohmann::json& arguments)
+	{
+		const nlohmann::json reply = fixture.Call(request_id, arguments);
+		UAM_ASSERT(reply.value("ok", false));
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, reply["result"].value("chatId", ""), false);
+		UAM_ASSERT(saved.has_value());
+		return saved->provider_option_choices;
+	};
+	UAM_ASSERT_EQ(created("same", {{"task", "Implement the parser."}}).at("effort"), std::string("high"));
+	// Another model or provider starts at its own default.
+	fixture.app.uam_control_capabilities.front().chat_create_turn_count = 0;
+	UAM_ASSERT(created("model", {{"task", "Implement the parser."}, {"modelId", "other-model"}}).empty());
+	fixture.app.uam_control_capabilities.front().chat_create_turn_count = 0;
+	fixture.Ready("claude-cli");
+	UAM_ASSERT(created("provider", {{"task", "Review it."}, {"providerId", "claude-cli"}}).empty());
+}
+
 UAM_TEST(UamControlChatCreateKeepsTheMemoryLevelOfTheCallingChat)
 {
 	for (const std::string& level : {"off", "readOnly", "default"})

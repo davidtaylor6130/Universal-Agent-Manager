@@ -40,12 +40,12 @@ namespace uam::workspace_files
 		};
 		using OwnedFile = std::unique_ptr<void, CloseFile>;
 
-		inline OwnedFile Open(const std::filesystem::path& path, bool directory)
+		inline OwnedFile Open(const std::filesystem::path& path, bool directory, DWORD access = GENERIC_READ)
 		{
 			std::filesystem::path native;
 			std::string error;
 			if (!io::NativeFilePath(path, native, error)) return {};
-			HANDLE handle = CreateFileW(native.c_str(), GENERIC_READ,
+			HANDLE handle = CreateFileW(native.c_str(), access,
 			    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
 			    FILE_FLAG_OPEN_REPARSE_POINT | (directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_FLAG_SEQUENTIAL_SCAN), nullptr);
 			return OwnedFile(handle == INVALID_HANDLE_VALUE ? nullptr : handle);

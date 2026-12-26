@@ -2222,6 +2222,7 @@ describe('FolderTree', () => {
     act(() => document.activeElement?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
     expect(document.activeElement).toBe(row)
 
+    act(() => host.querySelector<HTMLElement>('[data-workspace-id="empty"]')!.focus()) // as the press before a right-click does
     act(() => host.querySelector<HTMLElement>('[data-workspace-id="empty"]')!.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })))
     act(() => Array.from(document.body.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).find((button) => button.textContent === 'Delete')!.click())
     const empty = document.body.querySelector<HTMLElement>('[role="alertdialog"][aria-label="Delete workspace Empty"]')!

@@ -311,7 +311,8 @@ class ChatRepository
 	static bool SaveQueuedPromptOutbox(const std::filesystem::path& data_root, ChatSession& chat, bool* full_save_required = nullptr, const std::function<bool()>& still_owned = {});
 	/// <summary>Queue identity and payload comparisons exclude changing assistant output.</summary>
 	static std::string QueueStorageOwner(const ChatSession& chat);
-	static std::string QueueAdmissionFingerprint(const ChatSession& chat);
+	/// <param name="skip_newest">Leaves out this many prompts from the end, to compare a queue that only grew.</param>
+	static std::string QueueAdmissionFingerprint(const ChatSession& chat, std::size_t skip_newest = 0);
 	/// <summary>Prepares selection metadata off-thread, preserving the primary transcript when its summary is current.
 	/// A stale summary prepares a full transcript save unless allow_full_save is false, which returns null.</summary>
 	static std::shared_ptr<PreparedChatSave> PrepareLastOpenedAt(const std::filesystem::path& data_root, const ChatSession& metadata, bool allow_full_save = true);

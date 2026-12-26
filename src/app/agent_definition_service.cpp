@@ -823,7 +823,7 @@ namespace uam
 	{
 		const auto fail = [&](const std::string& message) { if (error_out != nullptr) *error_out = message; return false; };
 		const std::string id = uam::strings::TrimAndLowerAscii(agent.id);
-		if (!ValidId(id) || id == "build" || id == "plan") return fail("Use a lowercase agent name with letters, numbers, - or _, other than the built-in Build and Plan.");
+		if (!ValidId(id) || id == "build" || id == "plan") return fail("Use up to 64 lowercase letters, numbers or dashes for the agent name, with no dash at either end. Build and Plan are built in.");
 		if (agent.description.find_first_of("\"\r\n") != std::string::npos) return fail("The description must be one line without double quotes.");
 		const std::filesystem::path root = data_root / "agents";
 		std::error_code create_error;

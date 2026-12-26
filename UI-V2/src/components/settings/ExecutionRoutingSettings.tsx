@@ -9,6 +9,7 @@ import { NumberField } from './NumberField'
 import { SaveButton, SettingRow, SettingsSection, StatusMark } from './SettingsPrimitives'
 import { MapFolderChooser, type FolderMappingChoice } from './MapFolderChooser'
 import { UnsavedChangesDialog } from './UnsavedChangesDialog'
+import { useLeaveGuard, type SettingsDraftHandle } from './useLeaveGuard'
 import '../shared/review.css'
 import '../modals/ExecutionRoutingDialog.css'
 import { isSshHost } from '../../utils/remoteWorkspace'
@@ -28,7 +29,7 @@ const plural = (count: number, one: string, many = `${one}s`) => `${count} ${cou
 
 export interface ExecutionRoutingSettingsHandle {
   requestLeave: (next: () => void) => void
-  /** Closes an in-place step (the dialog's Map folder chooser); true when Escape was used for it. */
+  /** Closes an in-place step (the dialog's Map folder chooser or unsaved-changes question); true when Escape was used for it. */
   closeStep?: () => boolean
 }
 
@@ -40,7 +41,7 @@ function savePayload(settings: RoutingSettings) {
 
 /**
  * SSH routing configuration, shared by the New chat dialog ("dialog") and the Settings page ("page").
- * The dialog closes on Cancel or a successful save; the page keeps Discard/Save and guards leaving with unsaved edits.
+ * The dialog closes on Cancel or a successful save; the page keeps Discard/Save. Both ask before unsaved edits are lost.
  */
 export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRoutingSettingsHandle, { variant: 'dialog' | 'page'; onClose?: () => void; onBusyChange?: (busy: boolean) => void; onAddComputer?: () => void }>(
   function ExecutionRoutingSettings({ variant, onClose, onBusyChange, onAddComputer }, ref) {
@@ -59,7 +60,6 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
     const savedRef = useRef(saved)
     const [busy, setBusy] = useState(false)
     const busyRef = useRef(false)
-    const [exit, setExit] = useState<(() => void) | null>(null)
     const [repositories, setRepositories] = useState<WorkspaceRepositoryMatches[] | null>(null)
     const [repositoryError, setRepositoryError] = useState('')
     const [repositoryAttempt, setRepositoryAttempt] = useState(0)
@@ -72,6 +72,9 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
     // With no local workspace path there is nothing to match, so no check holds a shared VCS-context slot.
     const hasLocalFolders = folders.some((folder) => folder.directory && (!folder.executionHostId || folder.executionHostId === 'local'))
     const dirty = JSON.stringify(savePayload(draft)) !== JSON.stringify(savePayload(baseline))
+    const leave = useRef<SettingsDraftHandle | null>(null)
+    const [exit, setExit] = useLeaveGuard(leave, dirty, busy)
+    const leaveOpener = useRef<Element | null>(null)
     const validationError = routingConfigurationError(draft, hosts, folders)
     useEffect(() => {
       if (JSON.stringify(savedRef.current) === JSON.stringify(saved)) return
@@ -98,15 +101,18 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       })
       return () => { cancelled = true }
     }, [matching, hasLocalFolders, repositoryAttempt])
-    useEffect(() => {
-      if (variant !== 'page' || !dirty) return
-      const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
-      window.addEventListener('beforeunload', guard)
-      return () => window.removeEventListener('beforeunload', guard)
-    }, [variant, dirty])
+    const requestLeave = (next: () => void) => {
+      if (!exit) leaveOpener.current = document.activeElement
+      leave.current?.requestLeave(next)
+    }
     useImperativeHandle(ref, () => ({
-      requestLeave: (next) => { if (busyRef.current) return; if (dirty) setExit(() => next); else next() },
-      closeStep: () => { if (!chooser) return false; setChooser(null); return true },
+      requestLeave,
+      closeStep: () => {
+        if (busyRef.current || (!exit && !chooser)) return false
+        if (exit) setExit(null)
+        else setChooser(null)
+        return true
+      },
     }))
     // Focus returns to whatever opened the chooser, or to Map folder… when the dialog's in-place step remounted the list.
     useEffect(() => {
@@ -117,6 +123,11 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       const target = opener.isConnected ? opener : root.current?.querySelector<HTMLElement>('[data-routing-map-folder]')
       target?.focus()
     }, [chooser])
+    // Keep editing goes back to the control that had focus before the dialog's in-place question hid it.
+    useEffect(() => {
+      if (variant === 'dialog' && !exit && leaveOpener.current instanceof HTMLElement) leaveOpener.current.focus()
+      if (!exit) leaveOpener.current = null
+    }, [variant, exit])
     function update(hostId: string, change: (policy: RoutingHostPolicy) => RoutingHostPolicy) {
       setDraft((current) => {
         const policy = current.hosts.find((host) => host.hostId === hostId) ?? { hostId, enabled: false, maxActiveTurns: 1, providers: [], workspaceMappings: [] }
@@ -179,7 +190,7 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       }
       setChooser(null)
     }
-    const stepOpen = variant === 'dialog' && chooser !== null
+    const stepOpen = variant === 'dialog' && (chooser !== null || exit !== null)
     const hostLabel = (hostId: string) => sshHosts.find((host) => host.id === hostId)?.label ?? hostId
     const checking = matching && localFolders.length > 0 && repositories === null && !repositoryError
     const matchingUnavailable = matching && localFolders.length > 0 && !!repositoryError
@@ -194,7 +205,7 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
     const footer = variant === 'dialog'
       ? <div className="uam-rt-foot">
           {errorText}
-          <Button variant="secondary" size="sm" disabled={busy} onClick={onClose}>Cancel</Button>
+          <Button variant="secondary" size="sm" disabled={busy} onClick={() => requestLeave(() => onClose?.())}>Cancel</Button>
           <SaveButton saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(() => onClose?.())}>Save routing</SaveButton>
         </div>
       : <div className="flex items-center justify-end gap-2 pt-1">
@@ -235,7 +246,7 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       {/* Outside the chooser step's inert wrapper, so the check's status is announced while the chooser is open. */}
       <span className="sr-only" role="status" aria-live="polite">{announced}</span>
       {/* The dialog's chooser step hides the list without unmounting it, so disclosures keep their open state and focus returns to the opener. */}
-      <Reveal open={!(variant === 'dialog' && exit)} className={variant === 'dialog' ? 'uam-rt-main' : 'grid min-w-0 gap-0'}><div className={stepOpen ? 'hidden' : 'contents'} {...(stepOpen ? { inert: '' } : {})}><fieldset ref={root} disabled={busy} className={variant === 'dialog' ? 'uam-rt-body' : 'grid min-w-0 gap-0 m-0 p-0 border-0'}>
+      <Reveal open className={variant === 'dialog' ? 'uam-rt-main' : 'grid min-w-0 gap-0'}><div className={stepOpen ? 'hidden' : 'contents'} {...(stepOpen ? { inert: '' } : {})}><fieldset ref={root} disabled={busy} className={variant === 'dialog' ? 'uam-rt-body' : 'grid min-w-0 gap-0 m-0 p-0 border-0'}>
         <SettingsSection title="Automatic routing" actions={variant === 'page' ? footer : undefined}>
           <SettingRow htmlFor="routing-enabled" title="Route new chats automatically" description="Only computers you allow below, with folders mapped, are used."
             control={<Switch id="routing-enabled" hideLabel label="Enable automatic routing" checked={draft.enabled} onChange={(event) => setDraft({ ...draft, enabled: event.target.checked })} />} />
@@ -320,16 +331,18 @@ export const ExecutionRoutingSettings = /* @__PURE__ */ forwardRef<ExecutionRout
       </fieldset>
       {variant === 'dialog' && footer}</div></Reveal>
       {/* The dialog never opens a second dialog: the Map folder chooser is an in-place step in the same panel. */}
-      <Reveal open={variant === 'dialog' && chooser !== null && !exit} className="uam-rt-step">{variant === 'dialog' && chooserView}</Reveal>
+      <Reveal open={variant === 'dialog' && chooser !== null} className={exit ? 'hidden' : 'uam-rt-step'}>{variant === 'dialog' && chooserView}</Reveal>
       {variant === 'page' && <Presence open={chooser !== null}>{chooserView}</Presence>}
       {/* The dialog never opens a second dialog: leaving with unsaved edits is an in-place step in the same panel. */}
-      <Reveal open={variant === 'dialog' && exit !== null} className="uam-rt-body">
+      <Reveal open={variant === 'dialog' && exit !== null} className="uam-rt-step">
         {exit && <div role="group" aria-label="Unsaved routing settings">
-            <p className="m-0 text-sm font-semibold">Unsaved routing settings</p>
-            <p className="m-0 text-sm" style={{ color: 'var(--text-2)' }}>Your changes have not been saved.</p>
-            <Reveal open={!!(validationError)} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
+            <div className="uam-rt-body"><div>
+              <p className="m-0 text-sm font-semibold">Unsaved routing settings</p>
+              <p className="m-0 text-sm" style={{ color: 'var(--text-2)' }}>Your changes have not been saved.</p>
+              <Reveal open={!!(validationError)} className="mr-auto"><FieldError>{validationError}</FieldError></Reveal>
+            </div></div>
             <div className="uam-rt-foot">
-              <Button variant="secondary" size="sm" disabled={busy} onClick={() => setExit(null)}>Keep editing</Button>
+              <Button autoFocus variant="secondary" size="sm" disabled={busy} onClick={() => setExit(null)}>Keep editing</Button>
               <Button variant="secondary" size="sm" disabled={busy} onClick={() => { const next = exit; setDraft(structuredClone(saved)); setBaseline(saved); setExit(null); next() }}>Discard</Button>
               <SaveButton saving={busy} disabled={busy || !dirty || Boolean(validationError)} loading={busy} onClick={() => void submit(exit)}>Save and leave</SaveButton>
             </div>

@@ -70,6 +70,52 @@ export const isCommandGroupSwitch = (rule: PermissionCommandRule) =>
   COMMAND_GROUPS.some((group) => group.id === rule.id && group.token === rule.pattern) &&
   rule.action === 'deny' && rule.tool === 'command' && rule.enabled && !rule.providerId && !rule.workspace
 
+const ONE_COMMAND = 'A pattern is one command: no ;, &&, |, redirection or $( ).'
+const OPEN_QUOTE = 'Close every quote in the pattern.'
+/** A variable ($X, ${X}, $?, or $'x' outside double quotes) or %X%: symbols in it do not split the command. */
+const VARIABLE = /^(?:\$(?:\{[^}]*\}?|\w+|[^"\s\w]?)|%[^% \t"']*%)/
+const ANSI_TEXT = /^\$'(?:\\[^]?|[^'\\])*'?/
+
+/** The words of a one-line pattern, or why it is refused. Reads quotes and escapes the way Lex in command_rules.h does. */
+function patternWords(pattern: string): { text: string; quoted: boolean }[] | string {
+  const words: { text: string; quoted: boolean }[] = []
+  let inWord = false
+  let inQuotes = false
+  const put = (text: string, quoted = false) => {
+    if (!inWord) words.push({ text: '', quoted: false })
+    inWord = true
+    const word = words[words.length - 1]
+    word.text += text
+    word.quoted ||= quoted
+  }
+  for (let rest = pattern, used = 0; rest; rest = rest.slice(used)) {
+    const char = rest[0]
+    used = 1
+    if (char === '`' || rest.startsWith('$(')) return ONE_COMMAND
+    const variable = (!inQuotes && ANSI_TEXT.exec(rest)) || VARIABLE.exec(rest)
+    if (variable) {
+      put(variable[0])
+      used = variable[0].length
+    } else if (char === '\\') {
+      // Double quotes keep a backslash unless it escapes " \ $ or `. A last one on its own is ignored.
+      if (rest.length > 1) put(inQuotes && !/["\\$`]/.test(rest[1]) ? rest.slice(0, 2) : rest[1])
+      used = 2
+    } else if (char === '"') {
+      put('', true)
+      inQuotes = !inQuotes
+    } else if (inQuotes) put(char)
+    else if (char === "'") {
+      const close = rest.indexOf("'", 1)
+      if (close < 0) return OPEN_QUOTE
+      put(rest.slice(1, close), true)
+      used = close + 1
+    } else if (/[;&|<>()]/.test(char)) return ONE_COMMAND
+    else if (char === ' ' || char === '\t') inWord = false
+    else put(char)
+  }
+  return inQuotes ? OPEN_QUOTE : words.length ? words : ONE_COMMAND
+}
+
 /** Mirrors the native save checks so the editor can block an invalid rule before it is sent. */
 export function permissionRuleError(rule: Pick<PermissionCommandRule, 'action' | 'tool' | 'pattern'> & { workspace?: string }): string {
   const pattern = rule.pattern.trim()
@@ -78,16 +124,14 @@ export function permissionRuleError(rule: Pick<PermissionCommandRule, 'action' |
   if (rule.tool !== 'command' && pattern) return 'Only command rules take a pattern.'
   if (rule.tool === 'command') {
     if (!pattern) return 'A command rule needs a pattern.'
-    if (/[\r\n]/.test(pattern)) return 'Rules must be a single line.'
-    if (pattern.startsWith('@') && !COMMAND_GROUPS.some((group) => group.token === pattern)) return 'Unknown command group. Use @git-read, @git-write, @svn-read or @svn-write on its own.'
-    if (pattern.length > 512) return 'A command pattern can be at most 512 characters.'
-    if (/(^|[^\\])(;|&|\||<|>|\(|\)|\$\(|`)/.test(pattern.replace(/'[^']*'/g, ''))) return 'A pattern is one command: no ;, &&, |, redirection or $( ).'
+    if (/[\r\n\0]/.test(pattern)) return 'Rules must be a single line.'
+    if (new TextEncoder().encode(pattern).length > 512) return 'A command pattern can be at most 512 characters.'
+    const words = patternWords(pattern)
+    if (typeof words === 'string') return words
+    if (!words[0].quoted && words[0].text.startsWith('@') && !(words.length === 1 && COMMAND_GROUPS.some((group) => group.token === words[0].text))) return 'Unknown command group. Use @git-read, @git-write, @svn-read or @svn-write on its own.'
+    if (rule.action === 'allow' && /[*?[/\\]/.test(words[0].text)) return 'An allow pattern must start with a program name.'
   }
   if (rule.action === 'allow' && (rule.tool === 'any' || rule.tool === 'fetch' || rule.tool === 'other')) return 'Allow rules can target commands, read-only work or file edits only.'
-  if (rule.action === 'allow' && rule.tool === 'command') {
-    const first = pattern.split(/\s+/)[0] ?? ''
-    if (!first || first === '**' || /[*?[/\\]/.test(first)) return 'An allow pattern must start with a program name.'
-  }
   return ''
 }
 

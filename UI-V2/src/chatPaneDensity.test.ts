@@ -46,6 +46,16 @@ describe('multi-pane density contract', () => {
     expect(styles).toMatch(/\.uam-goal-banner__details\s*\{[^}]*overscroll-behavior:\s*contain/s)
   })
 
+  it('keeps the composer inside a short pane and scrolls the notices above the message box', () => {
+    expect(styles).toMatch(/\n\.uam-composer-dock\s*\{[^}]*max-height:\s*100%[^}]*flex-direction:\s*column[^}]*justify-content:\s*flex-end/s)
+    expect(chatView).toContain('showComposer ? "flex min-h-0 flex-col justify-end" : "contents"')
+    expect(styles).toMatch(/\.uam-composer-dock > form > \.uam-composer-region\s*\{[^}]*min-height:\s*0[^}]*justify-content:\s*flex-end/s)
+    expect(styles).toMatch(/\n\.uam-composer-notices\s*\{[^}]*min-height:\s*0[^}]*overflow-y:\s*auto/s)
+    // Only the scroll area gives way: a notice never folds up, and the message box keeps its size.
+    expect(styles).toMatch(/\.uam-composer-notices > \*,\s*\.uam-composer-notices ~ \*\s*\{[^}]*flex-shrink:\s*0/s)
+    expect(styles).toMatch(/@container \(max-height: 400px\)\s*\{\s*\.uam-composer-notices:not\(:empty\) ~ \.uam-composer-surface \.uam-composer-input\s*\{[^}]*max-height:\s*72px/s)
+  })
+
   it('gives live and recovery rows stable compact hooks without removing semantics', () => {
     expect(chatView).toContain('uam-turn-starting')
     expect(chatView).toContain('<InlinePromptQueue')
