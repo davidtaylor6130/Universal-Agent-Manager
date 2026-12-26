@@ -1027,13 +1027,13 @@ UAM_TEST(CopilotGoalTurnStartsWithALevelItsModelOffers)
 		chat.id = "copilot-goal-level"; chat.provider_id = "copilot-cli"; chat.workspace_directory = temp.root.string();
 		chat.model_id = "large-model"; chat.reasoning_effort = test.saved;
 		app.chats.push_back(chat);
-		uam::AcpModelState small;
-		small.id = "small-model"; small.supported_reasoning_efforts = {"low", "medium", "high"}; small.default_reasoning_effort = test.fallback;
+		uam::AcpModelState goal_model;
+		goal_model.id = "small-model"; goal_model.supported_reasoning_efforts = {"low", "medium", "high"}; goal_model.default_reasoning_effort = test.fallback;
 		app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
 		uam::AcpSessionState& session = *app.acp_sessions.back();
 		session.chat_id = chat.id; session.provider_id = chat.provider_id; session.protocol_kind = "copilot-sdk";
-		session.available_models = {small};
-		session.goal_turn_model_id = small.id;
+		session.available_models = {goal_model};
+		session.goal_turn_model_id = goal_model.id;
 		std::string error;
 		(void)uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error);
 		const auto launch = std::ranges::find(session.diagnostics, std::string("process_launch"), &uam::AcpDiagnosticEntryState::event);
@@ -1044,7 +1044,7 @@ UAM_TEST(CopilotGoalTurnStartsWithALevelItsModelOffers)
 
 		uam::AcpSessionState setup;
 		setup.chat_id = chat.id; setup.provider_id = chat.provider_id; setup.protocol_kind = "copilot-sdk";
-		setup.available_models = {small}; setup.goal_turn_model_id = small.id;
+		setup.available_models = {goal_model}; setup.goal_turn_model_id = goal_model.id;
 		setup.running = setup.initialized = true;
 		CopilotPrivateWriter writer(setup);
 		UAM_ASSERT(uam::acp_detail::SendSessionSetupIfReady(app, setup, app.chats.front()));

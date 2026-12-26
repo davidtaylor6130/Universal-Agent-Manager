@@ -2873,9 +2873,9 @@ UAM_TEST(CodexGoalTurnsSendOnlyALevelTheirModelOffersAndReviewsNeverRunPersisten
 	ChatSession chat;
 	chat.id = "goal-effort"; chat.provider_id = "codex-cli";
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(chat.provider_id);
-	uam::AcpModelState persistent, small;
+	uam::AcpModelState persistent, limited;
 	persistent.id = "persistent-model"; persistent.supported_reasoning_efforts = {"high", "persistent"};
-	small.id = "small-model"; small.supported_reasoning_efforts = {"low", "medium"};
+	limited.id = "small-model"; limited.supported_reasoning_efforts = {"low", "medium"};
 	struct Case { std::string model, saved, expected; bool review; };
 	for (const Case& test : std::vector<Case>{
 	         {"persistent-model", "persistent", "", true}, {"small-model", "persistent", "", true}, {"unlisted-model", "persistent", "", true},
@@ -2883,7 +2883,7 @@ UAM_TEST(CodexGoalTurnsSendOnlyALevelTheirModelOffersAndReviewsNeverRunPersisten
 	         {"persistent-model", "persistent", "persistent", false}, {"small-model", "persistent", "", false}})
 	{
 		uam::AcpSessionState session;
-		session.chat_id = chat.id; session.provider_id = chat.provider_id; session.available_models = {persistent, small};
+		session.chat_id = chat.id; session.provider_id = chat.provider_id; session.available_models = {persistent, limited};
 		session.goal_review_turn = session.goal_internal_session = test.review;
 		chat.model_id = test.model;
 		chat.reasoning_effort = test.saved;
