@@ -245,9 +245,10 @@ namespace uam
 	/// Fetches the mirror's upstream and start refs into the chat repository: remote-tracking refs, and the ignore rules of
 	/// the chat's SVN path when it is known.
 	bool RefreshSvnGitMirrorChatRepository(const std::filesystem::path& repository, const std::optional<std::string>& svn_path, const SvnGitMirrorRunner&, std::string& error);
-	std::string SvnGitMirrorRemoteRef(std::string_view svn_path);
-	/// The same ref as `git rebase` takes it and messages name it: `svn/trunk`, `svn/branches/rel-1%2E0`.
-	std::string SvnGitMirrorUpstreamName(std::string_view svn_path);
+	/// The chat repository's remote-tracking ref of the mirror's `upstream_ref`.
+	std::string SvnGitMirrorRemoteRef(std::string_view upstream_ref);
+	/// The same ref as `git rebase` takes it and messages name it: `svn/trunk`, `svn/branches/rel-1%2E0`; empty without one.
+	std::string SvnGitMirrorUpstreamName(std::string_view upstream_ref);
 	/// The repository a chat's worktree belongs to (the folder holding its common `.git`); empty when Git cannot say.
 	std::filesystem::path SvnGitMirrorChatRepositoryOf(const std::filesystem::path& worktree, const SvnGitMirrorRunner&);
 
@@ -267,6 +268,8 @@ namespace uam
 		/// The branch does not contain the pulled upstream (it started from a newer checkout, or was rewritten): it must be
 		/// rebased onto its upstream (SvnGitMirrorUpstreamName) before anything can be published, so no list is offered.
 		bool rebase_required = false;
+		/// With `rebase_required`, the command that moves only the chat's own commits onto the upstream, after a Pull.
+		std::string rebase_command;
 	};
 
 	/// State, Pull and Publish of a chat stay on the SVN path the chat was made on, whatever its workspace's checkout has
@@ -300,8 +303,10 @@ namespace uam
 	/// `propget` runs svn with those arguments in `working_copy` and returns its XML, empty when no path has the property.
 	std::vector<std::string> SvnIgnoreRulesAsGitExcludes(const std::filesystem::path& working_copy, const std::filesystem::path& svn_config,
 	    const std::function<std::string(std::vector<std::string>)>& propget);
-	/// `prefix` plus the SVN path with every segment percent-encoded, so any SVN folder name is a valid ref name.
-	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path);
+	/// `prefix` plus the SVN path with every segment percent-encoded, so any SVN folder name is a valid ref name. Git cannot
+	/// hold both `trunk` and `trunk/sub`: with `apart` each folder ends, and the last name starts, with an encoded slash
+	/// (`trunk%2F/%2Fsub`), which never makes one path's ref a folder of another's.
+	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path, bool apart = false);
 	/// `<data_root>/svn-mirrors/<hash>`; the URL's scheme and host are compared without regard to case.
 	std::filesystem::path SvnGitMirrorDirectory(const std::filesystem::path& data_root, std::string_view root_url, std::string_view uuid);
 }
