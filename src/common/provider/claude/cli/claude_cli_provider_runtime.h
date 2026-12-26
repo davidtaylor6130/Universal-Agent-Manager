@@ -35,6 +35,10 @@ class ClaudeCliProviderRuntime final : public IProviderRuntime
 	    const nlohmann::json& message, const CefRefPtr<CefBrowser>& browser) const override;
 	void OnAcpInitializeResult(uam::AcpSessionState& session, const nlohmann::json& result) const override;
 	bool OnAcpHandleResult(uam::AppState&, uam::AcpSessionState&, ChatSession&, const std::string&, const std::string&, const nlohmann::json&) const override;
+	/// Sends the chat's Ultracode choice ahead of the first prompt; the setup never waits for the answer.
+	AcpRequestPreflight OnAcpPrepareSetup(uam::AppState&, uam::AcpSessionState&, const ChatSession&, const std::string&, std::string&) const override;
+	/// Saves a typed /effort that could not be saved while a message was being prepared.
+	bool OnAcpPollNativeModelOptions(uam::AppState&, uam::AcpSessionState&, ChatSession&) const override;
 	nlohmann::json OnAcpBuildSetupRequest(int request_id, const ChatSession& chat,
 	    const std::string& cwd, bool can_load, std::string& out_method) const override;
 	nlohmann::json OnAcpBuildPrompt(uam::AcpSessionState& session, int request_id,

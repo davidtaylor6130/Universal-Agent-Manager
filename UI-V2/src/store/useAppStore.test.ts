@@ -5234,6 +5234,99 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(useAppStore.getState().sessions[0].serviceTier).toBe('flex')
   })
 
+  describe('reasoning level choices', () => {
+    const levels = ['low', 'high', 'max']
+    const seed = (session: Partial<Session>, availableModels: Array<Record<string, unknown>> = [{ id: 'opus', name: 'Opus', description: '', supportedReasoningEfforts: levels, additionalSpeedTiers: ['fast'] }]) => {
+      const requests: Array<{ payload?: Record<string, unknown> }> = []
+      window.cefQuery = ({ request, onSuccess }) => { requests.push(JSON.parse(request)); onSuccess('{}') }
+      useAppStore.setState({
+        sessions: [{ id: 'chat-levels', name: 'Chat', viewMode: 'chat', folderId: 'default', providerId: 'claude-cli', modelId: 'opus', reasoningEffort: 'high', serviceTier: '', createdAt: new Date(), updatedAt: new Date(), ...session }],
+        acpBindingBySessionId: { 'chat-levels': { availableModels } as unknown as AcpBinding },
+      })
+      return requests
+    }
+    const choose = async (options: { reasoningEffort?: string; serviceTier?: string; ultracode?: boolean }) => {
+      const reasons: string[] = []
+      const changed = await useAppStore.getState().setSessionCodexOptions('chat-levels', options, (reason) => reasons.push(reason))
+      return { changed, reasons, session: useAppStore.getState().sessions[0] }
+    }
+
+    it('keeps Default as Default', async () => {
+      const requests = seed({})
+      expect(await choose({ reasoningEffort: '' })).toMatchObject({ changed: true, session: { reasoningEffort: '' } })
+      expect(requests[0].payload).toMatchObject({ reasoningEffort: '' })
+    })
+
+    it('keeps the Fast speed of a Claude chat when the level changes', async () => {
+      const requests = seed({ serviceTier: 'fast', serviceTierExplicit: true })
+      expect(await choose({ reasoningEffort: 'low' })).toMatchObject({ changed: true, session: { reasoningEffort: 'low', serviceTier: 'fast', serviceTierExplicit: true } })
+      expect(requests[0].payload).toMatchObject({ serviceTier: 'fast', serviceTierExplicit: true })
+    })
+
+    it('switches Ultracode beside the level, and keeps it when the level changes', async () => {
+      const requests = seed({ serviceTier: 'fast', serviceTierExplicit: true, providerOptionChoices: { other: 'kept' } })
+      expect(await choose({ ultracode: false })).toMatchObject({ changed: true })
+      expect(requests).toEqual([])
+      expect(await choose({ ultracode: true })).toMatchObject({ changed: true, session: { reasoningEffort: 'high', serviceTier: 'fast', providerOptionChoices: { other: 'kept', ultracode: 'on' } } })
+      expect(requests[0].payload).toEqual({ chatId: 'chat-levels', ultracode: true })
+      expect(await choose({ reasoningEffort: 'low' })).toMatchObject({ changed: true, session: { reasoningEffort: 'low', providerOptionChoices: { ultracode: 'on' } } })
+      expect(requests[1].payload).not.toHaveProperty('ultracode')
+      window.cefQuery = ({ onFailure }) => onFailure(409, 'Ultracode needs Claude Code 2.1.284 or newer.')
+      expect(await choose({ ultracode: false })).toMatchObject({ changed: false, reasons: ['Ultracode needs Claude Code 2.1.284 or newer.'], session: { providerOptionChoices: { ultracode: 'on' } } })
+    })
+
+    it('leaves a level change that is still being saved alone when Ultracode is switched', async () => {
+      seed({ serviceTier: 'fast', serviceTierExplicit: true })
+      const saved = { reasoningEffort: 'high', serviceTier: 'fast', serviceTierExplicit: true }
+      const answers: Array<() => void> = []
+      // The native side reads the requests in order and keeps what a request does not name.
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { payload } = JSON.parse(request)
+        for (const key of Object.keys(saved)) if (key in payload) Object.assign(saved, { [key]: payload[key] })
+        const answer = JSON.stringify(saved)
+        answers.push(() => onSuccess(answer))
+      }
+      const level = choose({ reasoningEffort: 'max' })
+      const ultracode = choose({ ultracode: true })
+      expect(answers).toHaveLength(2)
+      answers.forEach((answer) => answer())
+      await Promise.all([level, ultracode])
+      expect(saved).toEqual({ reasoningEffort: 'max', serviceTier: 'fast', serviceTierExplicit: true })
+      expect(useAppStore.getState().sessions[0]).toMatchObject({ reasoningEffort: 'max', serviceTier: 'fast', providerOptionChoices: { ultracode: 'on' } })
+    })
+
+    it.each(['ultra', '--flag'])('refuses %s with a reason when the model does not offer it', async (reasoningEffort) => {
+      const requests = seed({})
+      expect(await choose({ reasoningEffort })).toMatchObject({ changed: false, reasons: ['The selected model does not offer that reasoning level.'], session: { reasoningEffort: 'high' } })
+      expect(requests).toEqual([])
+    })
+
+    it('uses the first model\'s levels when no model is picked, and says so when none are known', async () => {
+      seed({ modelId: '' })
+      expect(await choose({ reasoningEffort: 'low' })).toMatchObject({ changed: true, session: { reasoningEffort: 'low' } })
+      seed({ modelId: '' }, [])
+      expect(await choose({ reasoningEffort: 'low' })).toMatchObject({ changed: false, reasons: ['The selected model does not offer that reasoning level.'] })
+      expect(await choose({ reasoningEffort: '' })).toMatchObject({ changed: true, session: { reasoningEffort: '' } })
+    })
+
+    it.each([
+      ['codex-cli', 'xhigh', true],
+      ['copilot-cli', 'xhigh', true],
+      ['claude-cli', 'xhigh', false],
+    ])('checks a running %s model that is not in the list as its menu does', async (providerId, reasoningEffort, changed) => {
+      seed({ providerId, modelId: '', serviceTier: providerId === 'codex-cli' ? 'flex' : '', serviceTierExplicit: providerId === 'codex-cli' })
+      const binding = useAppStore.getState().acpBindingBySessionId['chat-levels']
+      useAppStore.setState({ acpBindingBySessionId: { 'chat-levels': { ...binding, currentModelId: 'unlisted-model' } } })
+      expect(await choose({ reasoningEffort })).toMatchObject({ changed, session: { reasoningEffort: changed ? reasoningEffort : 'high', serviceTier: providerId === 'codex-cli' ? 'flex' : '' } })
+    })
+
+    it('goes to Default, not the lowest level, on a model without the saved level or a default', async () => {
+      seed({ reasoningEffort: 'max' }, [{ id: 'opus', name: 'Opus', description: '', supportedReasoningEfforts: levels }, { id: 'haiku', name: 'Haiku', description: '', supportedReasoningEfforts: ['low'] }])
+      await expect(useAppStore.getState().setSessionModel('chat-levels', 'haiku')).resolves.toBe(true)
+      expect(useAppStore.getState().sessions[0].reasoningEffort).toBe('')
+    })
+  })
+
   it('sends Copilot launch-time reasoning without a Codex speed tier', async () => {
     const requests: Array<{ action: string; payload?: unknown }> = []
     window.cefQuery = ({ request, onSuccess }) => {

@@ -16,6 +16,7 @@
 #include <type_traits>
 #include "app/agent_definition_service.h"
 #include "app/agent_run_scheduler.h"
+#include "app/managed_agent_model_options.h"
 #include "app/managed_subagent_control_service.h"
 #include "app/chat_lifecycle_service.h"
 #include "app/computer_use_service.h"
@@ -1274,7 +1275,7 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 	if (selected_model != nullptr && !reasoning_effort.empty() && !selected_model->supported_reasoning_efforts.empty() &&
 	    !uam::ranges::Contains(selected_model->supported_reasoning_efforts, reasoning_effort))
 	{
-		reasoning_effort = launch_only_options ? std::string{} : uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort) ? selected_model->default_reasoning_effort : selected_model->supported_reasoning_efforts.front();
+		reasoning_effort = launch_only_options ? std::string{} : uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort) ? selected_model->default_reasoning_effort : std::string{};
 	}
 	if (selected_model != nullptr && !service_tier.empty() && !uam::ranges::Contains(selected_model->additional_speed_tiers, service_tier))
 	{
@@ -1452,15 +1453,14 @@ void UamQueryHandler::HandleSetChatCodexOptions(CefRefPtr<CefBrowser> browser, c
 		cb->Failure(409, "This provider model does not expose reasoning-effort options.");
 		return;
 	}
-	if (selected_model != nullptr && !reasoning_effort.empty() && !selected_model->supported_reasoning_efforts.empty())
+	// Keeping an unavailable saved level while changing speed is not a new choice of it.
+	const bool unusable_name = !uam::strings::Trim(requested_reasoning_effort).empty() && reasoning_effort.empty();
+	const bool unsupported_level = selected_model != nullptr && !reasoning_effort.empty() && reasoning_effort != chat->reasoning_effort &&
+	    !selected_model->supported_reasoning_efforts.empty() && !uam::ranges::Contains(selected_model->supported_reasoning_efforts, reasoning_effort);
+	if (unusable_name || unsupported_level)
 	{
-		const auto requested = std::ranges::find(selected_model->supported_reasoning_efforts, reasoning_effort);
-		if (requested == selected_model->supported_reasoning_efforts.end())
-		{
-			reasoning_effort = uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort)
-			                       ? selected_model->default_reasoning_effort
-			                       : selected_model->supported_reasoning_efforts.front();
-		}
+		cb->Failure(409, "The selected model does not offer that reasoning level.");
+		return;
 	}
 	if (!is_codex && !is_claude)
 	{
@@ -1472,7 +1472,25 @@ void UamQueryHandler::HandleSetChatCodexOptions(CefRefPtr<CefBrowser> browser, c
 		cb->Failure(409, "The selected model does not support that speed tier.");
 		return;
 	}
-	if (chat->reasoning_effort == reasoning_effort && chat->service_tier == service_tier && chat->service_tier_explicit == service_tier_explicit)
+	ProviderOptionChoices option_choices = chat->provider_option_choices;
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+	if (is_claude && payload.contains("ultracode"))
+	{
+		const bool ultracode = payload.value("ultracode", false);
+		if (ultracode && (selected_model == nullptr || !uam::ranges::Contains(selected_model->supported_reasoning_efforts, "xhigh")))
+		{
+			cb->Failure(409, "The selected model does not offer Ultracode. It needs a model with Extra High reasoning.");
+			return;
+		}
+		if (ultracode && uam::UltracodeNeedsNewerCli(m_app, *chat))
+		{
+			cb->Failure(409, "Ultracode needs Claude Code 2.1.284 or newer.");
+			return;
+		}
+		if (ultracode != uam::provider_chat_defaults::UltracodeOn(option_choices)) option_choices[uam::provider_chat_defaults::kUltracodeOption] = ultracode ? "on" : "off";
+	}
+#endif
+	if (chat->reasoning_effort == reasoning_effort && chat->service_tier == service_tier && chat->service_tier_explicit == service_tier_explicit && chat->provider_option_choices == option_choices)
 	{
 		uam::PushStateUpdateIfChanged(browser, m_app);
 		cb->Success(nlohmann::json{{"reasoningEffort", reasoning_effort}, {"serviceTier", service_tier}, {"serviceTierExplicit", service_tier_explicit}}.dump());
@@ -1503,11 +1521,13 @@ void UamQueryHandler::HandleSetChatCodexOptions(CefRefPtr<CefBrowser> browser, c
 	chat->reasoning_effort = reasoning_effort;
 	chat->service_tier = service_tier;
 	chat->service_tier_explicit = service_tier_explicit;
+	std::swap(chat->provider_option_choices, option_choices);
 	chat->updated_at = uam::time::TimestampNow();
 
 	std::string save_refusal;
 	if (!ChatHistorySyncService().SaveChatWithStatus(m_app, *chat, "Chat model options updated.", "Chat model options changed in UI, but failed to save.", &save_refusal))
 	{
+		chat->provider_option_choices = std::move(option_choices);
 		chat->reasoning_effort = previous_reasoning_effort;
 		chat->service_tier = previous_service_tier;
 		chat->service_tier_explicit = previous_service_tier_explicit;

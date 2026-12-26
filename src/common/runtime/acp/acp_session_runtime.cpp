@@ -3066,11 +3066,13 @@ For desktop observation and input, use only the provider's built-in controller; 
 			const bool explicit_managed_effort = std::ranges::any_of(app.agent_runs, [&](const AgentRun& run) { return run.id == chat.agent_run_id && run.reasoning_effort_override.has_value(); });
 			const std::string selected_model_id = uam::strings::NonEmptyOrFallback(session.goal_turn_model_id, session.current_model_id);
 			const auto selected_model = std::ranges::find_if(session.available_models, [&selected_model_id](const AcpModelState& model) { return model.id == selected_model_id; });
-			if (!explicit_managed_effort && !runtime.ModelOptionsRequireRestart() && selected_model != session.available_models.end() && !chat.reasoning_effort.empty() && !selected_model->supported_reasoning_efforts.empty() && !uam::ranges::Contains(selected_model->supported_reasoning_efforts, chat.reasoning_effort))
+			// A goal's reviewer or worker can be another model. What it lacks concerns its turn, not the level saved for the chat's model.
+			const bool chat_model_turn = session.goal_turn_model_id.empty() || session.goal_turn_model_id == chat.model_id;
+			if (chat_model_turn && !explicit_managed_effort && !runtime.ModelOptionsRequireRestart() && selected_model != session.available_models.end() && !chat.reasoning_effort.empty() && !selected_model->supported_reasoning_efforts.empty() && !uam::ranges::Contains(selected_model->supported_reasoning_efforts, chat.reasoning_effort))
 			{
 				chat.reasoning_effort = uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort)
 				                            ? selected_model->default_reasoning_effort
-				                            : selected_model->supported_reasoning_efforts.front();
+				                            : std::string{};
 			}
 			if (selected_model != session.available_models.end() && !chat.service_tier.empty() && !uam::ranges::Contains(selected_model->additional_speed_tiers, chat.service_tier))
 			{

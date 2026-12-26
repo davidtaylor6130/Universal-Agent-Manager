@@ -15,6 +15,7 @@
 #include "common/security/command_safety.h"
 #include "cef/cef_push.h"
 #include "common/config/approval_modes.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/runtime/acp/acp_claude_stream.h"
 #include "common/runtime/acp/acp_content.h"
 #include "common/runtime/acp/acp_permissions.h"
@@ -25,7 +26,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace uam::acp_detail
@@ -494,6 +497,86 @@ static void ObserveClaudeSelfStartedTurn(AcpSessionState& session, const nlohman
 	AppendAcpDiagnostic(session, "turn", "claude_self_started", "", "", false, 0, "Claude started a turn of its own; new input waits for its result.");
 }
 
+const AcpModelState* ClaudeModelState(const AcpSessionState& session, const std::string& model_id)
+{
+	const auto model = std::ranges::find(session.available_models, model_id.empty() ? std::string("default") : model_id, &AcpModelState::id);
+	return model == session.available_models.end() ? nullptr : &*model;
+}
+
+void SendClaudeSettingsRequest(AcpSessionState& session, ClaudeSettingsStep step, nlohmann::json request)
+{
+	const int id = session.next_request_id++;
+	session.claude_settings_step = step;
+	session.claude_settings_request_id = WriteAcpMessage(session, uam::acp_claude_stream::ControlRequest(id, std::move(request))) ? id : 0;
+}
+
+namespace
+{
+	/// <summary>After a typed /effort that changed something, asks Claude which level and Ultracode state it now uses.</summary>
+	void ReadTypedClaudeEffort(AppState& app, AcpSessionState& session, ChatSession& chat)
+	{
+		const int row = session.turn_user_message_index;
+		if (row < 0 || row >= static_cast<int>(chat.messages.size())) return;
+		std::istringstream words(uam::strings::TrimAndLowerAscii(chat.messages[row].content));
+		std::string command, argument;
+		words >> command >> argument;
+		if (command != "/effort" || argument.empty() || argument == "status") return;
+		(void)SaveTypedClaudeEffort(app, session, chat); // The report of an earlier command, if it still waits.
+		session.claude_typed_effort = argument;
+		SendClaudeSettingsRequest(session, ClaudeSettingsStep::ReadTypedEffort, {{"subtype", "get_settings"}});
+	}
+
+	void HandleClaudeSettingsResponse(AppState& app, AcpSessionState& session, ChatSession& chat, const nlohmann::json& response)
+	{
+		session.claude_settings_request_id = 0;
+		const bool refused = JsonDiagnosticStringValue(response, "subtype") != "success";
+		const nlohmann::json applied = JsonObjectValue(JsonObjectValue(response, "response"), "applied");
+		if (session.claude_settings_step == ClaudeSettingsStep::ReadTypedEffort)
+		{
+			if (!refused) session.claude_reported_effort = applied;
+			(void)SaveTypedClaudeEffort(app, session, chat);
+			return;
+		}
+		if (!uam::provider_chat_defaults::UltracodeOn(chat.provider_option_choices)) return;
+		if (session.claude_settings_step == ClaudeSettingsStep::SetUltracode && !refused)
+		{
+			// Success says only that the request was read, not that Ultracode can work here.
+			SendClaudeSettingsRequest(session, ClaudeSettingsStep::CheckUltracode, {{"subtype", "get_settings"}});
+			return;
+		}
+		// Settings that cannot be read say nothing about Ultracode.
+		if (session.claude_settings_step == ClaudeSettingsStep::CheckUltracode && (applied.empty() || JsonBooleanValueOr(applied, "ultracode", false))) return;
+		chat.provider_option_choices[uam::provider_chat_defaults::kUltracodeOption] = "off";
+		session.last_error = refused ? "Claude Code did not accept Ultracode, so it is off for this chat. The message was sent without it."
+		    : applied.contains("ultracodeAvailable") ? "Ultracode is off for this chat because Claude Code reports it as unavailable. It needs dynamic workflows, which you can turn on with /config in Claude Code, and a model with Extra High reasoning."
+		                                             : "Ultracode is off for this chat. It needs Claude Code 2.1.284 or newer.";
+		(void)SaveChatQuietly(app, chat);
+		// Withdrawn too: otherwise it would start by itself once workflows are turned on, while the chat shows it as off.
+		SendClaudeSettingsRequest(session, ClaudeSettingsStep::SetUltracode, {{"subtype", "apply_flag_settings"}, {"settings", {{"ultracode", false}}}});
+	}
+} // namespace
+
+bool SaveTypedClaudeEffort(AppState& app, AcpSessionState& session, ChatSession& chat)
+{
+	if (session.claude_reported_effort.empty()) return false;
+	// UAM refuses a message whose chat settings changed while it was prepared, so the report waits until that one is written.
+	if (!session.queued_prompt.empty() || session.pending_prompt_delivery || session.attached_skill_preparation || session.pending_local_launch ||
+	    session.pending_local_session_receipt || session.pending_agent_input || session.pending_queued_history || !session.pending_local_steer_abandon.empty()) return false;
+	const nlohmann::json applied = std::exchange(session.claude_reported_effort, nullptr);
+	const std::string& typed = session.claude_typed_effort;
+	const std::string level = uam::codex::NormalizeReasoningEffort(JsonDiagnosticStringValue(applied, "effort"));
+	const AcpModelState* model = ClaudeModelState(session, chat.model_id);
+	// Claude reports the level that Auto resolves to, and the unchanged level after a refused name. Neither was chosen.
+	if (typed == "auto" || typed == "unset") chat.reasoning_effort.clear();
+	else if (!level.empty() && (typed == level || typed == "med" || (model != nullptr && uam::ranges::Contains(model->supported_reasoning_efforts, typed))))
+		chat.reasoning_effort = level;
+	// Claude reports whether Ultracode is in effect, which is never so on a model without Extra High; only a typed switch is a choice.
+	if (typed == "ultracode" && applied.contains("ultracode"))
+		chat.provider_option_choices[uam::provider_chat_defaults::kUltracodeOption] = JsonBooleanValueOr(applied, "ultracode", false) ? "on" : "off";
+	(void)SaveChatQuietly(app, chat);
+	return true;
+}
+
 void HandleClaudeAssistantMessage(AppState& app, AcpSessionState& session, ChatSession& chat, const nlohmann::json& message, CefRefPtr<CefBrowser> browser)
 {
 	if (claude_preinput::Consume(app, session, chat, message)) return;
@@ -862,6 +945,8 @@ void HandleClaudeResult(AppState& app, AcpSessionState& session, ChatSession& ch
 			RecordCompletedAcpPromptRecoveries(app, session, chat);
 			(void)ConfirmTurnInputReceived(session, chat);
 		}
+		// Asked before the turn settles, because that can already send the next queued message.
+		if (completed_native_scope && !cancelled && JsonDiagnosticStringValue(message, "local_command") == "effort") ReadTypedClaudeEffort(app, session, chat);
 		CompletePromptTurnAndHandleGoalLoop(app, session, chat, kAcpLifecycleReady, browser, !cancelled);
 	}
 
@@ -965,6 +1050,11 @@ void HandleClaudeMessage(AppState& app, AcpSessionState& session, ChatSession& c
 	{
 		const nlohmann::json response = JsonObjectValue(message, "response");
 		const int id = JsonRpcNumericId(uam::nlohmann_json::ValueOrNull(uam::nlohmann_json::FindField(response, "request_id")));
+		if (id > 0 && id == session.claude_settings_request_id)
+		{
+			HandleClaudeSettingsResponse(app, session, chat, response);
+			return;
+		}
 		if (id <= 0 || !session.pending_request_methods.contains(id))
 			return;
 		if (session.pending_request_methods.at(id) == "claude/interrupt" && JsonDiagnosticStringValue(response, "subtype") == "success")

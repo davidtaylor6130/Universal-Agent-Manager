@@ -9,6 +9,7 @@
 #include "common/utils/string_utils.h"
 
 #include <algorithm>
+#include <array>
 #include <string_view>
 
 namespace uam::provider_chat_defaults
@@ -35,7 +36,34 @@ namespace uam::provider_chat_defaults
 		{
 			return normalized;
 		}
-		return normalized == "ultra" ? "" : normalized;
+		// Copilot CLI takes only these levels.
+		constexpr auto efforts = std::to_array<std::string_view>({"none", "minimal", "low", "medium", "high", "xhigh", "max"});
+		return std::ranges::find(efforts, normalized) != efforts.end() ? normalized : std::string{};
+	}
+
+	/// <summary>Codex keeps working and sleeps between checks in this mode, so only the chat it was chosen for uses it.</summary>
+	inline constexpr std::string_view kPersistentReasoningEffort = "persistent";
+
+	/// <summary>The effort a side chat, delegated sub-agent or separately created chat takes from the chat that started it.</summary>
+	inline std::string ReasoningEffortForStartedChat(const std::string& effort)
+	{
+		return effort == kPersistentReasoningEffort ? std::string{} : effort;
+	}
+
+	/// <summary>Claude's Ultracode switch, saved "on" or "off" beside the reasoning level. A chat that never used it saves nothing.</summary>
+	inline constexpr const char* kUltracodeOption = "ultracode";
+
+	inline bool UltracodeOn(const ProviderOptionChoices& choices)
+	{
+		const auto saved = choices.find(kUltracodeOption);
+		return saved != choices.end() && saved->second == "on";
+	}
+
+	/// <summary>The saved options such a chat takes. Ultracode starts agents of its own, so it stays with the chat it was chosen for.</summary>
+	inline ProviderOptionChoices OptionChoicesForStartedChat(ProviderOptionChoices choices)
+	{
+		choices.erase(kUltracodeOption);
+		return choices;
 	}
 
 	inline ProviderChatDefaults Normalize(ProviderChatDefaults defaults, std::string_view provider_id)

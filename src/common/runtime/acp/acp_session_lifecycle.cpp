@@ -23,6 +23,7 @@
 #include "common/runtime/acp/claude_quota_continuation.h"
 #include "app/execution_routing_integration.h"
 #include "app/provider_configuration_service.h"
+#include "app/managed_agent_model_options.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/opencode_compaction_sync_service.h"
 #include "app/opencode_native_activity_service.h"
@@ -2693,9 +2694,10 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	launch_chat.memory_level = memory_policy::Resolve(app, chat);
 	launch_chat.memory_enabled = memory_levels::IsEnabled(launch_chat.memory_level);
 	session.launch_command_ceiling = launch_chat.launch_command_ceiling;
-	if (!session.goal_turn_model_id.empty()) launch_chat.model_id = session.goal_turn_model_id;
+	UseGoalTurnModel(session, launch_chat);
 	if (runtime.ModelOptionsRequireRestart() && launch_chat.model_id != chat.model_id)
 		launch_chat.reasoning_effort.clear();
+	launch_chat.launch_effort_advertised = SavedReasoningEffortAdvertised(app, launch_chat);
 	const bool defer_configuration = ShouldDeferLocalAcpConfiguration(app, session, chat);
 	std::vector<std::string> launch_argv = defer_configuration ? std::vector<std::string>{} : BuildAcpLaunchArgv(provider, launch_chat);
 	std::vector<std::pair<std::string, std::string>> launch_environment =
@@ -3214,6 +3216,10 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 				return false;
 			}
 			RestoreRemoteAcpRequests(session, chat);
+			// No setup reply tells which effort the running process still uses, so the chat's saved one counts.
+			if (session.codex_kept_effort.empty()) session.codex_kept_effort = chat.reasoning_effort;
+			// Codex lists its models only during setup, and they decide which effort a turn may send.
+			if (chat.provider_id == provider_ids::kCodexCli) SeedSessionModels(app, chat, session);
 			session.initialized = true;
 			session.session_ready = true;
 			session.lifecycle_state = session.processing ? kAcpLifecycleProcessing : kAcpLifecycleReady;
@@ -3369,7 +3375,7 @@ bool SendOwnedSessionSetupIfReady(AppState& app, AcpSessionState& session, ChatS
 	// Setup-time attachments (such as Computer Use servers) follow the captured read ceiling, as launch arguments do.
 	if (session.goal_review_turn || session.active_uam_agent_workspace_access != "write") resume_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
 	resume_chat.launch_command_ceiling = !session.active_uam_agent_command_limits.empty(); // No Computer Use for limited agents.
-	if (!session.goal_turn_model_id.empty()) resume_chat.model_id = session.goal_turn_model_id;
+	UseGoalTurnModel(session, resume_chat);
 
 	std::string setup_error;
 	const auto setup_preflight = runtime.OnAcpPrepareSetup(app, session, chat, cwd, setup_error);

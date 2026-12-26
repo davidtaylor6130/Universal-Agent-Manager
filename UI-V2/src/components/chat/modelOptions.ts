@@ -10,6 +10,7 @@ import {
   DEFAULT_PROVIDER_ID,
   GEMINI_CLI_PROVIDER_ID,
   OPENCODE_CLI_PROVIDER_ID,
+  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
   CUSTOM_ACP_PROVIDER_ID,
@@ -20,6 +21,7 @@ import {
   CODEX_REASONING_LABELS,
   CODEX_SPEED_LABELS,
 } from '../../utils/providerMetadata'
+import { compareVersions } from '../../services/updateCatalog'
 
 export interface ModelOption extends Pick<AcpModel, 'contextWindowTokens' | 'maxOutputTokens'> {
   id: string
@@ -99,6 +101,12 @@ export function selectedRuntimeModel(acp: ModelCatalogSource | undefined, modelI
   const current = models.find((model) => model.id === acp?.currentModelId)
   if (current) return current
   return models[0]
+}
+
+/** The model whose levels and speeds count. On its default model Claude reports a full name that its own list does not hold, so
+ *  the default stays the default there; `pickedModelId` is empty while none is picked. */
+export function optionsModelId(providerId: string, pickedModelId: string, shownModelId: string): string {
+  return !pickedModelId && normalizeCliProviderIdAlias(providerId) === CLAUDE_CLI_PROVIDER_ID ? '' : shownModelId
 }
 
 /** Keep a live chat's selected model out of provider-wide defaults. */
@@ -188,7 +196,7 @@ export function modelOptionFor(options: ModelOption[], modelId?: string) {
 }
 
 export function labeledOption(id: string, labels: Record<string, Pick<ModelOption, 'label' | 'shortLabel' | 'detail'>>): ModelOption {
-  const fallback = labels[id] ?? {
+  const fallback = Object.prototype.hasOwnProperty.call(labels, id) ? labels[id] : {
     label: titleFromModelId(id),
     shortLabel: titleFromModelId(id),
     detail: id,
@@ -205,7 +213,8 @@ export function buildCodexReasoningOptions(
 ): ModelOption[] {
 	if (requireExplicitModel && !modelId) return []
 	const runtimeModel = selectedRuntimeModel(acp, modelId)
-	const runtimeEfforts = runtimeModel?.supportedReasoningEfforts ?? []
+	// A fallback list also names every level that provider's CLI takes, so an advertised one outside it is not offered.
+	const runtimeEfforts = (runtimeModel?.supportedReasoningEfforts ?? []).filter((effort) => !fallbackEfforts?.length || fallbackEfforts.includes(effort))
 	if (runtimeModel && runtimeEfforts.length === 0 && fallbackEfforts === undefined) return []
 	const base = runtimeEfforts.length > 0
 	  ? runtimeEfforts
@@ -217,21 +226,32 @@ export function buildCodexReasoningOptions(
 	return Array.from(new Set(ids)).map((id) => labeledOption(id, CODEX_REASONING_LABELS))
 }
 
-/** Runtime-driven choices plus a real escape to Default for a persisted unavailable Gemini override. */
+/** Runtime-driven choices plus a real escape to Default for a saved level the known list lacks. */
 export function buildProviderReasoningOptions(providerId: string, acp: ModelCatalogSource | undefined, modelId: string, savedEffort = ''): ModelOption[] {
   const id = normalizeCliProviderIdAlias(providerId)
   const caps = providerCapabilities(id)
-  if (id === GEMINI_CLI_PROVIDER_ID) {
-    const options = buildCodexReasoningOptions(acp, modelId, savedEffort, [], true)
-    if (!savedEffort || options.some(option => option.id === savedEffort)) return options
-    const saved = labeledOption(savedEffort, CODEX_REASONING_LABELS)
-    const unavailable = { ...saved, label: `${saved.label} (unavailable)`, shortLabel: `${saved.shortLabel} (unavailable)`, detail: 'This saved thinking level is unavailable for the selected model or checked CLI version. Select Default to clear it.', disabled: true }
-    return [unavailable, ...(options.length ? options : [labeledOption('', CODEX_REASONING_LABELS)])]
-  }
+  const gemini = id === GEMINI_CLI_PROVIDER_ID
   const hasRuntimeEfforts = (selectedRuntimeModel(acp, modelId)?.supportedReasoningEfforts?.length ?? 0) > 0
-  if (!caps.hasReasoningEffort && !hasRuntimeEfforts) return []
-  return buildCodexReasoningOptions(acp, modelId, savedEffort,
-    id === COPILOT_CLI_PROVIDER_ID ? caps.reasoningOptions.map(option => option.id) : id === CODEX_CLI_PROVIDER_ID ? undefined : [])
+  if (!gemini && !caps.hasReasoningEffort && !hasRuntimeEfforts) return []
+  const options = buildCodexReasoningOptions(acp, modelId, savedEffort,
+    id === COPILOT_CLI_PROVIDER_ID ? caps.reasoningOptions.map(option => option.id) : id === CODEX_CLI_PROVIDER_ID ? undefined : [], gemini)
+  if (!savedEffort || options.some(option => option.id === savedEffort) || (!gemini && !hasRuntimeEfforts)) return options
+  const saved = labeledOption(savedEffort, CODEX_REASONING_LABELS)
+  const unavailable = { ...saved, label: `${saved.label} (unavailable)`, shortLabel: `${saved.shortLabel} (unavailable)`, detail: 'This saved level is unavailable for the selected model or checked CLI version. Select Default to clear it.', disabled: true }
+  return [unavailable, ...(options.some(option => !option.id) ? [] : [labeledOption('', CODEX_REASONING_LABELS)]), ...options]
+}
+
+/** Whether Claude's Ultracode switch is on; undefined where it cannot work, so no switch is offered. */
+export function claudeUltracodeState(providerId: string, acp: ModelCatalogSource | undefined, modelId: string, saved: string | undefined, installedVersion: string): boolean | undefined {
+  if (normalizeCliProviderIdAlias(providerId) !== CLAUDE_CLI_PROVIDER_ID || !selectedRuntimeModel(acp, modelId)?.supportedReasoningEfforts?.includes('xhigh')) return undefined
+  // An unchecked version proves nothing; a saved choice does, because Claude Code reported or accepted it here.
+  if (installedVersion ? compareVersions(installedVersion, '2.1.284') < 0 : saved === undefined) return undefined
+  return saved === 'on'
+}
+
+/** The level a reasoning menu shows as current: the saved one, else what the model uses by default. */
+export function currentReasoningOption(options: ModelOption[], acp: ModelCatalogSource | undefined, modelId: string, savedEffort = ''): ModelOption {
+  return options.find((option) => savedEffort && option.id === savedEffort) ?? modelOptionFor(options, reasoningEffortForModel(acp, modelId))
 }
 
 export function reasoningEffortForModel(
@@ -241,7 +261,7 @@ export function reasoningEffortForModel(
   preserveWhenRuntimeOmitsEfforts = false
 ) {
 	const model = selectedRuntimeModel(acp, modelId)
-	if (!model) return currentEffort === 'ultra' && !/^gpt-5\.6(?:$|-)/i.test(modelId.trim()) ? '' : currentEffort
+	if (!model) return currentEffort
 	const supported = model.supportedReasoningEfforts ?? []
 	if (supported.length === 0) return preserveWhenRuntimeOmitsEfforts ? currentEffort : ''
 	if (supported.includes(currentEffort)) return currentEffort

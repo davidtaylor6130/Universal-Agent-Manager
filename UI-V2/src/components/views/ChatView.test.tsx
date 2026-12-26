@@ -6687,6 +6687,37 @@ describe('ChatView', () => {
     host.remove()
   })
 
+  it.each([['no model is picked', undefined, true], ['the picked model has no levels', 'haiku', false]])('shows the levels, Ultracode and Fast of a Claude chat by its own model when %s', (_name, modelId, offered) => {
+    useAppStore.setState((state) => ({
+      sessions: state.sessions.map((session) => session.id === 'chat-1'
+        ? { ...session, providerId: 'claude-cli', modelId, reasoningEffort: '', serviceTier: 'fast', serviceTierExplicit: true, providerOptionChoices: { ultracode: 'on' } }
+        : session),
+      acpBindingBySessionId: {
+        ...state.acpBindingBySessionId,
+        'chat-1': {
+          ...state.acpBindingBySessionId['chat-1'],
+          providerId: 'claude-cli', protocolKind: 'claude-code-stream-json', lifecycleState: 'ready', processing: false, processingStartedAtMs: null, pendingPermission: null,
+          availableModels: [{ id: 'default', name: 'Default', description: '', supportedReasoningEfforts: ['low', 'high', 'xhigh'], additionalSpeedTiers: ['fast'] }, { id: 'haiku', name: 'Haiku', description: '', supportedReasoningEfforts: [] }],
+          currentModelId: 'claude-opus-5-5', // Claude reports the full name, which its list does not hold.
+        },
+      },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    expect(Boolean(host.querySelector('[data-mode-chip="Reasoning: Default · Ultracode"]'))).toBe(offered)
+    openComposerOptions(host)
+    const speed = document.body.querySelector<HTMLButtonElement>('button[aria-label="Speed"]')!
+    expect(speed.textContent?.includes('Fast')).toBe(offered)
+    const textarea = composerInput(host)
+    act(() => { setInputValue(textarea, '/rea'); textarea.dispatchEvent(new Event('input', { bubbles: true })) })
+    const commands = [...document.body.querySelectorAll('[aria-label="Slash commands"] [role="option"]')].map((option) => option.textContent)
+    expect(commands.some((command) => command?.includes('/reasoning'))).toBe(offered)
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('shows Copilot reasoning when ACP omits per-model effort options', async () => {
     const setSessionCodexOptions = vi.fn(() => Promise.resolve(true))
     useAppStore.setState((state) => ({
