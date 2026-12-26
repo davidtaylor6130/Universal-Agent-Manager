@@ -4,11 +4,14 @@ import type { UpdateMonitor } from '../../hooks/useUpdateMonitor'
 import { ProviderLogo } from '../shared/ProviderLogo'
 import { CopyTextButton } from '../chat/StatusHelpers'
 import { Button, ConfirmDialog, IconButton, ProgressFill, cx } from '../ui'
-import { reportAppFailure } from '../../utils/appFailure'
+import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { Notice } from '../ui/Notice'
 import { REMOTE_HELPER_BUSY_CODE, RemoteHelperBusyDialog, type RemoteHelperBusyChoice } from '../shared/RemoteHelperBusyDialog'
 import { OwnInstallerDialog } from '../shared/OwnInstallerDialog'
 import { cliFromOwnInstaller } from '../../utils/providerMetadata'
+import { useAppStore } from '../../store/useAppStore'
+import { useHostLoadInterest } from '../../hooks/useHostLoadInterest'
+import { HostName, HostUse, updateHostId } from './HostName'
 import { useRowLeave } from './useRowLeave'
 import './panels.css'
 
@@ -16,6 +19,7 @@ import './panels.css'
 // the bundler from folding the imported constant and would ship the SSH helper branches.
 
 type UpdateItem = UpdateMonitor['updates'][number]
+type ProviderUpdate = UpdateItem & { providerId: string }
 type RowOutcome = { tone: 'error' | 'success'; output?: string }
 type UpdateResult = UpdateMonitor['providerUpdateResults'][number]
 
@@ -34,7 +38,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   const [checkError, setCheckError] = useState('')
   const [outcomes, setOutcomes] = useState<Record<string, RowOutcome>>({})
   const [doneOffers, setDoneOffers] = useState<ReadonlySet<string>>(() => new Set())
-  const [updatingAll, setUpdatingAll] = useState(false)
   // Failed results with no matching update row: they stay until dismissed.
   const [orphans, setOrphans] = useState<{ key: string; result: UpdateResult }[]>([])
   const [blockedUpdate, setBlockedUpdate] = useState<UpdateItem | null>(null)
@@ -46,7 +49,6 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   // Busy-host choices wait in turn, so Update everything asks about each held-back helper.
   const [busyHelpers, setBusyHelpers] = useState<(RemoteHelperBusyChoice & { update: UpdateItem })[]>([])
   const busyHelper = busyHelpers[0] ?? null
-  const batchRunning = useRef(false)
   // Installs outlive the panel: once it is closed, failures still alert but no row or choice is left to update.
   const mounted = useRef(false)
   const pendingInstalls = useRef(new Set<string>())
@@ -85,6 +87,15 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   }, [installError])
   const visibleUpdates = monitor.updates.filter((update) => !doneOffers.has(offerKey(update)))
   const installableUpdates = visibleUpdates.filter((update) => (__UAM_FEATURE_SSH__ && update.remoteHostId) || (update.providerId && update.installable))
+  // One group per computer: this one first, then the others in their Settings order. What UAM itself runs there comes before the CLIs.
+  const executionHosts = useAppStore((state) => state.executionHosts)
+  const computers = [...new Set(['local', ...executionHosts.map((host) => host.id), ...visibleUpdates.map(updateHostId)])].flatMap((hostId) => {
+    const items = visibleUpdates.filter((update) => updateHostId(update) === hostId)
+    return items.length ? [{ hostId, items: [...items.filter((update) => !update.providerId), ...items.filter((update) => update.providerId)] }] : []
+  })
+  const { updatingHostIds } = monitor
+  const everythingUpdating = updatingHostIds.length > 0 && installableUpdates.every((update) => updatingHostIds.includes(updateHostId(update)))
+  useHostLoadInterest(__UAM_FEATURE_SSH__ && computers.some(({ hostId }) => hostId !== 'local'))
   const checked = monitor.lastCheckedAt ? new Date(monitor.lastCheckedAt) : null
   const checkedTime = checked && !Number.isNaN(checked.getTime()) ? checked.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''
 
@@ -158,7 +169,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
   const askOwnInstaller = (asked: UpdateItem[]) => setOwnInstallerUpdates((queued) => [...queued.filter((entry) => !asked.some((update) => update.id === entry.id)), ...asked])
 
   async function installProvider(update: UpdateItem, useOwnUpdater = false) {
-    if (pendingInstalls.current.has(update.id) || batchRunning.current) return
+    if (pendingInstalls.current.has(update.id) || updatingHostIds.includes(updateHostId(update))) return
     setInstallError('')
     const providerState = findState(update)
     if (!useOwnUpdater && cliFromOwnInstaller(providerState)) { askOwnInstaller([update]); return }
@@ -195,6 +206,116 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
     if (!result.ok && (force || !offerBusyHelper(update, result))) failRow(update, result.error?.trim() || 'Check its SSH connection and bundled helper in Remote Hosts.', result.error)
   }
 
+  async function installProviders(updates: ProviderUpdate[], untilFinished: boolean) {
+    if (!updates.length) return
+    const result = await (untilFinished ? monitor.finishProviderUpdates(updates) : monitor.installProviderUpdates(updates)).catch(() => ({ ok: false, error: '' }))
+    if (!result.ok) updates.forEach((update) => failRow(update, result.error?.trim() || 'Check its update status and retry.', result.error?.trim()))
+  }
+
+  /** Starts every given update of one computer. Its CLIs finish first: native refuses the SSH helper while one of them updates there. */
+  async function installComputer(hostId: string, updates: UpdateItem[]) {
+    if (!updates.length || pendingInstalls.current.size > 0) return
+    await monitor.updateComputer(hostId, async () => {
+      setInstallError('')
+      askOwnInstaller(updates.filter((update) => update.providerId && cliFromOwnInstaller(findState(update))))
+      const helper = __UAM_FEATURE_SSH__ ? updates.find((update) => update.remoteHostId) : undefined
+      await installProviders(
+        updates.filter((update): update is ProviderUpdate => Boolean(update.providerId && !(__UAM_FEATURE_SSH__ && update.remoteHostId) && !cliFromOwnInstaller(findState(update)))),
+        Boolean(helper),
+      )
+      if (!helper) return
+      // Stop and update would give up on a CLI update that the user is finishing in a terminal, so it is not offered then.
+      if ((useAppStore.getState().cliVersionManager.remoteProviders ?? []).some((state) => state.executionHostId === hostId && state.lastInstallStatus === 'awaiting-verification'))
+        reportAppNotice(`${helper.name} was not updated: finish the CLI update in the terminal first.`, 'warning')
+      else await installHelper(helper)
+    })
+  }
+
+  const updateRow = (update: UpdateItem) => {
+    // The heading above names the computer; labels and alerts keep it in the name.
+    const shownName = update.shortName ?? update.name
+  const providerState = findState(update)
+  const helper = Boolean(__UAM_FEATURE_SSH__ && update.remoteHostId)
+  const providerInstallable = !helper && Boolean(update.providerId && update.installable)
+  const outcome = outcomes[update.id]
+  const succeeded = outcome?.tone === 'success'
+  const failed = outcome?.tone === 'error'
+  const installing = !failed && !succeeded && (Boolean(providerState?.running) || pendingInstallIds.has(update.id) || (__UAM_FEATURE_SSH__ && helper && monitor.remoteHelperUpdatingIds.includes(update.remoteHostId!)))
+  const waiting = providerState?.blockingChatIds?.length ?? 0
+  const excerpt = update.releaseNotesExcerpt?.trim()
+  const install = __UAM_FEATURE_SSH__ && helper ? () => installHelper(update) : () => installProvider(update)
+  const leaving = rows.leaving.has(update.id)
+  const dismiss = () => rows.leave([update.id], () => monitor.dismiss(update.id, update.latestVersion))
+  const rowClass = cx('uam-update-row flex min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 py-1.5', failed && 'uam-update-row--error')
+  const content = failed ? (
+    <>
+      <CircleAlert size={14} aria-hidden className="shrink-0" style={{ color: 'var(--error)' }} />
+      <span className="min-w-0 flex-1 truncate text-sm font-medium" style={{ color: 'var(--error)' }}>{`${shownName} update failed`}</span>
+      {outcome.output && (
+        <CopyTextButton size="sm" text={outcome.output ?? ''} label={`Copy ${update.name} update logs`} title="Copy update logs" />
+      )}
+      <IconButton size="sm" icon={<RotateCcw size={14} />} label={`Retry ${update.name} update to ${update.latestVersion}`} disabled={updatingHostIds.includes(updateHostId(update))} onClick={install} />
+      <IconButton size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />
+    </>
+  ) : (
+    <>
+      {succeeded ? <Check size={14} aria-hidden className="shrink-0" style={{ color: 'var(--success)' }} />
+        : update.providerId ? <ProviderLogo providerId={update.providerId} size={14} className="shrink-0" /> : <ArrowUpCircle size={14} aria-hidden className="shrink-0" style={{ color: 'var(--text-3)' }} />}
+      <div className="grid min-w-0 flex-1">
+        <span className="truncate text-sm font-medium" style={{ color: 'var(--text)' }}>{shownName}</span>
+        {!succeeded && <span className="truncate font-mono text-xs" title={`${update.currentVersion} → ${update.latestDisplay ?? update.latestVersion}`} style={{ color: 'var(--text-3)' }}>
+          {update.currentVersion} <span aria-hidden>→</span> <span data-kind="next" style={{ color: 'var(--accent)' }}>{update.latestDisplay ?? update.latestVersion}</span>
+        </span>}
+      </div>
+      {update.url && !succeeded && (
+        <IconButton
+          className="shrink-0"
+          size="sm"
+          icon={<ArrowUpRight size={14} />}
+          label={`Release notes for ${update.name} ${update.latestVersion}`}
+          tooltip={excerpt && excerpt.length <= 160 ? excerpt : undefined}
+          onClick={() => window.open(update.url, '_blank', 'noopener')}
+        />
+      )}
+      {installing ? (
+        <Loader2 size={14} aria-hidden className="shrink-0 animate-spin" style={{ color: 'var(--accent)' }} />
+      ) : !succeeded && (helper || providerInstallable) && (
+        <IconButton
+          className="shrink-0"
+          size="sm"
+          icon={<Download size={14} />}
+          label={`Update ${update.name} to ${update.latestVersion}`}
+          tooltip={waiting ? `Waiting for ${waiting} provider session(s)` : undefined}
+          disabled={updatingHostIds.includes(updateHostId(update))}
+          onClick={install}
+        />
+      )}
+      {!succeeded && <IconButton className="shrink-0" size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />}
+    </>
+  )
+  return (
+    <div key={update.id} className="uam-np-collapse" data-state={leaving ? 'closed' : 'open'}>
+      {installing || succeeded ? (
+        <ProgressFill
+          label={succeeded ? `${update.name} installed` : `Updating ${update.name}`}
+          indeterminate={!succeeded}
+          value={succeeded ? 100 : undefined}
+          className={cx(rowClass, succeeded && 'uam-update-row--success')}
+        >
+          {content}
+        </ProgressFill>
+      ) : (
+        <article
+          data-update-available="true"
+          className={rowClass}
+        >
+          {content}
+        </article>
+      )}
+    </div>
+  )
+  }
+
   return (
     <aside
       aria-label="Updates"
@@ -214,7 +335,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
           icon={<RefreshCw size={14} className={monitor.checking ? 'animate-spin' : undefined} aria-hidden />}
           label="Check again"
           aria-busy={monitor.checking}
-          disabled={monitor.checking || updatingAll}
+          disabled={monitor.checking || updatingHostIds.length > 0}
           onClick={() => { setCheckError(''); void monitor.checkNow() }}
         />
         <IconButton icon={<X size={16} />} label="Close updates" onClick={onClose} />
@@ -288,7 +409,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                   <span className="min-w-0 flex-1 truncate text-sm font-medium" style={{ color: 'var(--error)' }}>{`${result.name} update failed`}</span>
                   <CopyTextButton size="sm" text={result.output || result.message} label={`Copy ${result.name} update logs`} title="Copy update logs" />
                   {target && (
-                    <IconButton size="sm" icon={<RotateCcw size={14} />} label={`Retry ${result.name} update to ${target.latestVersion}`} onClick={() => (helper ? installHelper(target) : installProvider(target))} />
+                    <IconButton size="sm" icon={<RotateCcw size={14} />} label={`Retry ${result.name} update to ${target.latestVersion}`} disabled={updatingHostIds.includes(updateHostId(target))} onClick={() => (helper ? installHelper(target) : installProvider(target))} />
                   )}
                   <IconButton size="sm" icon={<X size={14} />} label={`Dismiss ${result.name} update failure`} onClick={() => setOrphans((current) => current.filter((orphan) => orphan.key !== key))} />
                 </article>
@@ -320,83 +441,37 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
           </div>
         ) : (
           <div className="grid min-w-0 max-w-full gap-2">
-            {visibleUpdates.map((update) => {
-              const providerState = findState(update)
-              const helper = Boolean(__UAM_FEATURE_SSH__ && update.remoteHostId)
-              const providerInstallable = !helper && Boolean(update.providerId && update.installable)
-              const outcome = outcomes[update.id]
-              const succeeded = outcome?.tone === 'success'
-              const failed = outcome?.tone === 'error'
-              const installing = !failed && !succeeded && (Boolean(providerState?.running) || pendingInstallIds.has(update.id) || (__UAM_FEATURE_SSH__ && helper && monitor.remoteHelperUpdatingId === update.remoteHostId))
-              const waiting = providerState?.blockingChatIds?.length ?? 0
-              const excerpt = update.releaseNotesExcerpt?.trim()
-              const install = __UAM_FEATURE_SSH__ && helper ? () => installHelper(update) : () => installProvider(update)
-              const leaving = rows.leaving.has(update.id)
-              const dismiss = () => rows.leave([update.id], () => monitor.dismiss(update.id, update.latestVersion))
-              const rowClass = cx('uam-update-row flex min-w-0 max-w-full items-center gap-1.5 rounded-lg px-2 py-1.5', failed && 'uam-update-row--error')
-              const content = failed ? (
-                <>
-                  <CircleAlert size={14} aria-hidden className="shrink-0" style={{ color: 'var(--error)' }} />
-                  <span className="min-w-0 flex-1 truncate text-sm font-medium" style={{ color: 'var(--error)' }}>{`${update.name} update failed`}</span>
-                  {outcome.output && (
-                    <CopyTextButton size="sm" text={outcome.output ?? ''} label={`Copy ${update.name} update logs`} title="Copy update logs" />
-                  )}
-                  <IconButton size="sm" icon={<RotateCcw size={14} />} label={`Retry ${update.name} update to ${update.latestVersion}`} onClick={install} />
-                  <IconButton size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />
-                </>
-              ) : (
-                <>
-                  {succeeded ? <Check size={14} aria-hidden className="shrink-0" style={{ color: 'var(--success)' }} />
-                    : update.providerId ? <ProviderLogo providerId={update.providerId} size={14} className="shrink-0" /> : <ArrowUpCircle size={14} aria-hidden className="shrink-0" style={{ color: 'var(--text-3)' }} />}
-                  <span className="flex-1 truncate text-sm font-medium" style={{ minWidth: '5.5rem', color: 'var(--text)' }}>{update.name}</span>
-                  {!succeeded && <span className="min-w-0 truncate font-mono text-xs" title={`${update.currentVersion} → ${update.latestDisplay ?? update.latestVersion}`} style={{ color: 'var(--text-3)' }}>
-                    {update.currentVersion} <span aria-hidden>→</span> <span data-kind="next" style={{ color: 'var(--accent)' }}>{update.latestDisplay ?? update.latestVersion}</span>
-                  </span>}
-                  {update.url && !succeeded && (
-                    <IconButton
-                      className="shrink-0"
-                      size="sm"
-                      icon={<ArrowUpRight size={14} />}
-                      label={`Release notes for ${update.name} ${update.latestVersion}`}
-                      tooltip={excerpt && excerpt.length <= 160 ? excerpt : undefined}
-                      onClick={() => window.open(update.url, '_blank', 'noopener')}
-                    />
-                  )}
-                  {installing ? (
-                    <Loader2 size={14} aria-hidden className="shrink-0 animate-spin" style={{ color: 'var(--accent)' }} />
-                  ) : !succeeded && (helper || providerInstallable) && (
-                    <IconButton
-                      className="shrink-0"
-                      size="sm"
-                      icon={<Download size={14} />}
-                      label={`Update ${update.name} to ${update.latestVersion}`}
-                      tooltip={waiting ? `Waiting for ${waiting} provider session(s)` : undefined}
-                      disabled={updatingAll}
-                      onClick={install}
-                    />
-                  )}
-                  {!succeeded && <IconButton className="shrink-0" size="sm" icon={<X size={14} />} label={`Dismiss ${update.name} ${update.latestVersion}`} onClick={dismiss} />}
-                </>
-              )
+            {computers.map(({ hostId, items }, index) => {
+              const states = monitor.providerStates.filter((state) => (state.executionHostId || 'local') === hostId)
+              const installable = items.filter((update) => installableUpdates.includes(update))
+              const label = executionHosts.find((host) => host.id === hostId)?.label || (hostId === 'local' ? 'This computer' : hostId)
+              const taskRunning = states.some((state) => state.running)
               return (
-                <div key={update.id} className="uam-np-collapse" data-state={leaving ? 'closed' : 'open'}>
-                  {installing || succeeded ? (
-                    <ProgressFill
-                      label={succeeded ? `${update.name} installed` : `Updating ${update.name}`}
-                      indeterminate={!succeeded}
-                      value={succeeded ? 100 : undefined}
-                      className={cx(rowClass, succeeded && 'uam-update-row--success')}
-                    >
-                      {content}
-                    </ProgressFill>
-                  ) : (
-                    <article
-                      data-update-available="true"
-                      className={rowClass}
-                    >
-                      {content}
-                    </article>
-                  )}
+                <div key={hostId} className="uam-np-collapse" data-state={items.every((update) => rows.leaving.has(update.id)) ? 'closed' : 'open'}>
+                  <section aria-labelledby={`updates-computer-${index}`} className="grid min-w-0 max-w-full gap-1">
+                    <div className="flex min-w-0 items-center gap-2 px-2 pb-1 pt-2">
+                      <div className="grid min-w-0 flex-1 gap-0.5">
+                        <h3 id={`updates-computer-${index}`} className="flex min-w-0 font-semibold"><HostName hostId={hostId} /></h3>
+                        <HostUse hostId={hostId} chatIds={[...new Set(states.flatMap((state) => state.blockingChatIds ?? []))]} taskRunning={taskRunning || states.some((state) => state.lastInstallStatus === 'awaiting-verification')} />
+                      </div>
+                      {/* With one computer this would repeat Update everything. */}
+                      {computers.length > 1 && installable.length > 0 && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          className="shrink-0"
+                          leadingIcon={<Download size={14} aria-hidden />}
+                          aria-label={`Update all on ${label}`}
+                          loading={updatingHostIds.includes(hostId)}
+                          disabled={updatingHostIds.includes(hostId) || pendingInstallIds.size > 0 || taskRunning || (__UAM_FEATURE_SSH__ && monitor.remoteHelperUpdatingIds.includes(hostId))}
+                          onClick={() => { void installComputer(hostId, installable) }}
+                        >
+                          {updatingHostIds.includes(hostId) ? 'Updating…' : 'Update all'}
+                        </Button>
+                      )}
+                    </div>
+                    {items.map(updateRow)}
+                  </section>
                 </div>
               )
             })}
@@ -407,39 +482,11 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
                 className="w-full"
                 leadingIcon={<Download size={14} aria-hidden />}
                 aria-label="Update everything"
-                loading={updatingAll}
-                disabled={installableUpdates.length === 0 || updatingAll || pendingInstallIds.size > 0 || monitor.providerTaskRunning || (__UAM_FEATURE_SSH__ && Boolean(monitor.remoteHelperUpdatingId))}
-                onClick={async () => {
-                  if (batchRunning.current || pendingInstalls.current.size > 0) return
-                  batchRunning.current = true
-                  setUpdatingAll(true)
-                  setInstallError('')
-                  try {
-                    const providers = installableUpdates.filter((update): update is typeof update & { providerId: string } => Boolean(update.providerId && !(__UAM_FEATURE_SSH__ && update.remoteHostId) && !cliFromOwnInstaller(findState(update))))
-                    const asked = installableUpdates.filter((update) => update.providerId && cliFromOwnInstaller(findState(update)))
-                    const helpers = __UAM_FEATURE_SSH__ ? installableUpdates.filter((update) => update.remoteHostId) : []
-                    const results = await Promise.allSettled([
-                      ...(providers.length ? [monitor.installProviderUpdates(providers)] : []),
-                      ...(__UAM_FEATURE_SSH__ ? helpers.map((update) => monitor.applyRemoteHelperUpdate(update.remoteHostId!)) : []),
-                    ])
-                    askOwnInstaller(asked)
-                    results.forEach((result, index) => {
-                      if (result.status === 'fulfilled' && result.value.ok) return
-                      const reason = result.status === 'fulfilled' ? result.value.error?.trim() : ''
-                      const targets = providers.length && index === 0 ? providers : helpers.slice(providers.length ? index - 1 : index, providers.length ? index : index + 1)
-                      // A helper held back by work on its host offers Stop and update instead of failing.
-                      if (__UAM_FEATURE_SSH__ && result.status === 'fulfilled' && targets.length === 1 && targets[0].remoteHostId && offerBusyHelper(targets[0], result.value)) return
-                      targets.forEach((update) => failRow(update, reason || 'Check its update status and retry.', reason))
-                    })
-                  } catch {
-                    installableUpdates.forEach((update) => failRow(update, 'Check each provider status and retry.'))
-                  } finally {
-                    batchRunning.current = false
-                    setUpdatingAll(false)
-                  }
-                }}
+                loading={everythingUpdating}
+                disabled={installableUpdates.length === 0 || updatingHostIds.length > 0 || pendingInstallIds.size > 0 || monitor.providerTaskRunning || (__UAM_FEATURE_SSH__ && monitor.remoteHelperUpdatingIds.length > 0)}
+                onClick={() => computers.forEach(({ hostId, items }) => { void installComputer(hostId, items.filter((update) => installableUpdates.includes(update))) })}
               >
-                {updatingAll ? 'Updating…' : 'Update everything'}
+                {everythingUpdating ? 'Updating…' : 'Update everything'}
               </Button>
               <Button size="sm" variant="secondary" className="w-full" aria-label="Dismiss all updates" onClick={() => rows.leave(monitor.updates.map((update) => update.id), monitor.dismissAll)}>Dismiss all</Button>
             </div>

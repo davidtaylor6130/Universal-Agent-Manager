@@ -1852,6 +1852,7 @@ export function sanitizeCliVersionProviderState(value: unknown): CliVersionProvi
     message: stringOr(value.message),
     checkError: stringOr(value.checkError),
     running: booleanOr(value.running),
+    ...(value.checkQueued === true ? { checkQueued: true } : {}),
     blockingChatIds: Array.isArray(value.blockingChatIds) ? value.blockingChatIds.filter((id): id is string => typeof id === 'string') : [],
     installMethod: normalizedInstallMethod,
     ...(stringOr(value.ownUpdateCommand) ? { ownUpdateCommand: stringOr(value.ownUpdateCommand) } : {}),

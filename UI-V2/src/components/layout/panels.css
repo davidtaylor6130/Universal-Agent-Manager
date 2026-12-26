@@ -345,3 +345,4 @@
   -webkit-user-select: text;
 }
 .uam-np-row__host { display: inline-flex; align-items: center; gap: var(--sp-1); min-width: 0; max-width: 100%; font-size: var(--fs-xs); color: var(--text-3); }
+.uam-np-row__host > :first-child { flex: none; }
