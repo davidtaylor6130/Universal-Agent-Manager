@@ -192,7 +192,8 @@ namespace uam
 		                           int timeout_ms = kVcsCommandTimeoutMs, std::stop_token cancellation = {})
 		{
 			ProcessExecutionResult result;
-			m_lost_connection = false;
+			m_lost_connection = m_timed_out = false;
+			if (!cancellation.stop_possible()) cancellation = m_cancellation;
 			if (cancellation.stop_requested() || argv.empty()) return result;
 			if (!Ready(&result.error))
 			{
@@ -308,7 +309,7 @@ namespace uam
 				else if (m_lost_connection) stopped_because = std::string(kRemoteVcsResultUnknown);
 				else if (!following) stopped_because = uam::strings::NonEmptyOrFallback(request_error, std::string(kRemoteVcsResultUnknown));
 				else stopped_because = "The remote VCS command timed out.";
-				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = true;
+				if (!result.canceled && std::chrono::steady_clock::now() >= deadline) result.timed_out = m_timed_out = true;
 				if (!result.error.empty() && !result.error.ends_with('\n')) result.error += '\n';
 				result.error += stopped_because;
 			}
@@ -361,6 +362,11 @@ namespace uam
 		/// is recorded before Run's cleanup, which reconnects; a runner that merely refused a command was not lost.</summary>
 		bool LastRunLostConnection() const { return m_lost_connection; }
 
+		bool LastRunTimedOut() const { return m_timed_out; }
+
+		/// Stops a Run that has no stop token of its own, until called with an empty one.
+		void CancelWith(std::stop_token stop) { m_cancellation = std::move(stop); }
+
 		std::string NullDevice() const
 		{
 			return m_host != nullptr &&
@@ -374,6 +380,8 @@ namespace uam
 		std::unique_ptr<uam::remote::RunnerClient> m_client;
 		std::string m_error;
 		bool m_lost_connection = false;
+		bool m_timed_out = false;
+		std::stop_token m_cancellation;
 	};
 
 	namespace
@@ -393,6 +401,30 @@ namespace uam
 			return failure == RemoteProbeFailure::TimedOut
 			    ? "Reading the repository on the remote host timed out."
 			    : "Lost the connection to the remote host while reading the repository.";
+		}
+
+		/// Decide for an action on an SSH workspace. A folder the helper may not look into, or a linked `.git`, does not claim
+		/// that both systems are there: as Status does, only a workspace both clients can read then needs the choice.
+		bool DecideOrDetectOne(RemoteVcsContext& context, const AppSettings& settings, uam::RemoteVcsDecision& decision, std::string& error, std::stop_token stop = {})
+		{
+			if (context.Decide(settings, decision, error, stop)) return true;
+			// A host that did not answer in time would keep each question below waiting just as long.
+			if (stop.stop_requested() || context.LastRunTimedOut() || !context.Ready()) return false;
+			context.CancelWith(stop);
+			RemoteProbeFailure probe_failure = RemoteProbeFailure::None;
+			int detected = 0;
+			for (const VcsProvider* provider : VcsProviders())
+			{
+				if (probe_failure != RemoteProbeFailure::None || stop.stop_requested()) break;
+				std::string root;
+				if (provider->Enabled(settings) && provider->DetectRemote(context, context.WorkspaceDirectory(), root, probe_failure)) ++detected;
+			}
+			context.CancelWith({});
+			if (probe_failure != RemoteProbeFailure::None) error = RemoteProbeFailureMessage(probe_failure);
+			if (detected > 1 || probe_failure != RemoteProbeFailure::None || stop.stop_requested()) return false;
+			decision = {};
+			error.clear();
+			return true;
 		}
 
 		bool RemoteOutput(RemoteVcsContext& context, const std::string& cwd,
@@ -1524,7 +1556,7 @@ namespace uam
 			{
 				RemoteVcsContext context(app, chat);
 				uam::RemoteVcsDecision decision;
-				if (!context.Decide(app.settings, decision, error)) return error;
+				if (!DecideOrDetectOne(context, app.settings, decision, error)) return error;
 				follow = decision.follow;
 				if (follow == uam::vcs_choice::Follow::Undecided) undecided = uam::vcs_choice::UndecidedMessage(decision.git_path, decision.svn_path);
 			}
@@ -4587,7 +4619,10 @@ namespace uam
 	{
 		std::filesystem::path workspace;
 		std::string host_id;
-		/// The remembered Git or SVN choices it was prepared with; a new choice prepares it again.
+		/// Whether this workspace used Git when it was prepared, which decides the kind of baseline; a choice that changes that
+		/// prepares it again. An SSH host's folders are read by the worker, so `roots` stays empty until it knows.
+		bool git_followed = true;
+		std::optional<uam::RemoteVcsDecision> roots;
 		std::vector<VcsWorkspaceChoice> choices;
 		std::shared_ptr<std::stop_source> cancellation = std::make_shared<std::stop_source>();
 		std::mutex mutex;
@@ -4601,6 +4636,18 @@ namespace uam
 
 	namespace
 	{
+		bool FollowsGit(const uam::vcs_choice::Follow follow) { return follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(follow); }
+
+		/// Whether this SSH chat's own folder now uses the other system. A choice for another folder must not, because a
+		/// baseline prepared again stops the launch that needs it, for example a goal's next turn. Call with task.mutex held.
+		bool RemoteFollowChanged(const AppState& app, const ChatSession& chat, const ChatBaselinePreparation& task)
+		{
+			const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id);
+			// The host has not said which folder holds the SVN files, so any choice can be about this chat's.
+			if (host == nullptr || !task.roots) return app.settings.svn_enabled && task.choices != app.settings.vcs_workspace_choices;
+			return FollowsGit(uam::FollowedRemoteSystem(*host, app.settings, *task.roots)) != task.git_followed;
+		}
+
 		/// The SVN record and its saved copies; a Git baseline's small record is left as before.
 		void RemoveSvnChatBaseline(const AppState& app, const std::string& chat_id)
 		{
@@ -4687,21 +4734,24 @@ namespace uam
 		}
 		const std::filesystem::path workspace = uam::paths::ResolveWorkspaceRootPath(app, chat);
 		// With both Git and SVN files, only the followed system records a baseline; before the choice there is none.
-		const uam::vcs_choice::Follow follow = uam::paths::IsControllerLocalWorkspace(chat) ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
+		const bool local = uam::paths::IsControllerLocalWorkspace(chat);
+		const uam::vcs_choice::Follow follow = local ? uam::vcs_choice::Decide(app.settings, workspace).follow : uam::vcs_choice::Follow::NoConflict;
 		if (follow == uam::vcs_choice::Follow::Undecided) return ChatBaselineReadiness::Unavailable;
 		// A plain local SVN working copy gets its own kind of baseline (#310).
-		if (uam::paths::IsControllerLocalWorkspace(chat) && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
+		if (local && !uam::paths::FindNearestVcsRoot(workspace, uam::paths::VcsRootKinds::GitOnly).git &&
 		    !(app.settings.svn_enabled && uam::paths::FindNearestVcsRoot(workspace).svn))
 			return ChatBaselineReadiness::Unavailable;
 		auto found = app.repository_baseline_preparations.find(chat.id);
 		bool failed = false;
+		bool follow_changed = false;
 		if (found != app.repository_baseline_preparations.end())
 		{
 			std::scoped_lock lock(found->second->mutex);
 			failed = found->second->result == ChatBaselineReadiness::Failed;
+			follow_changed = local ? found->second->git_followed != FollowsGit(follow) : RemoteFollowChanged(app, chat, *found->second);
 		}
 		if (found != app.repository_baseline_preparations.end() &&
-		    ((retry_failed && failed) || found->second->workspace != workspace || found->second->choices != app.settings.vcs_workspace_choices || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
+		    ((retry_failed && failed) || found->second->workspace != workspace || follow_changed || found->second->host_id != ChatBaselineHostIdentity(app, chat) || found->second->cancellation->stop_requested()))
 		{
 			found->second->cancellation->request_stop();
 			{
@@ -4725,6 +4775,7 @@ namespace uam
 			std::shared_ptr<ChatBaselinePreparation> task = std::make_shared<ChatBaselinePreparation>();
 			task->workspace = workspace;
 			task->host_id = ChatBaselineHostIdentity(app, chat);
+			task->git_followed = FollowsGit(follow);
 			task->choices = app.settings.vcs_workspace_choices;
 			const std::filesystem::path data_root = app.data_root;
 			const AppSettings settings = app.settings;
@@ -4742,6 +4793,8 @@ namespace uam
 				ChatBaselineReadiness result = ChatBaselineReadiness::Unavailable;
 				bool svn_capture = false;
 				bool already_saved = false;
+				bool git_followed = FollowsGit(follow);
+				std::optional<uam::RemoteVcsDecision> roots;
 				try
 				{
 					std::unique_ptr<RemoteVcsContext> remote;
@@ -4749,8 +4802,11 @@ namespace uam
 					GitReviewIndex probe(workspace, target->cancellation->get_token(), remote.get());
 					uam::RemoteVcsDecision remote_decision;
 					// Git on the host is read, and written to, only once it is known to be the followed system.
-					const bool git_followed = remote ? !settings.svn_enabled || (remote->Decide(settings, remote_decision, error, target->cancellation->get_token()) && remote_decision.follow != uam::vcs_choice::Follow::Undecided && !uam::vcs_choice::FollowsSvn(remote_decision.follow))
-					    : !uam::vcs_choice::FollowsSvn(follow);
+					if (remote && settings.svn_enabled)
+					{
+						if (DecideOrDetectOne(*remote, settings, remote_decision, error, target->cancellation->get_token())) roots = remote_decision;
+						git_followed = roots && FollowsGit(roots->follow);
+					}
 					const ProcessExecutionResult repository = !git_followed ? ProcessExecutionResult{} : probe.Run({"rev-parse", "--show-toplevel"});
 					if (CommandSucceeded(repository))
 					{
@@ -4787,6 +4843,8 @@ namespace uam
 					if (target->chat_deleted || !already_saved) RemoveSvnChatBaseline(snapshot, chat.id);
 					if (result == ChatBaselineReadiness::Ready) result = ChatBaselineReadiness::Failed;
 				}
+				target->git_followed = git_followed;
+				target->roots = std::move(roots);
 				target->result = result;
 				target->error = std::move(error);
 			});

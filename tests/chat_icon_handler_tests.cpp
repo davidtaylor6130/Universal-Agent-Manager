@@ -15,6 +15,7 @@
 #include "app/attachment_preview_service.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/provider_availability.h"
+#include "common/config/vcs_workspace_choices.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/provider/native_agent_history.h"
 #include "common/chat/chat_branching.h"
@@ -85,6 +86,10 @@ struct ChatIconHandlerTestAccess
 	static void SaveComputerUseSettings(UamQueryHandler& handler, const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
 		handler.HandleSetComputerUseSettings(nullptr, payload, callback);
+	}
+	static void SaveVcsSettings(UamQueryHandler& handler, const nlohmann::json& payload, CefRefPtr<UamQueryHandler::Callback> callback)
+	{
+		handler.HandleSetVcsSettings(nullptr, payload, callback);
 	}
 	static void GetComputerUseSettings(UamQueryHandler& handler, CefRefPtr<UamQueryHandler::Callback> callback)
 	{
@@ -6568,4 +6573,27 @@ UAM_TEST(BridgeRequestsWaitForStartupChatsAndDropCancelledOnes)
 	UAM_ASSERT_EQ(parked[2]->failures, 1);
 	handler.ResumeParkedQueries();
 	UAM_ASSERT_EQ(parked[0]->failures, 1);
+}
+
+UAM_TEST(VcsSettingsHandlerSavesTheNewChoiceInPlaceOfTheOlderOne)
+{
+	TempDir temp("uam-vcs-choice-handler");
+	const fs::path folder = temp.root / "repo";
+	fs::create_directories(folder / "src");
+	const std::string path = uam::paths::Utf8PathString(folder);
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	// The same folder written another way, which the screen compares as text and therefore sends back.
+	app.settings.vcs_workspace_choices = {{"local", uam::paths::Utf8PathString(folder / "src" / ".."), "git"}, {"build-box", path, "git"}};
+	auto handler = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	std::vector<VcsWorkspaceChoice> sent = app.settings.vcs_workspace_choices;
+	sent.push_back({"local", path, "svn"});
+	CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+	ChatIconHandlerTestAccess::SaveVcsSettings(*handler, {{"gitEnabled", true}, {"svnEnabled", true}, {"vcsWorkspaceChoices", uam::vcs_choice::ToJson(sent)}}, callback);
+	UAM_ASSERT_EQ(callback->successes, 1);
+	const std::vector<VcsWorkspaceChoice> expected = {{"build-box", path, "git"}, {"local", path, "svn"}};
+	UAM_ASSERT(app.settings.vcs_workspace_choices == expected);
+	AppSettings stored;
+	UAM_ASSERT(SettingsStore::LoadPrimary(AppPaths::SettingsFilePath(app.data_root), stored).loaded);
+	UAM_ASSERT(stored.vcs_workspace_choices == expected);
 }
