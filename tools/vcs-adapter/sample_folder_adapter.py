@@ -183,8 +183,9 @@ class FolderAdapter:
         if not isinstance(include_stats, bool):
             raise RpcError(INVALID_PARAMS, "includeLineStats must be true or false.")
         files = self.changes()
-        # A name that is not valid UTF-8 cannot be sent, so it is left out and the list is marked as cut.
-        sendable = [f for f in files if is_unicode(f["path"])]
+        # A name that is not valid UTF-8, or that the protocol's path rule forbids (a backslash, or a letter and a colon
+        # first), cannot be sent, so it is left out and the list is marked as cut.
+        sendable = [f for f in files if is_unicode(f["path"]) and not relative_path_problem(f["path"])]
         truncated = len(files) > MAX_FILES or len(sendable) < len(files)
         files = sendable
         files = files[:MAX_FILES]
