@@ -231,6 +231,29 @@ UAM_TEST(AgentFileCommandLimitsParseValidateAndSurviveSettingsEdits)
 	UAM_ASSERT(captured.Empty());
 }
 
+// CentralProviderSettings.test.tsx checks the same names against the agent editor.
+UAM_TEST(SavedAgentNamesFollowTheRuleTheAgentEditorShows)
+{
+	TempDir temp("uam-agent-names");
+	uam::AgentDefinition agent;
+	agent.description = "Named";
+	agent.mode = "primary";
+	agent.workspace_access = "write";
+	agent.instructions = "Help.";
+	std::string error;
+	for (const std::string& name : {std::string("a"), std::string("7"), std::string("a-b"), std::string("a--b"), std::string(64, 'a')})
+	{
+		agent.id = name;
+		UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(temp.root, agent, &error));
+	}
+	for (const std::string& name : {std::string("a_b"), std::string("a-"), std::string("-a"), std::string("a b"), std::string(65, 'a'), std::string("build"), std::string("plan")})
+	{
+		agent.id = name;
+		UAM_ASSERT(!uam::AgentDefinitionService::SaveGlobalAgent(temp.root, agent, &error));
+		UAM_ASSERT(error.starts_with("Use up to 64 lowercase letters, numbers or dashes for the agent name, with no dash at either end."));
+	}
+}
+
 UAM_TEST(AgentCommandLimitsRefuseProviderRoutesThatRunCommandsWithoutAskingUam)
 {
 	using uam::AgentDefinitionService;

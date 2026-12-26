@@ -317,6 +317,76 @@ it('keeps an SVN inspection error visible after disabled controls close the pend
   } finally { cleanup() }
 })
 
+/** A pending SVN switch, stopped the way native answers a stopped one. */
+function pendingSwitch() {
+  let finish!: (response: { ok: boolean; error?: string; data?: unknown }) => void
+  const plain = send.getMockImplementation()!
+  send.mockImplementation((request) => request.action === 'switchChatBranch' ? new Promise((resolve) => { finish = resolve as typeof finish }) : plain(request))
+  return { finish: (response: Parameters<typeof finish>[0]) => act(async () => finish(response)) }
+}
+const stops = () => send.mock.calls.filter(([request]) => request.action === 'cancelVcsRequest').map(([request]) => request.payload)
+const STOPPED = 'SVN did not confirm the switch. Canceled. Nothing was rolled back, so some files may still be from the previous folder.'
+
+it('stops a running SVN switch from the picker, then reads the folders again and says what is left', async () => {
+  svnResponses()
+  const { host, onSwitched, cleanup } = render({ vcsType: 'svn', branch: '42' })
+  try {
+    await open(host); await typeParent()
+    await act(async () => buttonNamed('Discover folders').click())
+    await act(async () => options()[1].click())
+    const { finish } = pendingSwitch()
+    act(() => buttonNamed('Switch folder').click())
+    expect(stops()).toEqual([])
+    act(() => buttonNamed('Stop').click())
+    expect(stops()).toEqual([{ requestId: 'switch:chat-1' }])
+    const lists = () => send.mock.calls.filter(([request]) => request.action === 'listChatBranches' && (request.payload as { svnParent?: string }).svnParent === '^/lines').length
+    const before = lists()
+    await finish({ ok: false, error: STOPPED })
+    expect(lists()).toBe(before + 1)
+    expect(document.body.querySelector('[role="dialog"] [role="alert"]')?.textContent).toContain(STOPPED)
+    expect(onSwitched).not.toHaveBeenCalled()
+    // The folder the working copy reports now can be chosen again, which finishes the switch.
+    await act(async () => options()[0].click())
+    expect(document.body.querySelector('[role="dialog"]')!.textContent).toContain('already on ^/lines/main. Switch again to finish a switch that stopped part way.')
+    act(() => buttonNamed('Switch folder').click())
+    expect(send).toHaveBeenLastCalledWith(expect.objectContaining({ action: 'switchChatBranch', payload: { chatId: 'chat-1', vcsType: 'svn', branch: '^/lines/main', svnContext } }))
+    await finish({ ok: true, data: { vcsType: 'svn', branch: '45' } })
+    expect(onSwitched).toHaveBeenCalledWith('45', 'svn')
+  } finally { cleanup() }
+})
+
+it('still shows and stops an SVN switch after its picker closed and after a visit to another chat', async () => {
+  svnResponses()
+  const first = render({ vcsType: 'svn', branch: '42' })
+  const stopButton = (host: HTMLElement) => host.querySelector<HTMLButtonElement>('button[aria-label="Stop switching SVN folder"]')
+  await open(first.host); await typeParent()
+  await act(async () => buttonNamed('Discover folders').click())
+  await act(async () => options()[1].click())
+  const { finish } = pendingSwitch()
+  act(() => buttonNamed('Switch folder').click())
+  expect(stopButton(first.host)).toBeNull()
+  act(() => { document.body.dispatchEvent(new MouseEvent('mousedown', { bubbles: true })) })
+  expect(document.body.querySelector('[role="dialog"]')).toBeNull()
+  expect(stopButton(first.host)).not.toBeNull()
+  first.cleanup()
+  const { host, onSwitched, cleanup } = render({ vcsType: 'svn', branch: '42' })
+  try {
+    expect(trigger(host).disabled).toBe(true)
+    const stop = stopButton(host)!
+    act(() => { stop.focus(); stop.click() })
+    expect(stops()).toEqual([{ requestId: 'switch:chat-1' }])
+    await finish({ ok: false, error: STOPPED })
+    expect(stopButton(host)).toBeNull()
+    expect(document.activeElement).toBe(trigger(host))
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain(STOPPED)
+    // The working copy is readable again, so its folder shows.
+    expect(trigger(host).textContent).toBe('^/lines/main r42')
+    expect(onSwitched).not.toHaveBeenCalled()
+  } finally { cleanup() }
+  const later = render({ vcsType: 'svn', branch: '42' })
+  try { expect(stopButton(later.host)).toBeNull() } finally { later.cleanup() }
+})
+
 it('keeps a Git snapshot label when its SVN source has no Git selection route', async () => {
   send.mockResolvedValue({ ok: true, data: { vcsType: 'svn', branches: [] } })
   const { host, onSwitched, cleanup } = render()
@@ -437,7 +507,11 @@ it('returns to SVN search when confirmation is cancelled and to the trigger on E
     await act(async () => buttonNamed('Cancel').click())
     const search = document.body.querySelector<HTMLInputElement>('input[aria-label="Search SVN folders"]')!
     expect(document.activeElement).toBe(search)
+    const behind = vi.fn()
+    document.addEventListener('keydown', behind, { once: true })
     await act(async () => search.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })))
+    document.removeEventListener('keydown', behind)
+    expect(behind).not.toHaveBeenCalled()
     expect(document.body.querySelector('[role="dialog"]')).toBeNull()
     expect(document.activeElement).toBe(trigger(host))
     expect(send.mock.calls.every(([request]) => request.action === 'listChatBranches')).toBe(true)
@@ -652,6 +726,23 @@ it('creates an SVN branch from the working copy by default with an editable UAM 
     expect(trigger(host).textContent).toContain('^/branches/feature-x r50')
     expect(notices).toEqual([expect.objectContaining({ tone: 'success', message: 'Created SVN branch ^/branches/feature-x and switched this working copy to it.' })])
   } finally { stop(); cleanup() }
+})
+
+it('stops a running SVN branch creation', async () => {
+  svnCreateResponses()
+  const { host, cleanup } = render({ vcsType: 'svn', branch: '42' })
+  try {
+    await open(host)
+    await act(async () => buttonNamed('Create SVN branch…').click())
+    await typeInto('New SVN branch name', 'feature-x')
+    const { finish } = pendingSwitch()
+    act(() => buttonNamed('Create and switch').click())
+    act(() => buttonNamed('Stop').click())
+    expect(stops()).toEqual([{ requestId: 'switch:chat-1' }])
+    await finish({ ok: false, error: 'Created ^/branches/feature-x, but the working copy was not switched.' })
+    expect(inputValue('New SVN branch name')).toBe('feature-x')
+    expect(buttonNamed('Stop')).toBeUndefined()
+  } finally { cleanup() }
 })
 
 it('asks for the SVN source each time and keeps a message the person edited', async () => {

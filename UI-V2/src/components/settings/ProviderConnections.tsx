@@ -134,6 +134,8 @@ export function ProviderConnections({ providerId, selectedHostId, onProviderSele
   useEffect(() => { if (!collapseServers) setMenuId(null) }, [collapseServers])
   useEffect(() => {
     if (!menuId) return
+    // The popover is outside the Settings page's tab order, and Escape on the page behind it would close Settings.
+    (menuRef.current?.querySelector<HTMLElement>('input:not(:disabled)') ?? menuRef.current)?.focus()
     const onPointerDown = (event: MouseEvent) => {
       const target = event.target as Node
       if (!menuRef.current?.contains(target) && !menuAnchor.current?.contains(target)) setMenuId(null)
@@ -255,7 +257,7 @@ export function ProviderConnections({ providerId, selectedHostId, onProviderSele
       const terminalOnly = runtime?.supportsStructured === undefined ? metadata.structuredProtocol === 'none' : !runtime.supportsStructured
       const health = status?.executionHostId === activeHostId ? status.providers.find(item => item.providerId === id) : undefined
       return <ViewportMenu ref={menuRef} anchorRef={menuAnchor} align="end" role="dialog" aria-label={`${metadata.shortName} MCP servers`} data-state={menuPresence.closing ? 'closed' : 'open'}
-        className="uam-prov-pop uam-settings-scope" onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setMenuId(null); menuAnchor.current?.focus() } }}>
+        className="uam-prov-pop uam-settings-scope" tabIndex={-1} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); setMenuId(null); menuAnchor.current?.focus() } }}>
         {servers.map(server => {
           const enabled = serverEnabled(health, server.id)
           return <div key={server.id} className="uam-prov-pop__row">

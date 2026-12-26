@@ -146,6 +146,9 @@ UAM_TEST(CefNetworkServiceSandboxFeatureMergesIntoEnabledFeatures)
 	UAM_ASSERT_EQ(uam::cef::AddFeatureToList("FeatureA,NetworkServiceSandbox", feature), std::string("FeatureA,NetworkServiceSandbox"));
 	UAM_ASSERT_EQ(uam::cef::AddFeatureToList("FeatureA, *NetworkServiceSandbox<Trial:x/1", feature), std::string("FeatureA, *NetworkServiceSandbox<Trial:x/1"));
 	UAM_ASSERT_EQ(uam::cef::AddFeatureToList("NetworkServiceSandboxExtra", feature), std::string("NetworkServiceSandboxExtra,NetworkServiceSandbox"));
+
+	// On Windows the browser process asks for both; the exact name matters because Chromium ignores one it does not know.
+	UAM_ASSERT_EQ(uam::cef::AddFeatureToList(feature, uam::cef::kFrameFocusFeature), std::string("NetworkServiceSandbox,BlockingFocusWithoutUserActivation"));
 }
 
 UAM_TEST(CefTrustedUiSchemeServesOnlyRealBundledResources)

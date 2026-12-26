@@ -126,6 +126,13 @@ describe('HtmlViewCard isolation', () => {
     expect(app).toContain('SetPreference(uam::cef::kNetworkPredictionPreference')
   })
 
+  it('asks Chromium on every platform to keep the cursor out of a page until it is clicked or tabbed into', () => {
+    // tests/html_view_isolation_browser_test.py proves what the feature does; the sandbox tokens above cannot stop focus().
+    const app = readFileSync(resolve(root, 'src/cef/uam_cef_app.cpp'), 'utf8')
+    const hook = app.slice(app.indexOf('void UamCefApp::OnBeforeCommandLineProcessing')).replace(/^#if[\s\S]*?^#endif/gm, '')
+    expect(hook).toMatch(/if \(process_type\.empty\(\)\)\s*\{[^}]*"enable-features", uam::cef::AddFeatureToList\(enabled_features, uam::cef::kFrameFocusFeature\)/)
+  })
+
   it('keeps the app policy frame allowance limited to the frame host', () => {
     const security = readFileSync(resolve(root, 'src/cef/uam_cef_security.h'), 'utf8')
     expect(security).toContain("frame-src uam://app/html-view-frame.html\"")

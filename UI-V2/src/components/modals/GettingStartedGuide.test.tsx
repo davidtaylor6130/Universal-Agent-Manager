@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -268,6 +269,25 @@ describe('getting started guide', () => {
     await next()
     expect(step().textContent).toContain('shop')
     expect(dialog()!.querySelector('[role="alert"]')).toBeNull()
+  })
+
+  it('keeps Add another folder inside the window when a folder path is long', async () => {
+    const style = document.createElement('style')
+    style.textContent = ['src/components/settings/settings-shell.css', 'src/components/modals/getting-started.css'].map((path) => readFileSync(path, 'utf8')).join('\n')
+    document.head.appendChild(style)
+    try {
+      const directory = '/Users/me/'.padEnd(200, 'folder/')
+      act(() => useAppStore.setState({ folders: [{ id: 'long', name: 'shop', parentId: null, directory, isExpanded: true, createdAt: new Date() }] }))
+      await next(3)
+      expect(step().textContent).toContain(directory)
+      // jsdom has no layout. A grid column without minmax(0, …) takes the width of its longest line, which pushes the button out.
+      const columns: string[] = []
+      for (let item = button('Add another folder').parentElement!; item !== step(); item = item.parentElement!) {
+        const { display, gridTemplateColumns } = getComputedStyle(item)
+        if (display === 'grid') columns.push(gridTemplateColumns)
+      }
+      expect(columns).toEqual(['minmax(0, 1fr)', 'minmax(0, 1fr)'])
+    } finally { style.remove() }
   })
 
   it('stays on the workspace step with an error when the folder could not be added', async () => {

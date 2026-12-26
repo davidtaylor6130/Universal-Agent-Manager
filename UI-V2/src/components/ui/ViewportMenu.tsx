@@ -62,7 +62,7 @@ export function placeViewportMenu(
  * unmount), and when the caller already ran its own exit (`data-state` other than open).
  */
 export function leaveMenuGhost(menu: HTMLElement | null) {
-  if (!menu?.isConnected || menu.style.visibility === 'hidden' || (menu.dataset.state && menu.dataset.state !== 'open') || !motionAllowed()) return
+  if (!menu?.isConnected || menu.style.opacity === '0' || (menu.dataset.state && menu.dataset.state !== 'open') || !motionAllowed()) return
   const ghost = menu.cloneNode(true) as HTMLElement
   ghost.dataset.state = 'closed'
   // The copy must not answer id lookups (ARIA references, a reopened picker) or test-id queries.
@@ -110,12 +110,21 @@ const ViewportMenuPanel = forwardRef<HTMLDivElement, ViewportMenuProps & { closi
   const menuRef = useRef<HTMLDivElement>(null)
   const onRequestCloseRef = useRef(onRequestClose)
   onRequestCloseRef.current = onRequestClose
+  const anchorRefRef = useRef(anchorRef)
+  anchorRefRef.current = anchorRef
+  const state = (props as Record<string, unknown>)['data-state'] as string ?? (closing ? 'closed' : 'open')
+  const heldFocusRef = useRef(false)
+  const atPoint = Boolean(point)
   const [position, setPosition] = useState<{ left: number; top: number } | null>(null)
   useImperativeHandle(forwardedRef, () => menuRef.current as HTMLDivElement)
   // Runs before React detaches the portal, while the menu is still on screen.
   useLayoutEffect(() => {
     const menu = menuRef.current
-    return () => leaveMenuGhost(menu)
+    return () => {
+      // Read here because the focused item is gone before effects clean up. It may be in a submenu that closes with this menu.
+      heldFocusRef.current = Boolean(document.activeElement?.closest('[data-viewport-menu]'))
+      leaveMenuGhost(menu)
+    }
   }, [])
 
   useLayoutEffect(() => {
@@ -160,16 +169,23 @@ const ViewportMenuPanel = forwardRef<HTMLDivElement, ViewportMenuProps & { closi
 
   useEffect(() => {
     const menu = menuRef.current
-    if (!menu || (manageFocus ?? props.role === 'menu') === false) return
+    if (!menu || state !== 'open' || (manageFocus ?? props.role === 'menu') === false) return
+    const opener = document.activeElement as HTMLElement | null
+    const returnFocus = () => {
+      // A right-click menu goes back to what had focus. An anchor may be a plain box that cannot take it.
+      const targets = [anchorRefRef.current?.current, opener]
+      if (atPoint) targets.reverse()
+      targets.find((target) => { if (target !== document.body) target?.focus(); return target && target === document.activeElement })
+    }
     const items = () => Array.from(menu.querySelectorAll<HTMLElement>('[role^="menuitem"]:not([disabled])'))
     // Open on the first usable action; unavailable items stay reachable with the arrow keys.
     const initial = items()
-    ;(initial.find((item) => item.getAttribute('aria-disabled') !== 'true') ?? initial[0])?.focus()
+    if (!menu.contains(document.activeElement)) (initial.find((item) => item.getAttribute('aria-disabled') !== 'true') ?? initial[0])?.focus()
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && onRequestCloseRef.current) {
         event.preventDefault()
         event.stopPropagation()
-        anchorRef?.current?.focus()
+        returnFocus()
         onRequestCloseRef.current()
         return
       }
@@ -186,9 +202,10 @@ const ViewportMenuPanel = forwardRef<HTMLDivElement, ViewportMenuProps & { closi
     menu.addEventListener('keydown', onKeyDown)
     return () => {
       menu.removeEventListener('keydown', onKeyDown)
-      if (menu.contains(document.activeElement)) anchorRef?.current?.focus()
+      // Never pulls focus back from where the chosen action put it.
+      if (menu.contains(document.activeElement) || (heldFocusRef.current && document.activeElement === document.body)) returnFocus()
     }
-  }, [anchorRef, manageFocus, props.role])
+  }, [atPoint, manageFocus, props.role, state])
 
   return createPortal(
     <div
@@ -197,7 +214,7 @@ const ViewportMenuPanel = forwardRef<HTMLDivElement, ViewportMenuProps & { closi
       data-viewport-menu=""
       data-menu-side={point ? 'point' : side}
       data-menu-align={align}
-      data-state={(props as Record<string, unknown>)['data-state'] as string ?? (closing ? 'closed' : 'open')}
+      data-state={state}
       className={cx('uam-viewport-menu', className)}
       style={{
         ...style,
@@ -208,7 +225,9 @@ const ViewportMenuPanel = forwardRef<HTMLDivElement, ViewportMenuProps & { closi
         maxWidth: style?.maxWidth ?? 'calc(100vw - 16px)',
         maxHeight: style?.maxHeight ?? 'calc(100vh - 16px)',
         overflowY: style?.overflowY ?? 'auto',
-        visibility: position ? style?.visibility : 'hidden',
+        // Unseen until placed, but never visibility: hidden, because a browser refuses focus on anything hidden.
+        opacity: position ? style?.opacity : 0,
+        pointerEvents: position ? style?.pointerEvents : 'none',
       } as CSSProperties}
     />,
     document.body,

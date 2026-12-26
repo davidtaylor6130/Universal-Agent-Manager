@@ -237,7 +237,7 @@ export function UpdatesPanel({ monitor, onClose, closing = false }: { monitor: U
         </ConfirmDialog>
         <OwnInstallerDialog
           key={Math.max(ownInstallerUpdates.length, 1)} // Each queued question opens fresh, with focus back on the safe answer.
-          choice={ownInstallerChoice}
+          choice={blockedUpdate ? null : ownInstallerChoice} // The next question waits, so it cannot replace a running-sessions one.
           onLeave={() => setOwnInstallerUpdates((queued) => queued.slice(1))}
           onUpdate={() => {
             if (!ownInstallerUpdate) return

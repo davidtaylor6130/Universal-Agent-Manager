@@ -1,6 +1,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { refuseHiddenFocus } from '../../test/hiddenFocus'
 import { WorkspacePicker, type WorkspacePickerProps } from './WorkspacePicker'
 import type { Folder } from '../../types/session'
 import type { ResourceCollection } from '../../types/resourceCollection'
@@ -45,6 +46,21 @@ describe('WorkspacePicker', () => {
     const app = options().find((entry) => entry.textContent?.includes('App'))!
     expect(app.textContent).toContain('📌')
     expect(options().find((entry) => entry.textContent?.includes('Loose'))!.querySelector('svg')).toBeTruthy()
+  })
+
+  it('puts the cursor in search as it opens, so typing searches and Escape closes only the list', () => {
+    const parentEscape = vi.fn()
+    window.addEventListener('keydown', parentEscape)
+    refuseHiddenFocus()
+    try {
+      trigger().focus()
+      open()
+      expect(document.activeElement).toBe(search())
+      key('Escape', document.activeElement as HTMLElement)
+      expect(document.querySelector('[role="listbox"]')).toBeNull()
+      expect(document.activeElement).toBe(trigger())
+      expect(parentEscape).not.toHaveBeenCalled()
+    } finally { window.removeEventListener('keydown', parentEscape); vi.restoreAllMocks() }
   })
 
   it('mirrors first sidebar collection ownership and searches names, paths and group text', () => {

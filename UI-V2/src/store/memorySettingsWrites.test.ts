@@ -414,6 +414,40 @@ describe('persistent unconfirmed memory field metadata', () => {
     expect(f.unconfirmedFields).toEqual(['memoryWorkerBindings'])
   })
 
+  it('sends an unconfirmed worker selection again only when asked to', async () => {
+    const f = fixture()
+    const binding = { workerProviderId: 'claude-cli', workerModelId: 'chosen' }
+    const a = f.controller.save({ memoryWorkerBindings: { 'codex-cli': binding } })
+    f.reply(await f.nextSet(), 'unknown')
+    expect(await a).toBe(false)
+    const b = f.controller.save({ memoryWorkerBindings: { ...f.displayed.memoryWorkerBindings } }, true)
+    const second = await f.nextSet()
+    expect(second.request.payload.workerBindings).toEqual({ 'codex-cli': binding })
+    f.reply(second, 'committed', { ...base(), memoryWorkerBindings: { 'codex-cli': binding } }, 1)
+    expect(await b).toBe(true)
+    expect(f.unconfirmedFields).toEqual([])
+    expect(f.displayed.memoryWorkerBindings).toEqual({ 'codex-cli': binding })
+  })
+
+  it('discards only the named unconfirmed fields and then shows the saved values', async () => {
+    const f = fixture()
+    const binding = { workerProviderId: 'claude-cli', workerModelId: 'chosen' }
+    const a = f.controller.save({ memoryIdleDelaySeconds: 90, goalMaxLoopIterations: 5, memoryWorkerBindings: { 'codex-cli': binding } })
+    f.reply(await f.nextSet(), 'unknown')
+    expect(await a).toBe(false)
+    let releaseRead!: (response: Response) => void
+    f.setReadResponse(new Promise<Response>((resolve) => { releaseRead = resolve }))
+    f.controller.discardUnconfirmed(['memoryIdleDelaySeconds', 'memoryWorkerBindings'])
+    expect(f.displayed).toMatchObject({ memoryIdleDelaySeconds: 60, goalMaxLoopIterations: 5, memoryWorkerBindings: {} })
+    expect(f.unconfirmedFields).toEqual(['goalMaxLoopIterations'])
+    // The unconfirmed write did reach the settings file, so the read brings its value back as the saved one.
+    releaseRead({ ok: true, data: { scope, revision: 1, primaryValidated: true, values: { ...base(), memoryIdleDelaySeconds: 90 } } })
+    await vi.waitFor(() => expect(f.displayed.memoryIdleDelaySeconds).toBe(90))
+    expect(f.unconfirmedFields).toEqual(['goalMaxLoopIterations'])
+    expect(f.calls.filter((call) => call.action === 'setMemorySettings')).toHaveLength(1)
+    expect(f.failures).toEqual(['unknown'])
+  })
+
   it('does not let a throwing unconfirmed observer own failure or committed success', async () => {
     const f = fixture()
     f.setPublishError(true)

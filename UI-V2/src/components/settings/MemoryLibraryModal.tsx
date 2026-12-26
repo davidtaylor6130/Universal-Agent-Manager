@@ -529,7 +529,8 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
           <div className="flex justify-end gap-2"><Button autoFocus disabled={submitting} onClick={() => setPendingExit(null)}>Go back</Button><Button variant="danger" disabled={submitting} onClick={() => {const next=lastPendingExit.current; setPendingExit(null); setDraft(EMPTY_DRAFT); setIsAdding(false); next?.()}}>Discard</Button><Button variant="primary" disabled={submitting || !draft.title.trim() || !draft.memory.trim()} onClick={async () => { if(await submitDraft()) {const next = lastPendingExit.current; setPendingExit(null); next?.()} }}>Save and leave</Button></div>
         </div>
       )}
-      <div hidden={!formPresence.mounted} data-state={formPresence.closing ? 'closed' : 'open'} className="uam-memory-form grid gap-3">
+      {/* No typing while it saves: the form closes with the saved memory, so later text would be lost. */}
+      <fieldset disabled={submitting} hidden={!formPresence.mounted} data-state={formPresence.closing ? 'closed' : 'open'} className="uam-memory-form m-0 grid min-w-0 gap-3 border-0 p-0">
         <SettingsField label="Title" htmlFor="memory-draft-title">
           <input
             id="memory-draft-title"
@@ -638,7 +639,7 @@ export const MemoryLibraryModal = forwardRef<MemoryLibraryHandle, { embedded?: b
             Save memory
           </SaveButton>
         </div>
-      </div>
+      </fieldset>
     </div>
   )
 

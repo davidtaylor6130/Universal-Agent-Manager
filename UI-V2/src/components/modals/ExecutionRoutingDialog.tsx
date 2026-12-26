@@ -13,7 +13,7 @@ export function ExecutionRoutingDialog({ onClose }: { onClose: () => void }) {
   const settings = useRef<ExecutionRoutingSettingsHandle>(null)
   return <Dialog size="lg" zIndex={80} flush busy={busy} label="SSH routing" title="SSH routing"
     description="Choose which computers can run your chats and which remote folders they use."
-    onEscape={() => Boolean(settings.current?.closeStep?.())} onClose={onClose}>
+    onEscape={() => Boolean(settings.current?.closeStep?.())} onClose={() => settings.current?.requestLeave(onClose)}>
     <ExecutionRoutingSettings ref={settings} variant="dialog" onClose={onClose} onBusyChange={setBusy} />
   </Dialog>
 }
