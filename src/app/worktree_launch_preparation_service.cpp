@@ -192,6 +192,7 @@ namespace uam
 			};
 			if (!command("SVN status", source, {"status"}, status)) return false;
 			if (conflicts(status)) { error = "Resolve SVN conflicts before starting the chat."; return false; }
+			if (svn_history::UnfinishedSwitch(status, [&] { return RunSvn(source, svn_history::kRevisionListing, svn_history::kReadTimeoutMs, stop).output; })) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
 			const auto locked = [](const std::string& value)
 			{
 				std::istringstream lines(value);
@@ -213,6 +214,8 @@ namespace uam
 					nlohmann::json saved = nlohmann::json::parse(text);
 					const std::string state = saved.value("state", "");
 					saved.erase("state");
+					// An update that did not finish is run again, so the working copy may have been switched or relocated since.
+					if (state != "complete") saved["url"] = url;
 					if (saved != identity)
 					{ error = "The saved SVN update belongs to a different workspace, so the working copy was left as is."; return false; }
 					if (state == "complete") return true;
@@ -853,6 +856,8 @@ namespace uam
 			return {WorktreeLaunchPreparationState::Failed, scope_error, {}};
 		if (app.worktree_operation_chat_ids.contains(chat.id) && !app.worktree_launch_preparations.contains(chat.id))
 			return {WorktreeLaunchPreparationState::Pending, {}, {}};
+		// A chat created or moved here since the switch began has no operation of its own, yet its files are being replaced.
+		if (VcsWorkingCopyBeingSwitched(app, chat)) return {WorktreeLaunchPreparationState::Pending, {}, {}};
 		const std::unordered_map<std::string, std::shared_ptr<WorktreeLaunchPreparationTask>>::iterator found = app.worktree_launch_preparations.find(chat.id);
 		if (found != app.worktree_launch_preparations.end())
 		{

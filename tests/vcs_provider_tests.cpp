@@ -718,6 +718,80 @@ UAM_TEST(SvnBranchListOverSshUsesRemoteRunner)
 	UAM_ASSERT_EQ(context.branch_or_revision, std::string("2"));
 }
 
+UAM_TEST(SvnBranchSwitchOverSshStopsOnCancelAndUnlocksOnlyWhileConnected)
+{
+	if (!RealSvnAvailable()) return;
+	TempDir fixture("uam-vcs-svn-ssh-cancel");
+	const fs::path root = fs::canonical(fixture.root), repository = root / "repository", checkout = root / "checkout", record = root / "record";
+	UAM_ASSERT(RunTestCommand("svnadmin create " + ShellQuoteForTest(repository.string())));
+	const std::string url = "file://" + uam::paths::Utf8PathString(repository);
+	UAM_ASSERT(uam::RunSvn(root, {"mkdir", "--non-interactive", "-m", "layout", url + "/trunk", url + "/branches", url + "/branches/feature"}).exit_code == 0);
+	UAM_ASSERT(uam::RunSvn(root, {"checkout", "--non-interactive", url + "/trunk", checkout.string()}).exit_code == 0);
+	// The host's svn holds a switch for two minutes and records it, and each cleanup.
+	TempDir tools("uam-vcs-svn-ssh-cancel-tools");
+	UAM_ASSERT(uam::io::WriteTextFile(tools.root / "svn", "#!/bin/sh\ncase \" $* \" in\n*' switch '*) echo switch $$ >> '" + record.string() + "'; exec sleep 120 ;;\n*' cleanup '*) echo cleanup 0 >> '" + record.string() + "' ;;\nesac\nexec \"" + ResolvedTool("svn") + "\" \"$@\"\n"));
+	fs::permissions(tools.root / "svn", fs::perms::owner_all);
+	RemoteVcsHost host(tools.root);
+	host.app.settings.svn_enabled = true;
+	ChatFolder folder;
+	folder.id = "ssh-svn-folder";
+	folder.directory = uam::paths::Utf8PathString(checkout);
+	folder.execution_host_id = host.chat.execution_host_id;
+	host.app.folders.push_back(folder);
+	host.chat.folder_id = folder.id;
+	host.chat.workspace_directory = folder.directory;
+	const uam::VcsProvider& svn = uam::VcsProviderForId("svn");
+	const uam::VcsBranchListing listing = svn.ListBranches(host.app, host.chat, "^/branches");
+	if (!listing.ok) throw TestFailure(listing.error);
+	const auto recorded = [&](const std::string& command)
+	{
+		std::vector<long> found;
+		std::istringstream lines(fs::exists(record) ? ReadFile(record) : std::string());
+		long pid = 0;
+		for (std::string name; lines >> name >> pid;) if (name == command) found.push_back(pid);
+		return found;
+	};
+	/// Switches, runs `interrupt` once the host's svn runs, and returns the refusal.
+	const auto interrupted = [&](const std::size_t count, const std::function<void(std::stop_source&)>& interrupt)
+	{
+		std::stop_source stop;
+		std::jthread stopper([&]
+		{
+			for (int attempt = 0; attempt < 3000 && recorded("switch").size() < count; ++attempt) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			interrupt(stop);
+		});
+		const uam::VcsBranchOutcome outcome = svn.SwitchBranch(host.app, host.chat, {"^/branches/feature", false, listing.context}, stop.get_token());
+		stopper.join();
+		UAM_ASSERT(!outcome.ok);
+		UAM_ASSERT_EQ(recorded("switch").size(), count);
+		return outcome.error;
+	};
+
+	const std::string canceled = interrupted(1, [](std::stop_source& stop) { stop.request_stop(); });
+	if (canceled.find("Nothing was rolled back.") == std::string::npos || canceled.find("^/branches/feature in the branch picker") == std::string::npos) throw TestFailure(canceled);
+	UAM_ASSERT_EQ(recorded("cleanup").size(), std::size_t{1});
+	const std::string pid = std::to_string(recorded("switch").front());
+	UAM_ASSERT(RunTestCommand("for i in $(seq 100); do kill -0 " + pid + " 2>/dev/null || exit 0; sleep 0.1; done; exit 1"));
+
+	// The host may still be switching when it stops answering, so its lock is left alone, also when it answers again.
+	const ScopedReconnectWindow window(std::chrono::milliseconds(300));
+	const std::string refused = (root / "refused").string();
+	bool dropped = false;
+	const std::string lost = interrupted(2, [&](std::stop_source&)
+	{
+		// exec, or pkill would also end the shell whose command line names the connection.
+		dropped = uam::io::WriteTextFile(host.fake_ssh, "#!/bin/sh\n[ -e '" + refused + "' ] || { : > '" + refused + "'; sleep 1; exit 255; }\nexec \"$UAM_TEST_RUNNER\" bridge --socket \"$UAM_TEST_SOCKET\"\n");
+		fs::permissions(host.fake_ssh, fs::perms::owner_all);
+		dropped = dropped && RunTestCommand("exec " + DropConnection(host));
+	});
+	UAM_ASSERT(dropped);
+	(void)RunTestCommand("kill " + std::to_string(recorded("switch").back()) + " 2>/dev/null");
+	UAM_ASSERT_EQ(recorded("cleanup").size(), std::size_t{1});
+	if (lost.find("its result is unknown") == std::string::npos) throw TestFailure(lost);
+	// The working copy was read again, so the host was there for a cleanup too.
+	if (!lost.ends_with("The working copy is still on ^/trunk.")) throw TestFailure(lost);
+}
+
 UAM_TEST(RemoteGitStatusDiffAndCommitGoThroughTheGitProvider)
 {
 	if (!GitAvailableForTests()) return;

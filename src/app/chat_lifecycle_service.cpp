@@ -12,6 +12,7 @@
 #include "app/computer_use_service.h"
 #include "app/git_worktree_service.h"
 #include "app/managed_subagent_control_service.h"
+#include "app/vcs_commit_service.h"
 #include "app/vcs_provider.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/persistence_coordinator.h"
@@ -2766,9 +2767,14 @@ namespace
 		bool remote_stop_started = false;
 		for (const ChatSession* chat : deleted.chats)
 		{
+			if (uam::VcsWorkingCopyBeingSwitched(app, *chat))
+			{
+				app.status_line = "Wait for the chat worktree operation to finish.";
+				return false;
+			}
 			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
 			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.IdleBesidesSwitches())
 			{
 				app.status_line = "Wait for the workspace operation to finish.";
 				return false;
@@ -2828,7 +2834,7 @@ namespace
 			deleted.chats.push_back(chat);
 			CancelWorktreeLaunchPreparation(app, id);
 			CancelGitPortRequest(app, id);
-			if (app.worktree_operation_chat_ids.contains(id))
+			if (app.worktree_operation_chat_ids.contains(id) || uam::VcsWorkingCopyBeingSwitched(app, *chat))
 			{
 				app.status_line = "Wait for the chat worktree operation to finish.";
 				return false;
@@ -2856,7 +2862,7 @@ namespace
 			}
 			const std::string host_id = uam::strings::NonEmptyOrFallback(uam::strings::Trim(chat->execution_host_id), "local");
 			const auto lease = app.remote_vcs_operation_leases_by_host_id.find(host_id);
-			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.idle())
+			if (lease != app.remote_vcs_operation_leases_by_host_id.end() && !lease->second.IdleBesidesSwitches())
 			{
 				app.status_line = "Wait for the workspace operation to finish.";
 				return false;
@@ -3431,6 +3437,13 @@ bool RenameFolderById(uam::AppState& app, const std::string& folder_id, const st
 	if (directory_changed && HasOtherWorkspaceOwner(app, input, target_folder_id))
 	{
 		app.status_line = "A workspace folder already exists for this directory on the selected computer.";
+		return false;
+	}
+	// Remapping either way would give the files a switch is replacing another user, or none.
+	if (directory_changed && (uam::VcsFolderBeingSwitched(app, original.execution_host_id, uam::paths::PathFromUtf8(original.directory)) ||
+	                          uam::VcsFolderBeingSwitched(app, input.execution_host_id, uam::paths::PathFromUtf8(input.directory))))
+	{
+		app.status_line = "A branch switch is running in this directory. Wait for it to finish, or cancel it, before changing the folder.";
 		return false;
 	}
 	if (directory_changed && FolderHasRunningChat(app, target_folder_id))

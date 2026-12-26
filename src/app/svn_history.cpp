@@ -1,4 +1,5 @@
 #include "app/svn_history.h"
+#include "app/svn_branch_service.h"
 
 #include "common/platform/platform_services.h"
 #include "common/utils/string_utils.h"
@@ -592,6 +593,11 @@ namespace uam::svn_history
 		// svn refuses to commit the merge runs: the one that brings in newer commits on this same branch.
 		const ProcessExecutionResult root = svn({"status", "--depth", "empty", "--non-interactive", "--", "."}, kReadTimeoutMs);
 		const std::string record = Succeeded(root) ? PendingMergeRecord(svn, ParseSvnStatusOutput(root.output)) : std::string();
+		if (root.output.starts_with('!') && UnfinishedSwitch(svn({"status", "--quiet", "--ignore-externals", "--non-interactive", "--", "."}, kReadTimeoutMs).output, [&svn] { return svn(kRevisionListing, kReadTimeoutMs).output; }))
+		{
+			update.error = std::string(kUnfinishedSwitch);
+			return update;
+		}
 		if (!record.empty())
 		{
 			std::string unread;
@@ -613,6 +619,24 @@ namespace uam::svn_history
 		update.warnings = ExternalUpdateWarnings(UpdateText(result));
 		update.revision = ReadWorkingCopy(svn).revision;
 		return update;
+	}
+
+	bool UnfinishedSwitch(const std::string_view status_output, const std::function<std::string()>& revisions)
+	{
+		bool incomplete = false, follows_other = false;
+		std::vector<std::string> switched;
+		for (std::size_t start = 0; start < status_output.size();)
+		{
+			const std::size_t end = (std::min)(status_output.find('\n', start), status_output.size());
+			const std::string_view line = status_output.substr(start, end - start);
+			start = end + 1;
+			if (line.size() < 9 || line[7] != ' ') continue;
+			incomplete = incomplete || (line[0] == '!' && uam::strings::Trim(line.substr(8)) == ".");
+			follows_other = follows_other || line[4] == 'S';
+			// A file external has a revision of its own too.
+			if (line[4] == 'S' || line[4] == 'X') switched.push_back(uam::strings::Trim(line.substr(8)));
+		}
+		return incomplete && follows_other && !SvnUpdateStopped(revisions(), switched);
 	}
 
 	bool IsExternalFile(const VcsChangedFile& file)

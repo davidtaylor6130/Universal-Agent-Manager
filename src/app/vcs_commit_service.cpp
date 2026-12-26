@@ -958,6 +958,7 @@ namespace uam
 			// One fresh read for the whole selection: the panel's list can be older than what is on disk now.
 			std::string output;
 			if (!SvnOutput(svn, {"status", "--non-interactive", "--ignore-externals", "--", "."}, &output, error)) return false;
+			if (svn_history::UnfinishedSwitch(output, [&svn] { return svn(svn_history::kRevisionListing).output; })) { error = std::string(svn_history::kUnfinishedSwitch); return false; }
 			std::vector<VcsChangedFile> changed = ParseSvnStatusOutput(output, svn.workspace);
 			const std::map<std::string, VcsChangedFile*> rows = SvnRowsByKey(changed);
 			LinkSvnCommitRows(rows);
@@ -3029,22 +3030,23 @@ namespace uam
 		}
 
 		/// Branch selection's svn adapter: this computer's RunSvn, or for an SSH workspace the host's own svn through its runner,
-		/// with the same environment Status, History and Update use there. As locally, `stop` ends only reads; a copy commit or
-		/// a switch that has started is let finish (SvnCommandChangesRepository).
+		/// with the same environment Status, History and Update use there. As locally, `stop` ends reads and a switch, never a
+		/// copy commit or the cleanup after a stopped switch (SvnCommandRunsToItsEnd).
 		SvnBranchRunner BranchRunner(const AppState& snapshot, const ChatSession& chat, const std::stop_token stop)
 		{
 			if (uam::paths::IsControllerLocalWorkspace(chat)) return CreateSvnBranchRunner(stop);
 			auto context = std::make_shared<RemoteVcsContext>(snapshot, chat);
 			return [context, stop](const std::vector<std::string>& args, const int timeout_ms, std::string& output, std::string& failure)
 			{
-				const bool changes_repository = SvnCommandChangesRepository(args);
 				output.clear();
-				if (changes_repository && stop.stop_requested()) { failure = "Canceled."; return false; }
+				if (SvnCommandChangesRepository(args) && stop.stop_requested()) { failure = "Canceled."; return false; }
+				// The switch may still be running on a host that stopped answering, and a cleanup would break its lock.
+				if (!args.empty() && args.front() == "cleanup" && context->LastRunLostConnection()) { failure = std::string(kRemoteVcsResultUnknown); return false; }
 				const bool svnversion = !args.empty() && args.front() == "svnversion";
 				std::vector<std::string> argv;
 				if (!svnversion) argv.push_back("svn");
 				argv.insert(argv.end(), args.begin(), args.end());
-				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, changes_repository ? std::stop_token{} : stop);
+				const ProcessExecutionResult result = context->Run(context->WorkspaceDirectory(), argv, uam::vcs::SvnEnvironment(context->Platform()), {}, timeout_ms, SvnCommandRunsToItsEnd(args) ? std::stop_token{} : stop);
 				output = result.output;
 				const bool succeeded = CommandSucceeded(result) && !result.output_truncated;
 				if (succeeded) failure.clear();
@@ -3071,7 +3073,7 @@ namespace uam
 			case SvnBranchCreateOutcome::Refused: diagnostics::Write("[svn] Branch creation refused before anything was committed."); break;
 			case SvnBranchCreateOutcome::NotCreated: diagnostics::Write("[svn] Branch creation failed; the branch is confirmed absent."); break;
 			case SvnBranchCreateOutcome::NeedsInspection: diagnostics::Write("[svn] Branch creation needs inspection: the repository commit was not confirmed."); break;
-			case SvnBranchCreateOutcome::CreatedNotSwitched: diagnostics::Write("[svn] Created a branch on the server; the working copy was not switched."); break;
+			case SvnBranchCreateOutcome::CreatedNotSwitched: diagnostics::Write("[svn] Created a branch on the server; the working copy was not confirmed to be on it."); break;
 			case SvnBranchCreateOutcome::CreatedAndSwitched: diagnostics::Write("[svn] Created a branch on the server and switched the working copy to it."); break;
 			}
 		}
@@ -3768,7 +3770,7 @@ namespace uam
 			}
 
 			/// Switches the working copy only, or creates a branch on the server and then switches to it; the chat's saved
-			/// branch fields stay as they are. `stop` ends only the reads: the runner lets the copy commit and the switch finish.
+			/// branch fields stay as they are. `stop` ends the reads and the switch; the runner lets the copy commit finish.
 			VcsBranchOutcome SwitchBranch(AppState& snapshot, ChatSession& chat, const VcsBranchSelection& selection, const std::stop_token stop) const override
 			{
 				SvnBranchResult result;
@@ -4412,6 +4414,22 @@ namespace uam
 		else if (const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id))
 			case_insensitive = uam::strings::TrimmedEqualsIgnoreCase(host->platform, "windows");
 		return uam::paths::DirectoriesOverlap(uam::paths::Utf8PathString(left), uam::paths::Utf8PathString(right), case_insensitive);
+	}
+
+	bool VcsFolderBeingSwitched(const AppState& app, const std::string_view execution_host_id, const std::filesystem::path& directory)
+	{
+		const auto host_of = [](const std::string_view id) { return id.empty() ? std::string_view("local") : id; };
+		return std::ranges::any_of(app.branch_switch_folders, [&](const auto& entry)
+		{
+			const auto switching = std::ranges::find_if(app.chats, [&](const ChatSession& chat) { return chat.id == entry.first; });
+			return switching != app.chats.end() && host_of(switching->execution_host_id) == host_of(execution_host_id) &&
+			    VcsWorkspacesOverlap(app, *switching, entry.second, directory);
+		});
+	}
+
+	bool VcsWorkingCopyBeingSwitched(const AppState& app, const ChatSession& chat)
+	{
+		return !app.branch_switch_folders.empty() && VcsFolderBeingSwitched(app, chat.execution_host_id, uam::paths::ResolveWorkspaceRootPath(app, chat));
 	}
 
 	std::string VcsFenceWorkingCopySharers(const AppState& app, const ChatSession& chat, const std::filesystem::path& workspace, const std::string_view action, std::vector<std::string>& fenced)

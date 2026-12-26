@@ -834,7 +834,9 @@ UAM_TEST(SubprocessAndNetworkBridgeWorkersLeaveTheSharedFileLanes)
 			const std::size_t begin = source.find(std::string("void UamQueryHandler::") + handler);
 			UAM_ASSERT(begin != std::string::npos);
 			const std::string body = source.substr(begin, source.find("\nvoid UamQueryHandler::", begin + 1) - begin);
-			UAM_ASSERT(body.find("RunAsyncCefQuery(SlowQueryRunner(") != std::string::npos);
+			// A branch switch picks its runner first: this one, or its own thread for a long SVN switch.
+			const bool picked = body.find("runner = SlowQueryRunner(request->chat)") != std::string::npos && body.find("RunAsyncCefQuery(runner") != std::string::npos;
+			UAM_ASSERT(picked || body.find("RunAsyncCefQuery(SlowQueryRunner(") != std::string::npos);
 			UAM_ASSERT(body.find("RunAsyncCefQuery(m_asyncLifetime") == std::string::npos);
 		}
 	}
@@ -2800,7 +2802,7 @@ UAM_TEST(RemoteHelperUpdateBlocksEveryRemoteCleanupState)
 	// Branch work over SSH holds the host too: listing and checking while they run, a create or switch from queueing to its end.
 	const std::string branch_source = ReadFile(source_root / "src/cef/chat_branch_handlers.cpp");
 	for (const auto& [method, hold] : {std::pair{"HandleListChatBranches", "remote_vcs.Hold(remote_vcs_lease)"}, std::pair{"HandleSwitchChatBranch", "remote_vcs.Hold(remote_vcs_lease)"},
-	         std::pair{"ContinueSwitchChatBranch", ".Hold(request->remote_vcs_lease)"}})
+	         std::pair{"ContinueSwitchChatBranch", ".HoldForSwitch(request->remote_vcs_lease)"}})
 	{
 		const std::size_t begin = branch_source.find(std::string("void UamQueryHandler::") + method + "(");
 		UAM_ASSERT(begin != std::string::npos);
