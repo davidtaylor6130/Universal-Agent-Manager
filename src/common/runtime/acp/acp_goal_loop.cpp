@@ -1169,6 +1169,8 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 				session->turn_checkpoint_preflight_due = !same_turn_waiting;
 				if (same_turn_waiting && chat != nullptr)
 				{
+					// On the message at once, saved as it is sent: a turn that is stopped, or cut off by quitting, never reaches its end.
+					session->turn_start_head_sha = RecordTurnStartHead(*session, *chat);
 					(void)SendQueuedPromptIfReady(app, *session, *chat);
 				}
 			}

@@ -1850,7 +1850,10 @@ namespace
 		WriteAll(chat.repository / ".git" / "info" / "exclude", rules + "notes.txt\n");
 		const auto published = publish();
 		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/Build/a.txt"}) == "new\n", "a name SVN does not ignore is published: " + published.error);
-		Check(ReadAll(chat.repository / ".git" / "info" / "exclude") == rules + "notes.txt\n", "a rule somebody added to the chat stays: " + ReadAll(chat.repository / ".git" / "info" / "exclude"));
+		// SVN holds Build now, so its new files show whatever this repository makes of upper and lower case.
+		std::string later = rules;
+		later.insert(later.find(uam::kSvnExceptionsHeading), "!/Build/\n");
+		Check(ReadAll(chat.repository / ".git" / "info" / "exclude") == later + "notes.txt\n", "a rule somebody added to the chat stays: " + ReadAll(chat.repository / ".git" / "info" / "exclude"));
 		commit(fs::path("deep") / "forced.o");
 		const auto refused = publish();
 		Check(!refused.ok && refused.error == "deep/forced.o is ignored by SVN and would not be published; remove it from the branch.", "an ignored name is still refused: " + refused.error);
@@ -2756,6 +2759,85 @@ namespace
 		std::cout << "PASS: PublishTakesTheExecutableBitFromGitNotAutoProps\n";
 	}
 
+	/// As on Windows: the mirror's checkout shows every file as executable, and Git there does not look at the disk's mode.
+	void ShowEveryFileAsExecutable(Fixture& f)
+	{
+		f.intercept = [&f](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || (command.args.front() != "checkout" && command.args.front() != "update")) return std::nullopt;
+			std::vector<std::string> argv{"svn"};
+			argv.insert(argv.end(), command.args.begin(), command.args.end());
+			const Run run = Execute(argv, command.directory, SvnEnv());
+			for (const auto& home : fs::directory_iterator(f.data / "svn-mirrors"))
+			{
+				f.Git({"--git-dir=" + (home.path() / "mirror.git").string(), "config", "core.fileMode", "false"});
+				for (fs::recursive_directory_iterator file(home.path() / "bridges"), end; file != end; ++file)
+				{
+					if (file->path().filename() == ".svn") file.disable_recursion_pending();
+					else if (file->is_regular_file() && !file->is_symlink()) fs::permissions(file->path(), fs::perms::all);
+				}
+			}
+			return std::pair<bool, std::string>{run.ok, run.ok ? run.out : run.err};
+		};
+	}
+
+	void MirrorTakesTheExecutableBitFromSvn()
+	{
+		Fixture f;
+		ShowEveryFileAsExecutable(f);
+		const auto mirror = Open(f);
+		const auto executables = [&](const std::string& commit)
+		{
+			std::string found;
+			for (const auto& line : Lines(f.MirrorGit(mirror, {"ls-tree", "-r", commit})))
+				if (line.starts_with("100755")) found += line.substr(line.find('\t') + 1) + ";";
+			return found;
+		};
+		Check(executables(mirror.start_commit) == "run.sh;", "only svn:executable makes a file executable: " + executables(mirror.start_commit));
+		f.BobCommit([&]() { WriteAll(f.other / "bob.txt", "bob\n"); f.Svn({"add", "--", "bob.txt@"}, f.other, "bob"); f.Svn({"propdel", "svn:executable", "--", "run.sh@"}, f.other, "bob"); f.Svn({"propset", "svn:executable", "*", "--", "README.txt@"}, f.other, "bob"); }, "Modes");
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && executables(pulled.upstream_ref) == "README.txt;", "and so in a pulled revision: " + pulled.error + executables(pulled.upstream_ref));
+		const fs::path chat = f.ChatWorktree(mirror, "chat/modes", pulled.upstream_ref);
+		ChatCommit(f, chat, {{"agent.txt", "new\n"}, {"src/main.c", "int main() { return 1; }\n"}}, "New and changed file");
+		f.Git({"mv", "id.txt", "renamed.txt"}, chat);
+		ChatCommit(f, chat, {}, "Renamed file");
+		const auto published = Publish(f, "chat/modes");
+		Check(published.ok && published.published.size() == 2 && Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.upstream_ref})) == Trimmed(f.Git({"rev-parse", "HEAD"}, chat)), "SVN holds what the chat committed: " + published.error);
+		Check(SvnProperty(f, "svn:executable", "trunk/renamed.txt").empty() && SvnProperty(f, "svn:executable", "trunk/agent.txt").empty(), "and nothing became executable there");
+		std::cout << "PASS: MirrorTakesTheExecutableBitFromSvn\n";
+	}
+
+	void MirrorCorrectsExecutableBitsOfAnEarlierUam()
+	{
+		Fixture f;
+		ShowEveryFileAsExecutable(f);
+		const auto mirror = Open(f);
+		// As an earlier UAM left it on Windows: every file executable, and no note that the path was checked.
+		const fs::path home = mirror.git_dir.parent_path(), index = f.root / "wrong-index";
+		std::vector<std::string> modes{"env", "GIT_INDEX_FILE=" + index.string(), "git", "--git-dir=" + mirror.git_dir.string(), "update-index", "--add"};
+		for (const auto& name : TreeFiles(f, mirror, mirror.start_commit)) modes.insert(modes.end(), {"--cacheinfo", "100755," + Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.start_commit + ":" + name})) + "," + name});
+		Check(Execute(modes, f.root, kGitEnvironment).ok, "stage the wrong modes");
+		const std::string tree = Trimmed(Execute({"env", "GIT_INDEX_FILE=" + index.string(), "git", "--git-dir=" + mirror.git_dir.string(), "write-tree"}, f.root, kGitEnvironment).out);
+		const std::string wrong = Trimmed(f.MirrorGit(mirror, {"commit-tree", tree, "-m", "r2 with wrong modes"}));
+		std::string records = ReadAll(home / "revmap.jsonl");
+		records.replace(records.rfind(mirror.start_commit), mirror.start_commit.size(), wrong);
+		WriteAll(home / "revmap.jsonl", records);
+		f.MirrorGit(mirror, {"update-ref", mirror.upstream_ref, wrong});
+		auto state = nlohmann::json::parse(ReadAll(home / "state.json"));
+		state["paths"]["trunk"].erase("modes_checked");
+		WriteAll(home / "state.json", state.dump());
+		const fs::path chat = f.ChatWorktree(mirror, "chat/before", wrong);
+		ChatCommit(f, chat, {{"agent.txt", "new\n"}, {"README.txt", "hello\nedited\n"}}, "Made before the update");
+		const auto refused = Publish(f, "chat/before");
+		Check(!refused.ok && refused.error.find("rebase it onto the pulled revisions first") != std::string::npos && f.Youngest() == 2, "nothing is written until the chat has the corrected files: " + refused.error);
+		Check(Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.upstream_ref + "~1"})) == wrong && f.MirrorGit(mirror, {"diff", mirror.start_commit, mirror.upstream_ref}).empty(), "one correcting commit on top, with SVN's modes");
+		f.Git({"rebase", "-q", mirror.upstream_ref}, chat);
+		const std::size_t lines = f.RevisionMapLines(mirror);
+		const auto published = Publish(f, "chat/before");
+		Check(published.ok && published.published.size() == 1 && f.RevisionMapLines(mirror) == lines + 1, "then the chat publishes, and the mirror is corrected only once: " + published.error);
+		std::cout << "PASS: MirrorCorrectsExecutableBitsOfAnEarlierUam\n";
+	}
+
 	void PublishCommitsOnlyWhatTheGitCommitChanged()
 	{
 		Fixture f;
@@ -3004,6 +3086,8 @@ int main(int argc, char** argv)
 		    {"ChatPullsBeforeItRebasesAfterAnotherChatPublished", ChatPullsBeforeItRebasesAfterAnotherChatPublished},
 		    {"PublishReplacesALinkWithAFolderInTwoCommits", PublishReplacesALinkWithAFolderInTwoCommits},
 		    {"PublishTakesTheExecutableBitFromGitNotAutoProps", PublishTakesTheExecutableBitFromGitNotAutoProps},
+		    {"MirrorTakesTheExecutableBitFromSvn", MirrorTakesTheExecutableBitFromSvn},
+		    {"MirrorCorrectsExecutableBitsOfAnEarlierUam", MirrorCorrectsExecutableBitsOfAnEarlierUam},
 		    {"PublishCommitsOnlyWhatTheGitCommitChanged", PublishCommitsOnlyWhatTheGitCommitChanged},
 		    {"PublishFollowsRenamesOnlyWhereTheyReallyWent", PublishFollowsRenamesOnlyWhereTheyReallyWent},
 		    {"PublishTakesAnyNameInShortAndLongLists", PublishTakesAnyNameInShortAndLongLists},

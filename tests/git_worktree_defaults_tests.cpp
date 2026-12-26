@@ -192,7 +192,9 @@ UAM_TEST(SvnSnapshotIgnoresWhatSvnWouldIgnoreLater)
 	svn("add --non-interactive -q " + at("code.txt") + " " + at("folder [1]") + " " + at("vendor"));
 	svn("propset --non-interactive -q svn:ignore build " + ShellQuoteForTest(source.string()));
 	svn("propset --non-interactive -q svn:ignore out " + at("folder [1]"));
-	svn("propset --non-interactive -q svn:global-ignores " + ShellQuoteForTest("*.gen\nvendor") + " " + ShellQuoteForTest(source.string()));
+	// Quoting for the Windows shell turns a line break into a space, so the list comes from a file.
+	UAM_ASSERT(uam::io::WriteTextFile(temp.root / "ignored-names", "*.gen\nvendor\n"));
+	svn("propset --non-interactive -q svn:global-ignores -F " + ShellQuoteForTest((temp.root / "ignored-names").string()) + " " + ShellQuoteForTest(source.string()));
 	svn("commit --non-interactive -q -m setup " + ShellQuoteForTest(source.string()));
 	UAM_ASSERT(uam::io::WriteTextFile(source / "old.gen", "ignored when the snapshot was made\n"));
 

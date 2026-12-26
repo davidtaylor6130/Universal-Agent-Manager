@@ -1179,8 +1179,9 @@ namespace uam
 			static std::string NotStaged(const std::string& path) { return "UAM could not stage " + path + " in the SVN mirror."; }
 
 			/// Stages the files' bytes exactly as they are on disk: no attributes, line-ending conversion or filters, which a
-			/// committed `.gitattributes` would otherwise apply.
-			void AddToIndex(const std::string& svn_path, const std::vector<std::string>& files)
+			/// committed `.gitattributes` would otherwise apply. `executable` holds the files with svn:executable: the disk
+			/// cannot tell everywhere, as on Windows, where every file reads as executable.
+			void AddToIndex(const std::string& svn_path, const std::vector<std::string>& files, const std::map<std::string, std::string>& executable)
 			{
 				const fs::path bridge = Bridge(svn_path);
 				for (std::size_t first = 0; first < files.size(); first += kArgumentChunk)
@@ -1212,7 +1213,7 @@ namespace uam
 							flush();
 							continue;
 						}
-						modes.push_back((status.permissions() & fs::perms::owner_exec) != fs::perms::none ? "100755" : "100644");
+						modes.push_back(executable.contains(files[index]) ? "100755" : "100644");
 						batch.push_back(files[index]);
 					}
 					flush();
@@ -1289,7 +1290,7 @@ namespace uam
 				BridgeGit(svn_path, {"read-tree", "--empty"});
 				std::vector<std::string> files = VersionedFiles(svn_path);
 				LeaveOutGitPaths(svn_path, files, revision, nullptr, record);
-				AddToIndex(svn_path, files);
+				AddToIndex(svn_path, files, Properties(svn_path, "svn:executable"));
 				return Trim(BridgeGit(svn_path, {"write-tree"}));
 			}
 
@@ -1490,7 +1491,7 @@ namespace uam
 			}
 
 			/// After an operation stopped while moving the bridge: clean up, return it to the last mapped revision and
-			/// restage its index in full from SVN's record. Returns the revision CorrectRemadePath corrected, if any.
+			/// restage its index in full from SVN's record. Returns the revision a correcting commit was made for, if any.
 			/// `opening` a mirror for a new chat needs no server, so there that check waits while SVN cannot be reached.
 			std::optional<long long> SettleBridge(const std::string& svn_path, bool opening = false)
 			{
@@ -1514,7 +1515,50 @@ namespace uam
 					StageWholeTree(svn_path, entries.back().revision);
 					ClearMoving(svn_path);
 				}
-				return CorrectRemadePath(svn_path, opening);
+				const auto remade = CorrectRemadePath(svn_path, opening);
+				const auto modes = CorrectExecutableBits(svn_path);
+				return remade ? remade : modes;
+			}
+
+			/// Adds a commit that gives the mirror `tree`, SVN's files at its last mapped revision `last`, on top of `parent`.
+			void CorrectMirror(const std::string& svn_path, long long last, const std::string& tree, const std::string& parent)
+			{
+				const std::string commit = CommitRevision(svn_path, last, tree, parent, RevisionInfo{"UAM", {}, "Correct the mirror to SVN's files at r" + std::to_string(last), {}});
+				MapRevision(last, svn_path, commit, {});
+				GitOrThrow({"update-ref", Ref(svn_path), commit, parent});
+			}
+
+			/// Mirrors from before the executable bit came from svn:executable hold every file as executable on Windows, so what
+			/// a chat commits there would not match SVN. Checked once per path, from the bridge alone.
+			std::optional<long long> CorrectExecutableBits(const std::string& svn_path)
+			{
+				const auto entries = PathEntries(svn_path);
+				const Json state = State();
+				if (const auto found = state["paths"].find(svn_path); found != state["paths"].end() && found->value("modes_checked", false)) return std::nullopt;
+				// Not while this path's own publish is unsettled: its bridge holds that commit's changes.
+				if (const auto journal = ReadJournal(); journal && journal->value("path", std::string{}) == svn_path) return std::nullopt;
+				const std::string& parent = entries.back().commit;
+				const auto executable = Properties(svn_path, "svn:executable");
+				BridgeGit(svn_path, {"read-tree", parent});
+				// `<mode> <hash> <stage>\t<path>`
+				std::istringstream files(BridgeGit(svn_path, {"ls-files", "-s", "-z"}));
+				std::vector<std::string> wrong;
+				for (std::string file; std::getline(files, file, '\0');)
+				{
+					const std::size_t tab = file.find('\t');
+					if (tab == std::string::npos || !file.starts_with("100")) continue;
+					const std::string path = file.substr(tab + 1), mode = executable.contains(path) ? "100755" : "100644";
+					if (!file.starts_with(mode)) wrong.push_back(mode + "," + file.substr(7, file.find(' ', 7) - 7) + "," + path);
+				}
+				for (std::size_t first = 0; first < wrong.size(); first += kArgumentChunk)
+				{
+					std::vector<std::string> args{"update-index"};
+					for (std::size_t index = first; index < std::min(wrong.size(), first + kArgumentChunk); ++index) args.insert(args.end(), {"--cacheinfo", wrong[index]});
+					BridgeGit(svn_path, std::move(args));
+				}
+				if (!wrong.empty()) CorrectMirror(svn_path, entries.back().revision, Trim(BridgeGit(svn_path, {"write-tree"})), parent);
+				SetPathState(svn_path, "modes_checked", true);
+				return wrong.empty() ? std::nullopt : std::optional(entries.back().revision);
 			}
 
 			/// Mirrors from before Pull compared a path that was deleted and made again with what the mirror held can still carry
@@ -1545,9 +1589,7 @@ namespace uam
 						const std::string tree = StageWholeTree(svn_path, last);
 						if (tree != TreeOf(parent))
 						{
-							const std::string commit = CommitRevision(svn_path, last, tree, parent, RevisionInfo{"UAM", {}, "Correct the mirror to SVN's files at r" + std::to_string(last), {}});
-							MapRevision(last, svn_path, commit, {});
-							GitOrThrow({"update-ref", Ref(svn_path), commit, parent});
+							CorrectMirror(svn_path, last, tree, parent);
 							corrected = last;
 						}
 						ClearMoving(svn_path);
@@ -1588,6 +1630,7 @@ namespace uam
 				GitOrThrow({"update-ref", Ref(svn_path), commit, ""});
 				SetLastRevision(svn_path, revision);
 				SetPathState(svn_path, "remade_checked", true);
+				SetPathState(svn_path, "modes_checked", true);
 				WriteExcludes(svn_path);
 				return commit;
 			}
@@ -1661,7 +1704,7 @@ namespace uam
 				LeaveOutGitPaths(svn_path, present, revision, &removed);
 				RemoveFromIndex(svn_path, removed);
 				ContractKeywords(svn_path, &present);
-				AddToIndex(svn_path, present);
+				AddToIndex(svn_path, present, Properties(svn_path, "svn:executable", &present));
 				staged.tree = Trim(BridgeGit(svn_path, {"write-tree"}));
 				return staged;
 			}

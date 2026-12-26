@@ -1416,6 +1416,77 @@ UAM_TEST(GitWorktreePatchPortKeepsAWorktreeWithIgnoredFiles)
 	}
 }
 
+UAM_TEST(GitWorktreePortRefusesAnUnfinishedGitOperation)
+{
+	if (!GitAvailableForTests()) return;
+	// The merges that keep the chat's own files leave no change behind, only the open merge itself.
+	for (const auto& [method, operation] : std::initializer_list<std::pair<std::string, std::string>>{{"patch", "merge side"}, {"patch", "rebase side"}, {"patch", "cherry-pick side"},
+	         {"patch", "stash pop"}, {"patch", "merge -s ours --no-commit side"}, {"squash", "merge -s ours --no-commit side"}})
+	{
+		PortFixture fixture(method);
+		const bool stash = operation == "stash pop", conflicts = operation.find("ours") == std::string::npos;
+		fs::remove(fixture.worktree / "private.txt");
+		WorktreeGit(fixture, "switch -c side " + fixture.source_head);
+		UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "chat.txt", "the other side\n"));
+		WorktreeGit(fixture, "add chat.txt");
+		WorktreeGit(fixture, stash ? "stash" : "commit -m side");
+		WorktreeGit(fixture, "switch " + fixture.chat_branch);
+		UAM_ASSERT_EQ(RunGitForTest(fixture.worktree, "-c user.email=fixture@example.test -c user.name=Fixture " + operation), !conflicts);
+		const std::string unmerged = PortGitOutput(fixture.worktree, "ls-files --unmerged"), status = PortGitOutput(fixture.worktree, "status");
+		UAM_ASSERT_EQ(unmerged.empty(), !conflicts);
+
+		const uam::GitWorktreeOperationResult refused = Port(fixture);
+		if (refused.ok || refused.message.find(uam::paths::PortablePathString(fixture.worktree)) == std::string::npos) throw TestFailure(method + ", " + operation + ": " + refused.message);
+		UAM_ASSERT(!fs::exists(fixture.source / "chat.txt") && PortGitOutput(fixture.source, "status --porcelain").empty());
+		UAM_ASSERT_EQ(fixture.app.chats.front().workspace_worktree_directory, fixture.worktree.string());
+		UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "ls-files --unmerged"), unmerged);
+		UAM_ASSERT_EQ(PortGitOutput(fixture.worktree, "status"), status);
+
+		WorktreeGit(fixture, stash ? "reset --hard" : operation.substr(0, operation.find(' ')) + " --abort");
+		const uam::GitWorktreeOperationResult ported = Port(fixture);
+		if (!ported.ok) throw TestFailure(method + ", " + operation + ": " + ported.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "chat.txt"), "committed chat change\n");
+	}
+}
+
+UAM_TEST(GitWorktreePatchPortNamesEditsGitWasToldToOverlook)
+{
+	if (!GitAvailableForTests()) return;
+	for (const bool changed : {true, false})
+	{
+		PortFixture fixture("patch");
+		for (const char* name : {"assumed.txt", "gone.txt", "skipped caf\xC3\xA9.txt", "same.txt", "untouched.txt"})
+			UAM_ASSERT(uam::io::WriteTextFile(fixture.source / uam::paths::PathFromUtf8(name), "tracked\n"));
+		SourceCommit(fixture, "files");
+		WorktreeGit(fixture, "merge -m catch-up " + fixture.source_head);
+		fs::remove(fixture.worktree / "private.txt");
+		const fs::path skipped = fixture.worktree / uam::paths::PathFromUtf8("skipped caf\xC3\xA9.txt");
+		WorktreeGit(fixture, "update-index --assume-unchanged assumed.txt gone.txt same.txt untouched.txt");
+		// The user's folder already has this edit, so nothing is lost with the worktree.
+		for (const fs::path& folder : {fixture.source, fixture.worktree}) UAM_ASSERT(uam::io::WriteTextFile(folder / "same.txt", "the same edit\n"));
+		SourceCommit(fixture, "same");
+		WorktreeGit(fixture, "update-index --skip-worktree " + ShellQuoteForTest(uam::paths::Utf8PathString(skipped.filename())));
+		if (changed)
+		{
+			UAM_ASSERT(uam::io::WriteTextFile(fixture.worktree / "assumed.txt", "only here\n"));
+			UAM_ASSERT(uam::io::WriteTextFile(skipped, "only here too\n"));
+			fs::remove(fixture.worktree / "gone.txt");
+		}
+		const uam::GitWorktreeOperationResult ported = Port(fixture);
+		if (!ported.ok) throw TestFailure(ported.message);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "chat.txt"), "committed chat change\n");
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.source / "assumed.txt"), "tracked\n");
+		if (fs::exists(fixture.worktree) != changed) throw TestFailure(ported.message);
+		if (!changed) continue;
+		for (const char* name : {"assumed.txt", "gone.txt", "skipped caf\xC3\xA9.txt"}) UAM_ASSERT(ported.message.find(name) != std::string::npos);
+		UAM_ASSERT(ported.message.find("same.txt") == std::string::npos && ported.message.find("untouched.txt") == std::string::npos);
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(fixture.worktree / "assumed.txt"), "only here\n");
+		UAM_ASSERT_EQ(uam::io::ReadTextFile(skipped), "only here too\n");
+		// The files keep their marks.
+		UAM_ASSERT(PortGitOutput(fixture.worktree, "status --porcelain").empty());
+	}
+}
+
 UAM_TEST(GitWorktreeSnapshotPortKeepsAWorktreeWithIgnoredFiles)
 {
 	if (!GitAvailableForTests()) return;
