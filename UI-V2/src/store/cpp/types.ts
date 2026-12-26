@@ -768,6 +768,8 @@ export interface CliVersionProviderState {
   message: string
   checkError?: string
   running: boolean
+  /** A version check, such as the one after an install, waits for its turn. */
+  checkQueued?: boolean
   /** The CLI's own update command, offered only for a CLI npm does not list; empty when it has none. */
   ownUpdateCommand?: string
   /** unknown: not from npm, Homebrew or WinGet, or not identified yet. */

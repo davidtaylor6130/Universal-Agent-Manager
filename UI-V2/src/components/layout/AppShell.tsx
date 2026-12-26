@@ -15,7 +15,7 @@ import { subscribeChatGridLayout } from '../../utils/chatGridStorage'
 import { subscribeSubagentNavigation } from '../../utils/subagentNavigation'
 import { lazy, memo, Suspense, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react'
-import { PanelLeftClose, PanelLeftOpen, Settings2, GitBranch, ArrowUpCircle, Bell, CheckCheck, CheckCircle2, AlertTriangle, ArrowUpRight, Info, X, CircleAlert, ChartNoAxesCombined, ChevronRight, Monitor, Server } from 'lucide-react'
+import { PanelLeftClose, PanelLeftOpen, Settings2, GitBranch, ArrowUpCircle, Bell, CheckCheck, CheckCircle2, AlertTriangle, ArrowUpRight, Info, X, CircleAlert, ChartNoAxesCombined, ChevronRight } from 'lucide-react'
 import './panels.css'
 
 /** GitHub mark (lucide dropped brand icons). */
@@ -61,10 +61,10 @@ import { reportPullRequestWatchNotices } from '../../utils/prWatchNotices'
 import { reportTimerNotices } from '../../utils/timerNotices'
 import { useNotificationClock, useNotificationTimes } from '../../hooks/useNotificationTimes'
 import { notificationTimeGroup } from '../../utils/notificationTime'
+import { HostName, updateHostId } from './HostName'
 import { useRowLeave } from './useRowLeave'
 import { isSshHost } from '../../utils/remoteWorkspace'
 import { MOBILE_COMPANION_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
-import { CustomIcon } from '../shared/CustomIcon'
 import { loadNewChatPanel, loadSettingsPanel, loadUsagePanel, warmPanelOn } from './panelModules'
 
 // These panels subscribe to their own state; shell navigation must not rerender their histories.
@@ -486,23 +486,6 @@ function shortNotificationTime(time: number, now: number): string {
   return `${Math.floor(hours / 24)}d`
 }
 
-/** Which computer an update is for; SSH helper updates exist only in SSH builds. */
-function updateHostId(update: UpdateMonitor['updates'][number]): string {
-  return update.executionHostId || (__UAM_FEATURE_SSH__ && update.remoteHostId) || 'local'
-}
-
-/** The computer an update belongs to, with the icon the sidebar and pickers use for it. */
-function NotificationHost({ hostId }: { hostId: string }) {
-  const host = useAppStore((s) => s.executionHosts.find((candidate) => candidate.id === hostId))
-  const remote = hostId !== 'local'
-  return (
-    <span className="uam-np-row__host">
-      <CustomIcon icon={host?.customIcon} fallback={remote ? <Server size={12} aria-hidden /> : <Monitor size={12} aria-hidden />} />
-      <span className="truncate">{host?.label || (remote ? hostId : 'This computer')}</span>
-    </span>
-  )
-}
-
 function NotificationsPanel({
   closing = false,
   dismissedNotificationIds,
@@ -749,10 +732,10 @@ function NotificationsPanel({
                         {fullDetail && !expanded && <span className="sr-only">{fullDetail}</span>}
                         {expanded && (notification.hostLines ? (
                           <ul className="uam-np-row__detail">
-                            {notification.hostLines.map((line) => <li key={line.key} className="flex min-w-0 flex-wrap items-start gap-x-2"><NotificationHost hostId={line.hostId} /><span className="min-w-0">{line.text}</span></li>)}
+                            {notification.hostLines.map((line) => <li key={line.key} className="flex min-w-0 flex-wrap items-start gap-x-2"><HostName hostId={line.hostId} /><span className="min-w-0">{line.text}</span></li>)}
                           </ul>
                         ) : fullDetail && <div className="uam-np-row__detail">{fullDetail}</div>)}
-                        {notification.hostId && <NotificationHost hostId={notification.hostId} />}
+                        {notification.hostId && <HostName hostId={notification.hostId} />}
                       </div>
                       <Tooltip label={exactTime}>
                         <time tabIndex={0} className="uam-np-row__meta rounded-sm" dateTime={time.toISOString()} aria-label={relativeTime}>{relativeTime}</time>

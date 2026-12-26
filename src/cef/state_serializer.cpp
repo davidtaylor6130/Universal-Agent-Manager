@@ -2620,6 +2620,7 @@ namespace uam
 			    CliObservationMatchesHost(pending->second.execution_host, execution_host) &&
 			    (pending->second.provider_id.empty() || NormalizedCliVersionManagedProviderId(pending->second.provider_id) == provider_id);
 			provider_json["running"] = check_running_for_provider || install_running_for_provider || update_pending_for_provider;
+			provider_json["checkQueued"] = std::ranges::find(app.runtime_cli_version_check_queue, std::pair{provider_id, execution_host.id}) != app.runtime_cli_version_check_queue.end();
 			provider_json["blockingChatIds"] = ProviderCliBlockingChatIds(blocking_chats, provider_id, execution_host.id);
 			provider_json["installMethod"] = provider_state.install_method;
 			provider_json["ownUpdateCommand"] = policy != nullptr ? std::string(policy->self_update_command) : std::string();
@@ -3534,6 +3535,8 @@ namespace uam
 			add(app.runtime_cli_version_provider_id);
 			add_task(app.runtime_cli_version_check_task);
 			for (const auto& [key, task] : app.runtime_cli_install_tasks) { add(key); add_task(task); }
+			add(std::to_string(app.runtime_cli_version_check_queue.size()));
+			for (const auto& [provider_id, host_id] : app.runtime_cli_version_check_queue) { add(provider_id); add(host_id); }
 			for (const auto& [key, pending] : app.pending_cli_updates) { add(key); add(pending.provider_id); add_host(pending.execution_host); }
 			return fields;
 		}

@@ -18,6 +18,11 @@ import { SSH_ENABLED } from '../config/buildFeatures'
 import { cliFromOwnInstaller, providerDisabledOn } from '../utils/providerMetadata'
 import { reportAppFailure, reportAppNotice } from '../utils/appFailure'
 
+/** Longer than native lets one CLI install run. */
+const CLI_UPDATE_LIMIT_MS = 16 * 60 * 1000
+/** How long a finished CLI update waits for its turn to be verified. */
+const QUEUED_CHECK_LIMIT_MS = 60 * 1000
+
 function updateCheckErrorIdentity(message: string): string {
   // ponytail: 64-bit FNV-1a keeps settings bounded; collisions are negligible for UI dismissal state.
   let hash = 0xcbf29ce484222325n
@@ -50,7 +55,11 @@ export function useUpdateMonitor() {
   // Native refresh requests return on admission; pushed probe state tracks completion.
   const checking = requestChecking || providerStates.some((provider) => provider.running && provider.status === 'checking')
   const [error, setError] = useState('')
-  const [remoteHelperUpdatingId, setRemoteHelperUpdatingId] = useState('')
+  // Computers whose updates were started together. They run on after the Updates panel closes, so they are kept here.
+  const updatingHosts = useRef(new Set<string>())
+  const [updatingHostIds, setUpdatingHostIds] = useState<string[]>([])
+  const helpersUpdating = useRef(new Set<string>())
+  const [remoteHelperUpdatingIds, setRemoteHelperUpdatingIds] = useState<string[]>([])
   const autoCheckAttemptedRef = useRef(false)
   const checkingRef = useRef(false)
   const autoInstallAttempts = useRef(new Set<string>())
@@ -124,9 +133,12 @@ export function useUpdateMonitor() {
 
   // force is the user's Stop and update after a busy-host refusal (REMOTE_HELPER_BUSY_CODE); without it nothing is stopped.
   const applyRemoteHelperUpdate = useCallback(async (hostId: string, force = false): Promise<CEFResponse> => {
-    const host = executionHosts.find((candidate) => candidate.id === hostId)
-    if (!host || !isSshHost(host) || remoteHelperUpdatingId) return { ok: false }
-    setRemoteHelperUpdatingId(hostId)
+    // Read now: this can follow CLI updates that ran for minutes, and sending a removed computer would add it again.
+    const host = useAppStore.getState().executionHosts.find((candidate) => candidate.id === hostId)
+    if (!host || !isSshHost(host)) return { ok: false, error: 'This computer is no longer set up.' }
+    if (helpersUpdating.current.has(hostId)) return { ok: false, error: 'This SSH helper is already being updated.' }
+    helpersUpdating.current.add(hostId)
+    setRemoteHelperUpdatingIds([...helpersUpdating.current])
     try {
       const response = await sendToCEF({ action: 'installRemoteHost', payload: force ? { ...host, force: true } : host })
       // A success with a warning leaves the helper's state to the native push instead of claiming it is ready.
@@ -144,9 +156,10 @@ export function useUpdateMonitor() {
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : undefined }
     } finally {
-      setRemoteHelperUpdatingId('')
+      helpersUpdating.current.delete(hostId)
+      setRemoteHelperUpdatingIds([...helpersUpdating.current])
     }
-  }, [appBuildLabel, appVersion, executionHosts, remoteHelperUpdatingId, runnerProtocolVersion])
+  }, [appBuildLabel, appVersion, runnerProtocolVersion])
 
   const installCliProviderVersion = useCallback((providerId: string, version: string, executionHostId: string | undefined, signal: AbortSignal) => {
     if (signal.aborted) return Promise.resolve(false)
@@ -183,7 +196,7 @@ export function useUpdateMonitor() {
         const state = [...manager.providers, ...(manager.remoteProviders ?? [])].find((entry) =>
           entry.providerId === providerId && (entry.executionHostId || 'local') === (executionHostId || 'local'))
         if (state?.lastInstallStatus !== 'awaiting-verification') finish(false)
-      }, 16 * 60 * 1000)
+      }, CLI_UPDATE_LIMIT_MS)
       signal.addEventListener('abort', abort, { once: true })
       void applyCliProviderVersion(providerId, version, executionHostId).then((accepted) => {
         if (!accepted) finish(false)
@@ -249,6 +262,55 @@ export function useUpdateMonitor() {
       targets: targets.map((target) => ({ providerId: target.providerId, version: target.latestVersion, ...(target.executionHostId ? { executionHostId: target.executionHostId } : {}) })),
     } })
     return response
+  }, [])
+
+  // Runs CLI updates on one computer to their end, for a helper update that native refuses while one of them runs there.
+  const finishProviderUpdates = useCallback(async (targets: { providerId: string; latestVersion: string; executionHostId?: string }[]) => {
+    const states = () => {
+      const { providers, remoteProviders = [] } = useAppStore.getState().cliVersionManager
+      return [...providers, ...remoteProviders].filter((state) => targets.some((target) => (target.executionHostId || 'local') === (state.executionHostId || 'local')))
+    }
+    const attempts = new Map(states().map((state) => [state.providerId, state.installAttempt ?? 0]))
+    const response = await installProviderUpdates(targets)
+    if (!response.ok) return response
+    // Every start, a refused one included, counts an attempt. An update that waits in a terminal is the user's to finish.
+    const settled = () => {
+      const host = useAppStore.getState().executionHosts.find((candidate) => candidate.id === targets[0]?.executionHostId)
+      if (!host) return true
+      const now = states()
+      if (now.some((state) => state.running) || !targets.every((target) => (now.find((state) => state.providerId === target.providerId)?.installAttempt ?? 0) > (attempts.get(target.providerId) ?? 0))) return false
+      // Only an installed update has something to verify, and a computer that is busy or gone may not take the check for long.
+      const verifying = host.runnerStatus !== 'error' && now.some((state) => state.checkQueued && state.lastInstallStatus === 'succeeded')
+      if (verifying && !verifyTimer) verifyTimer = window.setTimeout(() => finish(), QUEUED_CHECK_LIMIT_MS)
+      return !verifying
+    }
+    let verifyTimer = 0
+    let finish = () => {}
+    await new Promise<void>((resolve) => {
+      finish = () => {
+        unsubscribe()
+        window.clearTimeout(timer)
+        window.clearTimeout(verifyTimer)
+        resolve()
+      }
+      const unsubscribe = useAppStore.subscribe(() => { if (settled()) finish() })
+      const timer = window.setTimeout(finish, CLI_UPDATE_LIMIT_MS)
+      if (settled()) finish()
+    })
+    return response
+  }, [installProviderUpdates])
+
+  /** Runs one computer's updates; a computer that is still at it is left alone. */
+  const updateComputer = useCallback(async (hostId: string, run: () => Promise<void>) => {
+    if (updatingHosts.current.has(hostId)) return
+    updatingHosts.current.add(hostId)
+    setUpdatingHostIds([...updatingHosts.current])
+    try {
+      await run()
+    } finally {
+      updatingHosts.current.delete(hostId)
+      setUpdatingHostIds([...updatingHosts.current])
+    }
   }, [])
 
   const dismiss = useCallback((id: string, version: string) => {
@@ -329,7 +391,10 @@ export function useUpdateMonitor() {
     requestCliProviderUpdate,
     installCliProviderVersion,
     applyRemoteHelperUpdate,
-    remoteHelperUpdatingId,
+    remoteHelperUpdatingIds,
+    finishProviderUpdates,
+    updateComputer,
+    updatingHostIds,
     providerStates,
     providerTaskRunning: providerStates.some((provider) => provider.running),
     providerUpdateResults,

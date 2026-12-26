@@ -5,6 +5,7 @@ import { UpdatesPanel } from './UpdatesPanel'
 import type { UpdateMonitor } from '../../hooks/useUpdateMonitor'
 import { availableUpdates } from '../../services/updateCatalog'
 import { APP_FAILURE_EVENT, type AppFailure } from '../../utils/appFailure'
+import { useAppStore } from '../../store/useAppStore'
 import * as copySelection from '../../utils/copySelection'
 
 (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -42,7 +43,10 @@ function monitor(overrides: Partial<UpdateMonitor> = {}): UpdateMonitor {
     setUpdateSettings: vi.fn(async () => true),
     stopSessionsAndUpdate: vi.fn(async () => ({ ok: true })),
     applyRemoteHelperUpdate: vi.fn(async () => ({ ok: true })),
-    remoteHelperUpdatingId: '',
+    remoteHelperUpdatingIds: [],
+    finishProviderUpdates: vi.fn(async () => ({ ok: true })),
+    updatingHostIds: [],
+    updateComputer: vi.fn(async (_hostId: string, run: () => Promise<void>) => run()),
     providerStates: [],
     providerTaskRunning: false,
     providerUpdateResults: [],
@@ -269,6 +273,147 @@ describe('UpdatesPanel', () => {
     act(() => root.unmount())
   })
 
+  describe('grouping by computer', () => {
+    const local = monitor().updates[0]
+    const sshHost = (id: string, label: string) => ({ id, label, transport: 'ssh' as const, sshAlias: id, runnerStatus: 'ready' as const, runnerVersion: '5.1.0' })
+    const remote = (hostId: string, label: string) => ({ ...local, id: JSON.stringify([hostId, 'codex-cli']), executionHostId: hostId, name: `Codex · ${label}`, shortName: 'Codex' })
+    const helper = (hostId: string, label: string) => ({ id: `remote-helper-${hostId}`, remoteHostId: hostId, name: `${label} SSH helper`, shortName: 'SSH helper', currentVersion: '5.1.0', latestVersion: '5.2.3 · helper protocol 3', url: '', installable: true })
+    const groups = (host: HTMLElement) => [...host.querySelectorAll('section')].map((section) => ({
+      heading: section.querySelector('h3')?.textContent,
+      rows: [...section.querySelectorAll('.uam-update-row .font-medium')].map((name) => name.textContent),
+    }))
+    const initialHosts = useAppStore.getState().executionHosts
+    afterEach(() => act(() => useAppStore.setState({ executionHosts: initialHosts })))
+    const render = async (updates: UpdateMonitor['updates'], hosts: ReturnType<typeof sshHost>[], check: (host: HTMLElement, rerender: (overrides: Partial<UpdateMonitor>) => Promise<void>) => void | Promise<void>) => {
+      const host = document.createElement('div')
+      const root = createRoot(host)
+      useAppStore.setState({ executionHosts: [...initialHosts.filter((entry) => entry.id === 'local'), ...hosts] })
+      const rerender = async (overrides: Partial<UpdateMonitor>) => act(async () => root.render(<UpdatesPanel monitor={monitor({ updates, ...overrides })} onClose={vi.fn()} />))
+      try { await rerender({}); await check(host, rerender) } finally { act(() => root.unmount()) }
+    }
+
+    it('lists each computer once, this one first, with its helper above its CLIs', () => render(
+      [local, remote('beta', 'Mac mini'), remote('alpha', 'Linux box'), helper('alpha', 'Linux box'), helper('beta', 'Mac mini')],
+      [sshHost('alpha', 'Linux box'), sshHost('beta', 'Mac mini')],
+      (host) => {
+        expect(groups(host)).toEqual([
+          { heading: 'This computer', rows: ['Codex CLI'] },
+          { heading: 'Linux box', rows: ['SSH helper', 'Codex'] },
+          { heading: 'Mac mini', rows: ['SSH helper', 'Codex'] },
+        ])
+        // The heading is not read with a button, so its label still names the computer.
+        expect(host.querySelector('button[aria-label="Update Linux box SSH helper to 5.2.3 · helper protocol 3"]')).not.toBeNull()
+        expect(host.querySelector('button[aria-label="Dismiss Codex · Mac mini 0.130.0"]')).not.toBeNull()
+        for (const section of host.querySelectorAll('section')) expect(host.querySelector(`#${section.getAttribute('aria-labelledby')}`)?.textContent).toBe(section.querySelector('h3')?.textContent)
+      },
+    ))
+
+    it('names the computer but offers no second Update everything when there is only one', () => render([local], [], (host) => {
+      expect(groups(host)).toEqual([{ heading: 'This computer', rows: ['Codex CLI'] }])
+      expect(host.querySelector('button[aria-label^="Update all on"]')).toBeNull()
+    }))
+
+    it('drops the heading with the last update of its computer and names a computer it no longer knows by its ID', () => render(
+      [local, helper('gone', 'Old box')], [],
+      async (host, rerender) => {
+        expect(groups(host).map((group) => group.heading)).toEqual(['This computer', 'gone'])
+        await rerender({ updates: [helper('gone', 'Old box')] })
+        expect(groups(host).map((group) => group.heading)).toEqual(['gone'])
+      },
+    ))
+
+    const hosts = [sshHost('alpha', 'Linux box'), sshHost('beta', 'Mac mini')]
+    const everywhere = [local, remote('alpha', 'Linux box'), remote('beta', 'Mac mini'), helper('alpha', 'Linux box'), helper('beta', 'Mac mini')]
+    const click = (host: ParentNode, label: string) => act(async () => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!.click())
+
+    it('updates one computer only, its CLIs to the end before its helper', async () => {
+      const calls: string[] = []
+      let finish!: () => void
+      const finishProviderUpdates = vi.fn((targets: { executionHostId?: string }[]) => new Promise<{ ok: boolean }>((resolve) => { calls.push(`CLIs ${targets.map((target) => target.executionHostId ?? 'local')}`); finish = () => resolve({ ok: true }) }))
+      const applyRemoteHelperUpdate = vi.fn(async (hostId: string) => { calls.push(`helper ${hostId}`); return { ok: true } })
+      await render(everywhere, hosts, async (host, rerender) => {
+        await rerender({ applyRemoteHelperUpdate, finishProviderUpdates })
+        await click(host, 'Update all on Linux box')
+        // Native refuses the helper while a CLI updates there.
+        expect(calls).toEqual(['CLIs alpha'])
+        await act(async () => finish())
+        expect(calls).toEqual(['CLIs alpha', 'helper alpha'])
+      })
+    })
+
+    it('shows a computer that is still updating, also in a panel opened meanwhile, and leaves the others free', () => render(everywhere, hosts, async (host, rerender) => {
+      const button = (label: string) => host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!
+      await rerender({ updatingHostIds: ['alpha'] })
+      expect(button('Update all on Linux box').textContent).toBe('Updating…')
+      expect(button('Update all on Linux box').disabled).toBe(true)
+      // Its helper is already next in line; asking for it now would offer to stop the CLI update.
+      expect(button('Update Linux box SSH helper to 5.2.3 · helper protocol 3').disabled).toBe(true)
+      expect(button('Update everything').disabled).toBe(true)
+      expect(button('Update all on Mac mini').disabled).toBe(false)
+      expect(button('Update Mac mini SSH helper to 5.2.3 · helper protocol 3').disabled).toBe(false)
+    }))
+
+    it('leaves the helper alone while a CLI update there waits in a terminal', () => {
+      const before = useAppStore.getState().cliVersionManager
+      const applyRemoteHelperUpdate = vi.fn(async () => ({ ok: true }))
+      return render(everywhere, hosts, async (host, rerender) => {
+        const waiting = { providerId: 'codex-cli', executionHostId: 'alpha', installedVersion: '0.124.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'ready' as const, message: '', running: false, lastInstallStatus: 'awaiting-verification' as const, lastCommand: '', lastOutput: '' }
+        try {
+          act(() => useAppStore.setState({ cliVersionManager: { providers: [], remoteProviders: [waiting] } }))
+          await rerender({ applyRemoteHelperUpdate, providerStates: [waiting] })
+          expect(host.textContent).toContain('In use · CLI check or update')
+          await click(host, 'Update all on Linux box')
+          expect(applyRemoteHelperUpdate).not.toHaveBeenCalled()
+          expect(reportedText()).toContain('Linux box SSH helper was not updated: finish the CLI update in the terminal first.')
+        } finally {
+          act(() => useAppStore.setState({ cliVersionManager: before }))
+        }
+      })
+    })
+
+    it('still updates the helper of a computer whose CLI updates could not start', () => {
+      const applyRemoteHelperUpdate = vi.fn(async () => ({ ok: true }))
+      return render(everywhere, hosts, async (host, rerender) => {
+        await rerender({ applyRemoteHelperUpdate, finishProviderUpdates: vi.fn(async () => ({ ok: false, error: 'Disk full.' })) })
+        await click(host, 'Update all on Linux box')
+        expect(reportedText()).toContain('update failed Disk full.')
+        expect(applyRemoteHelperUpdate).toHaveBeenCalledWith('alpha')
+      })
+    })
+
+    it('shows what is using each computer before anything is clicked', () => {
+      const state = { providerId: 'codex-cli', installedVersion: '0.124.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'ready' as const, message: '', running: false, lastCommand: '', lastOutput: '' }
+      const use = (host: HTMLElement) => [...host.querySelectorAll('section h3 + span')].map((line) => line.textContent)
+      const figures = { status: 'known' as const, cores: null, loadAverage1m: null, cpuPercent: null, memoryAvailableBytes: null, memoryTotalBytes: null, processes: null, inUse: 0, waiting: 0, limit: null }
+      const before = useAppStore.getState()
+      return render(everywhere, hosts, async (host, rerender) => {
+        try {
+          // Only a current reading shows that an SSH computer is idle.
+          expect(use(host)).toEqual(['Not in use', 'No chats · other use unknown', 'No chats · other use unknown'])
+          for (const [status, text] of [['known', 'Not in use'], ['pending', 'Checking use…'], ['unsupported', 'No chats · other use unknown'], ['unreachable', 'No chats · other use unknown'], ['stale', 'No chats · other use unknown'], ['notSampled', 'No chats · other use unknown']] as const) {
+            act(() => useAppStore.setState({ executionHostLoad: { hosts: { alpha: { ...figures, status } }, unassignedWaiting: 0 } }))
+            expect(use(host)[1]).toBe(text)
+          }
+          act(() => useAppStore.setState({
+            sessions: [{ id: 'chat', name: 'Fix login' }, { id: 'other', name: 'Elsewhere' }] as typeof before.sessions,
+            executionHostLoad: { hosts: { alpha: figures, beta: { ...figures, processes: 1 } }, unassignedWaiting: 0 },
+          }))
+          // A provider without an update still counts, and a chat is counted once.
+          await rerender({ providerStates: [{ ...state, running: true }, { ...state, executionHostId: 'alpha', blockingChatIds: ['chat'] }, { ...state, providerId: 'claude-cli', executionHostId: 'alpha', blockingChatIds: ['chat', 'hidden'] }] })
+          expect(use(host)).toEqual(['In use · CLI check or update', 'In use · 1 chat: Fix login', 'In use · 1 process'])
+          // A provider process that belongs to no chat the user can see is not called a chat.
+          await rerender({ providerStates: [{ ...state, executionHostId: 'alpha', blockingChatIds: ['hidden'] }] })
+          expect(use(host)[1]).toBe('In use · background work')
+          await rerender({ providerStates: [{ ...state, running: true }, { ...state, executionHostId: 'alpha', blockingChatIds: ['chat'] }] })
+          act(() => useAppStore.setState({ executionHostLoad: { hosts: { alpha: { ...figures, inUse: 3 }, beta: { ...figures, status: 'unreachable' } }, unassignedWaiting: 0 } }))
+          expect(use(host)).toEqual(['In use · CLI check or update', 'In use · 3 chats: Fix login', 'No chats · other use unknown'])
+        } finally {
+          act(() => useAppStore.setState({ sessions: before.sessions, executionHostLoad: before.executionHostLoad }))
+        }
+      })
+    })
+  })
+
   it('routes same-provider remote items and update-all to their own hosts', async () => {
     const host = document.createElement('div')
     const root = createRoot(host)
@@ -283,11 +428,10 @@ describe('UpdatesPanel', () => {
     expect(state.dismiss).toHaveBeenCalledWith(JSON.stringify(['alpha', 'codex-cli']), '0.130.0')
     vi.mocked(state.requestCliProviderUpdate).mockClear()
     await act(async () => (host.querySelector('button[aria-label="Update everything"]') as HTMLButtonElement).click())
-    expect(state.installProviderUpdates).toHaveBeenCalledWith(expect.arrayContaining([
-      expect.objectContaining({ providerId: 'codex-cli', executionHostId: 'alpha' }),
-      expect.objectContaining({ providerId: 'codex-cli', executionHostId: 'beta' }),
-      expect.objectContaining({ providerId: 'codex-cli', id: 'codex-cli' }),
-    ]))
+    expect(state.installProviderUpdates).toHaveBeenCalledWith([expect.objectContaining({ id: 'codex-cli' })])
+    expect(state.installProviderUpdates).toHaveBeenCalledWith([expect.objectContaining({ providerId: 'codex-cli', executionHostId: 'beta' })])
+    // Alpha's helper waits for alpha's CLI to finish.
+    expect(state.finishProviderUpdates).toHaveBeenCalledWith([expect.objectContaining({ providerId: 'codex-cli', executionHostId: 'alpha' })])
     expect(state.applyRemoteHelperUpdate).toHaveBeenCalledWith('alpha')
     const providerState = { providerId: 'codex-cli', installedVersion: '0.124.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'installing' as const, message: '', running: true, lastCommand: '', lastOutput: '' }
     await act(async () => root.render(<UpdatesPanel monitor={{ ...state, providerStates: [{ ...providerState, executionHostId: 'alpha' }], providerTaskRunning: true }} onClose={vi.fn()} />))
@@ -573,7 +717,7 @@ describe('UpdatesPanel', () => {
     await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
     await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="Update everything"]')!.click())
     act(() => root.unmount())
-    expect(appFailures).toEqual([])
+    expect(appFailures.map((failure) => failure.message)).toEqual(['Codex CLI update failed'])
     await act(async () => finish(reply))
     expect(reportedText()).toContain('Homelab SSH helper update failed')
     expect(reportedText()).toContain(detail)
@@ -683,7 +827,7 @@ describe('UpdatesPanel', () => {
     })
     await act(async () => root.render(<UpdatesPanel monitor={state} onClose={vi.fn()} />))
 
-    const [codex, opencode] = [...host.querySelectorAll<HTMLElement>('.uam-np-collapse > *')]
+    const [codex, opencode] = [...host.querySelectorAll<HTMLElement>('section .uam-np-collapse > *')]
     expect(codex.getAttribute('aria-busy')).toBe('true')
     expect(codex.getAttribute('data-indeterminate')).toBe('true')
     expect(codex.classList.contains('uam-progress-fill')).toBe(true)

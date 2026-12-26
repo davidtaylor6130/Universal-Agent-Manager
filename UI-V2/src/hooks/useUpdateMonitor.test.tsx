@@ -119,6 +119,107 @@ describe('useUpdateMonitor', () => {
     }
   })
 
+  it('updates two SSH helpers side by side but never the same one twice', async () => {
+    const previous = useAppStore.getState()
+    const computer = (id: string) => ({ id, label: id, transport: 'ssh' as const, sshAlias: id, runnerStatus: 'ready' as const, runnerVersion: '5.2.2', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 })
+    useAppStore.setState({ appVersion: '5.2.3', runnerProtocolVersion: 3, updateChecksEnabled: false, executionHosts: [computer('box'), computer('mini')] })
+    const pending: Record<string, (response: string) => void> = {}
+    window.cefQuery = ({ request, onSuccess }) => {
+      const parsed = JSON.parse(request) as { action: string; payload: { id: string } }
+      if (parsed.action === 'installRemoteHost') pending[parsed.payload.id] = onSuccess
+      else onSuccess('{}')
+    }
+    let result: ReturnType<typeof useUpdateMonitor> | undefined
+    function Results() { result = useUpdateMonitor(); return null }
+    const root = createRoot(document.createElement('div'))
+    try {
+      act(() => root.render(<Results />))
+      let first: ReturnType<NonNullable<typeof result>['applyRemoteHelperUpdate']>, second: typeof first
+      await act(async () => { first = result!.applyRemoteHelperUpdate('box', true) })
+      // The user answers the second computer's question while the first is still installing.
+      await act(async () => { second = result!.applyRemoteHelperUpdate('mini', true) })
+      expect(Object.keys(pending)).toEqual(['box', 'mini'])
+      expect(result!.remoteHelperUpdatingIds).toEqual(['box', 'mini'])
+      expect(await result!.applyRemoteHelperUpdate('mini')).toEqual({ ok: false, error: 'This SSH helper is already being updated.' })
+      await act(async () => { pending.box('{"ok":true}'); await first })
+      expect(result!.remoteHelperUpdatingIds).toEqual(['mini'])
+      await act(async () => { pending.mini('{"ok":true}'); await second })
+      expect(result!.remoteHelperUpdatingIds).toEqual([])
+    } finally {
+      act(() => root.unmount())
+      useAppStore.setState(previous, true)
+    }
+  })
+
+  it('runs a computer\'s CLI updates to their end, and only that computer\'s', async () => {
+    const previous = useAppStore.getState()
+    const cli = (providerId: string, installAttempt: number, extra = {}) => ({ providerId, executionHostId: 'box', executionHostName: 'box', installedVersion: '1.0.0', selectedVersion: '', availableVersions: [], preferredVersion: 'latest', status: 'unknown' as const, message: '', running: false, lastCommand: '', lastOutput: '', installAttempt, ...extra })
+    const push = (...remoteProviders: ReturnType<typeof cli>[]) => act(async () => useAppStore.setState({ cliVersionManager: { providers: [], remoteProviders } }))
+    const box = { id: 'box', label: 'box', transport: 'ssh' as const, sshAlias: 'box', runnerStatus: 'ready' as const, runnerVersion: '5.2.2', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 }
+    useAppStore.setState({ updateChecksEnabled: false, executionHosts: [box] })
+    const actions: string[] = []
+    window.cefQuery = ({ request, onSuccess }) => { actions.push((JSON.parse(request) as { action: string }).action); onSuccess('{}') }
+    let result: ReturnType<typeof useUpdateMonitor> | undefined
+    function Results() { result = useUpdateMonitor(); return null }
+    const root = createRoot(document.createElement('div'))
+    const targets = ['codex-cli', 'claude-cli'].map((providerId) => ({ providerId, latestVersion: '2.0.0', executionHostId: 'box' }))
+    try {
+      act(() => root.render(<Results />))
+      await push(cli('codex-cli', 1), cli('claude-cli', 0))
+      const done = vi.fn()
+      await act(async () => { void result!.finishProviderUpdates(targets).then(done) })
+      // Accepted, but native has not pushed the start yet.
+      expect(done).not.toHaveBeenCalled()
+      await push(cli('codex-cli', 2, { running: true }), cli('claude-cli', 1, { running: true }))
+      // Codex is done while Claude still installs; then Codex is verified.
+      await push(cli('codex-cli', 2), cli('claude-cli', 1, { running: true }))
+      await push(cli('codex-cli', 2, { running: true }), cli('claude-cli', 1))
+      // Claude's own verification still waits behind another computer's check.
+      await push(cli('codex-cli', 2), cli('claude-cli', 1, { lastInstallStatus: 'succeeded', checkQueued: true }))
+      expect(done).not.toHaveBeenCalled()
+      await push(cli('codex-cli', 2), cli('claude-cli', 1), cli('codex-cli', 5, { executionHostId: 'mini', running: true }))
+      expect(done).toHaveBeenCalledWith(expect.objectContaining({ ok: true }))
+
+      // Nothing left to verify after a failed install, whose computer may not answer at all.
+      const failed = vi.fn()
+      await act(async () => { void result!.finishProviderUpdates(targets).then(failed) })
+      await push(cli('codex-cli', 3, { lastInstallStatus: 'failed', checkQueued: true }), cli('claude-cli', 2, { lastInstallStatus: 'failed', checkQueued: true }))
+      expect(failed).toHaveBeenCalled()
+
+      // A computer that stays too busy for the check holds nothing up for long.
+      vi.useFakeTimers()
+      const busy = vi.fn()
+      await act(async () => { void result!.finishProviderUpdates(targets).then(busy) })
+      await push(cli('codex-cli', 4, { lastInstallStatus: 'succeeded', checkQueued: true }), cli('claude-cli', 3, { lastInstallStatus: 'succeeded' }))
+      expect(busy).not.toHaveBeenCalled()
+      await act(async () => { await vi.advanceTimersByTimeAsync(60 * 1000) })
+      expect(busy).toHaveBeenCalled()
+      vi.useRealTimers()
+
+      // A computer removed meanwhile ends the wait and is not set up again, not even by a request held from before.
+      const removed = vi.fn()
+      const { applyRemoteHelperUpdate } = result!
+      await act(async () => { void result!.finishProviderUpdates(targets).then(removed) })
+      await act(async () => useAppStore.setState({ executionHosts: [] }))
+      expect(removed).toHaveBeenCalled()
+      await act(async () => { expect(await applyRemoteHelperUpdate('box')).toMatchObject({ ok: false }) })
+      expect(actions).not.toContain('installRemoteHost')
+
+      let finish!: () => void
+      const run = vi.fn(() => new Promise<void>((resolve) => { finish = resolve }))
+      act(() => { void result!.updateComputer('box', run) })
+      act(() => { void result!.updateComputer('box', run) })
+      expect(run).toHaveBeenCalledOnce()
+      expect(result!.updatingHostIds).toEqual(['box'])
+      await act(async () => finish())
+      expect(result!.updatingHostIds).toEqual([])
+    } finally {
+      vi.useRealTimers()
+      act(() => root.unmount())
+      useAppStore.setState(previous, true)
+    }
+  })
+
   it('reports a helper update that succeeded with a warning without marking the helper ready', async () => {
     const previous = useAppStore.getState()
     const remoteHost = { id: 'homelab', label: 'Homelab', transport: 'ssh' as const, sshAlias: 'homelab', runnerStatus: 'ready' as const, runnerVersion: '4.9.0-beta-32', platform: 'linux', architecture: 'x86_64', lastSeenAt: '', runnerProtocolVersion: 3 }

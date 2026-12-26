@@ -119,6 +119,26 @@ namespace
 		        (host.platform == "windows" || host.platform == "macos" || host.platform == "linux"));
 	}
 
+	/// The next queued check whose computer takes background work now. The others keep their place and the poll asks again,
+	/// so a busy or unreachable computer does not hold up the rest.
+	std::optional<std::pair<std::string, std::string>> TakeQueuedVersionCheck(uam::AppState& app)
+	{
+		if (app.runtime_cli_version_check_task.running) return std::nullopt;
+		auto& queue = app.runtime_cli_version_check_queue;
+		std::unordered_set<std::string> held;
+		const auto next = std::ranges::find_if(queue, [&app, &held](const std::pair<std::string, std::string>& target)
+		{
+			if (held.contains(target.second)) return false;
+			if (uam::AdmitBackgroundStart(app, "version-check:" + target.first + "@" + target.second, target.second, false).admitted) return true;
+			held.insert(target.second);
+			return false;
+		});
+		if (next == queue.end()) return std::nullopt;
+		std::pair<std::string, std::string> target = *next;
+		queue.erase(next);
+		return target;
+	}
+
 	std::string BuildInstallAwareProbeCommand(const ProviderCliPolicy& policy, std::string_view platform);
 	bool ValidateRemoteInstallProbe(std::string_view previous, std::string_view current, std::string_view platform, std::string* error);
 
@@ -798,14 +818,8 @@ void ProviderCliCompatibilityService::StartVersionCheck(uam::AppState& app, bool
 			app.runtime_cli_version_check_queue.push_back(target);
 		}
 	}
-	while (!app.runtime_cli_version_check_queue.empty() && !app.runtime_cli_version_check_task.running)
-	{
-		const std::pair<std::string, std::string> target = app.runtime_cli_version_check_queue.front();
-		// A queued sweep check is background work; held, it keeps its place and the poll asks again.
-		if (!uam::AdmitBackgroundStart(app, "version-check:" + target.first + "@" + target.second, target.second, false).admitted) break;
-		app.runtime_cli_version_check_queue.pop_front();
-		StartProviderVersionCheck(app, target.first, true, target.second);
-	}
+	while (const std::optional<std::pair<std::string, std::string>> target = TakeQueuedVersionCheck(app))
+		StartProviderVersionCheck(app, target->first, true, target->second);
 }
 
 void ProviderCliCompatibilityService::CheckReenabledProvider(uam::AppState& app, std::string_view provider_id, std::string_view execution_host_id) const
@@ -822,6 +836,23 @@ void ProviderCliCompatibilityService::CheckReenabledProvider(uam::AppState& app,
 	state.execution_host = *host;
 	const std::pair<std::string, std::string> target{id, host->id};
 	if (std::ranges::find(app.runtime_cli_version_check_queue, target) == app.runtime_cli_version_check_queue.end()) app.runtime_cli_version_check_queue.push_back(target);
+}
+
+std::vector<std::string> ProviderCliCompatibilityService::CheckedProvidersOnHost(const uam::AppState& app, std::string_view execution_host_id) const
+{
+	std::vector<std::string> ids;
+	for (const auto& [key, state] : app.runtime_cli_versions_by_provider_id)
+		if (state.checked && state.execution_host.id == execution_host_id) ids.push_back(state.provider_id);
+	return ids;
+}
+
+bool ProviderCliCompatibilityService::RecheckProvidersOnHost(uam::AppState& app, const std::vector<std::string>& provider_ids, std::string_view execution_host_id) const
+{
+	const ExecutionHost* host = uam::execution_hosts::Find(app.settings.execution_hosts, execution_host_id);
+	if (host == nullptr || !IsReadyCliHost(*host)) return false;
+	for (const std::string& provider_id : provider_ids)
+		if (uam::provider_availability::IsEnabled(app.settings, provider_id, execution_host_id)) CheckReenabledProvider(app, provider_id, execution_host_id);
+	return true;
 }
 
 bool ProviderCliCompatibilityService::StartProviderVersionCheck(uam::AppState& app, std::string_view provider_id,
@@ -1240,15 +1271,12 @@ void ProviderCliCompatibilityService::Poll(uam::AppState& app) const
 			provider_state.check_error = (command_failed || !parsed) && !confirmed_missing ? provider_state.message : "";
 		}
 
-		while (!app.runtime_cli_version_check_queue.empty() && !app.runtime_cli_version_check_task.running)
+		while (const std::optional<std::pair<std::string, std::string>> target = TakeQueuedVersionCheck(app))
 		{
-			const std::pair<std::string, std::string> target = app.runtime_cli_version_check_queue.front();
-			if (!uam::AdmitBackgroundStart(app, "version-check:" + target.first + "@" + target.second, target.second, false).admitted) break;
-			app.runtime_cli_version_check_queue.pop_front();
-			const auto queued = app.runtime_cli_versions_by_provider_id.find(CliProviderVersionStateKey(target.first, target.second));
+			const auto queued = app.runtime_cli_versions_by_provider_id.find(CliProviderVersionStateKey(target->first, target->second));
 			if (queued == app.runtime_cli_versions_by_provider_id.end() || !host_matches(queued->second.execution_host) ||
-			    !uam::provider_availability::IsEnabled(app.settings, target.first, target.second)) continue;
-			StartProviderVersionCheck(app, target.first, true, target.second);
+			    !uam::provider_availability::IsEnabled(app.settings, target->first, target->second)) continue;
+			StartProviderVersionCheck(app, target->first, true, target->second);
 		}
 	}
 
@@ -1349,13 +1377,8 @@ void ProviderCliCompatibilityService::Poll(uam::AppState& app) const
 			}
 		}
 	}
-	while (!app.runtime_cli_version_check_task.running && !app.runtime_cli_version_check_queue.empty())
-	{
-		const auto target = app.runtime_cli_version_check_queue.front();
-		if (!uam::AdmitBackgroundStart(app, "version-check:" + target.first + "@" + target.second, target.second, false).admitted) break;
-		app.runtime_cli_version_check_queue.pop_front();
-		StartProviderVersionCheck(app, target.first, true, target.second);
-	}
+	while (const std::optional<std::pair<std::string, std::string>> target = TakeQueuedVersionCheck(app))
+		StartProviderVersionCheck(app, target->first, true, target->second);
 
 }
 

@@ -8,6 +8,7 @@
 #include "common/constants/app_constants.h"
 #include "common/paths/path_utils.h"
 #include "common/runtime/acp/acp_session_runtime.h"
+#include "common/runtime/provider_cli_compatibility_service.h"
 #include "common/platform/platform_services.h"
 #include "common/utils/diagnostic_log.h"
 #include "common/utils/string_utils.h"
@@ -43,6 +44,8 @@ namespace
 	std::unordered_map<std::string, uam::remote_install::ReattachProbes> g_remote_install_reattach_probes;
 	// What each host's forced install (the user's Stop and update) stopped, restarted once that install request settles.
 	std::unordered_map<std::string, uam::remote_install::ForcedStops> g_remote_install_forced_stops;
+	// CLIs checked before an install, kept until they can be checked again: an install that needs setup to run again leaves none known.
+	std::unordered_map<std::string, std::vector<std::string>> g_remote_install_known_clis;
 	// Forced install requests per host whose callback is still held; the restart waits for the last one.
 	std::unordered_map<std::string, int> g_remote_install_forced_requests;
 	// Remote reconnects wait while this process holds a host's install or startup-save token, until commit or rollback (#771).
@@ -459,6 +462,7 @@ void UamQueryHandler::HandleInstallRemoteHost(CefRefPtr<CefBrowser> browser,
 
 	auto result = std::make_shared<uam::remote::BootstrapResult>();
 	auto install_plan = std::make_shared<uam::remote::BootstrapPlan>(std::move(plan));
+	if (std::vector<std::string> known = ProviderCliCompatibilityService().CheckedProvidersOnHost(m_app, host.id); !known.empty()) g_remote_install_known_clis[host.id] = std::move(known);
 	// Every stage holds the stop source; it expires when the last stage settles.
 	const auto run_install = [this, browser, cb, host, install_nonce, previous_host, install_plan, result, stop](std::string saved_nonce, std::string saved_identity)
 	{
@@ -515,11 +519,13 @@ void UamQueryHandler::HandleInstallRemoteHost(CefRefPtr<CefBrowser> browser,
 	     previous_host, install_plan, result, stop](
 	        uam::query_handler_async::AsyncCefResult& response)
 	    {
-		    const auto release_install = [host_id, install_nonce]()
+		    const auto release_install = [this, host_id, install_nonce]()
 		    {
 			    const auto operation = g_remote_install_tokens.find(host_id);
-			    if (operation != g_remote_install_tokens.end() && operation->second == install_nonce)
-				    g_remote_install_tokens.erase(operation);
+			    if (operation == g_remote_install_tokens.end() || operation->second != install_nonce) return;
+			    g_remote_install_tokens.erase(operation);
+			    // The install changed this computer's identity, which dropped its known CLI versions and hid their updates.
+			    if (ProviderCliCompatibilityService().RecheckProvidersOnHost(m_app, g_remote_install_known_clis[host_id], host_id)) g_remote_install_known_clis.erase(host_id);
 		    };
 		    const auto restore_host = [this, host_id, previous_host, result]()
 		    {
