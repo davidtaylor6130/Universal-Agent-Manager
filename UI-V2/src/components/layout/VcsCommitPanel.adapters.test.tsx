@@ -226,6 +226,32 @@ describe('external VCS adapters in the commit panel', () => {
     expect(host.querySelector('[role="combobox"][aria-label="VCS"]')!.textContent).toContain('Folder')
   })
 
+  it('never starts a stopped adapter by itself when a Git commit ends or Git and SVN are turned on or off', async () => {
+    let finish: (r: unknown) => void = () => {}
+    let answer: (r: VcsCommitStatus) => void = () => {}
+    const files = [{ path: 'a.txt', status: ' M', staged: false, additions: 1, deletions: 1, binary: false }]
+    const getVcsCommitStatus = vi.fn((_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? new Promise((r) => { answer = r }) : Promise.resolve({ ...gitStatus(), changedFiles: files }))
+    const adapterReads = () => getVcsCommitStatus.mock.calls.filter((call) => call[2]?.systemId).length
+    useAppStore.setState({ commitVcsChanges: vi.fn(() => new Promise((r) => { finish = r })) as never, getVcsCommitStatus: getVcsCommitStatus as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Select a.txt"]')!.click())
+    const summary = host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!
+    await act(async () => { Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(summary, 'S'); summary.dispatchEvent(new Event('input', { bubbles: true })) })
+    await act(async () => buttonNamed('Commit 1 file')!.click())
+    await chooseSystem('Folder')
+    // The commit ends while the adapter is still starting; Git and SVN settings change after it has stopped.
+    await act(async () => finish({ ok: true, message: '' }))
+    expect(adapterReads()).toBe(1)
+    await act(async () => answer({ ...failed('The Folder adapter stopped responding.'), notices: ['The Folder adapter stopped responding.'] }))
+    await act(async () => useAppStore.setState({ svnEnabled: false }))
+    expect(adapterReads()).toBe(1)
+    expect(failures).toHaveBeenCalledTimes(1)
+    expect(host.textContent).toContain('Changes are unknown until this system answers again.')
+    // The person's own Refresh does start it again.
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="Refresh VCS status"]')!.click())
+    expect(adapterReads()).toBe(2)
+  })
+
   it('shows Git again on returning to a chat whose adapter was removed meanwhile', async () => {
     let gone = false
     useAppStore.setState({ sessions: [chat('chat-a'), chat('chat-b')], getVcsCommitStatus: vi.fn(async (_i: string, _t?: string, o?: { systemId?: string }) => o?.systemId ? (gone ? failed('This version-control adapter is no longer registered.') : adapterStatus()) : gitStatus()) as never })
