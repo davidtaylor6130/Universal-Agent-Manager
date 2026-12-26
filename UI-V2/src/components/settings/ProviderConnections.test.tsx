@@ -471,6 +471,7 @@ it('closes an open MCP popup when its scoped list no longer has a chip', async (
   await render('codex-cli', 'ssh-lab')
   await act(async () => host.querySelector<HTMLButtonElement>('button[aria-haspopup="dialog"]')!.click())
   expect(document.querySelector('[role="dialog"][aria-label="Codex MCP servers"]')).not.toBeNull()
+  expect(document.activeElement?.closest('[role="dialog"]')?.getAttribute('aria-label')).toBe('Codex MCP servers') // Escape on the page behind it would close Settings.
   await act(async () => useAppStore.setState({ hostScopedSettingsValues: { 'ssh-lab': { defaultNewChatProviderId: '', providerChatDefaults: {}, mcpServers: [] } } }))
   expect(host.querySelector('button[aria-haspopup="dialog"]')).toBeNull()
   await act(async () => vi.advanceTimersByTime(500))

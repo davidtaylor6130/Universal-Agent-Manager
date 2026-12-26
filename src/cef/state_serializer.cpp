@@ -2139,7 +2139,7 @@ namespace uam
 			w.Set("attentionKind", nullptr);
 			w.Set("lifecycleState", chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : "stopped");
 			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, nullptr); resets_at > 0) w.Set("limitResetsAt", resets_at);
-			w.Set("lastError", "");
+			w.Set("lastError", chat.claude_quota_continuation.state == "held" ? acp_detail::kClaudeQuotaHeldReason : "");
 			w.Set("timeoutStop", nullptr);
 			w.Set("recentStderr", "");
 			w.Set("lastExitCode", nullptr);
@@ -2287,7 +2287,8 @@ namespace uam
 					? "question"
 					: AcpAttentionKindForFrontend(*session);
 			acp_json["attentionKind"] = uam::nlohmann_json::StringOrNull(attention_kind);
-			acp_json["lifecycleState"] = chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" ? "quota_held" : session->lifecycle_state;
+			// The record stays held while Claude works on by itself, for example after a background task; that work keeps its own state.
+			acp_json["lifecycleState"] = chat.claude_quota_continuation.state == "waiting" ? "waiting_quota" : chat.claude_quota_continuation.state == "held" && !session->processing ? "quota_held" : session->lifecycle_state;
 			if (const int64_t resets_at = acp_detail::ClaudeLimitResetsAt(app, chat, session); resets_at > 0)
 			{
 				acp_json["lifecycleState"] = "waiting_quota"; // A goal's refused turn ended in an error, but the goal is only waiting.
@@ -2303,7 +2304,7 @@ namespace uam
 					acp_json["computePoolWait"]["runAnyway"] = session->compute_pool_wait_run_anyway;
 				}
 			}
-			acp_json["lastError"] = session->last_error;
+			acp_json["lastError"] = session->last_error.empty() && chat.claude_quota_continuation.state == "held" && !session->processing ? std::string(acp_detail::kClaudeQuotaHeldReason) : session->last_error;
 			if (session->remote_stop_force_offered) acp_json["remoteStopForceAvailable"] = true;
 			acp_json["timeoutStop"] = !session->last_error.empty() && session->timeout_stop_error == session->last_error
 			    ? (session->timeout_stop_kind.empty()

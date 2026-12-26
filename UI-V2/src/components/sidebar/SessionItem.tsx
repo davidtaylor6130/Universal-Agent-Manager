@@ -1014,6 +1014,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           point={snoozePos}
           role="menu"
           aria-label={snoozeTargets.length > 1 ? `Snooze ${snoozeTargets.length} chats` : `Snooze ${sessionName}`}
+          onRequestClose={() => setSnoozePos(null)}
           style={{ minWidth: 170 }}
         >
           <SnoozeMenu chatId={sessionId} familyIds={familySessionIds} untilMs={snoozedUntilMs} targets={snoozeTargets} />
@@ -1027,6 +1028,7 @@ export const SessionItem = memo(function SessionItem({ sessionId, session, famil
           point={menuPos}
           role="menu"
           aria-label={menuSelectionIds.length > 0 ? `Actions for ${menuSelectionIds.length} selected chats` : `Actions for ${sessionName}`}
+          onRequestClose={() => { setMenuPos(null); menuReturnFocusRef.current?.focus() }}
           style={{ minWidth: 170 }}
         >
           {menuSelectionIds.length > 0 ? (

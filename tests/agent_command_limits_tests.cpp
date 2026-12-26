@@ -109,6 +109,11 @@ UAM_TEST(AgentCommandLimitsCommandGroupsSeparateReadsFromWrites)
 	    {"git remote -v", "@git-read", "@git-write"}, {"git stash list", "@git-read", "@git-write"}, {"git config --get user.name", "@git-read", "@git-write"},
 	    {"svn st", "@svn-read", "@svn-write"}, {"svn log -r 1:HEAD", "@svn-read", "@svn-write"}, {"svn.exe info", "@svn-read", "@svn-write"},
 	    {"git push origin main", "@git-write", "@git-read"}, {"git branch topic", "@git-write", "@git-read"}, {"git tag v1", "@git-write", "@git-read"},
+	    // The value of an option can look like a listing option; the command still creates the branch or tag.
+	    {"git branch new-name --format -l", "@git-write", "@git-read"}, {"git branch --sort --list new-name", "@git-write", "@git-read"}, {"git branch new-name --sort --merged", "@git-write", "@git-read"},
+	    {"git tag v2 --format --contains", "@git-write", "@git-read"}, {"git tag --format -n1 v2", "@git-write", "@git-read"}, {"git tag v2 --format=-l", "@git-write", "@git-read"},
+	    {"git branch --format -l", "@git-read", "@git-write"}, {"git branch --sort -committerdate --list rel", "@git-read", "@git-write"}, {"git branch --merged HEAD --format -l rel", "@git-read", "@git-write"},
+	    {"git tag --format -l -l v1", "@git-read", "@git-write"}, {"git tag -n1 --sort -v:refname v1", "@git-read", "@git-write"},
 	    {"git remote add up url", "@git-write", "@git-read"}, {"git stash", "@git-write", "@git-read"}, {"git fetch", "@git-write", "@git-read"},
 	    {"svn ci -m done", "@svn-write", "@svn-read"}, {"svn up", "@svn-write", "@svn-read"}};
 	for (const Case& entry : plain)
@@ -224,6 +229,29 @@ UAM_TEST(AgentFileCommandLimitsParseValidateAndSurviveSettingsEdits)
 	UAM_ASSERT(limits::DeniesEveryCommand(captured));
 	UAM_ASSERT(uam::AgentDefinitionService::CapturedCommandLimits("build", "builtin:build:v2", captured));
 	UAM_ASSERT(captured.Empty());
+}
+
+// CentralProviderSettings.test.tsx checks the same names against the agent editor.
+UAM_TEST(SavedAgentNamesFollowTheRuleTheAgentEditorShows)
+{
+	TempDir temp("uam-agent-names");
+	uam::AgentDefinition agent;
+	agent.description = "Named";
+	agent.mode = "primary";
+	agent.workspace_access = "write";
+	agent.instructions = "Help.";
+	std::string error;
+	for (const std::string& name : {std::string("a"), std::string("7"), std::string("a-b"), std::string("a--b"), std::string(64, 'a')})
+	{
+		agent.id = name;
+		UAM_ASSERT(uam::AgentDefinitionService::SaveGlobalAgent(temp.root, agent, &error));
+	}
+	for (const std::string& name : {std::string("a_b"), std::string("a-"), std::string("-a"), std::string("a b"), std::string(65, 'a'), std::string("build"), std::string("plan")})
+	{
+		agent.id = name;
+		UAM_ASSERT(!uam::AgentDefinitionService::SaveGlobalAgent(temp.root, agent, &error));
+		UAM_ASSERT(error.starts_with("Use up to 64 lowercase letters, numbers or dashes for the agent name, with no dash at either end."));
+	}
 }
 
 UAM_TEST(AgentCommandLimitsRefuseProviderRoutesThatRunCommandsWithoutAskingUam)

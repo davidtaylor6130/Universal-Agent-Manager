@@ -32,6 +32,18 @@ describe('RowSubmenu', () => {
     } finally { unmount() }
   })
 
+  it('leaves the keyboard on the row while only the pointer rests on it, and moves it in on ArrowRight', () => {
+    const { trigger, submenu, unmount } = render()
+    try {
+      trigger.focus()
+      act(() => { trigger.dispatchEvent(new MouseEvent('mouseover', { bubbles: true })); vi.advanceTimersByTime(160) })
+      expect(submenu()).toBeTruthy()
+      expect(document.activeElement).toBe(trigger)
+      act(() => { trigger.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true })) })
+      expect(document.activeElement?.textContent).toBe('Chat ID')
+    } finally { unmount() }
+  })
+
   it('opens from ArrowRight and closes from ArrowLeft with motion before unmounting', () => {
     const { trigger, submenu, unmount } = render()
     try {

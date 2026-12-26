@@ -265,6 +265,67 @@ UAM_TEST(VcsConflictIsFoundOnlyWhereBothSystemsClaimTheFolder)
 	UAM_ASSERT(follow(inside) == Follow::Svn);
 }
 
+UAM_TEST(VcsNewChoiceReplacesOlderOnesSavedByAnotherPath)
+{
+	TempDir temp("uam-vcs-choice-other-path");
+	const fs::path real = fs::canonical(temp.root) / "real";
+	fs::create_directories(real / ".git");
+	UAM_ASSERT(uam::io::WriteTextFile(real / ".git" / "HEAD", "ref: refs/heads/main\n"));
+	fs::create_directories(real / ".svn");
+	fs::create_directories(real / "src");
+	fs::create_directories(temp.root / "other");
+	const fs::path link = fs::canonical(temp.root) / "link";
+#if defined(_WIN32)
+	UAM_ASSERT(RunTestCommand("cmd.exe /d /c mklink /J " + ShellQuoteForTest(uam::paths::Utf8PathString(link)) + " " + ShellQuoteForTest(uam::paths::Utf8PathString(real))));
+#else
+	fs::create_directory_symlink(real, link);
+#endif
+	const std::string real_path = uam::paths::Utf8PathString(real);
+	const std::string link_path = uam::paths::Utf8PathString(link);
+	const std::string other_path = uam::paths::Utf8PathString(temp.root / "other");
+	using uam::vcs_choice::Follow;
+	const auto follows = [&](const AppSettings& settings, const Follow expected)
+	{
+		for (const fs::path& folder : {real, real / "src", link, link / "src"}) UAM_ASSERT(uam::vcs_choice::Decide(settings, folder).follow == expected);
+	};
+	// What Settings saves: the list the screen sent, which still holds the older row because its text is different.
+	const auto save = [](AppSettings previous, const std::vector<VcsWorkspaceChoice>& choices, const std::vector<std::string>& mirrored)
+	{
+		AppSettings settings = previous;
+		UAM_ASSERT(uam::vcs_choice::ParseChoices(uam::vcs_choice::ToJson(choices), settings.vcs_workspace_choices));
+		settings.svn_git_mirror_workspaces = mirrored;
+		uam::vcs_choice::DropReplacedAnswers(previous, settings);
+		return settings;
+	};
+	// The same folder on an SSH host and another folder here are different answers and stay.
+	const VcsWorkspaceChoice remote{"build-box", real_path, "git"}, neighbour{"local", other_path, "git"};
+	for (const auto& [older, newer] : {std::pair{link_path, real_path}, std::pair{real_path, link_path}})
+	{
+		const AppSettings git = save({}, {{"local", older, "git"}, remote, neighbour}, {other_path});
+		follows(git, Follow::Git);
+		const AppSettings svn = save(git, {{"local", older, "git"}, remote, neighbour, {"local", newer, "svn"}}, {other_path});
+		follows(svn, Follow::Svn);
+		UAM_ASSERT((svn.vcs_workspace_choices == std::vector<VcsWorkspaceChoice>{remote, neighbour, {"local", newer, "svn"}}));
+		// A changed row in Settings keeps its place in the list, so it wins over a later row too.
+		follows(save(git, {{"local", newer, "svn"}, {"local", older, "git"}, remote, neighbour}, {other_path}), Follow::Svn);
+
+		const AppSettings connected = save(git, {{"local", older, "git"}, remote, neighbour}, {other_path, newer});
+		follows(connected, Follow::SvnThroughGit);
+		UAM_ASSERT((connected.vcs_workspace_choices == std::vector<VcsWorkspaceChoice>{remote, neighbour}));
+		// Choosing plain Git again, by the other path, ends the connection instead of leaving it to return later.
+		const AppSettings again = save(connected, {remote, neighbour, {"local", older, "git"}}, {other_path, newer});
+		follows(again, Follow::Git);
+		UAM_ASSERT(again.svn_git_mirror_workspaces == std::vector<std::string>{other_path});
+	}
+	// Two rows for one folder that were both saved before: the later one is the newer choice.
+	AppSettings stored;
+	stored.vcs_workspace_choices = {{"local", link_path, "git"}, {"local", real_path, "svn"}};
+	follows(stored, Follow::Svn);
+#if defined(_WIN32)
+	fs::remove(link);
+#endif
+}
+
 UAM_TEST(VcsSettingsDisabledTypedOperationsStopBeforeLocalOrRemoteAccess)
 {
 	uam::AppState app; app.settings.git_enabled = false; app.settings.svn_enabled = false;

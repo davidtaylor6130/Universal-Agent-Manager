@@ -618,9 +618,9 @@ UAM_TEST(CommandRulesTurnAWholeCommandGroupOffForEveryChat)
 {
 	const std::vector<rules::Rule> no_writes = {MakeRule("command-group-git-write", rules::Action::Deny, rules::Tool::Command, "@git-write"),
 	                                            MakeRule("allow-git", rules::Action::Allow, rules::Tool::Command, "git **")};
-	for (const std::string_view command : {"git commit -m x", "git push", "\"git\" -C sub commit", "env X=1 git add .", "cd a && git merge topic", "git branch -D old"})
+	for (const std::string_view command : {"git commit -m x", "git push", "\"git\" -C sub commit", "env X=1 git add .", "cd a && git merge topic", "git branch -D old", "git branch new-name --format -l", "git tag v2 --sort --list"})
 		if (OutcomeFor(no_writes, command) != rules::Outcome::Deny) throw TestFailure("Git write was not refused: " + std::string(command));
-	for (const std::string_view command : {"git status", "git log --oneline", "git diff HEAD~1", "svn commit -m x", "npm test"})
+	for (const std::string_view command : {"git status", "git log --oneline", "git diff HEAD~1", "git branch --sort -committerdate --list rel", "svn commit -m x", "npm test"})
 		if (OutcomeFor(no_writes, command) == rules::Outcome::Deny) throw TestFailure("Refused outside the group: " + std::string(command));
 	UAM_ASSERT_EQ(rules::Evaluate(no_writes, CommandContext("git push")).reason, std::string("Git write commands are turned off in Settings."));
 	rules::Context yolo = CommandContext("git push");

@@ -166,8 +166,15 @@ namespace uam::acp_detail
 		session.turn_checkpoint_eligible = false;
 		session.turn_start_head_sha.clear();
 		session.turn_checkpoint_preflight_pending = false;
-		if (!app.settings.git_enabled || !uam::paths::IsGitWorktreeIsolated(chat) || HasTurnCheckpointTask(app, chat.id))
+		session.turn_checkpoint_preflight_due = false;
+		if (!app.settings.git_enabled || !uam::paths::IsGitWorktreeIsolated(chat))
 		{
+			return false;
+		}
+		if (HasTurnCheckpointTask(app, chat.id))
+		{
+			// The earlier check or checkpoint still reads this worktree; the waiting message is checked after it.
+			session.turn_checkpoint_preflight_due = true;
 			return false;
 		}
 
@@ -211,6 +218,13 @@ namespace uam::acp_detail
 		app.worktree_operation_chat_ids.insert(chat.id);
 		app.turn_checkpoint_tasks.push_back(std::move(task));
 		return true;
+	}
+
+	bool OwnTurnCheckpointPreflightRunning(const AppState& app, const AcpSessionState& session)
+	{
+		return session.processing && session.turn_checkpoint_preflight_pending &&
+		    std::ranges::any_of(app.turn_checkpoint_tasks, [&session](const AsyncTurnCheckpointTask& task)
+		    { return task.kind == AsyncTurnCheckpointTaskKind::Preflight && task.chat_id == session.chat_id && task.turn_serial == session.turn_serial; });
 	}
 
 	namespace
@@ -1152,8 +1166,11 @@ bool PollTurnCheckpointTasks(AppState& app, CefRefPtr<CefBrowser> browser)
 				const bool same_turn_waiting = session->turn_serial == task.turn_serial && session->processing && !session->queued_prompt.empty();
 				session->turn_checkpoint_eligible = same_turn_waiting && task.state->eligible;
 				session->turn_start_head_sha = same_turn_waiting ? task.state->head_sha : std::string();
+				session->turn_checkpoint_preflight_due = !same_turn_waiting;
 				if (same_turn_waiting && chat != nullptr)
 				{
+					// On the message at once, saved as it is sent: a turn that is stopped, or cut off by quitting, never reaches its end.
+					session->turn_start_head_sha = RecordTurnStartHead(*session, *chat);
 					(void)SendQueuedPromptIfReady(app, *session, *chat);
 				}
 			}

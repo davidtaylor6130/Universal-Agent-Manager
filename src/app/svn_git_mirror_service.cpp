@@ -4,6 +4,7 @@
 #include "common/platform/svn_git_mirror_platform.h"
 #include "common/utils/base64.h"
 #include "common/utils/hash_utils.h"
+#include "common/utils/string_utils.h"
 
 #include <nlohmann/json.hpp>
 
@@ -38,6 +39,9 @@ namespace uam
 		constexpr std::string_view kUpstreamPrefix = "refs/uam-svn/upstream";
 		constexpr const char* kRevisionMapFile = "revmap.jsonl";
 		constexpr const char* kPublishJournalFile = "publish-journal.json";
+		constexpr const char* kStateFile = "state.json";
+		/// A path's commits in the state file that SVN has, or may have, and that only its next Pull maps.
+		constexpr const char* kUnpulledPublishes = "unpulled_publishes";
 		constexpr std::string_view kStartPrefix = "refs/uam-svn/start";
 		constexpr std::size_t kArgumentChunk = 200;
 		constexpr std::string_view kCommitProperty = "uam:git-commit";
@@ -591,7 +595,7 @@ namespace uam
 		}
 
 		/// Adds the properties the auto-props `rules` (lines of `pattern = name=value;name2`, `;;` for a literal `;`) give a
-		/// new file called `name`; later rules win.
+		/// new file called `name`; later rules win, and letter case does not matter, as in SVN.
 		void ApplyAutoProps(std::string_view rules, std::string_view name, std::map<std::string, std::string>& properties)
 		{
 			std::istringstream lines{std::string(rules)};
@@ -600,7 +604,7 @@ namespace uam
 				const std::size_t equals = line.find('=');
 				const std::string trimmed = Trim(line);
 				if (equals == std::string::npos || trimmed.empty() || trimmed.front() == '#') continue;
-				if (!GlobMatch(Trim(line.substr(0, equals)), name)) continue;
+				if (!GlobMatch(uam::strings::ToLowerAscii(Trim(line.substr(0, equals))), uam::strings::ToLowerAscii(name))) continue;
 				std::vector<std::string> items{""};
 				const std::string values = line.substr(equals + 1);
 				for (std::size_t index = 0; index < values.size(); ++index)
@@ -780,7 +784,12 @@ namespace uam
 		class Mirror
 		{
 		  public:
-			Mirror(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run) : m_scope(scope), m_run(run) {}
+			Mirror(const SvnGitMirrorScope& scope, const SvnGitMirrorRunner& run) : m_scope(scope), m_run([&run](SvnGitMirrorCommand command, std::string& output)
+			{
+				// The mirror asks this about SVN's rules, which tell upper and lower case apart on every disk.
+				if (command.git && std::ranges::find(command.args, "check-ignore") != command.args.end()) command.args.insert(command.args.begin(), {"-c", "core.ignorecase=false"});
+				return run(command, output);
+			}) {}
 
 			Checkout Identify()
 			{
@@ -806,8 +815,12 @@ namespace uam
 			void Locate(const Checkout& checkout)
 			{
 				m_checkout = checkout;
-				m_home = SvnGitMirrorDirectory(m_scope.data_root, checkout.root_url, checkout.uuid);
-				m_git_dir = m_home / "mirror.git";
+				Locate(SvnGitMirrorDirectory(m_scope.data_root, checkout.root_url, checkout.uuid) / "mirror.git");
+			}
+			void Locate(const fs::path& mirror_git)
+			{
+				m_home = mirror_git.parent_path();
+				m_git_dir = mirror_git;
 			}
 
 			/// Binds the mirror for the checkout's repository, creating the bare repository on first use. The settings that
@@ -837,7 +850,7 @@ namespace uam
 
 			// ----- Paths of the mirror.
 
-			fs::path StatePath() const { return m_home / "state.json"; }
+			fs::path StatePath() const { return m_home / kStateFile; }
 			fs::path RevisionMapPath() const { return m_home / kRevisionMapFile; }
 			fs::path JournalPath() const { return m_home / kPublishJournalFile; }
 			fs::path Bridge(const std::string& svn_path) const { return m_home / "bridges" / HashName(svn_path); }
@@ -846,7 +859,16 @@ namespace uam
 			fs::path MovingMarker(const std::string& svn_path) const { return m_home / ("moving-" + HashName(svn_path)); }
 			/// SVN's ignore rules for one path, as Git exclude lines.
 			static fs::path ExcludeFile(const fs::path& home, const std::string& svn_path) { return home / ("exclude-" + HashName(svn_path)); }
-			std::string Ref(const std::string& svn_path) const { return SvnPathToGitRef(kUpstreamPrefix, svn_path); }
+			/// The upstream ref of a path: its plain name, or the one apart when the mirror already has a path above or below it.
+			/// A path keeps the ref it has, so what chats noted of it stays true.
+			std::string Ref(const std::string& svn_path)
+			{
+				if (const auto found = m_upstream_refs.find(svn_path); found != m_upstream_refs.end()) return found->second;
+				const std::string plain = SvnPathToGitRef(kUpstreamPrefix, svn_path), apart = SvnPathToGitRef(kUpstreamPrefix, svn_path, true);
+				const auto refs = SplitWhitespace(GitOrThrow({"for-each-ref", "--format=%(refname)", std::string(kUpstreamPrefix)}));
+				const bool free = std::none_of(refs.begin(), refs.end(), [&](const std::string& ref) { return ref == apart || ref.starts_with(plain + "/") || plain.starts_with(ref + "/"); });
+				return m_upstream_refs.emplace(svn_path, free ? plain : apart).first->second;
+			}
 			std::string Url(const std::string& svn_path) const
 			{
 				std::string url = NormalizedRootUrl(m_checkout.root_url);
@@ -1174,8 +1196,9 @@ namespace uam
 			static std::string NotStaged(const std::string& path) { return "UAM could not stage " + path + " in the SVN mirror."; }
 
 			/// Stages the files' bytes exactly as they are on disk: no attributes, line-ending conversion or filters, which a
-			/// committed `.gitattributes` would otherwise apply.
-			void AddToIndex(const std::string& svn_path, const std::vector<std::string>& files)
+			/// committed `.gitattributes` would otherwise apply. `executable` holds the files with svn:executable: the disk
+			/// cannot tell everywhere, as on Windows, where every file reads as executable.
+			void AddToIndex(const std::string& svn_path, const std::vector<std::string>& files, const std::map<std::string, std::string>& executable)
 			{
 				const fs::path bridge = Bridge(svn_path);
 				for (std::size_t first = 0; first < files.size(); first += kArgumentChunk)
@@ -1207,7 +1230,7 @@ namespace uam
 							flush();
 							continue;
 						}
-						modes.push_back((status.permissions() & fs::perms::owner_exec) != fs::perms::none ? "100755" : "100644");
+						modes.push_back(executable.contains(files[index]) ? "100755" : "100644");
 						batch.push_back(files[index]);
 					}
 					flush();
@@ -1284,7 +1307,7 @@ namespace uam
 				BridgeGit(svn_path, {"read-tree", "--empty"});
 				std::vector<std::string> files = VersionedFiles(svn_path);
 				LeaveOutGitPaths(svn_path, files, revision, nullptr, record);
-				AddToIndex(svn_path, files);
+				AddToIndex(svn_path, files, Properties(svn_path, "svn:executable"));
 				return Trim(BridgeGit(svn_path, {"write-tree"}));
 			}
 
@@ -1485,7 +1508,7 @@ namespace uam
 			}
 
 			/// After an operation stopped while moving the bridge: clean up, return it to the last mapped revision and
-			/// restage its index in full from SVN's record. Returns the revision CorrectRemadePath corrected, if any.
+			/// restage its index in full from SVN's record. Returns the revision a correcting commit was made for, if any.
 			/// `opening` a mirror for a new chat needs no server, so there that check waits while SVN cannot be reached.
 			std::optional<long long> SettleBridge(const std::string& svn_path, bool opening = false)
 			{
@@ -1509,7 +1532,50 @@ namespace uam
 					StageWholeTree(svn_path, entries.back().revision);
 					ClearMoving(svn_path);
 				}
-				return CorrectRemadePath(svn_path, opening);
+				const auto remade = CorrectRemadePath(svn_path, opening);
+				const auto modes = CorrectExecutableBits(svn_path);
+				return remade ? remade : modes;
+			}
+
+			/// Adds a commit that gives the mirror `tree`, SVN's files at its last mapped revision `last`, on top of `parent`.
+			void CorrectMirror(const std::string& svn_path, long long last, const std::string& tree, const std::string& parent)
+			{
+				const std::string commit = CommitRevision(svn_path, last, tree, parent, RevisionInfo{"UAM", {}, "Correct the mirror to SVN's files at r" + std::to_string(last), {}});
+				MapRevision(last, svn_path, commit, {});
+				GitOrThrow({"update-ref", Ref(svn_path), commit, parent});
+			}
+
+			/// Mirrors from before the executable bit came from svn:executable hold every file as executable on Windows, so what
+			/// a chat commits there would not match SVN. Checked once per path, from the bridge alone.
+			std::optional<long long> CorrectExecutableBits(const std::string& svn_path)
+			{
+				const auto entries = PathEntries(svn_path);
+				const Json state = State();
+				if (const auto found = state["paths"].find(svn_path); found != state["paths"].end() && found->value("modes_checked", false)) return std::nullopt;
+				// Not while this path's own publish is unsettled: its bridge holds that commit's changes.
+				if (const auto journal = ReadJournal(); journal && journal->value("path", std::string{}) == svn_path) return std::nullopt;
+				const std::string& parent = entries.back().commit;
+				const auto executable = Properties(svn_path, "svn:executable");
+				BridgeGit(svn_path, {"read-tree", parent});
+				// `<mode> <hash> <stage>\t<path>`
+				std::istringstream files(BridgeGit(svn_path, {"ls-files", "-s", "-z"}));
+				std::vector<std::string> wrong;
+				for (std::string file; std::getline(files, file, '\0');)
+				{
+					const std::size_t tab = file.find('\t');
+					if (tab == std::string::npos || !file.starts_with("100")) continue;
+					const std::string path = file.substr(tab + 1), mode = executable.contains(path) ? "100755" : "100644";
+					if (!file.starts_with(mode)) wrong.push_back(mode + "," + file.substr(7, file.find(' ', 7) - 7) + "," + path);
+				}
+				for (std::size_t first = 0; first < wrong.size(); first += kArgumentChunk)
+				{
+					std::vector<std::string> args{"update-index"};
+					for (std::size_t index = first; index < std::min(wrong.size(), first + kArgumentChunk); ++index) args.insert(args.end(), {"--cacheinfo", wrong[index]});
+					BridgeGit(svn_path, std::move(args));
+				}
+				if (!wrong.empty()) CorrectMirror(svn_path, entries.back().revision, Trim(BridgeGit(svn_path, {"write-tree"})), parent);
+				SetPathState(svn_path, "modes_checked", true);
+				return wrong.empty() ? std::nullopt : std::optional(entries.back().revision);
 			}
 
 			/// Mirrors from before Pull compared a path that was deleted and made again with what the mirror held can still carry
@@ -1540,9 +1606,7 @@ namespace uam
 						const std::string tree = StageWholeTree(svn_path, last);
 						if (tree != TreeOf(parent))
 						{
-							const std::string commit = CommitRevision(svn_path, last, tree, parent, RevisionInfo{"UAM", {}, "Correct the mirror to SVN's files at r" + std::to_string(last), {}});
-							MapRevision(last, svn_path, commit, {});
-							GitOrThrow({"update-ref", Ref(svn_path), commit, parent});
+							CorrectMirror(svn_path, last, tree, parent);
 							corrected = last;
 						}
 						ClearMoving(svn_path);
@@ -1583,6 +1647,7 @@ namespace uam
 				GitOrThrow({"update-ref", Ref(svn_path), commit, ""});
 				SetLastRevision(svn_path, revision);
 				SetPathState(svn_path, "remade_checked", true);
+				SetPathState(svn_path, "modes_checked", true);
 				WriteExcludes(svn_path);
 				return commit;
 			}
@@ -1591,7 +1656,7 @@ namespace uam
 			/// kept out of the revision map. The bridge returns to the path's last mapped revision afterwards.
 			std::string StartCommit(const std::string& svn_path, long long revision)
 			{
-				const std::string ref = SvnPathToGitRef(kStartPrefix, svn_path) + "/r" + std::to_string(revision);
+				const std::string ref = std::string(kStartPrefix) + Ref(svn_path).substr(kUpstreamPrefix.size()) + "/r" + std::to_string(revision);
 				if (const auto existing = Tip(ref)) return *existing;
 				const auto entries = PathEntries(svn_path);
 				// A publish that was stopped, and is settled by the next Pull or Publish, may have left its changes here.
@@ -1656,7 +1721,7 @@ namespace uam
 				LeaveOutGitPaths(svn_path, present, revision, &removed);
 				RemoveFromIndex(svn_path, removed);
 				ContractKeywords(svn_path, &present);
-				AddToIndex(svn_path, present);
+				AddToIndex(svn_path, present, Properties(svn_path, "svn:executable", &present));
 				staged.tree = Trim(BridgeGit(svn_path, {"write-tree"}));
 				return staged;
 			}
@@ -1678,7 +1743,11 @@ namespace uam
 				else if (gone) m_gone_after = head;
 				// An earlier Pull recorded it but did not get to its last steps.
 				if (waiting >= 0 && waiting <= last) WriteJournal(std::nullopt);
-				if (head <= last) return imported;
+				if (head <= last)
+				{
+					ForgetUnpulledPublishes(svn_path);
+					return imported;
+				}
 				long long previous = PathEntries(svn_path).back().revision;
 				for (const long long revision : RevisionsOnPath(svn_path, last + 1, head))
 				{
@@ -1699,6 +1768,7 @@ namespace uam
 				}
 				SetLastRevision(svn_path, head);
 				if (waiting > last && waiting <= head) WriteJournal(std::nullopt);
+				ForgetUnpulledPublishes(svn_path);
 				return imported;
 			}
 
@@ -1739,6 +1809,26 @@ namespace uam
 				if (error) throw MirrorError{"UAM could not write the SVN mirror's records."};
 			}
 
+			/// Notes the commit of a journal another action is about to replace, so nobody rolls it back before its path's next Pull.
+			void KeepUnpulledPublish(const Json& journal)
+			{
+				const std::string commit = journal.value("commit", std::string{});
+				if (!CommitId(commit)) return;
+				Json state = State();
+				Json& commits = state["paths"][journal.value("path", std::string{})][kUnpulledPublishes];
+				if (!commits.is_array()) commits = Json::array();
+				if (std::find(commits.begin(), commits.end(), Json(commit)) != commits.end()) return;
+				commits.push_back(commit);
+				SaveState(state);
+			}
+
+			void ForgetUnpulledPublishes(const std::string& svn_path)
+			{
+				Json state = State();
+				const auto found = state["paths"].find(svn_path);
+				if (found != state["paths"].end() && found->erase(kUnpulledPublishes) > 0) SaveState(state);
+			}
+
 			std::string TreeOf(const std::string& commit) { return Trim(GitOrThrow({"rev-parse", "--verify", commit + "^{tree}"})); }
 
 			std::string ParentOf(const std::string& commit)
@@ -1755,6 +1845,20 @@ namespace uam
 				std::string output;
 				if (!Git(m_home, {"--git-dir=" + PathArgument(m_git_dir), "merge-base", first, second}, output)) return {};
 				return Trim(output);
+			}
+
+			/// `git rebase` as the chat runs it after a Pull. A chat from its own start commit shares none with the upstream, so
+			/// a plain rebase would replay that commit, someone else's revision, as the chat's work.
+			std::string RebaseCommand(const std::string& upstream_ref, const std::string& tip)
+			{
+				const std::string upstream = SvnGitMirrorUpstreamName(upstream_ref);
+				if (MergeBase(upstream_ref, tip).empty())
+				{
+					const auto starts = SplitWhitespace(GitOrThrow({"for-each-ref", "--format=%(objectname)", std::string(kStartPrefix)}));
+					for (const auto& root : SplitWhitespace(GitOrThrow({"rev-list", "--max-parents=0", tip})))
+						if (std::find(starts.begin(), starts.end(), root) != starts.end()) return "git rebase --onto " + upstream + " " + root;
+				}
+				return "git rebase " + upstream;
 			}
 
 			static bool CommitId(std::string_view text)
@@ -1884,7 +1988,11 @@ namespace uam
 				{
 					const std::string waiting = journal->value("path", std::string{});
 					std::string output;
-					if (waiting != wanted && !Svn(m_home, {"info", "--show-item", "kind", "--", Peg(Url(waiting))}, output) && PathMissing(output)) WriteJournal(std::nullopt);
+					if (waiting != wanted && !Svn(m_home, {"info", "--show-item", "kind", "--", Peg(Url(waiting))}, output) && PathMissing(output))
+					{
+						KeepUnpulledPublish(*journal);
+						WriteJournal(std::nullopt);
+					}
 					return;
 				}
 				// Before anything gives the journal up: it is what keeps that commit's checkout untouched.
@@ -1898,6 +2006,7 @@ namespace uam
 					const std::string svn_path = journal->value("path", std::string{});
 					if (error.stopped || svn_path == wanted) throw;
 					if (!WriteSynced(MovingMarker(svn_path), std::to_string(journal->value("base_rev", 0LL)), false)) throw MirrorError{"UAM could not write the SVN mirror's records."};
+					KeepUnpulledPublish(*journal);
 					WriteJournal(std::nullopt);
 				}
 			}
@@ -2644,6 +2753,7 @@ namespace uam
 						throw MirrorError{"Publishing " + subject + " was not approved; it and the commits after it stay on the branch."};
 					const long long base_revision = LastRevision(target);
 					Json journal{{"path", target}, {"branch", branch}, {"commit", commit}, {"parent", parent}, {"base_rev", base_revision}, {"state", "publishing"}};
+					if (const auto waiting = ReadJournal()) KeepUnpulledPublish(*waiting);
 					WriteJournal(journal);
 					std::vector<std::string> paths;
 					try
@@ -2772,10 +2882,10 @@ namespace uam
 
 		  private:
 			const SvnGitMirrorScope& m_scope;
-			const SvnGitMirrorRunner& m_run;
+			const SvnGitMirrorRunner m_run;
 			Checkout m_checkout;
 			fs::path m_home, m_git_dir;
-			std::map<std::string, std::string> m_auto_props;
+			std::map<std::string, std::string> m_auto_props, m_upstream_refs;
 			/// Repository-relative paths this call left out for the first time, with the revision each was met in.
 			std::map<std::string, long long> m_left_out;
 			/// The last revision of a path a Pull found deleted from SVN.
@@ -2853,7 +2963,7 @@ namespace uam
 		return lines;
 	}
 
-	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path)
+	std::string SvnPathToGitRef(std::string_view prefix, std::string_view svn_path, const bool apart)
 	{
 		std::string ref(prefix);
 		if (svn_path.empty()) return ref + "/%2F";
@@ -2861,7 +2971,8 @@ namespace uam
 		while (start <= svn_path.size())
 		{
 			const std::size_t end = std::min(svn_path.find('/', start), svn_path.size());
-			ref += "/" + PercentEncode(svn_path.substr(start, end - start), false);
+			const std::string name = PercentEncode(svn_path.substr(start, end - start), false);
+			ref += "/" + (!apart ? name : end < svn_path.size() ? name + "%2F" : "%2F" + name);
 			start = end + 1;
 		}
 		return ref;
@@ -2965,7 +3076,12 @@ namespace uam
 			if (!ReadFileBytes(Mirror::ExcludeFile(mirror_git_dir.parent_path(), svn_path), text) && (fallback.empty() || !ReadFileBytes(fallback, text))) return;
 			std::error_code error;
 			fs::create_directories(repository / ".git" / "info", error);
-			ReplaceFile(repository / ".git" / "info" / "exclude", text);
+			const fs::path exclude = repository / ".git" / "info" / "exclude";
+			text = WithSvnExceptionList(std::move(text));
+			// What a person or agent added below the list stays when a Pull or Publish brings SVN's current rules.
+			if (std::string before; ReadFileBytes(exclude, before))
+				if (const std::size_t end = before.find(std::string(kSvnExceptionsEnd) + "\n"); end != std::string::npos) text += before.substr(end + kSvnExceptionsEnd.size() + 1);
+			ReplaceFile(exclude, text);
 		}
 
 		/// Removes the locks a Pull's own fetch left in the chat repository when it was killed; Git refuses that ref for good
@@ -3027,9 +3143,11 @@ namespace uam
 				if (repository.empty() || !run(SvnGitMirrorCommand{true, repository, {"config", "--local", "--get", key}, {}, false, 0, scope.stop}, ref)) continue;
 				ref = Trim(ref);
 				if (!ref.starts_with(prefix)) continue;
-				const std::string encoded = ref.substr(prefix.size());
-				const std::string path = encoded == "%2F" ? std::string{} : PercentDecode(encoded);
-				if (SvnPathToGitRef(kUpstreamPrefix, path) != ref) continue;
+				// An encoded slash only marks the repository root or a ref apart, so runs of slashes count as one.
+				std::string path;
+				for (const char ch : PercentDecode(ref.substr(prefix.size())))
+					if (ch != '/' || (!path.empty() && path.back() != '/')) path.push_back(ch);
+				if (SvnPathToGitRef(kUpstreamPrefix, path) != ref && SvnPathToGitRef(kUpstreamPrefix, path, true) != ref) continue;
 				scope.svn_path = path;
 				break;
 			}
@@ -3039,9 +3157,9 @@ namespace uam
 
 	namespace
 	{
-		/// `repository` as a shared clone of the mirror for a chat on `svn_path`. It keeps the mirror as its remote `svn`,
+		/// `repository` as a shared clone of the mirror for a chat on `upstream_ref`. It keeps the mirror as its remote `svn`,
 		/// whose fetch brings the upstream and start refs, never branches.
-		void CloneMirrorForChat(const SvnGitMirrorRunner& run, const fs::path& mirror_git, const std::string& svn_path, const fs::path& repository)
+		void CloneMirrorForChat(const SvnGitMirrorRunner& run, const fs::path& mirror_git, const std::string& upstream_ref, const fs::path& repository)
 		{
 			ChatGit(run, repository.parent_path(), {"clone", "--shared", "--no-checkout", "-q", "-o", "svn", "--", Utf8(mirror_git), Utf8(repository)});
 			ChatGit(run, repository, {"config", "remote.svn.fetch", "+refs/uam-svn/upstream/*:refs/remotes/svn/*"});
@@ -3050,15 +3168,15 @@ namespace uam
 			ChatGit(run, repository, {"config", "core.symlinks", "true"});
 			ChatGit(run, repository, {"config", "user.email", "uam@local.invalid"});
 			ChatGit(run, repository, {"config", "user.name", "UAM"});
-			ChatGit(run, repository, {"config", kChatUpstreamKey, SvnPathToGitRef(kUpstreamPrefix, svn_path)});
+			ChatGit(run, repository, {"config", kChatUpstreamKey, upstream_ref});
 			ChatGit(run, repository, {"fetch", "-q", "svn"});
 			WriteExactAttributes(repository / ".git");
 		}
 	}
 
-	std::string SvnGitMirrorRemoteRef(std::string_view svn_path) { return SvnPathToGitRef("refs/remotes/svn", svn_path); }
+	std::string SvnGitMirrorRemoteRef(std::string_view upstream_ref) { return "refs/remotes/" + SvnGitMirrorUpstreamName(upstream_ref); }
 
-	std::string SvnGitMirrorUpstreamName(std::string_view svn_path) { return SvnPathToGitRef("svn", svn_path); }
+	std::string SvnGitMirrorUpstreamName(std::string_view upstream_ref) { return upstream_ref.starts_with(kUpstreamPrefix) ? "svn" + std::string(upstream_ref.substr(kUpstreamPrefix.size())) : std::string{}; }
 
 	fs::path SvnGitMirrorChatRepositoryOf(const fs::path& worktree, const SvnGitMirrorRunner& run)
 	{
@@ -3077,10 +3195,10 @@ namespace uam
 		created.ok = false;
 		return ChatGuarded<SvnGitMirrorChatRepository>([&]()
 		{
-			CloneMirrorForChat(run, mirror.git_dir, mirror.svn_path, repository);
+			CloneMirrorForChat(run, mirror.git_dir, mirror.upstream_ref, repository);
 			CopyExcludes(mirror.git_dir, mirror.svn_path, repository);
 			created.ok = true;
-			created.upstream_remote_ref = SvnGitMirrorRemoteRef(mirror.svn_path);
+			created.upstream_remote_ref = SvnGitMirrorRemoteRef(mirror.upstream_ref);
 			return created;
 		});
 	}
@@ -3095,11 +3213,13 @@ namespace uam
 			const SvnGitMirrorScope scope = ChatScope(workspace, parent, parent_branch, run);
 			SvnGitMirrorChatRepository created;
 			created.git_dir = mirror_git;
-			created.svn_path = scope.svn_path ? *scope.svn_path : Mirror(scope, run).Identify().svn_path;
-			created.upstream_ref = SvnPathToGitRef(kUpstreamPrefix, created.svn_path);
-			created.upstream_remote_ref = SvnGitMirrorRemoteRef(created.svn_path);
+			Mirror reader(scope, run);
+			created.svn_path = scope.svn_path ? *scope.svn_path : reader.Identify().svn_path;
+			reader.Locate(mirror_git);
+			created.upstream_ref = reader.Ref(created.svn_path);
+			created.upstream_remote_ref = SvnGitMirrorRemoteRef(created.upstream_ref);
 			created.start_commit = checkpoint;
-			CloneMirrorForChat(run, mirror_git, created.svn_path, repository);
+			CloneMirrorForChat(run, mirror_git, created.upstream_ref, repository);
 			CopyExcludes(mirror_git, created.svn_path, repository, parent / ".git" / "info" / "exclude");
 			// Any commit of the parent chat, whether or not a branch still names it; protocol 2 serves a commit by its id.
 			ChatGit(run, repository, {"-c", "protocol.version=2", "fetch", "-q", "--no-tags", "--", Utf8(parent), checkpoint});
@@ -3136,7 +3256,18 @@ namespace uam
 			}
 			return false;
 		};
-		return records(kRevisionMapFile, "published_from") || records(kPublishJournalFile, "commit");
+		const auto unpulled = [&]()
+		{
+			std::string text;
+			const Json state = ReadFileBytes(mirror.parent_path() / kStateFile, text) ? Json::parse(text, nullptr, false) : Json();
+			if (!state.is_object() || !state.contains("paths") || !state["paths"].is_object()) return false;
+			for (const auto& path : state["paths"])
+				if (path.is_object() && path.contains(kUnpulledPublishes) && path[kUnpulledPublishes].is_array() &&
+				    std::ranges::any_of(path[kUnpulledPublishes], [&](const Json& commit) { return commit.is_string() && std::ranges::find(commits, commit.get<std::string>()) != commits.end(); })) return true;
+			return false;
+		};
+		// In the order a commit moves through these files, so one moving meanwhile is still found.
+		return records(kPublishJournalFile, "commit") || unpulled() || records(kRevisionMapFile, "published_from");
 	}
 
 	bool RefreshSvnGitMirrorChatRepository(const fs::path& repository, const std::optional<std::string>& svn_path, const SvnGitMirrorRunner& run, std::string& error)
@@ -3186,9 +3317,9 @@ namespace uam
 			}
 			state.svn_path = checkout.svn_path;
 			state.branch = branch;
-			state.upstream_ref = SvnPathToGitRef(kUpstreamPrefix, checkout.svn_path);
+			state.upstream_ref = reader.Ref(checkout.svn_path);
 			std::string text;
-			const Json records = ReadFileBytes(home / "state.json", text) ? Json::parse(text, nullptr, false) : Json();
+			const Json records = ReadFileBytes(home / kStateFile, text) ? Json::parse(text, nullptr, false) : Json();
 			if (records.is_object() && records.contains("paths") && records["paths"].is_object() && records["paths"].contains(checkout.svn_path) && records["paths"][checkout.svn_path].is_object())
 			{
 				state.revision = records["paths"][checkout.svn_path].value("last_rev", 0LL);
@@ -3206,6 +3337,7 @@ namespace uam
 				if (!Trim(output).empty()) throw MirrorError{"Git refused a step of the SVN mirror; the diagnostic log has the reason.", Detail("git", "merge-base", output)};
 				// A chat started from its own start commit (its checkout was newer than the mirror), or behind a rewrite.
 				state.rebase_required = true;
+				state.rebase_command = reader.RebaseCommand(state.upstream_ref, tip);
 				state.ok = true;
 				return state;
 			}

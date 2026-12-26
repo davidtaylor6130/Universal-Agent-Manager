@@ -97,10 +97,11 @@ namespace
 		Check(uam::SvnIgnorePatternToGitExclude("lib[1]", "*.tmp", false) == "/lib\\[1]/*.tmp", "folder names are literal");
 		Check(uam::SvnIgnorePatternToGitExclude("", "a/b", false).empty(), "SVN never matches a pattern with a slash");
 		Check(uam::SvnIgnorePatternToGitExclude("", " Build Output ", false) == "/ Build Output\\ ", "spaces in and around a pattern belong to it");
-		Check(uam::SvnGitMirrorUpstreamName("branches/rel 1.0") == "svn/branches/rel%201%2E0" && uam::SvnGitMirrorUpstreamName("trunk") == "svn/trunk", "messages name the ref as Git has it");
+		Check(uam::SvnGitMirrorUpstreamName("refs/uam-svn/upstream/branches/rel%201%2E0") == "svn/branches/rel%201%2E0" && uam::SvnGitMirrorUpstreamName("refs/uam-svn/upstream/trunk") == "svn/trunk" && uam::SvnGitMirrorUpstreamName("").empty(), "messages name the ref as Git has it");
 		Check(uam::SvnIgnorePatternToGitExclude("", "#x", false) == "/\\#x" && uam::SvnIgnorePatternToGitExclude("", "!x", true) == "\\!x", "Git comment and negation characters are escaped");
 		Check(uam::SvnPathToGitRef("refs/uam-svn/upstream", "branches/chat branchy 1.0") == "refs/uam-svn/upstream/branches/chat%20branchy%201%2E0", "ref segments are percent-encoded");
 		Check(uam::SvnPathToGitRef("refs/uam-svn/upstream", "trunk") == "refs/uam-svn/upstream/trunk", "plain names stay readable");
+		Check(uam::SvnPathToGitRef("svn", "trunk/a b/c", true) == "svn/trunk%2F/a%20b%2F/%2Fc" && uam::SvnPathToGitRef("svn", "trunk", true) == "svn/%2Ftrunk" && uam::SvnPathToGitRef("svn", "", true) == "svn/%2F", "a ref apart is never a folder of another path's ref");
 		Check(uam::SvnGitMirrorDirectory("/d", "HTTPS://Svn.Example/Repo", "u") == uam::SvnGitMirrorDirectory("/d", "https://svn.example/Repo", "u"), "scheme and host ignore case");
 		Check(uam::SvnGitMirrorDirectory("/d", "https://svn.example/Repo", "u") != uam::SvnGitMirrorDirectory("/d", "https://svn.example/repo", "u"), "the path keeps its case");
 		Check(uam::SvnGitMirrorDirectory("/d", "https://a/r", "u") != uam::SvnGitMirrorDirectory("/d", "https://b/r", "u"), "svnsync copies share a UUID but not a URL");
@@ -1661,6 +1662,8 @@ namespace
 			Check(!refused.ok && refused.error == expected && f.Youngest() == 3, "refused before anything is written: " + refused.error + " [" + refused.diagnostic + "]");
 		};
 		refuse("chat/crlf", {{"docs/new.txt", "a\r\nb\r\n"}}, "docs/new.txt has Windows line endings, but SVN stores it with Unix ones; convert it before publishing.");
+		refuse("chat/upper", {{"docs/README.TXT", "a\r\nb\r\n"}}, "docs/README.TXT has Windows line endings, but SVN stores it with Unix ones; convert it before publishing.");
+		refuse("chat/upper-set", {{"src/NEW.KX", "$Id: NEW.KX 9 x $\n"}}, "src/NEW.KX contains an expanded $Id$ keyword; change it back to $Id$ before publishing.");
 		refuse("chat/keyword", {{"src/new.kw", "$Id: new.kw 9 x $\n"}}, "src/new.kw contains an expanded $Id$ keyword; change it back to $Id$ before publishing.");
 		// A file no rule matches publishes as it is.
 		const fs::path chat = f.ChatWorktree(mirror, "chat/plain");
@@ -1820,6 +1823,44 @@ namespace
 		Check(created.ok, "chat repository: " + created.error);
 		f.Git({"worktree", "add", "-q", "-b", branch, chat.worktree.string(), created.start_commit}, chat.repository);
 		return chat;
+	}
+
+	/// svn:ignore says `build`, which on a disk that ignores case Git also reads as `Build`.
+	void PublishTellsUpperAndLowerCaseApartInIgnoredNames()
+	{
+		Fixture f;
+		const MirrorChat chat = MakeMirrorChat(f, "case", "agents/case");
+		f.Git({"config", "core.ignorecase", "true"}, fs::path(Trimmed(f.Git({"config", "--get", "remote.svn.url"}, chat.repository))));
+		const std::string rules = ReadAll(chat.repository / ".git" / "info" / "exclude");
+		Check(rules.ends_with(std::string(uam::kSvnExceptionsHeading) + "\n" + std::string(uam::kSvnExceptionsEnd) + "\n"), "the chat's rules end with the place for exceptions: " + rules);
+		const auto publish = [&]
+		{
+			const auto state = uam::ReadSvnGitMirrorChatState(f.Scope(), chat.repository, chat.branch, f.runner);
+			Check(state.ok && state.mirror, "state: " + state.error);
+			std::vector<std::string> shown;
+			for (const auto& commit : state.commits) shown.push_back(commit.commit);
+			uam::SvnGitPublishRequest request;
+			request.approval = {uam::SvnGitMirrorRequester::Person};
+			return uam::PublishSvnGitMirrorChat(f.Scope(), chat.repository, "chat-case", chat.branch, shown, "trunk", request, f.runner);
+		};
+		const auto commit = [&](const fs::path& file)
+		{
+			WriteAll(chat.worktree / file, "new\n");
+			f.Git({"add", "-f", file.generic_string()}, chat.worktree);
+			f.Git({"commit", "-q", "-m", "Add a file"}, chat.worktree);
+		};
+		commit(fs::path("Build") / "a.txt");
+		WriteAll(chat.repository / ".git" / "info" / "exclude", rules + "notes.txt\n");
+		const auto published = publish();
+		Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/Build/a.txt"}) == "new\n", "a name SVN does not ignore is published: " + published.error);
+		// SVN holds Build now, so its new files show whatever this repository makes of upper and lower case.
+		std::string later = rules;
+		later.insert(later.find(uam::kSvnExceptionsHeading), "!/Build/\n");
+		Check(ReadAll(chat.repository / ".git" / "info" / "exclude") == later + "notes.txt\n", "a rule somebody added to the chat stays: " + ReadAll(chat.repository / ".git" / "info" / "exclude"));
+		commit(fs::path("deep") / "forced.o");
+		const auto refused = publish();
+		Check(!refused.ok && refused.error == "deep/forced.o is ignored by SVN and would not be published; remove it from the branch.", "an ignored name is still refused: " + refused.error);
+		std::cout << "PASS: PublishTellsUpperAndLowerCaseApartInIgnoredNames\n";
 	}
 
 	std::vector<std::string> Shown(Fixture& f, const MirrorChat& chat)
@@ -2206,10 +2247,13 @@ namespace
 		const auto pulled = tools::MakeWork("svn_pull", f.data, chat, nlohmann::json::object(), card, nlohmann::json())({});
 		const std::string upstream = pulled.ok ? pulled.result.value("upstream", "") : pulled.error;
 		Check(upstream == "svn/branches/rel%201%2E0", "svn_pull names the upstream: " + upstream);
+		Check(pulled.result.value("rebaseCommand", "") == "git rebase " + upstream && pulled.result["note"].get<std::string>().find("`git rebase " + upstream + "`") != std::string::npos, "and the rebase to run: " + pulled.result.dump());
 		const auto preview = tools::MakeWork("svn_publish_preview", f.data, chat, nlohmann::json::object(), card, nlohmann::json())({});
-		Check(preview.ok && preview.result.value("rebaseRequired", false) && preview.result["note"].get<std::string>().find("Call svn_pull, which also shows this chat what other chats pulled or published, rebase onto " + upstream + ", then preview again.") != std::string::npos, "so does the preview's note: " + preview.result.dump());
+		Check(preview.ok && preview.result.value("rebaseRequired", false) && preview.result["note"].get<std::string>().find("Call svn_pull, which also shows this chat what other chats pulled or published, rebase onto " + upstream + " with `git rebase " + upstream + "`, then preview again.") != std::string::npos, "so does the preview's note: " + preview.result.dump());
 		f.Git({"rebase", "-q", upstream}, made.worktree);
 		Check(ReadAll(made.worktree / "README.txt") == "r4\n", "and Git finds it");
+		const auto nothing = tools::MakeWork("svn_pull", f.data, chat, nlohmann::json::object(), card, nlohmann::json())({});
+		Check(nothing.ok && !nothing.result.contains("rebaseCommand") && nothing.result["note"].get<std::string>().find("already contain") != std::string::npos, "after which no rebase is asked for: " + nothing.result.dump());
 		g_tool_runner = nullptr;
 		std::cout << "PASS: MirrorNamesTheUpstreamAsGitHasIt\n";
 	}
@@ -2321,11 +2365,71 @@ namespace
 		std::cout << "PASS: AgentCardRefusesWhatItCannotShowAndCapsLongNames\n";
 	}
 
+	/// Workspaces on trunk and on a folder of it, opened in either order: the one opened first has the ref it always had.
+	void MirrorHoldsPathsInsideEachOther()
+	{
+		for (const bool folder_first : {false, true})
+		{
+			Fixture f;
+			const std::string plain = "refs/uam-svn/upstream/", order = folder_first ? "folder first: " : "trunk first: ";
+			const uam::SvnGitMirrorScope inner{f.data, f.root / "inner", f.config};
+			f.Svn({"checkout", f.url + "/trunk/src", inner.checkout.string()});
+			const auto first = uam::OpenSvnGitMirror(folder_first ? inner : f.Scope(), f.runner);
+			Check(first.ok && first.upstream_ref == plain + (folder_first ? "trunk/src" : "trunk"), order + "the first path: " + first.error + " " + first.upstream_ref);
+			// The chat of the second path.
+			const fs::path repository = f.root / "second repository", worktree = f.root / "second worktree";
+			const auto second = uam::CreateSvnGitMirrorChatRepository(folder_first ? f.Scope() : inner, repository, f.runner);
+			Check(second.ok && second.git_dir == first.git_dir && second.upstream_ref == plain + (folder_first ? "%2Ftrunk" : "trunk%2F/%2Fsrc"), order + "the second path opens: " + second.error + " " + second.upstream_ref);
+			f.Git({"worktree", "add", "-q", "-b", "uam/second", worktree.string(), second.start_commit}, repository);
+			const std::string prefix = folder_first ? "src/" : "", upstream = uam::SvnGitMirrorUpstreamName(second.upstream_ref);
+			Check(Trimmed(f.Git({"rev-parse", upstream}, repository)) == second.start_commit && fs::exists(worktree / (prefix + "main.c")), order + "the chat sees it as " + upstream);
+			// Someone else's r3 reaches both paths; the chat takes it and publishes onto its own path.
+			f.BobCommit([&]() { WriteAll(f.other / "src" / "main.c", "int main() { return 3; }\n"); }, "r3");
+			const auto pulled = uam::PullSvnGitMirrorChat(f.Scope(), repository, "uam/second", f.runner);
+			Check(pulled.ok && pulled.svn_path == second.svn_path && pulled.imported == std::vector<long long>{3}, order + "Pull follows the chat's path: " + pulled.error);
+			ChatCommit(f, worktree, {{prefix + "more.c", "more\n"}}, "More");
+			f.Git({"rebase", "-q", upstream}, worktree);
+			const auto shown = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/second", f.runner);
+			Check(shown.ok && shown.upstream_ref == second.upstream_ref && shown.commits.size() == 1, order + "one commit to publish: " + shown.error);
+			uam::SvnGitPublishRequest request;
+			request.approval = {uam::SvnGitMirrorRequester::Person};
+			const auto published = uam::PublishSvnGitMirrorChat(f.Scope(), repository, "second", "uam/second", {shown.commits[0].commit}, second.svn_path, request, f.runner);
+			Check(published.ok && f.Svn({"cat", "--", f.url + "/trunk/src/more.c"}) == "more\n", order + "publish: " + published.error);
+			const auto other = uam::PullSvnGitMirror(folder_first ? inner : f.Scope(), f.runner);
+			Check(other.ok && other.upstream_ref == first.upstream_ref && other.imported == std::vector<long long>{3, 4}, order + "the first path pulls both under its own ref: " + other.error);
+			const auto again = uam::OpenSvnGitMirror(folder_first ? f.Scope() : inner, f.runner);
+			Check(again.ok && again.upstream_ref == second.upstream_ref, order + "opening it again keeps its ref: " + again.error);
+		}
+		{
+			Fixture f;
+			const auto trunk = Open(f);
+			const uam::SvnGitMirrorScope inner{f.data, f.root / "inner", f.config};
+			f.Svn({"checkout", f.url + "/trunk/src", inner.checkout.string()});
+			const auto opened = uam::OpenSvnGitMirror(inner, f.runner);
+			Check(opened.ok, "trunk/src: " + opened.error);
+			f.MirrorGit(trunk, {"update-ref", "-d", opened.upstream_ref});
+			const auto repaired = uam::OpenSvnGitMirror(inner, f.runner);
+			Check(repaired.ok && repaired.upstream_ref == opened.upstream_ref && repaired.start_commit == opened.start_commit, "a path recorded without its ref, as after a refused or stopped start, is repaired: " + repaired.error);
+			// A checkout newer than the mirror: its start ref lies beside trunk's too.
+			f.BobCommit([&]() { WriteAll(f.other / "src" / "main.c", "int main() { return 3; }\n"); }, "r3");
+			f.Svn({"update", "--", ".@"}, inner.checkout);
+			const auto newer = uam::OpenSvnGitMirror(inner, f.runner);
+			Check(newer.ok && Trimmed(f.MirrorGit(trunk, {"rev-parse", "refs/uam-svn/start/trunk%2F/%2Fsrc/r3"})) == newer.start_commit, "its start commit has a ref: " + newer.error);
+		}
+		std::cout << "PASS: MirrorHoldsPathsInsideEachOther\n";
+	}
+
 	void MirrorChatFromANewerCheckoutMustRebaseFirst()
 	{
+		namespace tools = uam::uam_control_svn_mirror;
 		Fixture f;
 		const auto mirror = Open(f); // the person's checkout, at r2
-		f.BobCommit([&]() { WriteAll(f.other / "README.txt", "r3\n"); }, "r3");
+		f.BobCommit([&]()
+		{
+			WriteAll(f.other / "README.txt", "r3\n");
+			WriteAll(f.other / "gone.txt", "gone in r4\n");
+			f.Svn({"add", "--", "gone.txt@"}, f.other, "bob");
+		}, "r3");
 		f.Svn({"update", "--", ".@"}, f.other, "bob");
 		// A chat of bob's workspace (r3): the mirror has not pulled r3, so the chat starts from a start commit of its own.
 		const fs::path repository = f.root / "newer repository";
@@ -2336,6 +2440,31 @@ namespace
 		ChatCommit(f, worktree, {{"newer.txt", "n\n"}}, "Newer work");
 		const auto state = uam::ReadSvnGitMirrorChatState({f.data, f.other, f.config}, repository, "uam/newer", f.runner);
 		Check(state.ok && state.mirror && state.rebase_required && state.commits.empty(), "no list is offered until the chat rebases: " + state.error);
+		// A plain rebase would replay the start commit, r3, as the chat's work and bring gone.txt back.
+		const std::string command = "git rebase --onto svn/trunk " + created.start_commit;
+		Check(state.rebase_command == command, "the command names the commit the chat started from: " + state.rebase_command);
+		f.BobCommit([&]() { f.Svn({"rm", "--", "gone.txt@"}, f.other, "bob"); }, "r4");
+		g_tool_runner = f.runner;
+		ChatSession chat;
+		chat.id = "newer";
+		chat.workspace_isolation_kind = uam::paths::kGitWorktreeIsolationKind;
+		chat.workspace_worktree_directory = worktree.string();
+		chat.workspace_source_directory = f.other.string();
+		chat.workspace_directory = f.other.string();
+		chat.workspace_branch_name = "uam/newer";
+		const auto preview = tools::MakeWork("svn_publish_preview", f.data, chat, nlohmann::json::object(), {}, nlohmann::json())({});
+		const auto pulled = tools::MakeWork("svn_pull", f.data, chat, nlohmann::json::object(), {}, nlohmann::json())({});
+		g_tool_runner = nullptr;
+		for (const auto* reply : {&preview, &pulled})
+			Check(reply->ok && reply->result.value("rebaseCommand", "") == command && reply->result["note"].get<std::string>().find("`" + command + "`") != std::string::npos, "the agent gets the same command: " + reply->error + reply->result.dump());
+		std::istringstream words(command.substr(std::string("git ").size()));
+		f.Git(std::vector<std::string>(std::istream_iterator<std::string>(words), {}), worktree);
+		const auto shown = uam::ReadSvnGitMirrorChatState(f.Scope(), repository, "uam/newer", f.runner);
+		Check(shown.ok && shown.commits.size() == 1 && shown.commits[0].subject == "Newer work" && !fs::exists(worktree / "gone.txt"), "only the chat's own commit is left to publish: " + shown.error);
+		uam::SvnGitPublishRequest request;
+		request.approval = {uam::SvnGitMirrorRequester::Person};
+		const auto published = uam::PublishSvnGitMirrorChat(f.Scope(), repository, "newer", "uam/newer", {shown.commits[0].commit}, "trunk", request, f.runner);
+		Check(published.ok && !SvnFiles(f, 5).contains("gone.txt") && SvnFiles(f, 5).contains("newer.txt"), "and the file deleted in SVN stays deleted: " + published.error);
 		std::cout << "PASS: MirrorChatFromANewerCheckoutMustRebaseFirst\n";
 	}
 
@@ -2474,6 +2603,18 @@ namespace
 			return uam::PublishSvnGitBranch(branch_scope, request, f.runner);
 		}
 
+		/// Whether the check behind Roll back turn knows that SVN has, or may have, the commit of chat/x.
+		bool XPublished()
+		{
+			const fs::path repository = f.root / "any chat repository";
+			if (!fs::exists(repository))
+			{
+				f.Git({"init", "-q", repository.string()});
+				f.Git({"config", "remote.svn.url", trunk.git_dir.string()}, repository);
+			}
+			return uam::SvnGitMirrorPublished({f.data}, repository, {Trimmed(f.MirrorGit(trunk, {"rev-parse", "chat/x"}))}, f.runner);
+		}
+
 		/// The commit lands in SVN and UAM stops before it records that.
 		void StopAfterTheCommit()
 		{
@@ -2528,15 +2669,18 @@ namespace
 				t.f.Svn({"commit", "-m", "Raced", "--", ".@"}, t.f.root / "x", "bob");
 				return std::nullopt;
 			};
+			Check(!t.XPublished(), "nothing of the branch is published yet");
 			Check(!t.PublishX().ok && fs::exists(t.journal), "the publish waits for a pull");
 			t.f.intercept = nullptr;
 			auto published = Publish(t.f, "chat/trunk");
 			Check(published.ok && published.published.size() == 1 && published.published[0].second == 6, "trunk publishes meanwhile: " + published.error);
+			Check(t.XPublished(), "and the branch's commit, which SVN has, still cannot be rolled back");
 			const auto refused = t.PublishX();
 			Check(!refused.ok && refused.error == "SVN has newer changes on branches/x; pull them and rebase before publishing." && t.f.Youngest() == 6, "the branch still waits for its pull: " + refused.error);
 			t.f.Svn({"delete", "-m", "Delete x", t.f.url + "/branches/x"}); // r7
 			const auto pulled = uam::PullSvnGitMirror(t.branch_scope, t.f.runner);
 			Check(pulled.ok && pulled.imported == std::vector<long long>{4, 5}, "which still finds both revisions: " + pulled.error);
+			Check(t.XPublished() && ReadAll(t.trunk.git_dir.parent_path() / "state.json").find("unpulled_publishes") == std::string::npos, "the pull's own record protects the commit from then on");
 			Check(ReadAll(t.trunk.git_dir.parent_path() / "revmap.jsonl").find("\"published_from\":\"" + Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", "chat/x"})) + "\"") != std::string::npos, "and which commit r5 came from");
 		}
 		{
@@ -2556,6 +2700,7 @@ namespace
 			Check(uam::PullSvnGitMirror(t.f.Scope(), t.f.runner).ok && fs::exists(t.journal), "trunk's pull leaves it while the branch exists");
 			t.f.Svn({"delete", "-m", "Delete x", t.f.url + "/branches/x"}); // r6
 			Check(uam::PullSvnGitMirror(t.f.Scope(), t.f.runner).ok && !fs::exists(t.journal), "and drops it once the branch is gone");
+			Check(t.XPublished(), "but not that SVN has its commit");
 			const auto pulled = uam::PullSvnGitMirror(t.branch_scope, t.f.runner);
 			Check(pulled.ok && pulled.imported == std::vector<long long>{4, 5} && pulled.warning == gone, "the branch's pull takes both revisions: " + pulled.error);
 			Check(ReadAll(t.trunk.git_dir.parent_path() / "revmap.jsonl").find("\"published_from\":\"" + Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", "chat/x"})) + "\"") != std::string::npos, "and which commit r5 came from");
@@ -2582,6 +2727,7 @@ namespace
 			};
 			const auto published = Publish(t.f, "chat/trunk");
 			Check(published.ok && published.published.size() == 1 && !fs::exists(t.journal), "trunk publishes: " + published.error);
+			Check(t.XPublished(), "and the commit SVN may have still cannot be rolled back");
 			t.f.intercept = nullptr;
 			const auto pulled = uam::PullSvnGitMirror(t.branch_scope, t.f.runner);
 			Check(pulled.ok && pulled.imported == std::vector<long long>{4} && Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", t.branch.upstream_ref})) == Trimmed(t.f.MirrorGit(t.trunk, {"rev-parse", "chat/x"})), "the branch's pull maps its commit: " + pulled.error);
@@ -2719,6 +2865,85 @@ namespace
 		Check(published.ok && published.published.size() == 2, "both commits publish: " + published.error);
 		Check(SvnProperty(f, "svn:executable", "trunk/plain@1.sh").empty() && SvnProperty(f, "team:script", "trunk/plain@1.sh") == "yes" && SvnProperty(f, "svn:executable", "trunk/tool.sh") == "*", "executable as committed, with the other auto-props");
 		std::cout << "PASS: PublishTakesTheExecutableBitFromGitNotAutoProps\n";
+	}
+
+	/// As on Windows: the mirror's checkout shows every file as executable, and Git there does not look at the disk's mode.
+	void ShowEveryFileAsExecutable(Fixture& f)
+	{
+		f.intercept = [&f](const uam::SvnGitMirrorCommand& command) -> std::optional<std::pair<bool, std::string>>
+		{
+			if (command.git || (command.args.front() != "checkout" && command.args.front() != "update")) return std::nullopt;
+			std::vector<std::string> argv{"svn"};
+			argv.insert(argv.end(), command.args.begin(), command.args.end());
+			const Run run = Execute(argv, command.directory, SvnEnv());
+			for (const auto& home : fs::directory_iterator(f.data / "svn-mirrors"))
+			{
+				f.Git({"--git-dir=" + (home.path() / "mirror.git").string(), "config", "core.fileMode", "false"});
+				for (fs::recursive_directory_iterator file(home.path() / "bridges"), end; file != end; ++file)
+				{
+					if (file->path().filename() == ".svn") file.disable_recursion_pending();
+					else if (file->is_regular_file() && !file->is_symlink()) fs::permissions(file->path(), fs::perms::all);
+				}
+			}
+			return std::pair<bool, std::string>{run.ok, run.ok ? run.out : run.err};
+		};
+	}
+
+	void MirrorTakesTheExecutableBitFromSvn()
+	{
+		Fixture f;
+		ShowEveryFileAsExecutable(f);
+		const auto mirror = Open(f);
+		const auto executables = [&](const std::string& commit)
+		{
+			std::string found;
+			for (const auto& line : Lines(f.MirrorGit(mirror, {"ls-tree", "-r", commit})))
+				if (line.starts_with("100755")) found += line.substr(line.find('\t') + 1) + ";";
+			return found;
+		};
+		Check(executables(mirror.start_commit) == "run.sh;", "only svn:executable makes a file executable: " + executables(mirror.start_commit));
+		f.BobCommit([&]() { WriteAll(f.other / "bob.txt", "bob\n"); f.Svn({"add", "--", "bob.txt@"}, f.other, "bob"); f.Svn({"propdel", "svn:executable", "--", "run.sh@"}, f.other, "bob"); f.Svn({"propset", "svn:executable", "*", "--", "README.txt@"}, f.other, "bob"); }, "Modes");
+		const auto pulled = uam::PullSvnGitMirror(f.Scope(), f.runner);
+		Check(pulled.ok && executables(pulled.upstream_ref) == "README.txt;", "and so in a pulled revision: " + pulled.error + executables(pulled.upstream_ref));
+		const fs::path chat = f.ChatWorktree(mirror, "chat/modes", pulled.upstream_ref);
+		ChatCommit(f, chat, {{"agent.txt", "new\n"}, {"src/main.c", "int main() { return 1; }\n"}}, "New and changed file");
+		f.Git({"mv", "id.txt", "renamed.txt"}, chat);
+		ChatCommit(f, chat, {}, "Renamed file");
+		const auto published = Publish(f, "chat/modes");
+		Check(published.ok && published.published.size() == 2 && Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.upstream_ref})) == Trimmed(f.Git({"rev-parse", "HEAD"}, chat)), "SVN holds what the chat committed: " + published.error);
+		Check(SvnProperty(f, "svn:executable", "trunk/renamed.txt").empty() && SvnProperty(f, "svn:executable", "trunk/agent.txt").empty(), "and nothing became executable there");
+		std::cout << "PASS: MirrorTakesTheExecutableBitFromSvn\n";
+	}
+
+	void MirrorCorrectsExecutableBitsOfAnEarlierUam()
+	{
+		Fixture f;
+		ShowEveryFileAsExecutable(f);
+		const auto mirror = Open(f);
+		// As an earlier UAM left it on Windows: every file executable, and no note that the path was checked.
+		const fs::path home = mirror.git_dir.parent_path(), index = f.root / "wrong-index";
+		std::vector<std::string> modes{"env", "GIT_INDEX_FILE=" + index.string(), "git", "--git-dir=" + mirror.git_dir.string(), "update-index", "--add"};
+		for (const auto& name : TreeFiles(f, mirror, mirror.start_commit)) modes.insert(modes.end(), {"--cacheinfo", "100755," + Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.start_commit + ":" + name})) + "," + name});
+		Check(Execute(modes, f.root, kGitEnvironment).ok, "stage the wrong modes");
+		const std::string tree = Trimmed(Execute({"env", "GIT_INDEX_FILE=" + index.string(), "git", "--git-dir=" + mirror.git_dir.string(), "write-tree"}, f.root, kGitEnvironment).out);
+		const std::string wrong = Trimmed(f.MirrorGit(mirror, {"commit-tree", tree, "-m", "r2 with wrong modes"}));
+		std::string records = ReadAll(home / "revmap.jsonl");
+		records.replace(records.rfind(mirror.start_commit), mirror.start_commit.size(), wrong);
+		WriteAll(home / "revmap.jsonl", records);
+		f.MirrorGit(mirror, {"update-ref", mirror.upstream_ref, wrong});
+		auto state = nlohmann::json::parse(ReadAll(home / "state.json"));
+		state["paths"]["trunk"].erase("modes_checked");
+		WriteAll(home / "state.json", state.dump());
+		const fs::path chat = f.ChatWorktree(mirror, "chat/before", wrong);
+		ChatCommit(f, chat, {{"agent.txt", "new\n"}, {"README.txt", "hello\nedited\n"}}, "Made before the update");
+		const auto refused = Publish(f, "chat/before");
+		Check(!refused.ok && refused.error.find("rebase it onto the pulled revisions first") != std::string::npos && f.Youngest() == 2, "nothing is written until the chat has the corrected files: " + refused.error);
+		Check(Trimmed(f.MirrorGit(mirror, {"rev-parse", mirror.upstream_ref + "~1"})) == wrong && f.MirrorGit(mirror, {"diff", mirror.start_commit, mirror.upstream_ref}).empty(), "one correcting commit on top, with SVN's modes");
+		f.Git({"rebase", "-q", mirror.upstream_ref}, chat);
+		const std::size_t lines = f.RevisionMapLines(mirror);
+		const auto published = Publish(f, "chat/before");
+		Check(published.ok && published.published.size() == 1 && f.RevisionMapLines(mirror) == lines + 1, "then the chat publishes, and the mirror is corrected only once: " + published.error);
+		std::cout << "PASS: MirrorCorrectsExecutableBitsOfAnEarlierUam\n";
 	}
 
 	void PublishCommitsOnlyWhatTheGitCommitChanged()
@@ -2918,6 +3143,7 @@ int main(int argc, char** argv)
 		    {"MirrorPullWhileChatRuns", MirrorPullWhileChatRuns},
 		    {"MirrorRepairsAStopAndRefusesARefMovedOutsideUam", MirrorRepairsAStopAndRefusesARefMovedOutsideUam},
 		    {"MirrorSecondWorkspaceStartsAtItsOwnRevision", MirrorSecondWorkspaceStartsAtItsOwnRevision},
+		    {"MirrorHoldsPathsInsideEachOther", MirrorHoldsPathsInsideEachOther},
 		    {"MirrorPullRetriesAnInterruptedUpdate", MirrorPullRetriesAnInterruptedUpdate},
 		    {"MirrorPullKeepsNonAsciiNames", MirrorPullKeepsNonAsciiNames},
 		    {"MirrorStagesBytesAsSvnHoldsThem", MirrorStagesBytesAsSvnHoldsThem},
@@ -2947,6 +3173,7 @@ int main(int argc, char** argv)
 		    {"MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown", MirrorChatWorksInItsOwnCloneAndPublishesWhatWasShown},
 		    {"AgentPublishCardListsEveryCommitAndPublishesOnlyThatList", AgentPublishCardListsEveryCommitAndPublishesOnlyThatList},
 		    {"ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched", ChatStaysOnItsSvnPathAfterTheCheckoutIsSwitched},
+		    {"PublishTellsUpperAndLowerCaseApartInIgnoredNames", PublishTellsUpperAndLowerCaseApartInIgnoredNames},
 		    {"MirrorNeverReachesThroughALinkOverADeletedFolder", MirrorNeverReachesThroughALinkOverADeletedFolder},
 		    {"MirrorStillNamesALeftOutPathAfterAFailedPull", MirrorStillNamesALeftOutPathAfterAFailedPull},
 		    {"NewChatStartsWhileSvnCannotBeReached", NewChatStartsWhileSvnCannotBeReached},
@@ -2968,6 +3195,8 @@ int main(int argc, char** argv)
 		    {"ChatPullsBeforeItRebasesAfterAnotherChatPublished", ChatPullsBeforeItRebasesAfterAnotherChatPublished},
 		    {"PublishReplacesALinkWithAFolderInTwoCommits", PublishReplacesALinkWithAFolderInTwoCommits},
 		    {"PublishTakesTheExecutableBitFromGitNotAutoProps", PublishTakesTheExecutableBitFromGitNotAutoProps},
+		    {"MirrorTakesTheExecutableBitFromSvn", MirrorTakesTheExecutableBitFromSvn},
+		    {"MirrorCorrectsExecutableBitsOfAnEarlierUam", MirrorCorrectsExecutableBitsOfAnEarlierUam},
 		    {"PublishCommitsOnlyWhatTheGitCommitChanged", PublishCommitsOnlyWhatTheGitCommitChanged},
 		    {"PublishFollowsRenamesOnlyWhereTheyReallyWent", PublishFollowsRenamesOnlyWhereTheyReallyWent},
 		    {"PublishTakesAnyNameInShortAndLongLists", PublishTakesAnyNameInShortAndLongLists},

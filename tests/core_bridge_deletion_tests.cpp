@@ -146,6 +146,9 @@ UAM_TEST(CefNetworkServiceSandboxFeatureMergesIntoEnabledFeatures)
 	UAM_ASSERT_EQ(uam::cef::AddFeatureToList("FeatureA,NetworkServiceSandbox", feature), std::string("FeatureA,NetworkServiceSandbox"));
 	UAM_ASSERT_EQ(uam::cef::AddFeatureToList("FeatureA, *NetworkServiceSandbox<Trial:x/1", feature), std::string("FeatureA, *NetworkServiceSandbox<Trial:x/1"));
 	UAM_ASSERT_EQ(uam::cef::AddFeatureToList("NetworkServiceSandboxExtra", feature), std::string("NetworkServiceSandboxExtra,NetworkServiceSandbox"));
+
+	// On Windows the browser process asks for both; the exact name matters because Chromium ignores one it does not know.
+	UAM_ASSERT_EQ(uam::cef::AddFeatureToList(feature, uam::cef::kFrameFocusFeature), std::string("NetworkServiceSandbox,BlockingFocusWithoutUserActivation"));
 }
 
 UAM_TEST(CefTrustedUiSchemeServesOnlyRealBundledResources)
@@ -749,6 +752,88 @@ UAM_TEST(RemoveOwnerPreflightsAndDeletesManagedAgentTranscripts)
 	const std::vector<ChatSession> remaining = ChatRepository::LoadLocalChats(temp.root);
 	UAM_ASSERT_EQ(remaining.size(), static_cast<std::size_t>(1));
 	UAM_ASSERT_EQ(remaining.front().id, unrelated.id);
+}
+
+UAM_TEST(RemoveOwnerDeletesFinishedAgentTranscriptsThatLeftTheChatList)
+{
+	// The run's record names the root chat; once it has expired only the link saved in the transcript does.
+	for (const bool run_record : {true, false})
+	{
+		TempDir temp("uam-remove-finished-agent-transcripts");
+		uam::AppState app;
+		app.data_root = temp.root;
+		const auto save = [&](const std::string& id, const std::string& root_id)
+		{
+			ChatSession chat;
+			chat.id = id;
+			chat.provider_id = uam::provider_ids::kCodexCli;
+			chat.created_at = "2026-10-03T00:00:00Z";
+			chat.messages.push_back({MessageRole::User, "Kept until the chat is deleted", chat.created_at});
+			if (!root_id.empty())
+			{
+				chat.agent_run_id = "run-" + id;
+				if (!run_record) { chat.managed_root_chat_id = root_id; chat.managed_root_created_at = chat.created_at; }
+				else
+				{
+					AgentRun run;
+					run.id = chat.agent_run_id;
+					run.root_chat_id = root_id;
+					run.transcript_chat_id = id;
+					run.status = "completed";
+					app.agent_runs.push_back(run);
+				}
+			}
+			UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		};
+		save("owner", "");
+		save("other", "");
+		save("owner-agent", "owner");
+		save("other-agent", "other");
+		ChatHistorySyncService().LoadSidebarChats(app);
+		UAM_ASSERT_EQ(app.chats.size(), std::size_t{2});
+		UAM_ASSERT_EQ(app.hidden_agent_chat_ownership.chats.size(), std::size_t{2});
+
+		// A transcript is no chat of its own.
+		UAM_ASSERT(!RemoveChatById(app, "owner-agent"));
+		UAM_ASSERT_EQ(ChatRepository::LoadLocalChats(temp.root).size(), std::size_t{4});
+
+		UAM_ASSERT(RemoveChatById(app, "owner"));
+		UAM_ASSERT_EQ(app.hidden_agent_chat_ownership.chats.size(), std::size_t{1});
+		UAM_ASSERT_EQ(app.hidden_agent_chat_ownership.chats.front().id, std::string("other-agent"));
+		std::unordered_set<std::string> left;
+		for (const ChatSession& chat : ChatRepository::LoadLocalChats(temp.root)) left.insert(chat.id);
+		UAM_ASSERT(left == (std::unordered_set<std::string>{"other", "other-agent"}));
+	}
+}
+
+UAM_TEST(DeletionFinishedAtTheNextStartAlsoRemovesTheSvnBaseline)
+{
+	TempDir temp("uam-deletion-recovery-svn-baseline");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	const auto baseline = [&](const std::string& id) { return temp.root / "repository-review" / (uam::hashing::Hex64(uam::hashing::Fnv1a64(id)) + ".json"); };
+	for (const char* id : {"deleted", "kept"})
+	{
+		ChatSession chat;
+		chat.id = id;
+		chat.provider_id = uam::provider_ids::kCodexCli;
+		app.chats.push_back(chat);
+		UAM_ASSERT(ChatRepository::SaveChat(temp.root, chat));
+		UAM_ASSERT(uam::io::WriteTextFile(baseline(id), R"({"kind":"svn"})"));
+		UAM_ASSERT(uam::io::WriteTextFile(baseline(id).replace_extension(".svn") / "0", "a copy of a changed file\n"));
+	}
+	uam::WorkspaceDeletionTask interrupted;
+	UAM_ASSERT(uam::PrepareChatDeletion(app, {"deleted"}, interrupted));
+	UAM_ASSERT(uam::StageWorkspaceDeletion(interrupted));
+	UAM_ASSERT(fs::exists(baseline("deleted")));
+
+	uam::AppState restarted;
+	restarted.data_root = temp.root;
+	restarted.provider_profiles = app.provider_profiles;
+	UAM_ASSERT(uam::RecoverPendingDeletionTransaction(restarted));
+	UAM_ASSERT(!fs::exists(baseline("deleted")) && !fs::exists(baseline("deleted").replace_extension(".svn")));
+	UAM_ASSERT(fs::exists(baseline("kept")) && fs::exists(baseline("kept").replace_extension(".svn") / "0"));
 }
 
 UAM_TEST(DeleteFolderPreflightsAndDeletesHiddenGoalIterationChats)

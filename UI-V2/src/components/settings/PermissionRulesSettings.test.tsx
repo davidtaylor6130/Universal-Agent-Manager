@@ -91,6 +91,16 @@ describe('PermissionRulesSettings', () => {
     expect(button('Save rule').disabled).toBe(false)
   })
 
+  it('saves a pattern with a symbol inside double quotes and refuses an open quote', async () => {
+    show()
+    await click('Add rule')
+    type('Command pattern', 'git commit -m "a')
+    expect(button('Save rule').disabled).toBe(true)
+    expect(document.body.textContent).toContain('Close every quote in the pattern.')
+    type('Command pattern', 'git commit -m "a;b"')
+    expect(button('Save rule').disabled).toBe(false)
+  })
+
   it('offers allow rules only for commands, read-only work and edits', async () => {
     show()
     await click('Add rule')

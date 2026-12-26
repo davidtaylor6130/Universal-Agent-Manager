@@ -9,6 +9,7 @@ import { parseUamPushPayload } from './push/uamPush'
 import { resetModelCatalogsForTests, resetRetainedChatFieldsForTests, sanitizeCppAppState, sanitizeCppStatePatch } from './cpp/sanitizers'
 import { preferredFamilyChat, setPreferredFamilyChat } from '../utils/branchPreferenceStorage'
 import { APP_FAILURE_EVENT, type AppFailure } from '../utils/appFailure'
+import { runningSvnSwitch } from './svnSwitches'
 import { captureContextReference, formatContextReferences } from '../utils/contextReferences'
 
 type TestWindow = Window & typeof globalThis & {
@@ -4268,6 +4269,30 @@ describe('useAppStore Gemini CLI slice', () => {
     expect(requests).toHaveLength(2)
   })
 
+  it('names a new SVN chat while its switch runs, and says it was not switched when that is stopped', async () => {
+    let refuse!: () => void
+    window.cefQuery = ({ request, onSuccess, onFailure }) => {
+      if (JSON.parse(request).action === 'switchChatBranch') refuse = () => onFailure(499, 'Canceled.')
+      else onSuccess(JSON.stringify({ chatId: 'slow-svn' }))
+    }
+    useAppStore.setState({
+      svnEnabled: true,
+      folders: [{ id: 'wc', name: 'Project', parentId: null, directory: '/srv/wc', isExpanded: true, createdAt: new Date() }],
+      providers: [{ id: 'opencode-cli', name: 'OpenCode', shortName: 'OpenCode', color: '#f97316', description: '' }],
+    })
+    const dispatchEvent = vi.fn((_event: Event) => true)
+    window.dispatchEvent = dispatchEvent
+    const onSvnSwitch = vi.fn()
+    const context = { directory: '/srv/wc', url: 'file:///repo/trunk', repository: 'file:///repo', uuid: 'u', revision: '5', parent: '^/branches', repositoryRevision: '9' }
+    const created = useAppStore.getState().addSession('SVN', 'wc', 'opencode-cli', '', '', 'chat', 'local', '', 'explicit', { svnBranch: { path: '^/branches/newest', context }, onSvnSwitch })
+    await vi.waitFor(() => expect(onSvnSwitch).toHaveBeenCalledWith('slow-svn'))
+    expect(runningSvnSwitch('slow-svn')?.revision).toBe('5')
+    refuse()
+    await expect(created).resolves.toBe(true)
+    expect(runningSvnSwitch('slow-svn')).toBeUndefined()
+    expect(dispatchEvent.mock.calls.map(([event]) => (event as CustomEvent<AppFailure>).detail?.message)).toEqual(['The new chat was created, but not switched to ^/branches/newest. Canceled.'])
+  })
+
   it('rejects a chat whose selected workspace belongs to another computer', async () => {
     const requests: Array<{ action: string }> = []
     window.cefQuery = ({ request, onSuccess }) => {
@@ -7262,6 +7287,18 @@ describe('useAppStore Gemini CLI slice', () => {
     await expect(useAppStore.getState().setMcpServers([server])).resolves.toEqual({ ok: true, error: undefined })
     expect(requests[0]).toMatchObject({ action: 'setMcpServers', payload: { servers: [server] } })
     expect(JSON.stringify(requests[0])).not.toContain('secret-value')
+
+    // UAM tidies what it saves; the saved form replaces the sent one, so the next state from UAM matches it.
+    const tidied = { ...server, workspaceDirectory: '/tmp/project', headers: [{ name: 'Authorization', environmentVariable: '', value: 'Bearer kept' }] }
+    window.cefQuery = ({ onSuccess }) => onSuccess(JSON.stringify({ servers: [tidied] }))
+    await useAppStore.getState().setMcpServers([{ ...tidied, workspaceDirectory: '/tmp/project/' }])
+    expect(useAppStore.getState().mcpServers).toEqual([tidied])
+    const pushed = makeCppState(2)
+    pushed.settings.mcpServers = [tidied]
+    useAppStore.getState().loadFromCef(pushed)
+    expect(useAppStore.getState().mcpServers[0].headers).toEqual(tidied.headers)
+    window.cefQuery = ({ onSuccess }) => onSuccess('{}')
+    await useAppStore.getState().setMcpServers([server])
 
     window.cefQuery = ({ onFailure }) => onFailure(400, 'invalid MCP configuration')
     await expect(useAppStore.getState().setMcpServers([])).resolves.toEqual({ ok: false, error: 'invalid MCP configuration' })

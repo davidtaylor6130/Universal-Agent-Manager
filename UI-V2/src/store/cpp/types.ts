@@ -102,6 +102,8 @@ export interface CreateSessionOptions extends Partial<NewChatWorktreeContext> {
   gitBaseBranch?: string
   /** SVN starting branch: the new chat's working copy is switched to `path` (from that listing) right after creation. */
   svnBranch?: { path: string; context: SvnBranchContext }
+  /** The chat exists and its switch to `svnBranch` has started, so it can be stopped. */
+  onSvnSwitch?: (chatId: string) => void
 }
 
 export interface CppChat {
@@ -1312,6 +1314,8 @@ export interface SvnMirrorState {
   commits: SvnMirrorCommit[]
   /** The branch must be rebased onto `upstream` before it can be published; `commits` is then empty. */
   rebaseRequired: boolean
+  /** The command that moves only the chat's own commits onto `upstream`; empty when no rebase is needed. */
+  rebaseCommand: string
 }
 
 export interface SvnMirrorPullResult {

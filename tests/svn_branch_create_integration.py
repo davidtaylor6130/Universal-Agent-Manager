@@ -102,3 +102,13 @@ with tempfile.TemporaryDirectory(prefix="uam-svn-create-") as temporary:
     run("update", str(working_copy) + "@")
     switched_url, _ = create("working-copy", "after-update")
     assert switched_url is not None and not (working_copy / "doomed.txt").exists(), "after updating, the deletion stays deleted on the new branch"
+
+    # Someone else adds a file and deletes it again after this working copy's revision: the copied revision never had it.
+    run("checkout", project + "/branches/after-update@", str(root / "colleague"))
+    (root / "colleague" / "brief.txt").write_text("theirs\n")
+    run("add", str(root / "colleague" / "brief.txt"))
+    run("commit", str(root / "colleague"), "-m", "their file")
+    run("delete", str(root / "colleague" / "brief.txt"))
+    run("commit", str(root / "colleague"), "-m", "their file goes")
+    switched_url, _ = create("working-copy", "after-colleague")
+    assert switched_url is not None, "a colleague's short-lived file must not refuse the branch"

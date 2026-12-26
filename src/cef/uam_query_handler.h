@@ -96,6 +96,8 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	/// SVN through Git state reads (#521), apart from updates, pulls and publishes so a panel refresh never queues behind them.
 	CefRefPtr<CefThread> m_svnMirrorStateReads;
 	CefRefPtr<CefThread> m_vcsMerges;
+	/// One thread per running SVN branch switch, by chat, so a long one holds up neither an update, another switch nor a slow-query lane.
+	std::map<std::string, CefRefPtr<CefThread>> m_branchSwitches;
 	CefRefPtr<CefThread> m_snoozeQueries;
 	CefRefPtr<CefThread> m_deletionWork;
 	CefRefPtr<CefThread> m_instructionQueries;
@@ -111,7 +113,10 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	std::unordered_map<std::string, std::shared_ptr<std::stop_source>> m_titleRequests;
 	// History, revision-diff and update requests in flight, by the caller's requestId, so cancelVcsRequest can stop their VCS client.
 	std::unordered_map<std::string, std::shared_ptr<std::stop_source>> m_vcsRequestStops;
-	// Stops SVN folder discovery and the reads before a switch at shutdown; the svn switch command itself is left to finish.
+	/// Registers `stop` under `request_id` until the returned callback is answered, so cancelVcsRequest and quitting reach it.
+	/// Null after answering `callback` itself, when the id is taken or too many requests run.
+	CefRefPtr<Callback> TrackVcsRequest(const std::string& request_id, std::shared_ptr<std::stop_source> stop, CefRefPtr<Callback> callback, std::string_view busy);
+	// Stops SVN folder discovery at shutdown; a switch has its own stop in m_vcsRequestStops.
 	std::stop_source m_svnBranchDiscoveryStop;
 	// Local working copies an update is rewriting, by request id, so no snapshot chat ports changes back into one meanwhile.
 	std::unordered_map<std::string, std::filesystem::path> m_vcsUpdateTargets;
@@ -508,7 +513,9 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void HandleGetChatWorktreeStatus(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleListChatBranches(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleSwitchChatBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
-	void ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void ContinueSwitchChatBranch(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb, std::shared_ptr<std::stop_source> stop = {});
+	/// Ends the chat's operation, reopens its folder to other chats and joins the switch's own thread.
+	void EndBranchSwitch(const std::string& chat_id);
 	/// Creates a branch chosen before the first message, then runs resume; false when none is pending.
 	bool ApplyPendingChatBranch(CefRefPtr<CefBrowser> browser, ChatSession& chat, CefRefPtr<Callback> cb, std::function<void()> resume);
 	void HandleCreateChatWorktree(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);

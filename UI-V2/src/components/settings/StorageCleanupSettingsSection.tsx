@@ -1,10 +1,11 @@
-import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from 'react'
+import { forwardRef, useEffect, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { Button, ConfirmDialog, Reveal, Switch, usePresence, FieldError } from '../ui'
 import { NumberField } from './NumberField'
 import { useAppStore } from '../../store/useAppStore'
 import { reportAppFailure, reportAppNotice } from '../../utils/appFailure'
 import { SaveButton, SettingRow, SettingsSection } from './SettingsPrimitives'
+import { useLeaveGuard } from './useLeaveGuard'
 
 export interface StorageCleanupSettingsSectionHandle { requestLeave: (next: () => void) => void }
 
@@ -14,18 +15,11 @@ export const StorageCleanupSettingsSection = forwardRef<StorageCleanupSettingsSe
   const [draft, setDraft] = useState(saved)
   const [baseline, setBaseline] = useState(saved)
   const [saving, setSaving] = useState(false)
-  const [exit, setExit] = useState<(() => void) | null>(null)
   const busy = useRef(false)
   const dirty = draft.logs !== baseline.logs || draft.cache !== baseline.cache || draft.periodic !== baseline.periodic
+  const [exit, setExit] = useLeaveGuard(ref, dirty, saving)
   const reset = (value: typeof saved) => { setDraft(value); setBaseline(value) }
   useEffect(() => { if (!saving && !dirty) reset(saved) }, [saved, saving, dirty])
-  useEffect(() => {
-    if (!dirty) return
-    const guard = (event: BeforeUnloadEvent) => { event.preventDefault(); event.returnValue = '' }
-    window.addEventListener('beforeunload', guard)
-    return () => window.removeEventListener('beforeunload', guard)
-  }, [dirty])
-  useImperativeHandle(ref, () => ({ requestLeave: (next) => { if (busy.current) return; if (dirty) setExit(() => next); else next() } }))
   const edit = (patch: Partial<typeof draft>) => { setDraft((value) => ({ ...value, ...patch })) }
   const days = (value: string, minimum: number) => /^\d+$/.test(value) && Number.isSafeInteger(Number(value)) && Number(value) >= minimum && Number(value) <= 3650
   const valid = days(draft.logs, 0) && (!draft.periodic || days(draft.cache, 1))

@@ -6731,6 +6731,8 @@ void ChatHistorySyncService::RetainHiddenAgentChatOwnership(uam::AppState& app, 
 	metadata.workspace_directory = chat.workspace_directory;
 	metadata.workspace_worktree_directory = chat.workspace_worktree_directory;
 	metadata.agent_run_id = chat.agent_run_id;
+	metadata.managed_root_chat_id = chat.managed_root_chat_id;
+	metadata.managed_root_created_at = chat.managed_root_created_at;
 	metadata.managed_followup_incarnation = chat.managed_followup_incarnation;
 	metadata.title = chat.title;
 	metadata.created_at = chat.created_at;
