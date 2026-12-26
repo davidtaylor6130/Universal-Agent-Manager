@@ -1000,7 +1000,8 @@ void UamQueryHandler::HandleGetVcsCommitStatus(CefRefPtr<CefBrowser> /*browser*/
 	const RemoteVcsQueuedWork remote_vcs = QueueRemoteVcsWork(m_app, chat->execution_host_id);
 
 #if UAM_ENABLE_VCS_ADAPTERS
-	const std::filesystem::path adapter_data_root = context_only ? std::filesystem::path{} : m_app.data_root;
+	// A phone may not use an adapter (companion/protocol.h), so it is offered none.
+	const std::filesystem::path adapter_data_root = context_only || m_dispatchingCompanion ? std::filesystem::path{} : m_app.data_root;
 	const bool adapter_remote = !uam::paths::IsControllerLocalWorkspace(*chat);
 #endif
 	RunAsyncCefQuery(SlowQueryRunner(*chat), m_asyncLifetime, cb,
