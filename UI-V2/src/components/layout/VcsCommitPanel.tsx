@@ -11,7 +11,9 @@ import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { MERGE_TRACKING_LABEL, MERGE_TRACKING_NAME, MERGE_TRACKING_PROPERTY, MERGE_TRACKING_STAT, MERGE_TRACKING_TOOLTIP, MergeTrackingMark, isSvnMergeTrackingRow } from '../shared/svnMergeTracking'
 import { RecordedChatEdits } from './RecordedChatEdits'
 import { VcsHistory } from './VcsHistory'
-import { CODEX_ENABLED } from '../../config/buildFeatures'
+import { CODEX_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
+import { firstSentence, reportAppFailure } from '../../utils/appFailure'
+import { VcsSystemStoppedError } from '../../utils/vcsSystemStopped'
 import '../shared/review.css'
 
 /** Stacked add/remove bar; width is relative to the largest change in the list. */
@@ -38,6 +40,11 @@ function emptyStatus(workspaceDirectory = ''): VcsCommitStatus {
     warning: NO_REPOSITORY_WARNING,
     error: '',
   }
+}
+
+/** A stopped external system is a failure: each line's first sentence is the message, any next step the detail. */
+function reportSystemNotices(lines: string[]) {
+  for (const line of lines) { const { message, detail } = firstSentence(line); reportAppFailure(message, detail) }
 }
 
 function statusColor(status: string) {
@@ -364,8 +371,9 @@ function OpenInAddress({ url }: { url: string }) {
 
 /** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
  * (http and https only) and the folder through the existing open-workspace route, which refuses SSH workspaces itself. */
-function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: VcsType; onError: (message: string) => void }) {
+function OpenInActions({ chatId, vcsType, systemId: adapterId = '', onSystemFailure, onError }: { chatId: string; vcsType: VcsType; systemId?: string; onSystemFailure?: (reason: unknown) => boolean; onError: (message: string) => void }) {
   const getVcsOpenIn = useAppStore((s) => s.getVcsOpenIn)
+  const openVcsSystemAction = useAppStore((s) => s.openVcsSystemAction)
   const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
   const [open, setOpen] = useState(false)
   const [actions, setActions] = useState<VcsOpenInAction[] | null>(null)
@@ -386,16 +394,18 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
     setMaxWidth(button && panel && panel.width > 0 ? Math.max(160, Math.min(420, button.right - panel.left - 8)) : 420)
     setActions(null)
     setOpen(true)
-    getVcsOpenIn(chatId, vcsType).then(
+    const reading = adapterId ? getVcsOpenIn(chatId, vcsType, adapterId) : getVcsOpenIn(chatId, vcsType)
+    reading.then(
       (read) => {
         if (latestRequestRef.current !== request) return
         placeholderFocusedRef.current = menuRef.current?.contains(document.activeElement) ?? false
         setActions(read)
       },
       (error: unknown) => {
+        const reported = onSystemFailure?.(error)
         if (latestRequestRef.current !== request) return
         setOpen(false)
-        onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
+        if (!reported) onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
       })
   }
   // The actions replace the "Reading…" row that held focus; without this the arrow keys and Escape would stop working.
@@ -408,7 +418,9 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
   const choose = (action: VcsOpenInAction) => {
     setOpen(false)
     triggerRef.current?.focus()
-    if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
+    // An external system's own file action is checked and revealed natively, never opened.
+    if (VCS_ADAPTERS_ENABLED && adapterId && action.systemActionId && action.id === 'reveal') void openVcsSystemAction(chatId, adapterId, action.systemActionId).then((result) => { if (!result.ok) onError(result.error) }, onSystemFailure)
+    else if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
     else void openSessionWorkspace(chatId).then((ok) => { if (!ok) onError('Failed to open the workspace folder.') })
   }
   return <>
@@ -439,7 +451,7 @@ function OpenInActions({ chatId, vcsType, onError }: { chatId: string; vcsType: 
           ? <MenuItem icon={<LoaderCircle size={14} aria-hidden className="animate-spin motion-reduce:animate-none" />} label="Reading the repository…" disabled />
           : actions.map((action) => (
             <MenuItem
-              key={action.id}
+              key={action.systemActionId || action.id}
               icon={action.id === 'browser' ? <Globe size={14} aria-hidden /> : <FolderOpen size={14} aria-hidden />}
               label={action.label}
               detail={action.id === 'browser' ? <OpenInAddress url={action.url} /> : action.disabledReason || undefined}
@@ -512,8 +524,25 @@ export function VcsCommitPanel() {
   const publishCancelRef = useRef<HTMLButtonElement>(null)
   const [diffSelection, setDiffSelection] = useState<{ file: VcsChangedFile; chatId: string; workspaceDirectory: string | undefined; workspaceWorktreeDirectory: string | undefined; executionHostId: string | undefined } | null>(null)
   const [reviewScope, setReviewScope] = useState<'workspace' | 'recorded' | 'history'>('workspace')
-  const [status, setStatus] = useState<VcsCommitStatus>(() => emptyStatus(session?.workspaceDirectory ?? ''))
+  const [readStatus, setStatus] = useState<VcsCommitStatus>(() => emptyStatus(session?.workspaceDirectory ?? ''))
   const [selectedVcsType, setSelectedVcsType] = useState<VcsType>('git')
+  // An external system the person chose for this chat in this folder, worktree and host; any other starts on Git or SVN again.
+  const [adapterChoice, setAdapterChoice] = useState({ key: '', id: '', name: '' })
+  const adapterChoiceRef = useRef(adapterChoice)
+  adapterChoiceRef.current = adapterChoice
+  const activeAdapter = VCS_ADAPTERS_ENABLED && adapterChoice.id && adapterChoice.key === mirrorKey ? adapterChoice : undefined
+  const adapterId = activeAdapter?.id ?? ''
+  const adapterName = activeAdapter?.name ?? ''
+  // Until the chosen system answers, the last answer is another system's: nothing in it may be shown, opened or written.
+  const switchingSystem = VCS_ADAPTERS_ENABLED && adapterId !== (readStatus.adapter?.id ?? '')
+  // An adapter that gave no answer is started again only when the person asks, so nothing re-reads it by itself.
+  const adapterUnknownRef = useRef(false)
+  adapterUnknownRef.current = Boolean(activeAdapter) && !switchingSystem && !readStatus.available
+  const adapterUnansweredRef = useRef(false)
+  adapterUnansweredRef.current = Boolean(activeAdapter) && (switchingSystem || !readStatus.available)
+  const status = useMemo(() => switchingSystem ? { ...emptyStatus(readStatus.workspaceDirectory), warning: '', adapters: readStatus.adapters } : readStatus, [readStatus, switchingSystem])
+  // Git and SVN as last detected, so the selector can switch back from an external system.
+  const [systemTypes, setSystemTypes] = useState<VcsType[]>([])
   const [selectedFiles, setSelectedFiles] = useState<string[]>([])
   const [title, setTitle] = useState('')
   const [description, setDescription] = useState('')
@@ -572,15 +601,18 @@ export function VcsCommitPanel() {
     setMirror(null)
     setMirrorAction(null)
     setPublish(null)
+    // An adapter runs only after the person chooses it for the chat and folder in front of them.
+    if (VCS_ADAPTERS_ENABLED) setAdapterChoice((choice) => choice.id ? { key: '', id: '', name: '' } : choice)
   }, [activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
 
   useEffect(() => {
-    latestStatusRequestRef.current = ''
     latestGenerateRequestRef.current += 1
-    setStatus(emptyStatus(session?.workspaceDirectory ?? ''))
+    setGenerating(false)
+    if (adapterUnknownRef.current) return
+    latestStatusRequestRef.current = ''
+    setStatus((previous) => ({ ...emptyStatus(session?.workspaceDirectory ?? ''), ...(VCS_ADAPTERS_ENABLED ? { adapters: previous.adapters } : {}) }))
     setDiffSelection(null)
     setLoading(false)
-    setGenerating(false)
   }, [gitEnabled, svnEnabled])
 
   /** Reads the chat's SVN-through-Git state. A failed read (native refuses a second read in flight, or SVN is unreachable)
@@ -600,7 +632,7 @@ export function VcsCommitPanel() {
   }, [activeSessionId, getSvnMirrorState])
 
   const vcsFollowKey = useVcsFollowKey()
-  const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false) => {
+  const refresh = useCallback(async (vcsType = selectedVcsType, includeLineStats = false, adapter = adapterId) => {
     if (!activeSessionId) {
       setStatus(emptyStatus())
       setMirror(null)
@@ -609,10 +641,13 @@ export function VcsCommitPanel() {
     // A reply for a chat the person has left calls this with that chat; the panel shows the chat they are in now.
     if (useAppStore.getState().activeSessionId !== activeSessionId) return
     void loadMirror()
-    const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
+    const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}${adapter ? `:${adapter}` : ''}`
     latestStatusRequestRef.current = requestKey
     setLoading(true)
-    const read = () => getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey, reportFailure: true })
+    const system = adapter ? { systemId: adapter } : {}
+    // An adapter gives its line counts in the one read, so they are asked for at once.
+    const lineStats = includeLineStats || Boolean(adapter)
+    const read = () => getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats: lineStats, requestId: requestKey, reportFailure: true, ...system })
     let next = await read()
     // The workspace or host changed under the read, so its answer is stale rather than a failure: read once more.
     if (next?.contextChanged && latestStatusRequestRef.current === requestKey) next = await read()
@@ -620,15 +655,21 @@ export function VcsCommitPanel() {
     setLoading(false)
     const folder = session?.workspaceDirectory ?? ''
     const effective = next ? { ...next, workspaceDirectory: next.workspaceDirectory || folder } : emptyStatus(folder)
-    setStatus(effective)
+    // A failed reply names no adapter; the chosen one stays shown, so the menu can still lead away from it.
+    setStatus((previous) => VCS_ADAPTERS_ENABLED && adapter && !effective.adapter ? { ...effective, adapters: previous.adapters, adapter: { id: adapter, name: adapterName } } : effective)
+    if (VCS_ADAPTERS_ENABLED) {
+      reportSystemNotices(effective.notices ?? [])
+      if (!adapter) setSystemTypes(effective.vcsTypes)
+    }
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
     if (effective.available && effective.activeVcsType === 'svn' && !effective.mergeInProgress) svnMergesInProgress.delete(workingCopyKey(session?.executionHostId, effective.workspaceDirectory))
     setSelectedFiles((current) => stillCommittable(current, effective))
-    if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
+    if (!lineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
       const detailed = await getVcsCommitStatus(activeSessionId, effective.activeVcsType, {
         includeLineStats: true,
         requestId: `${requestKey}:stats`,
+        ...system,
       })
       if (latestStatusRequestRef.current !== requestKey) return
       if (detailed) {
@@ -636,19 +677,40 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => stillCommittable(current, detailed))
       }
     }
-  }, [activeSessionId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
+  }, [activeSessionId, adapterId, adapterName, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
 
   // An action that outlives its chat refreshes whichever chat is shown when it ends.
   const refreshRef = useRef(refresh)
   useEffect(() => {
-    refreshRef.current = refresh
-    void refresh()
+    // The action ran on Git or SVN, so an adapter chosen since is read again only while it answers.
+    refreshRef.current = async (...options) => { if (!adapterUnansweredRef.current) await refresh(...options) }
+    if (!adapterUnknownRef.current) void refresh()
   }, [refresh])
 
+  /** An adapter that stopped during a diff, history or Open in request is told once, and its changes and revision are unknown from
+   * then on. Nothing is read again, which would start it again; a stop of a choice the person has left changes nothing here. */
+  const reportAdapterStop = useCallback((reason: unknown): boolean => {
+    if (!VCS_ADAPTERS_ENABLED || !(reason instanceof VcsSystemStoppedError)) return false
+    reportSystemNotices(reason.message.split('\n').filter(Boolean))
+    if (adapterChoiceRef.current !== adapterChoice || mirrorKeyRef.current !== adapterChoice.key) return true
+    // Its capabilities stay, so the history that shows this message is not closed.
+    setStatus((previous) => ({ ...emptyStatus(previous.workspaceDirectory), warning: '', error: reason.message, adapters: previous.adapters, adapter: previous.adapter, capabilities: previous.capabilities }))
+    return true
+  }, [adapterChoice])
+  const getAdapterFileDiff = useCallback(async (chatId: string, path: string, type: VcsType, ref?: string) => {
+    try { return await getVcsFileDiff(chatId, path, type, ref, adapterId) }
+    catch (reason) { reportAdapterStop(reason); throw reason }
+  }, [adapterId, getVcsFileDiff, reportAdapterStop])
+
   const commitMessage = [title.trim(), description.trim()].filter(Boolean).join('\n\n')
-  const systemEnabled = selectedVcsType === 'git' ? gitEnabled : svnEnabled
-  const commitDisabled = !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
-  const generateDisabled = !systemEnabled || generating || !status.available || selectedFiles.length === 0
+  // External systems are read-only in UAM: every write stays visible but greyed, with the reason.
+  const readOnlySystem = Boolean(activeAdapter) && !(status.capabilities ?? []).includes('commit')
+  const readOnlyReason = readOnlySystem ? 'This version-control system is read-only in UAM.' : undefined
+  // A stopped or turned-off adapter says nothing about the workspace, so the panel shows its changes as unknown rather than clean.
+  const changesUnknown = Boolean(activeAdapter) && !switchingSystem && !status.available
+  const systemEnabled = activeAdapter ? true : selectedVcsType === 'git' ? gitEnabled : svnEnabled
+  const commitDisabled = readOnlySystem || !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
+  const generateDisabled = readOnlySystem || !systemEnabled || generating || !status.available || selectedFiles.length === 0
   const selectedFileSet = useMemo(() => new Set(selectedFiles), [selectedFiles])
   // What a commit would refuse, such as a conflict or an external, is never selected.
   const blockedFiles = useMemo(() => commitBlocks(status), [status])
@@ -729,10 +791,10 @@ export function VcsCommitPanel() {
     setNotice('Commit created.')
     setCommitOutput(result.message || '')
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
-  const capabilities = status.available ? status.capabilities ?? [] : []
+  const capabilities = status.available || changesUnknown ? status.capabilities ?? [] : []
   // A local snapshot is a hidden Git copy: commits stay in it, while history and update read and update the SVN working copy it came from.
   const snapshot = status.localSnapshot
   const snapshotSvn = snapshot?.sourceKind === 'svn' ? snapshot : undefined
@@ -754,6 +816,8 @@ export function VcsCommitPanel() {
   const mergeAvailable = systemEnabled && !snapshot && capabilities.includes('merge')
   // A merge stays in progress after its conflicts are staged, until it is committed whole or aborted.
   const mergeInProgress = mergeAvailable && status.mergeInProgress === true
+  // Read-only systems have nothing to select for a commit.
+  const fileSelection = !mergeInProgress && !readOnlySystem && !changesUnknown
   const workingCopy = workingCopyKey(session?.executionHostId, status.workspaceDirectory)
   const svnMerge = mergeInProgress && status.activeVcsType === 'svn' ? svnMergesInProgress.get(workingCopy) : undefined
   // Back at a waiting merge, from this chat or another on the same working copy: its message is offered again, never over typed text.
@@ -819,13 +883,13 @@ export function VcsCommitPanel() {
       setNoticeLines(warnings)
     }
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(vcsType, true)
-  }, [refresh])
+    await refreshRef.current(vcsType, true)
+  }, [])
 
   useEffect(() => {
     const running = activeSessionId ? updatesInFlight.get(activeSessionId) : undefined
     if (running && activeSessionId) void followUpdate(activeSessionId, running.vcsType, running)
-    // Only on arriving at a chat; followUpdate itself changes with every refresh.
+    // Only on arriving at a chat.
   }, [activeSessionId]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const update = async () => {
@@ -856,7 +920,7 @@ export function VcsCommitPanel() {
     if (useAppStore.getState().activeSessionId !== target.chatId) return
     // A result for a dialog since replaced must not close or fill the current one, but a success still changed the list.
     if (latestResolveRequestRef.current !== request) {
-      if (result.ok) await refresh(selectedVcsType, true)
+      if (result.ok) await refreshRef.current(undefined, true)
       return
     }
     if (!result.ok) {
@@ -868,7 +932,7 @@ export function VcsCommitPanel() {
     setNotice(target.kind === 'blocked' && result.output ? result.output : `Marked ${target.path} resolved.`)
     setNoticeLines([])
     setCommitOutput(result.output)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
     // The row's resolve button is gone once the conflict is; keep the user's place on the row itself.
     if (!document.activeElement || document.activeElement === document.body) findRow(target.path)?.focus()
   }
@@ -968,7 +1032,7 @@ export function VcsCommitPanel() {
       : `Merged ${target.branch} into ${into}. Nothing was pushed.`)
     setNoticeLines(skipped.length > 0 ? skipped : result.conflicts ? result.conflictedFiles : remaining)
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   /** Commits the merge in progress whole, with the summary and description when given, else Git's own merge message. */
@@ -1006,7 +1070,7 @@ export function VcsCommitPanel() {
       `If you moved ${submodules.length === 1 ? 'it' : 'one'} yourself, commit it first.`,
     ])
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   /** The person's own Pull: no confirmation, since it never writes to SVN or touches the chat's branch. */
@@ -1026,7 +1090,7 @@ export function VcsCommitPanel() {
       : `Pulled ${revisionSpan(result.imported, ' to ')}.`)
     setNoticeLines(result.warning ? [result.warning] : [])
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
   const openPublish = () => {
@@ -1059,7 +1123,7 @@ export function VcsCommitPanel() {
         : next?.rebaseRequired ? `The branch changed. Pull from SVN, then rebase onto ${next.svnPath || 'the repository root'}.`
         : 'The branch changed and has no commits left to publish.')
       setNoticeLines([])
-      await refresh(selectedVcsType, true)
+      await refreshRef.current(undefined, true)
       return
     }
     setMirrorAction(null)
@@ -1075,12 +1139,39 @@ export function VcsCommitPanel() {
       setNotice(`Published ${commitCount(result.published.length)} to ${target.svnPath}${revisions.length > 0 ? ` (${revisionSpan(revisions, '\u2011')})` : ''}.`)
     }
     setHistoryEpoch((epoch) => epoch + 1)
-    await refresh(selectedVcsType, true)
+    await refreshRef.current(undefined, true)
   }
 
+  // Git and SVN as detected, then any registered external systems (local chats, opt-in build only).
+  const adapterOptions = VCS_ADAPTERS_ENABLED ? (status.adapters ?? []).map((choice) => ({ value: `adapter:${choice.id}`, label: choice.name })) : []
+  const shownSystemTypes = activeAdapter || switchingSystem ? systemTypes : status.vcsTypes
+  const systemOptions = [
+    // Where neither Git nor SVN is found, None stays a choice, so an adapter can always be left again.
+    ...(adapterOptions.length && shownSystemTypes.length === 0 ? [{ value: '', label: 'None' }] : []),
+    ...shownSystemTypes.map((type) => ({ value: type, label: type.toUpperCase() })),
+    ...adapterOptions,
+  ]
+  const selectedSystem = activeAdapter ? `adapter:${activeAdapter.id}` : status.available || (switchingSystem && systemTypes.includes(selectedVcsType)) ? selectedVcsType : ''
   // Nothing is known about the workspace until its first answer arrives.
-  const unread = loading && status.warning === NO_REPOSITORY_WARNING
-  const readFailed = Boolean(status.error) && !status.available
+  const unread = loading && status.warning === NO_REPOSITORY_WARNING && !status.adapters?.length
+  // A stopped adapter keeps its row, so the menu can always lead away from it.
+  const readFailed = !activeAdapter && Boolean(status.error) && !status.available
+
+  /** To or from an external system. The refresh effect re-reads status once; a second read here would start a stopped adapter twice. */
+  const switchSystem = (choice: typeof adapterChoice, vcsType: VcsType) => {
+    setAdapterChoice(choice)
+    setSelectedVcsType(vcsType)
+    // What was ticked, opened or said belongs to the system being left; the typed message stays.
+    setSelectedFiles([])
+    setNotice('')
+    setNoticeLines([])
+    setCommitOutput('')
+    setDiffSelection(null)
+    setConfirmingFolders(false)
+    if (!resolving?.busy) setResolving(null)
+    if (!merge?.busy) { latestMergeRequestRef.current += 1; setMerge(null) }
+    if (!publish?.busy) setPublish(null)
+  }
 
   return (
     <aside aria-label="Commit" className="uam-rv-panel flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderLeft: '1px solid var(--border)' }}>
@@ -1090,9 +1181,10 @@ export function VcsCommitPanel() {
           <div className="truncate text-xs" title={status.workspaceDirectory} style={{ color: 'var(--text-3)' }}>{status.workspaceDirectory.split(/[\\/]/).filter(Boolean).pop() || 'No workspace selected'}</div>
         </div>
         {openInAvailable && activeSessionId && <OpenInActions
-          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType])}
+          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, adapterId])}
           chatId={activeSessionId}
           vcsType={sourceVcsType}
+          {...(VCS_ADAPTERS_ENABLED ? { systemId: adapterId, onSystemFailure: reportAdapterStop } : {})}
           onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
         />}
         <IconButton
@@ -1120,9 +1212,10 @@ export function VcsCommitPanel() {
       </div>}
       {scope === 'history' && activeSessionId ? (
         <VcsHistory
-          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, historyEpoch])}
+          key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, adapterId, historyEpoch])}
           chatId={activeSessionId}
           vcsType={sourceVcsType}
+          {...(VCS_ADAPTERS_ENABLED ? { systemId: adapterId, onSystemFailure: reportAdapterStop } : {})}
           compareOrigin={sourceCapabilities.includes('originComparison')}
         />
       ) : CODEX_ENABLED && scope === 'recorded' ? (
@@ -1153,19 +1246,24 @@ export function VcsCommitPanel() {
             {unread ? <span aria-hidden className="uam-skeleton h-3 w-40" /> : <>
             {snapshot ? (
               <span className="rounded-sm px-1.5 py-0.5 text-xs font-semibold" title={snapshot.sourceDirectory} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>Local snapshot (Git)</span>
-            ) : status.vcsTypes.length > 1 ? (
+            ) : systemOptions.length > 1 ? (
               <MenuSelect
                 label="VCS"
-                value={selectedVcsType}
-                options={status.vcsTypes.map((type) => ({ value: type, label: type.toUpperCase() }))}
-                onChange={(type) => { void refresh(type as VcsType) }}
+                value={selectedSystem}
+                options={systemOptions}
+                onChange={(value) => {
+                  if (VCS_ADAPTERS_ENABLED && value.startsWith('adapter:')) {
+                    if (value !== selectedSystem) switchSystem({ key: mirrorKey, id: value.slice('adapter:'.length), name: adapterOptions.find((option) => option.value === value)?.label ?? '' }, 'git')
+                  } else if (adapterId) switchSystem({ key: '', id: '', name: '' }, (value || selectedVcsType) as VcsType)
+                  else if (value) void refresh(value as VcsType)
+                }}
               />
             ) : (
-              <span className="rounded-sm px-1.5 py-0.5 font-mono text-xs font-semibold" style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
+              <span className={`rounded-sm px-1.5 py-0.5 text-xs font-semibold${activeAdapter ? '' : ' font-mono'}`} style={{ background: 'var(--surface-up)', color: 'var(--text-2)' }}>{activeAdapter ? activeAdapter.name : status.available ? status.activeVcsType.toUpperCase() : 'NONE'}</span>
             )}
             <GitBranch size={13} aria-hidden style={{ color: 'var(--text-3)' }} />
             <Tooltip label={mixedRevision ? `This working copy holds items from ${shownRevision.split(':').join(' to r')}. Update brings them all to the newest revision.` : undefined}>
-              <span className="min-w-0 flex-1 truncate font-mono" style={{ color: 'var(--text)' }} tabIndex={mixedRevision ? 0 : undefined}>{shownRevision || '-'}{status.activeVcsType === 'git' && status.detachedHead ? ' (detached HEAD)' : ''}</span>
+              <span className="min-w-0 flex-1 truncate font-mono" style={{ color: 'var(--text)' }} tabIndex={mixedRevision ? 0 : undefined}>{shownRevision || (changesUnknown ? 'Unknown' : '-')}{status.activeVcsType === 'git' && status.detachedHead ? ' (detached HEAD)' : ''}</span>
             </Tooltip>
             {updateAvailable && <Button size="sm" variant="secondary" loading={updating} disabled={committing || Boolean(updateBlockedReason)} disabledReason={updateBlockedReason || undefined} leadingIcon={<ArrowDownToLine size={14} />} onClick={() => { void update() }}>
               {updating ? 'Updating…' : snapshotSvn ? 'Update SVN' : 'Update'}
@@ -1176,7 +1274,7 @@ export function VcsCommitPanel() {
               : <Button size="sm" variant="secondary" disabled={Boolean(mergeBlockedReason) || loading || Boolean(merge) || (status.activeVcsType === 'git' && !currentBranch)} disabledReason={mergeBlockedReason || undefined} leadingIcon={<GitMerge size={14} />} onClick={() => openMerge('merge')}>Merge</Button>)}
             </>}
           </div>}
-          {mirror && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
+          {mirror && !activeAdapter && <div className="mb-2 flex flex-wrap items-center gap-2 text-xs" data-svn-mirror style={{ color: 'var(--text-2)' }}>
             {/* The path keeps the row's width: the buttons move below it when both do not fit, and a long path breaks only
                 after a slash (a single overlong folder name breaks where it must). */}
             <span className="flex min-w-0 flex-[1_1_auto] items-center gap-2" data-svn-mirror-path>
@@ -1198,7 +1296,7 @@ export function VcsCommitPanel() {
             </Button>
             </span>
           </div>}
-          {mirror?.rebaseRequired && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
+          {mirror?.rebaseRequired && !activeAdapter && <p id={mirrorRebaseLineId} className="mb-2 text-xs" data-svn-mirror-rebase style={{ color: 'var(--text-3)' }}>
             Pull from SVN, then rebase onto {mirror.svnPath || 'the repository root'}: <code className="break-words font-mono" style={{ color: 'var(--text-2)' }}>{mirror.rebaseCommand}</code>
             {mirror.rebaseCommand.includes('%') && ' (Git needs the % codes)'}
           </p>}
@@ -1211,7 +1309,7 @@ export function VcsCommitPanel() {
 
         <div className="mx-3 flex shrink-0 items-center gap-2 py-2 text-xs" style={{ borderBottom: '1px solid var(--border)', color: 'var(--text-2)' }}>
           {/* A merge commit takes every tracked change, so there is nothing to select while a merge is in progress. */}
-          {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
+          {fileSelection && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
           <button
             type="button"
             role="checkbox"
@@ -1223,15 +1321,15 @@ export function VcsCommitPanel() {
           >
             {allSelected ? <CheckCircle2 size={16} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={16} aria-hidden />}
           </button>}
-          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : readFailed ? 'Changes not read' : `${countLabel(counted, 'changed ')}${externalCount > 0 ? ` · ${externalCount} external` : ''}`}</span>
+          <span className="min-w-0 flex-1 font-medium">{loading ? 'Refreshing changes' : changesUnknown ? 'Changes unknown' : readFailed ? 'Changes not read' : `${countLabel(counted, 'changed ')}${externalCount > 0 ? ` · ${externalCount} external` : ''}`}</span>
           {(loading || (!lineStatsReady && status.changedFiles.length > 0)) && <LoaderCircle size={13} role="img" aria-label="Loading VCS status" className="animate-spin motion-reduce:animate-none" />}
-          {!mergeInProgress && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
+          {fileSelection && <span style={{ color: 'var(--text-3)' }}>{selectedFiles.length} selected</span>}
         </div>
         {/* Takes the height the form leaves and scrolls on its own; in a short window it keeps a few rows and the whole panel
             scrolls instead. The bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-32 flex-1 overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : status.error ? '' : 'No changed files.'}</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread || switchingSystem ? 'Loading changes…' : changesUnknown ? 'Changes are unknown until this system answers again.' : status.error ? '' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
@@ -1278,7 +1376,7 @@ export function VcsCommitPanel() {
             )
             return (
               <div key={file.path} className="uam-rv-file group" data-selected={selected} data-blocked={reason ? '' : undefined} style={{ color: selected ? 'var(--text)' : 'var(--text-2)' }}>
-                {!mergeInProgress && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
+                {fileSelection && /* ui: raw button kept — role=checkbox icon toggle; IconButton adds uam-iconbtn chrome over uam-rv-check-btn */
                 <button
                   type="button"
                   role="checkbox"
@@ -1291,7 +1389,7 @@ export function VcsCommitPanel() {
                 >
                   {blocked ? <Ban size={15} aria-hidden /> : selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
                 </button>}
-                {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : file.blocksIncoming ? BLOCKED_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
+                {conflict ? <Tooltip label={VCS_ADAPTERS_ENABLED && activeAdapter ? `${activeAdapter.name} reports a conflict in this file. Resolve it with that system's own tools.` : status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : file.blocksIncoming ? BLOCKED_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
                 {reason && <span className="uam-rv-file__reason">{reason}</span>}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
@@ -1321,6 +1419,7 @@ export function VcsCommitPanel() {
               icon={generating ? <LoaderCircle size={16} className="animate-spin motion-reduce:animate-none" /> : <Sparkles size={16} />}
               label="Generate commit message"
               disabled={generateDisabled}
+              disabledReason={readOnlyReason}
               onClick={() => { void generateMessage() }}
             />
           </div>
@@ -1341,7 +1440,7 @@ export function VcsCommitPanel() {
             <Button variant="primary" block disabled={committing || updating || unmergedCount > 0 || skippedCount > 0 || Boolean(merge) || (status.activeVcsType === 'svn' && !title.trim())} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitMerge size={15} />} onClick={() => { if (status.activeVcsType === 'svn') openMerge('commit'); else void commitMerge() }}>
               {committing ? 'Committing…' : 'Commit merge'}
             </Button>
-          </> : <Button variant="primary" block disabled={commitDisabled} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { if (wholeFolders.length > 0) setConfirmingFolders(true); else void commit() }}>
+          </> : <Button variant="primary" block disabled={commitDisabled} disabledReason={readOnlyReason} leadingIcon={committing ? <LoaderCircle size={15} className="animate-spin motion-reduce:animate-none" /> : <GitCommitHorizontal size={15} />} onClick={() => { if (wholeFolders.length > 0) setConfirmingFolders(true); else void commit() }}>
             {committing ? 'Committing…' : commitLabel}
           </Button>}
         </div>
@@ -1351,8 +1450,8 @@ export function VcsCommitPanel() {
           chatId={diffSelection.chatId}
           file={diffSelection.file}
           vcsType={selectedVcsType}
-          comparisonRef={session?.workspaceIsolationKind === 'gitWorktree' ? session.workspaceBaseRef?.trim() || undefined : undefined}
-          getDiff={getVcsFileDiff}
+          comparisonRef={session?.workspaceIsolationKind === 'gitWorktree' && !adapterId ? session.workspaceBaseRef?.trim() || undefined : undefined}
+          getDiff={adapterId ? getAdapterFileDiff : getVcsFileDiff}
           onClose={() => setDiffSelection(null)}
         />
       )}</Presence> })()}

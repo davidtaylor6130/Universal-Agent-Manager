@@ -199,6 +199,15 @@ class IPlatformFileDialogService
 	virtual bool OpenFolderInFileManager(const std::filesystem::path& folder_path, std::string* error_out = nullptr, const std::filesystem::path& application_path = {}) const = 0;
 	virtual bool OpenFolderInEditorPreset(const std::filesystem::path& folder_path, const std::string& editor_preset_id, std::string* error_out = nullptr) const = 0;
 	virtual bool RevealPathInFileManager(const std::filesystem::path& file_path, std::string* error_out = nullptr) const = 0;
+	/// <summary>Selects an existing item in its folder and never opens anything: unlike RevealPathInFileManager, a
+	/// missing item is refused rather than answered by opening its parent folder, which could be an app bundle.
+	/// Platforms without a select-only reveal refuse.</summary>
+	virtual bool SelectPathInFileManager(const std::filesystem::path& path, std::string* error_out = nullptr) const
+	{
+		(void)path;
+		if (error_out != nullptr) *error_out = "Showing an item in the file manager is unavailable on this platform.";
+		return false;
+	}
 	virtual bool OpenFileInTextEditor(const std::filesystem::path& file_path, std::string* error_out = nullptr) const = 0;
 	/// <summary>Opens one existing file with the OS default application (a browser for .html).</summary>
 	virtual bool OpenFileWithDefaultApplication(const std::filesystem::path& file_path, std::string* error_out = nullptr) const

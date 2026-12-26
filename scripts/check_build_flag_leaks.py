@@ -40,7 +40,7 @@ FLAGS = {
     # Opt-in (off by default): signed webhook triggers for automation schedules.
     'WEBHOOKS': ('UAM_ENABLE_WEBHOOKS', [r'webhook', r'automation/hooks', r'x-uam-(?:signature|delivery|timestamp)', r'uamwh_']),
     # Opt-in (off by default), so every default build is checked for it.
-    'VCS_ADAPTERS': ('UAM_ENABLE_VCS_ADAPTERS', [r'vcs[ _-]?adapters?']),
+    'VCS_ADAPTERS': ('UAM_ENABLE_VCS_ADAPTERS', [r'vcs[ _-]?adapters?', r'adapter[ _-]?(?:action[ _-]?)?id\b']),
 }
 OPTION_TO_FLAG = {option: name for name, (option, _) in FLAGS.items()}
 FALSE_VALUES = {'0', 'OFF', 'NO', 'FALSE', 'N', 'IGNORE', 'NOTFOUND', ''}
