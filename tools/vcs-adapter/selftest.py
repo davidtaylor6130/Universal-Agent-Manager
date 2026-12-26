@@ -57,6 +57,9 @@ CASES = [
     ("nesting-65", "capability:status", "nested more than 64 levels deep"),
     ("nesting-64", None, ""),
     ("cut-off-string", "capability:status", "other than a JSON-RPC message"),
+    ("lone-surrogate", "capability:status", "JSON in UTF-8 cannot hold"),
+    ("not-a-number", "capability:status", "JSON in UTF-8 cannot hold"),
+    ("colon-in-name", None, ""),
     ("non-ascii-error", None, ""),
     ("stderr-flood", None, ""),
 ]

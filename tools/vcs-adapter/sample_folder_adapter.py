@@ -16,6 +16,7 @@ import difflib
 import stat
 import json
 import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -53,9 +54,17 @@ def find_root(path: Path) -> Path | None:
 
 def relative_path_problem(path) -> bool:
     """True unless path is a normalized repository-relative path with forward slashes."""
-    if not isinstance(path, str) or not path or "\\" in path or path.startswith("/") or "\0" in path or (len(path) > 1 and path[1] == ":"):
+    if not isinstance(path, str) or not path or "\\" in path or path.startswith("/") or "\0" in path or re.match(r"^[A-Za-z]:", path):
         return True
     return any(part in ("", ".", "..") for part in path.split("/"))
+
+
+def is_unicode(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 def is_binary(data: bytes) -> bool:
@@ -174,7 +183,10 @@ class FolderAdapter:
         if not isinstance(include_stats, bool):
             raise RpcError(INVALID_PARAMS, "includeLineStats must be true or false.")
         files = self.changes()
-        truncated = len(files) > MAX_FILES
+        # A name that is not valid UTF-8 cannot be sent, so it is left out and the list is marked as cut.
+        sendable = [f for f in files if is_unicode(f["path"])]
+        truncated = len(files) > MAX_FILES or len(sendable) < len(files)
+        files = sendable
         files = files[:MAX_FILES]
         # Keep the reply within the message limit UAM sent; a longer list is cut and marked truncated.
         while files and len(json.dumps(files)) > self.max_bytes - REPLY_MARGIN:
