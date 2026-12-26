@@ -13,6 +13,7 @@ import { RecordedChatEdits } from './RecordedChatEdits'
 import { VcsHistory } from './VcsHistory'
 import { CODEX_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
 import { firstSentence, reportAppFailure } from '../../utils/appFailure'
+import { VcsSystemStoppedError } from '../../utils/vcsSystemStopped'
 import '../shared/review.css'
 
 /** Stacked add/remove bar; width is relative to the largest change in the list. */
@@ -39,6 +40,11 @@ function emptyStatus(workspaceDirectory = ''): VcsCommitStatus {
     warning: NO_REPOSITORY_WARNING,
     error: '',
   }
+}
+
+/** A stopped external system is a failure: each line's first sentence is the message, any next step the detail. */
+function reportSystemNotices(lines: string[]) {
+  for (const line of lines) { const { message, detail } = firstSentence(line); reportAppFailure(message, detail) }
 }
 
 function statusColor(status: string) {
@@ -365,7 +371,7 @@ function OpenInAddress({ url }: { url: string }) {
 
 /** "Open in" menu: the system's actions are read when it opens. The web page goes through the page's external-link route
  * (http and https only) and the folder through the existing open-workspace route, which refuses SSH workspaces itself. */
-function OpenInActions({ chatId, vcsType, systemId: adapterId = '', onError }: { chatId: string; vcsType: VcsType; systemId?: string; onError: (message: string) => void }) {
+function OpenInActions({ chatId, vcsType, systemId: adapterId = '', onSystemFailure, onError }: { chatId: string; vcsType: VcsType; systemId?: string; onSystemFailure?: (reason: unknown) => boolean; onError: (message: string) => void }) {
   const getVcsOpenIn = useAppStore((s) => s.getVcsOpenIn)
   const openVcsSystemAction = useAppStore((s) => s.openVcsSystemAction)
   const openSessionWorkspace = useAppStore((s) => s.openSessionWorkspace)
@@ -396,9 +402,10 @@ function OpenInActions({ chatId, vcsType, systemId: adapterId = '', onError }: {
         setActions(read)
       },
       (error: unknown) => {
+        const reported = onSystemFailure?.(error)
         if (latestRequestRef.current !== request) return
         setOpen(false)
-        onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
+        if (!reported) onError(error instanceof Error && error.message ? error.message : 'Failed to read where this repository can be opened.')
       })
   }
   // The actions replace the "Reading…" row that held focus; without this the arrow keys and Escape would stop working.
@@ -412,7 +419,7 @@ function OpenInActions({ chatId, vcsType, systemId: adapterId = '', onError }: {
     setOpen(false)
     triggerRef.current?.focus()
     // An external system's own file action is checked and revealed natively, never opened.
-    if (VCS_ADAPTERS_ENABLED && adapterId && action.systemActionId && action.id === 'reveal') void openVcsSystemAction(chatId, adapterId, action.systemActionId).then((result) => { if (!result.ok) onError(result.error) })
+    if (VCS_ADAPTERS_ENABLED && adapterId && action.systemActionId && action.id === 'reveal') void openVcsSystemAction(chatId, adapterId, action.systemActionId).then((result) => { if (!result.ok) onError(result.error) }, onSystemFailure)
     else if (action.id === 'browser') window.open(action.url, '_blank', 'noopener')
     else void openSessionWorkspace(chatId).then((ok) => { if (!ok) onError('Failed to open the workspace folder.') })
   }
@@ -517,11 +524,18 @@ export function VcsCommitPanel() {
   const publishCancelRef = useRef<HTMLButtonElement>(null)
   const [diffSelection, setDiffSelection] = useState<{ file: VcsChangedFile; chatId: string; workspaceDirectory: string | undefined; workspaceWorktreeDirectory: string | undefined; executionHostId: string | undefined } | null>(null)
   const [reviewScope, setReviewScope] = useState<'workspace' | 'recorded' | 'history'>('workspace')
-  const [status, setStatus] = useState<VcsCommitStatus>(() => emptyStatus(session?.workspaceDirectory ?? ''))
+  const [readStatus, setStatus] = useState<VcsCommitStatus>(() => emptyStatus(session?.workspaceDirectory ?? ''))
   const [selectedVcsType, setSelectedVcsType] = useState<VcsType>('git')
-  // An external system the person chose for this chat; any other chat starts on Git or SVN again.
-  const [adapterChoice, setAdapterChoice] = useState<{ chatId: string; id: string }>({ chatId: '', id: '' })
-  const adapterId = VCS_ADAPTERS_ENABLED && adapterChoice.chatId === activeSessionId ? adapterChoice.id : ''
+  // An external system the person chose for this chat in this folder, worktree and host; any other starts on Git or SVN again.
+  const [adapterChoice, setAdapterChoice] = useState({ key: '', id: '', name: '' })
+  const adapterChoiceRef = useRef(adapterChoice)
+  adapterChoiceRef.current = adapterChoice
+  const activeAdapter = VCS_ADAPTERS_ENABLED && adapterChoice.id && adapterChoice.key === mirrorKey ? adapterChoice : undefined
+  const adapterId = activeAdapter?.id ?? ''
+  const adapterName = activeAdapter?.name ?? ''
+  // Until the chosen system answers, the last answer is another system's: nothing in it may be shown, opened or written.
+  const switchingSystem = VCS_ADAPTERS_ENABLED && adapterId !== (readStatus.adapter?.id ?? '')
+  const status = useMemo(() => switchingSystem ? { ...emptyStatus(readStatus.workspaceDirectory), warning: '', adapters: readStatus.adapters } : readStatus, [readStatus, switchingSystem])
   // Git and SVN as last detected, so the selector can switch back from an external system.
   const [systemTypes, setSystemTypes] = useState<VcsType[]>([])
   const [selectedFiles, setSelectedFiles] = useState<string[]>([])
@@ -583,7 +597,7 @@ export function VcsCommitPanel() {
     setMirrorAction(null)
     setPublish(null)
     // An adapter runs only after the person chooses it for the chat and folder in front of them.
-    if (VCS_ADAPTERS_ENABLED) setAdapterChoice((choice) => choice.id ? { chatId: '', id: '' } : choice)
+    if (VCS_ADAPTERS_ENABLED) setAdapterChoice((choice) => choice.id ? { key: '', id: '', name: '' } : choice)
   }, [activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
 
   useEffect(() => {
@@ -621,10 +635,13 @@ export function VcsCommitPanel() {
     // A reply for a chat the person has left calls this with that chat; the panel shows the chat they are in now.
     if (useAppStore.getState().activeSessionId !== activeSessionId) return
     void loadMirror()
-    const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}`
+    const requestKey = `${activeSessionId}:${vcsType}:${Date.now()}${adapter ? `:${adapter}` : ''}`
     latestStatusRequestRef.current = requestKey
     setLoading(true)
-    const read = () => getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats, requestId: requestKey, reportFailure: true, ...(adapter ? { systemId: adapter } : {}) })
+    const system = adapter ? { systemId: adapter } : {}
+    // An adapter gives its line counts in the one read, so they are asked for at once.
+    const lineStats = includeLineStats || Boolean(adapter)
+    const read = () => getVcsCommitStatus(activeSessionId, vcsType, { includeLineStats: lineStats, requestId: requestKey, reportFailure: true, ...system })
     let next = await read()
     // The workspace or host changed under the read, so its answer is stale rather than a failure: read once more.
     if (next?.contextChanged && latestStatusRequestRef.current === requestKey) next = await read()
@@ -633,20 +650,20 @@ export function VcsCommitPanel() {
     const folder = session?.workspaceDirectory ?? ''
     const effective = next ? { ...next, workspaceDirectory: next.workspaceDirectory || folder } : emptyStatus(folder)
     // A failed reply names no adapter; the chosen one stays shown, so the menu can still lead away from it.
-    setStatus((previous) => VCS_ADAPTERS_ENABLED && adapter && !effective.adapter ? { ...effective, adapters: previous.adapters, adapter: previous.adapters?.find((choice) => choice.id === adapter) } : effective)
+    setStatus((previous) => VCS_ADAPTERS_ENABLED && adapter && !effective.adapter ? { ...effective, adapters: previous.adapters, adapter: { id: adapter, name: adapterName } } : effective)
     if (VCS_ADAPTERS_ENABLED) {
-      // A stopped adapter is a failure: its first sentence is the message, any next step the detail.
-      for (const line of effective.notices ?? []) { const { message, detail } = firstSentence(line); reportAppFailure(message, detail) }
+      reportSystemNotices(effective.notices ?? [])
       if (!adapter) setSystemTypes(effective.vcsTypes)
     }
     setSelectedVcsType(effective.activeVcsType)
     // Committed or reverted outside UAM: what was known about that merge no longer applies.
     if (effective.available && effective.activeVcsType === 'svn' && !effective.mergeInProgress) svnMergesInProgress.delete(workingCopyKey(session?.executionHostId, effective.workspaceDirectory))
     setSelectedFiles((current) => stillCommittable(current, effective))
-    if (!includeLineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
+    if (!lineStats && effective.available && effective.changedFiles.length > 0 && !effective.lineStatsReady) {
       const detailed = await getVcsCommitStatus(activeSessionId, effective.activeVcsType, {
         includeLineStats: true,
         requestId: `${requestKey}:stats`,
+        ...system,
       })
       if (latestStatusRequestRef.current !== requestKey) return
       if (detailed) {
@@ -654,7 +671,7 @@ export function VcsCommitPanel() {
         setSelectedFiles((current) => stillCommittable(current, detailed))
       }
     }
-  }, [activeSessionId, adapterId, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
+  }, [activeSessionId, adapterId, adapterName, getVcsCommitStatus, loadMirror, selectedVcsType, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, gitEnabled, svnEnabled, vcsFollowKey])
 
   // An action that outlives its chat refreshes whichever chat is shown when it ends.
   const refreshRef = useRef(refresh)
@@ -663,13 +680,27 @@ export function VcsCommitPanel() {
     void refresh()
   }, [refresh])
 
+  /** An adapter that stopped during a diff, history or Open in request is told once, and its changes and revision are unknown from
+   * then on. Nothing is read again, which would start it again; a stop of a choice the person has left changes nothing here. */
+  const reportAdapterStop = useCallback((reason: unknown): boolean => {
+    if (!VCS_ADAPTERS_ENABLED || !(reason instanceof VcsSystemStoppedError)) return false
+    reportSystemNotices(reason.message.split('\n').filter(Boolean))
+    if (adapterChoiceRef.current !== adapterChoice || mirrorKeyRef.current !== adapterChoice.key) return true
+    // Its capabilities stay, so the history that shows this message is not closed.
+    setStatus((previous) => ({ ...emptyStatus(previous.workspaceDirectory), warning: '', error: reason.message, adapters: previous.adapters, adapter: previous.adapter, capabilities: previous.capabilities }))
+    return true
+  }, [adapterChoice])
+  const getAdapterFileDiff = useCallback(async (chatId: string, path: string, type: VcsType, ref?: string) => {
+    try { return await getVcsFileDiff(chatId, path, type, ref, adapterId) }
+    catch (reason) { reportAdapterStop(reason); throw reason }
+  }, [adapterId, getVcsFileDiff, reportAdapterStop])
+
   const commitMessage = [title.trim(), description.trim()].filter(Boolean).join('\n\n')
-  const activeAdapter = VCS_ADAPTERS_ENABLED ? status.adapter : undefined
   // External systems are read-only in UAM: every write stays visible but greyed, with the reason.
   const readOnlySystem = Boolean(activeAdapter) && !(status.capabilities ?? []).includes('commit')
   const readOnlyReason = readOnlySystem ? 'This version-control system is read-only in UAM.' : undefined
   // A stopped or turned-off adapter says nothing about the workspace, so the panel shows its changes as unknown rather than clean.
-  const changesUnknown = Boolean(activeAdapter) && !status.available
+  const changesUnknown = Boolean(activeAdapter) && !switchingSystem && !status.available
   const systemEnabled = activeAdapter ? true : selectedVcsType === 'git' ? gitEnabled : svnEnabled
   const commitDisabled = readOnlySystem || !systemEnabled || committing || updating || !status.available || selectedFiles.length === 0 || title.trim().length === 0
   const generateDisabled = readOnlySystem || !systemEnabled || generating || !status.available || selectedFiles.length === 0
@@ -756,7 +787,7 @@ export function VcsCommitPanel() {
     await refreshRef.current(undefined, true)
   }
 
-  const capabilities = status.available ? status.capabilities ?? [] : []
+  const capabilities = status.available || changesUnknown ? status.capabilities ?? [] : []
   // A local snapshot is a hidden Git copy: commits stay in it, while history and update read and update the SVN working copy it came from.
   const snapshot = status.localSnapshot
   const snapshotSvn = snapshot?.sourceKind === 'svn' ? snapshot : undefined
@@ -1106,18 +1137,34 @@ export function VcsCommitPanel() {
 
   // Git and SVN as detected, then any registered external systems (local chats, opt-in build only).
   const adapterOptions = VCS_ADAPTERS_ENABLED ? (status.adapters ?? []).map((choice) => ({ value: `adapter:${choice.id}`, label: choice.name })) : []
-  const shownSystemTypes = activeAdapter ? systemTypes : status.vcsTypes
+  const shownSystemTypes = activeAdapter || switchingSystem ? systemTypes : status.vcsTypes
   const systemOptions = [
     // Where neither Git nor SVN is found, None stays a choice, so an adapter can always be left again.
     ...(adapterOptions.length && shownSystemTypes.length === 0 ? [{ value: '', label: 'None' }] : []),
     ...shownSystemTypes.map((type) => ({ value: type, label: type.toUpperCase() })),
     ...adapterOptions,
   ]
-  const selectedSystem = activeAdapter ? `adapter:${activeAdapter.id}` : status.available ? selectedVcsType : ''
+  const selectedSystem = activeAdapter ? `adapter:${activeAdapter.id}` : status.available || (switchingSystem && systemTypes.includes(selectedVcsType)) ? selectedVcsType : ''
   // Nothing is known about the workspace until its first answer arrives.
   const unread = loading && status.warning === NO_REPOSITORY_WARNING && !status.adapters?.length
   // A stopped adapter keeps its row, so the menu can always lead away from it.
   const readFailed = !activeAdapter && Boolean(status.error) && !status.available
+
+  /** To or from an external system. The refresh effect re-reads status once; a second read here would start a stopped adapter twice. */
+  const switchSystem = (choice: typeof adapterChoice, vcsType: VcsType) => {
+    setAdapterChoice(choice)
+    setSelectedVcsType(vcsType)
+    // What was ticked, opened or said belongs to the system being left; the typed message stays.
+    setSelectedFiles([])
+    setNotice('')
+    setNoticeLines([])
+    setCommitOutput('')
+    setDiffSelection(null)
+    setConfirmingFolders(false)
+    if (!resolving?.busy) setResolving(null)
+    if (!merge?.busy) { latestMergeRequestRef.current += 1; setMerge(null) }
+    if (!publish?.busy) setPublish(null)
+  }
 
   return (
     <aside aria-label="Commit" className="uam-rv-panel flex min-h-0 flex-1 flex-col overflow-hidden" style={{ borderLeft: '1px solid var(--border)' }}>
@@ -1130,7 +1177,7 @@ export function VcsCommitPanel() {
           key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, adapterId])}
           chatId={activeSessionId}
           vcsType={sourceVcsType}
-          {...(VCS_ADAPTERS_ENABLED ? { systemId: adapterId } : {})}
+          {...(VCS_ADAPTERS_ENABLED ? { systemId: adapterId, onSystemFailure: reportAdapterStop } : {})}
           onError={(message) => { setNoticeTone('error'); setNotice(message); setNoticeLines([]) }}
         />}
         <IconButton
@@ -1161,7 +1208,7 @@ export function VcsCommitPanel() {
           key={JSON.stringify([activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId, sourceVcsType, adapterId, historyEpoch])}
           chatId={activeSessionId}
           vcsType={sourceVcsType}
-          {...(VCS_ADAPTERS_ENABLED ? { systemId: adapterId } : {})}
+          {...(VCS_ADAPTERS_ENABLED ? { systemId: adapterId, onSystemFailure: reportAdapterStop } : {})}
           compareOrigin={sourceCapabilities.includes('originComparison')}
         />
       ) : CODEX_ENABLED && scope === 'recorded' ? (
@@ -1198,10 +1245,9 @@ export function VcsCommitPanel() {
                 value={selectedSystem}
                 options={systemOptions}
                 onChange={(value) => {
-                  // Changing the choice re-reads status once through the refresh effect; a second read would start a
-                  // stopped adapter twice.
-                  if (value.startsWith('adapter:')) { setAdapterChoice({ chatId: activeSessionId ?? '', id: value.slice('adapter:'.length) }); setSelectedVcsType('git') }
-                  else if (adapterId) { setAdapterChoice({ chatId: '', id: '' }); if (value) setSelectedVcsType(value as VcsType) }
+                  if (VCS_ADAPTERS_ENABLED && value.startsWith('adapter:')) {
+                    if (value !== selectedSystem) switchSystem({ key: mirrorKey, id: value.slice('adapter:'.length), name: adapterOptions.find((option) => option.value === value)?.label ?? '' }, 'git')
+                  } else if (adapterId) switchSystem({ key: '', id: '', name: '' }, (value || selectedVcsType) as VcsType)
                   else if (value) void refresh(value as VcsType)
                 }}
               />
@@ -1276,7 +1322,7 @@ export function VcsCommitPanel() {
             scrolls instead. The bottom padding keeps the last row's focus ring inside this clip. */}
         <div className="mx-3 min-h-32 flex-1 overflow-y-auto pb-1" data-has-conflicts={unmergedCount > 0 ? '' : undefined}>
           {status.changedFiles.length === 0 ? (
-            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread ? 'Loading changes…' : changesUnknown ? 'Changes are unknown until this system answers again.' : status.error ? '' : 'No changed files.'}</div>
+            <div className="px-3 py-6 text-center text-xs" style={{ color: 'var(--text-3)' }}>{unread || switchingSystem ? 'Loading changes…' : changesUnknown ? 'Changes are unknown until this system answers again.' : status.error ? '' : 'No changed files.'}</div>
           ) : status.changedFiles.map((file) => {
             const selected = selectedFileSet.has(file.path)
             const conflict = rowConflict(status.activeVcsType, file.status)
@@ -1336,7 +1382,7 @@ export function VcsCommitPanel() {
                 >
                   {blocked ? <Ban size={15} aria-hidden /> : selected ? <CheckCircle2 size={15} aria-hidden style={{ color: 'var(--accent)' }} /> : <Circle size={15} aria-hidden style={{ color: 'var(--text-3)' }} />}
                 </button>}
-                {conflict ? <Tooltip label={status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : file.blocksIncoming ? BLOCKED_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
+                {conflict ? <Tooltip label={VCS_ADAPTERS_ENABLED && activeAdapter ? `${activeAdapter.name} reports a conflict in this file. Resolve it with that system's own tools.` : status.activeVcsType === 'git' ? GIT_CONFLICT_TOOLTIP : file.blocksIncoming ? BLOCKED_TOOLTIP : CONFLICT_TOOLTIP}>{row}</Tooltip> : row}
                 {reason && <span className="uam-rv-file__reason">{reason}</span>}
                 {conflict && resolveAvailable && activeSessionId && (
                   <ConflictActions
@@ -1397,8 +1443,8 @@ export function VcsCommitPanel() {
           chatId={diffSelection.chatId}
           file={diffSelection.file}
           vcsType={selectedVcsType}
-          comparisonRef={session?.workspaceIsolationKind === 'gitWorktree' ? session.workspaceBaseRef?.trim() || undefined : undefined}
-          getDiff={adapterId ? (chatId, path, type, ref) => getVcsFileDiff(chatId, path, type, ref, adapterId) : getVcsFileDiff}
+          comparisonRef={session?.workspaceIsolationKind === 'gitWorktree' && !adapterId ? session.workspaceBaseRef?.trim() || undefined : undefined}
+          getDiff={adapterId ? getAdapterFileDiff : getVcsFileDiff}
           onClose={() => setDiffSelection(null)}
         />
       )}</Presence> })()}

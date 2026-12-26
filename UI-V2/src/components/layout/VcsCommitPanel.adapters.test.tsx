@@ -3,6 +3,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { useAppStore } from '../../store/useAppStore'
 import type { VcsCommitStatus } from '../../store/cpp/types'
+import { VcsSystemStoppedError } from '../../utils/vcsSystemStopped'
 
 ;(globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true
 
@@ -265,5 +266,242 @@ describe('external VCS adapters in the commit panel', () => {
     gone = true
     await act(async () => useAppStore.setState({ gitEnabled: false }))
     expect(menu()).not.toBeNull()
+  })
+
+  const changed = { path: 'g.txt', status: ' M', staged: false, additions: 1, deletions: 1, binary: false }
+  type Read = (id: string, type?: string, options?: { systemId?: string; includeLineStats?: boolean }) => unknown
+  /** Git answers with `git`, the adapter with `adapter`; every read is recorded. */
+  const readsWith = (adapter: Read, git: Read = () => ({ ...gitStatus(), changedFiles: [changed] })) => {
+    const read = vi.fn(async (...args: Parameters<Read>) => args[2]?.systemId ? adapter(...args) : git(...args))
+    useAppStore.setState({ getVcsCommitStatus: read as never })
+    return read
+  }
+  const adapterReads = (read: ReturnType<typeof readsWith>) => read.mock.calls.filter((call) => call[2]?.systemId)
+  const row = (path: string) => host.querySelector<HTMLButtonElement>(`[data-vcs-row="${path}"]`)
+  const click = (element: Element | null | undefined) => act(async () => (element as HTMLElement).click())
+  const type = async (label: string, value: string) => {
+    const field = host.querySelector<HTMLInputElement | HTMLTextAreaElement>(`[aria-label="${label}"]`)!
+    await act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), 'value')!.set!.call(field, value); field.dispatchEvent(new Event('input', { bubbles: true })) })
+  }
+  const stopLine = 'The Folder adapter stopped three times and is turned off for this workspace. Turn it back on in Settings.'
+  const expectStopped = () => {
+    expect(failures.mock.calls).toEqual([['The Folder adapter stopped three times and is turned off for this workspace.', 'Turn it back on in Settings.']])
+    expect(host.textContent).toContain('Changes unknown')
+    expect(host.textContent).toContain('Unknown')
+    expect(host.textContent).not.toContain('baseline')
+    expect(row('a.txt')).toBeNull()
+    expect(menu()!.textContent).toContain('Folder')
+  }
+
+  it("keeps an adapter's open diff when the panel renders again", async () => {
+    readsWith(() => adapterStatus())
+    const getVcsFileDiff = vi.fn(async () => '@@ -1 +1 @@\n-old\n+new')
+    useAppStore.setState({ getVcsFileDiff })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    await click(row('a.txt'))
+    await type('Commit summary', 'A')
+    await type('Commit summary', 'AB')
+    expect(getVcsFileDiff).toHaveBeenCalledTimes(1)
+    expect(getVcsFileDiff).toHaveBeenCalledWith('chat-a', 'a.txt', 'git', undefined, 'adapter-1')
+  })
+
+  it("asks for an adapter's line counts in its first read and never loads Git's status over its list", async () => {
+    const read = readsWith(() => adapterStatus({ lineStatsReady: false }))
+    await act(async () => root.render(<VcsCommitPanel />))
+    const before = read.mock.calls.length
+    await chooseSystem('Folder')
+    const after = read.mock.calls.slice(before)
+    expect(after.length).toBeGreaterThan(0)
+    expect(after.every((call) => call[2]?.systemId === 'adapter-1' && call[2]?.includeLineStats === true)).toBe(true)
+    expect(row('a.txt')).not.toBeNull()
+    expect(row('g.txt')).toBeNull()
+  })
+
+  it('lets nothing of Git be used while a chosen adapter starts, and nothing of the adapter while Git is read again', async () => {
+    let answerAdapter: (status: VcsCommitStatus) => void = () => {}
+    let answerGit: ((status: VcsCommitStatus) => void) | undefined
+    let holdGit = false
+    const git = () => ({ ...gitStatus(), changedFiles: [changed], capabilities: ['status', 'diff', 'commit', 'update', 'openIn', 'history'] })
+    readsWith(() => new Promise((resolve) => { answerAdapter = resolve }), () => holdGit ? new Promise((resolve) => { answerGit = resolve }) : git())
+    const commitVcsChanges = vi.fn(async () => ({ ok: true }))
+    const generateVcsCommitMessage = vi.fn(async () => null)
+    useAppStore.setState({ commitVcsChanges: commitVcsChanges as never, generateVcsCommitMessage: generateVcsCommitMessage as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await click(host.querySelector('[aria-label="Select g.txt"]'))
+    await type('Commit summary', 'Typed summary')
+    await type('Commit description', 'Typed description')
+    expect(buttonNamed('Commit 1 file')!.getAttribute('aria-disabled')).not.toBe('true')
+
+    const expectNothingUsable = async () => {
+      for (const button of [...host.querySelectorAll('button')].filter((candidate) => candidate.textContent?.startsWith('Commit ') || candidate.getAttribute('aria-label') === 'Generate commit message')) await click(button)
+      expect(commitVcsChanges).not.toHaveBeenCalled()
+      expect(generateVcsCommitMessage).not.toHaveBeenCalled()
+      expect(host.querySelector('[data-vcs-row]')).toBeNull()
+      expect(buttonNamed('Update')).toBeUndefined()
+      expect(host.querySelector('[aria-label="Open in"]')).toBeNull()
+      expect(host.textContent).toContain('Loading changes…')
+      expect(host.textContent).not.toContain('No Git or SVN repository')
+      expect(host.querySelector<HTMLInputElement>('[aria-label="Commit summary"]')!.value).toBe('Typed summary')
+      expect(host.querySelector<HTMLTextAreaElement>('[aria-label="Commit description"]')!.value).toBe('Typed description')
+    }
+    await chooseSystem('Folder')
+    expect(menu()!.textContent).toContain('Folder')
+    expect(host.textContent).not.toContain('Changes unknown')
+    await expectNothingUsable()
+    await act(async () => answerAdapter(adapterStatus({ changedFiles: [{ ...changed }] })))
+    expect(row('g.txt')).not.toBeNull()
+
+    holdGit = true
+    await chooseSystem('GIT')
+    expect(menu()!.textContent).toContain('GIT')
+    await expectNothingUsable()
+    // A failed read ends the wait too, with its reason, and Retry works.
+    await act(async () => answerGit!(failed('Git could not be read.')))
+    expect(host.textContent).toContain('Git could not be read.')
+    expect(host.textContent).not.toContain('Loading changes…')
+    holdGit = false
+    await click(buttonNamed('Retry'))
+    expect(row('g.txt')).not.toBeNull()
+    expect(buttonNamed('Commit 0 files')).toBeTruthy()
+  })
+
+  it('closes an open merge confirmation when an adapter is chosen', async () => {
+    readsWith(() => new Promise(() => {}), () => ({ ...gitStatus(), capabilities: ['status', 'diff', 'commit', 'merge'], mergeInProgress: true }))
+    const mergeVcsBranch = vi.fn(async () => ({ ok: true }))
+    useAppStore.setState({ mergeVcsBranch: mergeVcsBranch as never })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await click(buttonNamed('Abort merge'))
+    expect(document.querySelector('[role="alertdialog"]')).not.toBeNull()
+    await chooseSystem('Folder')
+    expect(buttonNamed('Abort merge')).toBeUndefined()
+    expect(buttonNamed('Commit merge')).toBeUndefined()
+    const confirm = [...document.querySelectorAll<HTMLButtonElement>('[role="alertdialog"] button')].find((button) => button.textContent === 'Abort merge')
+    if (confirm) await click(confirm)
+    expect(mergeVcsBranch).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['folder', { workspaceDirectory: '/tmp/b' }],
+    ['worktree', { workspaceWorktreeDirectory: '/tmp/a-tree' }],
+    ['host', { executionHostId: 'ssh-1' }],
+  ])('starts no adapter in the new %s when the chat moves', async (_what, extra) => {
+    const read = readsWith(() => adapterStatus())
+    useAppStore.setState({ sessions: [chat('chat-a', { workspaceDirectory: '/tmp/a' })] })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    expect(adapterReads(read)).toHaveLength(1)
+    await act(async () => useAppStore.setState({ sessions: [chat('chat-a', { workspaceDirectory: '/tmp/a', ...extra })] }))
+    expect(adapterReads(read)).toHaveLength(1)
+    expect(row('g.txt')).not.toBeNull()
+    // Going back does not bring the choice back either.
+    await act(async () => useAppStore.setState({ sessions: [chat('chat-a', { workspaceDirectory: '/tmp/a' })] }))
+    expect(adapterReads(read)).toHaveLength(1)
+  })
+
+  it('tells once that an adapter stopped during a diff, shows its changes as unknown and reads nothing again', async () => {
+    const read = readsWith(() => adapterStatus())
+    const getVcsFileDiff = vi.fn(async () => { throw new VcsSystemStoppedError(stopLine) })
+    useAppStore.setState({ getVcsFileDiff })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    const reads = read.mock.calls.length
+    await click(row('a.txt'))
+    expectStopped()
+    expect(document.querySelector('[role="dialog"]')!.textContent).toContain(stopLine)
+    expect(getVcsFileDiff).toHaveBeenCalledTimes(1)
+    expect(read).toHaveBeenCalledTimes(reads)
+  })
+
+  it('keeps the changes when an adapter only refuses a diff', async () => {
+    readsWith(() => adapterStatus())
+    useAppStore.setState({ getVcsFileDiff: vi.fn(async () => { throw new Error('This file has no changes.') }) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    await click(row('a.txt'))
+    expect(failures).not.toHaveBeenCalled()
+    expect(row('a.txt')).not.toBeNull()
+  })
+
+  it.each(['history', 'revision diff'])('does the same for a stop during %s, whose view keeps its message', async (where) => {
+    const read = readsWith(() => adapterStatus({ capabilities: ['status', 'diff', 'history'] }))
+    const entry = { revision: '7', author: 'A', date: '2026-12-01T10:00:00Z', message: 'Change', paths: [{ action: 'M', path: 'a.txt', kind: 'file', copyFromPath: '', copyFromRevision: '' }], pathsOmitted: 0 }
+    const stop = async () => { throw new VcsSystemStoppedError(stopLine) }
+    const getVcsHistory = vi.fn(where === 'history' ? stop : async () => ({ entries: [entry], next: '', workingRevision: '', location: '', repositoryRoot: '', repositoryUuid: '' }))
+    useAppStore.setState({ getVcsHistory: getVcsHistory as never, getVcsRevisionDiff: vi.fn(stop) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    const reads = read.mock.calls.length
+    const tab = (name: string) => [...host.querySelectorAll('[role="tab"]')].find((candidate) => candidate.textContent === name)
+    await click(tab('History'))
+    if (where === 'revision diff') {
+      await click(host.querySelector('[aria-label="Revisions"] button'))
+      await click(host.querySelector('[aria-label^="Review modified a.txt"]'))
+      expect(document.querySelector('[role="dialog"]')!.textContent).toContain(stopLine)
+    } else expect(host.textContent).toContain(`History unavailable ${stopLine}`)
+    expect(getVcsHistory).toHaveBeenCalledTimes(1)
+    await click(tab('Workspace'))
+    expectStopped()
+    expect(read).toHaveBeenCalledTimes(reads)
+  })
+
+  it.each(['reading the menu', 'opening an action'])('does the same for a stop while %s of Open in', async (when) => {
+    const read = readsWith(() => adapterStatus())
+    const stop = async () => { throw new VcsSystemStoppedError(stopLine) }
+    useAppStore.setState({
+      getVcsOpenIn: when === 'reading the menu' ? stop : vi.fn(async () => [{ id: 'reveal' as const, label: 'Show folder', url: '', disabledReason: '', systemActionId: 'show-folder' }]),
+      openVcsSystemAction: stop,
+    })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    const reads = read.mock.calls.length
+    await click(host.querySelector('[aria-label="Open in"]'))
+    if (when === 'opening an action') await click(document.querySelector('[role="menu"][aria-label="Open in"] [role="menuitem"]'))
+    expectStopped()
+    expect(read).toHaveBeenCalledTimes(reads)
+  })
+
+  it.each(['the adapter', 'the chat', 'the choice before it was made again'])('leaves the panel alone when a stop arrives after leaving %s', async (left) => {
+    readsWith(() => adapterStatus())
+    let stop: (reason: Error) => void = () => {}
+    useAppStore.setState({ sessions: [chat('chat-a'), chat('chat-b')], getVcsFileDiff: vi.fn(() => new Promise<string>((_resolve, reject) => { stop = reject })) })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    await click(row('a.txt'))
+    if (left === 'the chat') await act(async () => useAppStore.setState({ activeSessionId: 'chat-b' }))
+    else await chooseSystem('GIT')
+    if (left === 'the choice before it was made again') await chooseSystem('Folder')
+    await act(async () => stop(new VcsSystemStoppedError(stopLine)))
+    expect(failures).toHaveBeenCalledTimes(1)
+    expect(host.textContent).not.toContain('Changes unknown')
+    expect(row(left === 'the choice before it was made again' ? 'a.txt' : 'g.txt')).not.toBeNull()
+  })
+
+  it("explains an adapter's conflict without Git's steps", async () => {
+    readsWith(() => adapterStatus({ changedFiles: [{ path: 'a.txt', status: 'UU', staged: false, additions: 0, deletions: 0, binary: false }] }))
+    await act(async () => root.render(<VcsCommitPanel />))
+    await chooseSystem('Folder')
+    await act(async () => row('a.txt')!.focus())
+    const tip = [...document.querySelectorAll('[role="tooltip"]')].map((element) => element.textContent).join(' ')
+    expect(tip).toContain("Folder reports a conflict in this file. Resolve it with that system's own tools.")
+    expect(tip).not.toContain('Git')
+  })
+
+  it("compares an adapter's file with its own base in a Git worktree chat, and drops what Git said before", async () => {
+    readsWith(() => adapterStatus())
+    const getVcsFileDiff = vi.fn(async () => '@@ -1 +1 @@\n-old\n+new')
+    useAppStore.setState({ getVcsFileDiff, commitVcsChanges: vi.fn(async () => ({ ok: true, message: '[main abc] S' })) as never,
+      sessions: [chat('chat-a', { workspaceIsolationKind: 'gitWorktree', workspaceBaseRef: 'origin/main' })] })
+    await act(async () => root.render(<VcsCommitPanel />))
+    await click(host.querySelector('[aria-label="Select g.txt"]'))
+    await type('Commit summary', 'S')
+    await click(buttonNamed('Commit 1 file'))
+    expect(host.textContent).toContain('Commit created.')
+    await chooseSystem('Folder')
+    expect(host.textContent).not.toContain('Commit created.')
+    expect(host.textContent).not.toContain('Command output')
+    await click(row('a.txt'))
+    expect(getVcsFileDiff).toHaveBeenCalledWith('chat-a', 'a.txt', 'git', undefined, 'adapter-1')
+    expect(document.querySelector('[role="dialog"]')!.textContent).not.toContain('Against')
   })
 })

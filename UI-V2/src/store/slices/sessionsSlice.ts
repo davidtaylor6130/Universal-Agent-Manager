@@ -22,6 +22,7 @@ import type { CEFResponse } from '../../ipc/cefBridge'
 import { startSvnSwitch } from '../svnSwitches'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED, VCS_ADAPTERS_ENABLED } from '../../config/buildFeatures'
+import { VcsSystemStoppedError, vcsRequestError } from '../../utils/vcsSystemStopped'
 import {
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
@@ -1682,7 +1683,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         })
         if (!response.ok) {
           console.error('[CEF] getVcsFileDiff failed:', response.error)
-          throw new Error(response.error || 'Failed to load this diff.')
+          throw vcsRequestError(response, 'Failed to load this diff.', systemId)
         }
         return typeof response.data?.diff === 'string' ? response.data.diff : ''
       }
@@ -1703,7 +1704,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       // A stopped request fails by design, so failures are reported by the caller instead of the console.
       const { systemId, ...historyOptions } = options ?? {}
       const response = await sendToCEF({ action: 'getVcsHistory', payload: { chatId: id, vcsType, ...historyOptions, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) } }, false)
-      if (!response.ok) throw new Error(response.error || 'Failed to load history.')
+      if (!response.ok) throw vcsRequestError(response, 'Failed to load history.', systemId)
       const page = sanitizeVcsHistoryPage(cefPayloadOrRawResponse(response))
       if (!page) throw new Error('The history reply was not understood.')
       return page
@@ -1712,7 +1713,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
     getVcsRevisionDiff: async (id: string, vcsType: VcsType, revision: string, path: string, requestId?: string, systemId?: string): Promise<string> => {
       if (!isCefContext()) return `Index: ${path}\n--- ${path}\t(revision ${Number(revision) - 1})\n+++ ${path}\t(revision ${revision})\n@@ -1 +1,2 @@\n sample\n+changed in r${revision}\n`
       const response = await sendToCEF<VcsFileDiffResponse>({ action: 'getVcsRevisionDiff', payload: { chatId: id, vcsType, revision, path, requestId, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) } }, false)
-      if (!response.ok) throw new Error(response.error || 'Failed to load this change.')
+      if (!response.ok) throw vcsRequestError(response, 'Failed to load this change.', systemId)
       return typeof response.data?.diff === 'string' ? response.data.diff : ''
     },
 
@@ -1730,7 +1731,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       // Browser preview only: a folder with no remote to open.
       if (!isCefContext()) return [{ id: 'reveal', label: 'Reveal folder', url: '', disabledReason: '' }]
       const response = await sendToCEF({ action: 'getVcsOpenIn', payload: { chatId: id, vcsType, ...(VCS_ADAPTERS_ENABLED && systemId ? { adapterId: systemId } : {}) } }, false)
-      if (!response.ok) throw new Error(response.error || 'Failed to read where this repository can be opened.')
+      if (!response.ok) throw vcsRequestError(response, 'Failed to read where this repository can be opened.', systemId)
       const data = cefPayloadOrRawResponse(response)
       const actions = isRecord(data) && Array.isArray(data.actions) ? data.actions : []
       return actions.flatMap((action): VcsOpenInAction[] => {
@@ -1748,7 +1749,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       if (!VCS_ADAPTERS_ENABLED) return { ok: false, url: '', error: 'This build cannot open that.' }
       if (!isCefContext()) return { ok: false, url: '', error: 'Only the desktop app can open this.' }
       const response = await sendToCEF({ action: 'runVcsAdapterAction', payload: { chatId: id, adapterId: systemId, actionId } }, false)
-      if (!response.ok) return { ok: false, url: '', error: response.error || 'The action could not be opened.' }
+      if (!response.ok) {
+        const failure = vcsRequestError(response, 'The action could not be opened.', systemId)
+        if (failure instanceof VcsSystemStoppedError) throw failure
+        return { ok: false, url: '', error: failure.message }
+      }
       const data = cefPayloadOrRawResponse(response)
       const url = isRecord(data) ? stringOr(data.url) : ''
       // Only a web address may reach window.open; the native side has already checked it.

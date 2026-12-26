@@ -51,7 +51,7 @@ function absoluteTime(date: string): string {
  * patch on demand. A branch or tag can also be drawn as a graph beside the path it was copied from. Requests never
  * block the interface and the one in flight is stopped on Stop, a new search, another view or leaving.
  */
-export function VcsHistory({ chatId, vcsType, systemId = '', compareOrigin = false }: { chatId: string; vcsType: VcsType; systemId?: string; compareOrigin?: boolean }) {
+export function VcsHistory({ chatId, vcsType, systemId = '', onSystemFailure, compareOrigin = false }: { chatId: string; vcsType: VcsType; systemId?: string; onSystemFailure?: (reason: unknown) => void; compareOrigin?: boolean }) {
   const getVcsHistory = useAppStore((state) => state.getVcsHistory)
   const getVcsRevisionDiff = useAppStore((state) => state.getVcsRevisionDiff)
   const getVcsOrigin = useAppStore((state) => state.getVcsOrigin)
@@ -158,12 +158,13 @@ export function VcsHistory({ chatId, vcsType, systemId = '', compareOrigin = fal
       setEntries((current) => before ? [...current, ...pageEntries] : pageEntries)
       setNext(pageNext)
     } catch (reason) {
+      onSystemFailure?.(reason)
       if (stale()) return
       setError(reason instanceof Error ? reason.message : 'Failed to load history.')
     }
     inFlight.current = ''
     setLoading(null)
-  }, [systemId, cancelVcsRequest, chatId, getVcsHistory, getVcsOrigin, vcsType])
+  }, [systemId, onSystemFailure, cancelVcsRequest, chatId, getVcsHistory, getVcsOrigin, vcsType])
 
   // A search is over the working copy's own line, so the graph gives way to the plain list while one is active.
   const view: HistoryMode = mode === 'graph' && search ? 'history' : mode
@@ -216,8 +217,9 @@ export function VcsHistory({ chatId, vcsType, systemId = '', compareOrigin = fal
     const requestId = `vcs-revision-diff:${id}:${Date.now()}:${++callSequence.current}`
     diffRequest.current = requestId
     try { return await (systemId ? getVcsRevisionDiff(id, vcsType, selected?.revision ?? '', path, requestId, systemId) : getVcsRevisionDiff(id, vcsType, selected?.revision ?? '', path, requestId)) }
+    catch (reason) { onSystemFailure?.(reason); throw reason }
     finally { if (diffRequest.current === requestId) diffRequest.current = '' }
-  }, [systemId, getVcsRevisionDiff, selected?.revision, vcsType])
+  }, [systemId, onSystemFailure, getVcsRevisionDiff, selected?.revision, vcsType])
   const closeDiff = useCallback(() => {
     // Closing the dialog stops a patch that is still being fetched.
     if (diffRequest.current) cancelVcsRequest(diffRequest.current)
