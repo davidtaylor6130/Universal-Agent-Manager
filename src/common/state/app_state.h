@@ -848,6 +848,14 @@ namespace uam
 		std::unique_ptr<std::jthread> worker;
 	};
 
+	/// <summary>What Claude's settings request in flight is for.</summary>
+	enum class ClaudeSettingsStep
+	{
+		SetUltracode,
+		CheckUltracode,
+		ReadTypedEffort,
+	};
+
 	struct AcpSessionState : public platform::StdioProcessPlatformFields
 	{
 		std::shared_ptr<ManagedInitialRuntimeOwner> managed_initial_owner;
@@ -968,6 +976,11 @@ namespace uam
 		int model_change_request_id = 0;
 		bool awaiting_model_config_options = false;
 		int prompt_request_id = 0;
+		/// Claude's settings request in flight. Nothing waits for its answer, so a CLI that refuses or ignores it cannot hold up the chat.
+		int claude_settings_request_id = 0;
+		ClaudeSettingsStep claude_settings_step = ClaudeSettingsStep::SetUltracode;
+		std::string claude_typed_effort; // The argument of the typed /effort command that is being read back.
+		nlohmann::json claude_reported_effort; // Claude's answer to it, until the chat may take it over.
 		std::string claude_quota_delivery_id;
 		bool claude_quota_usage_error = false;
 		int claude_quota_evidence_turn_serial = 0;

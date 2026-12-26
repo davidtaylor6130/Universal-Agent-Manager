@@ -149,16 +149,18 @@ namespace
 	};
 }
 
-UAM_TEST(UamControlChatCreateNeverCopiesPersistent)
+UAM_TEST(UamControlChatCreateNeverCopiesPersistentOrUltracode)
 {
 	for (const std::string effort : {"persistent", "ultra"})
 	{
 		ChatCreateFixture fixture;
+		fixture.app.chats.front().provider_option_choices["ultracode"] = "on";
 		fixture.app.chats.front().reasoning_effort = effort;
 		const nlohmann::json created = fixture.Call("create-1", {{"task", "Implement the parser."}});
 		const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
 		UAM_ASSERT(chat != nullptr);
 		UAM_ASSERT_EQ(chat->reasoning_effort, effort == "ultra" ? effort : std::string());
+		UAM_ASSERT(chat->provider_option_choices.empty());
 	}
 	// Nor does it take Persistent from Settings, which counts when the new chat uses another model or provider.
 	ChatCreateFixture fixture;

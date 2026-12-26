@@ -50,6 +50,22 @@ namespace uam::provider_chat_defaults
 		return effort == kPersistentReasoningEffort ? std::string{} : effort;
 	}
 
+	/// <summary>Claude's Ultracode switch, saved "on" or "off" beside the reasoning level. A chat that never used it saves nothing.</summary>
+	inline constexpr const char* kUltracodeOption = "ultracode";
+
+	inline bool UltracodeOn(const ProviderOptionChoices& choices)
+	{
+		const auto saved = choices.find(kUltracodeOption);
+		return saved != choices.end() && saved->second == "on";
+	}
+
+	/// <summary>The saved options such a chat takes. Ultracode starts agents of its own, so it stays with the chat it was chosen for.</summary>
+	inline ProviderOptionChoices OptionChoicesForStartedChat(ProviderOptionChoices choices)
+	{
+		choices.erase(kUltracodeOption);
+		return choices;
+	}
+
 	inline ProviderChatDefaults Normalize(ProviderChatDefaults defaults, std::string_view provider_id)
 	{
 		defaults.model_id = uam::strings::Trim(defaults.model_id);

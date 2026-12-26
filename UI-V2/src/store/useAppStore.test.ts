@@ -5245,7 +5245,7 @@ describe('useAppStore Gemini CLI slice', () => {
       })
       return requests
     }
-    const choose = async (options: { reasoningEffort?: string; serviceTier?: string }) => {
+    const choose = async (options: { reasoningEffort?: string; serviceTier?: string; ultracode?: boolean }) => {
       const reasons: string[] = []
       const changed = await useAppStore.getState().setSessionCodexOptions('chat-levels', options, (reason) => reasons.push(reason))
       return { changed, reasons, session: useAppStore.getState().sessions[0] }
@@ -5261,6 +5261,38 @@ describe('useAppStore Gemini CLI slice', () => {
       const requests = seed({ serviceTier: 'fast', serviceTierExplicit: true })
       expect(await choose({ reasoningEffort: 'low' })).toMatchObject({ changed: true, session: { reasoningEffort: 'low', serviceTier: 'fast', serviceTierExplicit: true } })
       expect(requests[0].payload).toMatchObject({ serviceTier: 'fast', serviceTierExplicit: true })
+    })
+
+    it('switches Ultracode beside the level, and keeps it when the level changes', async () => {
+      const requests = seed({ serviceTier: 'fast', serviceTierExplicit: true, providerOptionChoices: { other: 'kept' } })
+      expect(await choose({ ultracode: false })).toMatchObject({ changed: true })
+      expect(requests).toEqual([])
+      expect(await choose({ ultracode: true })).toMatchObject({ changed: true, session: { reasoningEffort: 'high', serviceTier: 'fast', providerOptionChoices: { other: 'kept', ultracode: 'on' } } })
+      expect(requests[0].payload).toEqual({ chatId: 'chat-levels', ultracode: true })
+      expect(await choose({ reasoningEffort: 'low' })).toMatchObject({ changed: true, session: { reasoningEffort: 'low', providerOptionChoices: { ultracode: 'on' } } })
+      expect(requests[1].payload).not.toHaveProperty('ultracode')
+      window.cefQuery = ({ onFailure }) => onFailure(409, 'Ultracode needs Claude Code 2.1.284 or newer.')
+      expect(await choose({ ultracode: false })).toMatchObject({ changed: false, reasons: ['Ultracode needs Claude Code 2.1.284 or newer.'], session: { providerOptionChoices: { ultracode: 'on' } } })
+    })
+
+    it('leaves a level change that is still being saved alone when Ultracode is switched', async () => {
+      seed({ serviceTier: 'fast', serviceTierExplicit: true })
+      const saved = { reasoningEffort: 'high', serviceTier: 'fast', serviceTierExplicit: true }
+      const answers: Array<() => void> = []
+      // The native side reads the requests in order and keeps what a request does not name.
+      window.cefQuery = ({ request, onSuccess }) => {
+        const { payload } = JSON.parse(request)
+        for (const key of Object.keys(saved)) if (key in payload) Object.assign(saved, { [key]: payload[key] })
+        const answer = JSON.stringify(saved)
+        answers.push(() => onSuccess(answer))
+      }
+      const level = choose({ reasoningEffort: 'max' })
+      const ultracode = choose({ ultracode: true })
+      expect(answers).toHaveLength(2)
+      answers.forEach((answer) => answer())
+      await Promise.all([level, ultracode])
+      expect(saved).toEqual({ reasoningEffort: 'max', serviceTier: 'fast', serviceTierExplicit: true })
+      expect(useAppStore.getState().sessions[0]).toMatchObject({ reasoningEffort: 'max', serviceTier: 'fast', providerOptionChoices: { ultracode: 'on' } })
     })
 
     it.each(['ultra', '--flag'])('refuses %s with a reason when the model does not offer it', async (reasoningEffort) => {

@@ -309,6 +309,62 @@ UAM_TEST(AcpDeliveryMarkerHoldsOneRequestUntilItsOwnedSaveReceipt)
 	UAM_ASSERT_EQ(session.next_request_id, allocated_next_id);
 }
 
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+UAM_TEST(ClaudeEffortReadBackNeverRefusesTheMessageBeingSent)
+{
+	PromptFixture fixture;
+	uam::AppState& app = fixture.app;
+	uam::AcpSessionState& session = *fixture.session;
+	ChatSession& chat = app.chats.front();
+	app.provider_profiles = {ProviderProfileStore::DefaultClaudeProfile()};
+	chat.provider_id = session.provider_id = "claude-cli";
+	chat.reasoning_effort = "high";
+	chat.native_session_id = session.session_id = "11111111-2222-4333-8444-555555555555";
+	session.protocol_kind = "claude-code-stream-json";
+	session.launch_model_options_captured = true;
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+	session.process_execution_host_id = chat.execution_host_id = app.settings.execution_hosts.front().id;
+	chat.messages.push_back({.role = MessageRole::User, .content = "/effort xhigh"});
+	session.turn_first_user_message_index = session.turn_user_message_index = 1;
+	session.processing = true;
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById("claude-cli");
+	const auto receive = [&](const nlohmann::json& message) { UAM_ASSERT(runtime.OnAcpHandleMessage(app, session, chat, message, nullptr)); };
+	receive({{"type", "result"}, {"subtype", "success"}, {"session_id", session.session_id}, {"result", "Done."}, {"local_command", "effort"}});
+	const int read = session.claude_settings_request_id;
+	UAM_ASSERT(read > 0 && !session.processing);
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "Sent right after the command", &error));
+	const auto send_until = [&](const auto& reached)
+	{
+		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+		while (!reached() && std::chrono::steady_clock::now() < deadline)
+		{
+			uam::FlushPendingChatSaves(app);
+			(void)uam::acp_detail::SendQueuedPromptIfReady(app, session, chat);
+			std::this_thread::yield();
+		}
+		UAM_ASSERT(reached());
+	};
+	send_until([&] { return session.pending_prompt_delivery != nullptr; });
+	// Claude answers while the prepared message only waits for its save.
+	receive({{"type", "control_response"}, {"response", {{"subtype", "success"}, {"request_id", std::to_string(read)},
+	    {"response", {{"applied", {{"effort", "xhigh"}, {"ultracode", false}}}}}}}});
+	UAM_ASSERT(!runtime.OnAcpPollNativeModelOptions(app, session, chat));
+	send_until([&] { return session.pending_prompt_delivery == nullptr; });
+	UAM_ASSERT_EQ(session.last_error, std::string());
+	UAM_ASSERT(session.processing && session.queued_prompt.empty());
+	UAM_ASSERT(!chat.messages.back().acp_prompt_not_sent);
+	UAM_ASSERT_EQ(chat.reasoning_effort, std::string("high"));
+	// Written: the reported level is saved now.
+	UAM_ASSERT(runtime.OnAcpPollNativeModelOptions(app, session, chat));
+	UAM_ASSERT(!runtime.OnAcpPollNativeModelOptions(app, session, chat));
+	UAM_ASSERT_EQ(chat.reasoning_effort, std::string("xhigh"));
+	AwaitSave(app);
+	UAM_ASSERT_EQ(ChatRepository::LoadLocalChat(app.data_root, chat.id)->reasoning_effort, std::string("xhigh"));
+	UAM_ASSERT(session.processing);
+}
+#endif
+
 UAM_TEST(AcpCanceledStagedDeliveryRetainsUnsentIntentWithoutProviderPrompt)
 {
 	PromptFixture fixture;

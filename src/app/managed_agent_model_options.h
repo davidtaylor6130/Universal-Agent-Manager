@@ -47,4 +47,13 @@ namespace uam
 		return !effort.empty() && ranges::Contains(ManagedAgentModelOptions(app, chat, chat.provider_id,
 		    strings::NonEmptyOrFallback(chat.model_id, "default")).supported_reasoning_efforts, effort);
 	}
+
+	/// <summary>Whether the checked Claude Code on this chat's computer predates Ultracode as a switch of its own; before that it
+	/// forced Extra High. An unchecked version is not refused. Every build compiles this, so its name must not carry the provider's.</summary>
+	inline bool UltracodeNeedsNewerCli(const AppState& app, const ChatSession& chat)
+	{
+		const auto* host = execution_hosts::Find(app.settings.execution_hosts, chat.execution_host_id.empty() ? "local" : chat.execution_host_id);
+		const std::string version = host ? CheckedProviderConfigurationVersion(app, chat.provider_id, *host) : std::string{};
+		return !version.empty() && !CliProviderVersionAtLeast(version, "2.1.284");
+	}
 }

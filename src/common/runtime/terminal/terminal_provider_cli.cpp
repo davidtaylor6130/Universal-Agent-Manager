@@ -311,6 +311,7 @@ std::vector<std::string> BuildProviderInteractiveArgv(const AppState& app, const
 	effective_chat.native_session_id = ResolveProviderInteractiveResumeId(app, chat, provider);
 	if (InteractiveChatHasReadCeiling(app, chat)) effective_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
 	effective_chat.launch_effort_advertised = SavedReasoningEffortAdvertised(app, chat);
+	if (UltracodeNeedsNewerCli(app, chat)) effective_chat.provider_option_choices.erase(provider_chat_defaults::kUltracodeOption);
 
 	std::vector<std::string> argv = ProviderRuntime::BuildInteractiveArgv(provider, effective_chat, app.settings);
 	// A custom agent's skills and delegates lists switch off the provider's own skill and subagent tools; a route

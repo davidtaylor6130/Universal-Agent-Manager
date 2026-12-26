@@ -80,6 +80,19 @@ UAM_TEST(PersistentIsNeverCopiedToSubagentsOrSideChats)
 	}
 }
 
+UAM_TEST(UltracodeIsNeverCopiedToSubagentsOrSideChats)
+{
+	AgentProviderFixture fixture;
+	fixture.app.chats.front().provider_option_choices = ProviderOptionChoices(std::map<std::string, std::string>{{"thinking", "high"}, {"ultracode", "on"}});
+	const ProviderOptionChoices copied(std::map<std::string, std::string>{{"thinking", "high"}});
+	const ChatSession& child = fixture.Enqueue("");
+	UAM_ASSERT_EQ(child.model_id, std::string("parent-codex-model"));
+	UAM_ASSERT(child.provider_option_choices == copied);
+	std::string side_id;
+	UAM_ASSERT(uam::CreateTemporarySideChat(fixture.app, "root", &side_id));
+	UAM_ASSERT(std::ranges::find(fixture.app.chats, side_id, &ChatSession::id)->provider_option_choices == copied);
+}
+
 UAM_TEST(AgentChildStartsWithTheMemoryLevelOfItsRootChat)
 {
 	for (const std::string& provider : {"codex-cli", "claude-cli"})

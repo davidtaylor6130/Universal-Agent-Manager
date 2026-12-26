@@ -44,7 +44,7 @@ import type { Goal } from '../../types/goal'
 import { RemoteDirectoryBrowser } from '../sidebar/RemoteDirectoryBrowser'
 import { GoalBanner } from '../shared/GoalBanner'
 import { CODEX_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, normalizeCliProviderIdAlias, fallbackProviderForId, isClaudeProvider, isCodexProvider, isOpenCodeProvider, missingCliMessage, permissionTierForProvider, providerCapabilities, providerDisabledOn, providerMetadataForId, providerShortName } from '../../utils/providerMetadata'
-import { buildProviderReasoningOptions, buildCodexSpeedOptions, CODEX_SPEED_INHERIT_ID, buildModelOptions, modelOptionFor, providerModeOptions, providerRuntimeLabel } from '../chat/modelOptions'
+import { buildProviderReasoningOptions, buildCodexSpeedOptions, CODEX_SPEED_INHERIT_ID, buildModelOptions, modelOptionFor, optionsModelId, providerModeOptions, providerRuntimeLabel } from '../chat/modelOptions'
 import { CompactingScene, RefreshingScene, SleepingScene } from '../chat/StatusScenes'
 import { buildAcpErrorCopyText, ChatAnnouncer, ChatStatusStrip, CopyTextButton, ReplyAnnouncement, statusColor, statusLabel } from '../chat/StatusHelpers'
 import { restartWithRaisedTimeout, TIMEOUT_RESTART_STEP_SECONDS, TimeoutStopNotice, type TimeoutRestartOutcome } from '../chat/TimeoutStopNotice'
@@ -2864,13 +2864,14 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     () => providerCapabilities(currentProviderId, currentProvider),
     [currentProvider, currentProviderId]
   )
+  const currentOptionsModelId = optionsModelId(currentProviderId, session.modelId ?? '', currentModel.id)
   // The commands offer what can be chosen; a saved level the model lacks shows only in the composer's menu.
-  const reasoningOptions = useMemo(() => buildProviderReasoningOptions(currentProviderId, providerAcp, currentModel.id, session.reasoningEffort ?? '').filter((option) => !option.disabled),
-    [currentModel.id, currentProviderId, providerAcp, session.reasoningEffort])
+  const reasoningOptions = useMemo(() => buildProviderReasoningOptions(currentProviderId, providerAcp, currentOptionsModelId, session.reasoningEffort ?? '').filter((option) => !option.disabled),
+    [currentOptionsModelId, currentProviderId, providerAcp, session.reasoningEffort])
   const serviceTierExplicit = session.serviceTierExplicit ?? (session.serviceTier ?? '') !== ''
   const speedOptions = useMemo(() => currentProviderCapabilities.hasServiceTier
-    ? buildCodexSpeedOptions(providerAcp, currentModel.id, session.serviceTier ?? '', currentProviderId === CODEX_CLI_PROVIDER_ID)
-    : [], [currentModel.id, currentProviderId, currentProviderCapabilities.hasServiceTier, providerAcp, session.serviceTier])
+    ? buildCodexSpeedOptions(providerAcp, currentOptionsModelId, session.serviceTier ?? '', currentProviderId === CODEX_CLI_PROVIDER_ID)
+    : [], [currentOptionsModelId, currentProviderId, currentProviderCapabilities.hasServiceTier, providerAcp, session.serviceTier])
   const currentModeId = configuredApprovalMode || session.approvalMode || providerAcp?.currentModeId || 'default'
   const providerModes = useMemo(() => providerModeOptions(currentProviderId, providerAcp, currentModeId),
     [providerAcp?.availableModes, providerAcp?.running, providerAcp?.lifecycleState, currentModeId, currentProviderId])
@@ -4835,6 +4836,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               runtimeStatusLabel={statusLabel(providerRuntime)}
               runtimeStatusColor={statusColor(providerRuntime)}
               modelId={session.smallModelMode ? activeGoal?.workerModelId || currentModelId : currentModelId}
+              pickedModelId={(session.smallModelMode && activeGoal?.workerModelId) || session.modelId || ''}
               reviewerModelId={session.smallModelMode ? activeGoal?.reviewerModelId || currentReviewerModelId : currentReviewerModelId}
               includeDefaultModel={showUnresolvedDefaultModel}
               reasoningEffort={session.reasoningEffort ?? ''}
@@ -4883,6 +4885,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               onSelectReasoning={(reasoningEffort) => {
                 void setSessionCodexOptions(session.id, { reasoningEffort })
               }}
+              onToggleUltracode={(ultracode) => void setSessionCodexOptions(session.id, { ultracode })}
               onSelectSpeed={(serviceTier) => {
                 void setSessionCodexOptions(session.id, { serviceTier: serviceTier === CODEX_SPEED_INHERIT_ID ? '' : serviceTier, serviceTierExplicit: serviceTier !== CODEX_SPEED_INHERIT_ID })
               }}

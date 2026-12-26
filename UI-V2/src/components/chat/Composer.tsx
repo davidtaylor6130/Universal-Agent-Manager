@@ -1,4 +1,4 @@
-import { COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
+import { CLAUDE_ENABLED, COMPUTER_USE_ENABLED, COPILOT_ENABLED, CUSTOM_ACP_ENABLED } from '../../config/buildFeatures'
 // ComposerToolbar: message input toolbar with model/mode pickers and
 // ComposerIcon SVG sprite. Extracted from ChatView.tsx (MO-3).
 import { KeyboardEvent as ReactKeyboardEvent, RefObject, type ReactNode, type CSSProperties, useEffect, useLayoutEffect, useId, useRef, useState } from 'react'
@@ -21,8 +21,10 @@ import {
   buildCodexSpeedOptions,
   CODEX_SPEED_INHERIT_ID,
   buildModelOptions,
+  claudeUltracodeState,
   currentReasoningOption,
   modelOptionFor,
+  optionsModelId,
 } from './modelOptions'
 import { Button, IconButton, MenuSelect, Switch, Tooltip, ViewportMenu } from '../ui'
 import { ProviderAllowanceIndicator } from './ProviderAllowanceIndicator'
@@ -204,6 +206,7 @@ export function ComposerToolbar({
   runtimeStatusLabel,
   runtimeStatusColor,
   modelId,
+  pickedModelId = modelId ?? '',
   reviewerModelId,
   includeDefaultModel,
   reasoningEffort,
@@ -235,6 +238,7 @@ export function ComposerToolbar({
   onSelectModel,
   onSelectReviewerModel,
   onSelectReasoning,
+  onToggleUltracode,
   onSelectSpeed,
   onSelectConfigOption,
   onSelectProviderMode,
@@ -279,6 +283,8 @@ export function ComposerToolbar({
   runtimeStatusLabel: string
   runtimeStatusColor: string
   modelId?: string
+  /** The model someone picked; empty while `modelId` only names the one that is running. */
+  pickedModelId?: string
   reviewerModelId?: string
   includeDefaultModel?: boolean
   reasoningEffort?: string
@@ -312,6 +318,7 @@ export function ComposerToolbar({
   onSelectModel: (modelId: string) => void
   onSelectReviewerModel: (modelId: string) => void
   onSelectReasoning: (reasoningEffort: string) => void
+  onToggleUltracode?: (on: boolean) => void
   onSelectSpeed: (serviceTier: string) => void
   onSelectConfigOption: (configId: string, value: string) => void
   onSelectProviderMode: (modeId: string) => void
@@ -338,6 +345,7 @@ export function ComposerToolbar({
   onToggleDictation: () => void
 }) {
   const goalToggleId = useId()
+  const ultracodeToggleId = useId()
   const modelVisibility = useAppStore((state) => state.providerChatDefaults[providerId])
   const caps = providerCapabilities(providerId, provider)
   const modelOptions = buildModelOptions(acp, modelId ?? '', provider, providerId, includeDefaultModel, modelVisibility)
@@ -345,12 +353,16 @@ export function ComposerToolbar({
   const reviewerModelOptions = buildModelOptions(acp, reviewerModelId ?? modelId ?? '', provider, providerId, includeDefaultModel, modelVisibility)
   const currentReviewerModel = modelOptionFor(reviewerModelOptions, reviewerModelId || modelId)
   const canonicalProviderId = normalizeCliProviderIdAlias(providerId)
-  const reasoningModelId = canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? modelId ?? '' : currentModel.id
+  const reasoningModelId = canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? modelId ?? '' : optionsModelId(providerId, pickedModelId, currentModel.id)
   const reasoningOptions = buildProviderReasoningOptions(providerId, acp, reasoningModelId, reasoningEffort ?? '')
   const hasReasoningEffort = reasoningOptions.length > 0
   const speedExplicit = serviceTierExplicit ?? (serviceTier ?? '') !== ''
-  const speedOptions = caps.hasServiceTier ? buildCodexSpeedOptions(acp, currentModel.id, serviceTier ?? '', providerId === CODEX_CLI_PROVIDER_ID) : []
+  const speedOptions = caps.hasServiceTier ? buildCodexSpeedOptions(acp, reasoningModelId, serviceTier ?? '', providerId === CODEX_CLI_PROVIDER_ID) : []
   const currentReasoning = currentReasoningOption(reasoningOptions, acp, reasoningModelId, reasoningEffort)
+  const installedVersion = useAppStore((state) => [...state.cliVersionManager.providers, ...(state.cliVersionManager.remoteProviders ?? [])]
+    .find((candidate) => candidate.providerId === canonicalProviderId && (candidate.executionHostId || 'local') === (executionHostId || 'local'))?.installedVersion ?? '')
+  const ultracode = CLAUDE_ENABLED ? claudeUltracodeState(providerId, acp, reasoningModelId, optionChoices?.ultracode, installedVersion) : undefined
+  const reasoningChip = ultracode ? { label: `${currentReasoning.label} · Ultracode`, icon: reasoningIcon('ultracode', 12) } : { label: currentReasoning.label, icon: reasoningIcon(currentReasoning.id, 12) }
   const currentSpeed = modelOptionFor(speedOptions, speedExplicit ? serviceTier : CODEX_SPEED_INHERIT_ID)
   const variantOptions = providerConfigVariantOptions(acp, providerId, optionChoices)
   const variantMenuProps = (option: AcpConfigOption) => ({
@@ -575,6 +587,15 @@ export function ComposerToolbar({
                 <MenuSelect {...reasoningMenuProps} />
               </div>
             )}
+            {ultracode !== undefined && onToggleUltracode && <ComposerToggleRow
+              id={ultracodeToggleId}
+              title="Claude plans larger tasks as workflows and runs agents in parallel, which uses more tokens"
+              icon={<Sparkles size={15} aria-hidden className="uam-cmenu__icon" style={{ color: ultracode ? 'var(--purple)' : undefined }} />}
+              label="Ultracode"
+              checked={ultracode}
+              disabled={modelDisabled}
+              onChange={() => onToggleUltracode(!ultracode)}
+            />}
             {caps.hasServiceTier && speedOptions.length > 0 && (
               <div className="uam-cmenu__setting">
                 <span>Speed</span>
@@ -715,7 +736,7 @@ export function ComposerToolbar({
         </Button></Tooltip>
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
-        {hasReasoningEffort && <ComposerChoice {...reasoningMenuProps} chipLabel={`Reasoning: ${currentReasoning.label}`} icon={reasoningIcon(currentReasoning.id, 12)} />}
+        {hasReasoningEffort && <ComposerChoice {...reasoningMenuProps} chipLabel={`Reasoning: ${reasoningChip.label}`} icon={reasoningChip.icon} triggerValue={reasoningChip} />}
         {variantOptions.map((option) => <ComposerChoice key={option.id} {...variantMenuProps(option)} icon={<Cpu size={12} aria-hidden />} />)}
         {speedExplicit && <ComposerChoice label="Speed" chipLabel={`Speed: ${currentSpeed.label}`} value={currentSpeed.id} icon={<Sparkles size={12} aria-hidden />} options={speedOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))} onChange={onSelectSpeed} disabled={modelDisabled} />}
 

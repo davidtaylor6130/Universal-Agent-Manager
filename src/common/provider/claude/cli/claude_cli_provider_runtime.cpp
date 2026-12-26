@@ -10,6 +10,7 @@
 
 #include "computer_use/computer_use_mcp_config.h"
 #include "common/config/approval_modes.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/security/command_safety.h"
 #include "common/provider/codex/codex_options.h"
 #include "common/provider/provider_ids.h"
@@ -29,6 +30,7 @@
 #include "common/utils/env_utils.h"
 #include "common/utils/io_utils.h"
 #include "app/attachment_preview_service.h"
+#include "app/managed_agent_model_options.h"
 
 #include <algorithm>
 #include <array>
@@ -58,18 +60,17 @@ namespace
 
 	/// <summary>Claude's --effort flag names five levels. Any other one, such as a level a newer CLI added, is passed only
 	/// when that CLI advertised it for this model: an unknown value is ignored there with nothing but a stderr warning.</summary>
-	void AppendClaudeEffort(std::vector<std::string>& argv, const ChatSession& chat)
+	std::string ClaudeEffortToSend(const ChatSession& chat)
 	{
 		constexpr auto flag_levels = std::to_array<std::string_view>({"low", "medium", "high", "xhigh", "max"});
 		const std::string effort = uam::codex::NormalizeReasoningEffort(chat.reasoning_effort);
-		if (chat.launch_effort_advertised || uam::ranges::Contains(flag_levels, effort))
-			uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", effort);
+		return chat.launch_effort_advertised || uam::ranges::Contains(flag_levels, effort) ? effort : std::string{};
 	}
 
 	void AppendClaudeModeArgs(std::vector<std::string>& argv, const ChatSession& chat, const AppSettings& settings)
 	{
 		uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--model", chat.model_id);
-		AppendClaudeEffort(argv, chat);
+		uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", ClaudeEffortToSend(chat));
 
 		const std::string approval_mode = uam::approval_modes::EffectiveProviderMode(chat.approval_mode, "off");
 		if (ShouldPassClaudePermissionMode(approval_mode))
@@ -79,9 +80,11 @@ namespace
 	}
 
 	/// <summary>Preserves the effective inline settings object; remote file settings cannot be merged on the desktop.</summary>
-	void AppendClaudeTerminalFastMode(std::vector<std::string>& argv, const ChatSession& chat)
+	void AppendClaudeTerminalSettings(std::vector<std::string>& argv, const ChatSession& chat)
 	{
-		if (chat.service_tier != "fast" && !chat.service_tier_explicit) return;
+		const bool speed_chosen = chat.service_tier == "fast" || chat.service_tier_explicit;
+		const auto ultracode = chat.provider_option_choices.find(uam::provider_chat_defaults::kUltracodeOption);
+		if (!speed_chosen && ultracode == chat.provider_option_choices.end()) return;
 		nlohmann::json settings = nlohmann::json::object();
 		std::optional<std::size_t> last;
 		std::size_t count = 0;
@@ -99,7 +102,8 @@ namespace
 			settings = nlohmann::json::parse(value, nullptr, false);
 			if (!settings.is_object()) return;
 		}
-		settings["fastMode"] = chat.service_tier == "fast";
+		if (speed_chosen) settings["fastMode"] = chat.service_tier == "fast";
+		if (ultracode != chat.provider_option_choices.end()) settings["ultracode"] = ultracode->second == "on"; // The level is in --effort.
 		if (last)
 		{
 			if (count == 2) argv[*last + 1] = settings.dump();
@@ -185,7 +189,7 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildInteractiveArgv(const Pr
 
 	AppendClaudeModeArgs(argv, chat, provider_settings);
 	uam::provider_runtime_internal::AppendArgs(argv, uam::provider_runtime_internal::BuildProviderFlagsArgv(provider_settings, uam::provider_runtime_internal::LaunchHasReadCeiling(chat)));
-	AppendClaudeTerminalFastMode(argv, chat);
+	AppendClaudeTerminalSettings(argv, chat);
 	return argv;
 }
 
@@ -300,7 +304,7 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildStructuredLaunchArgv(con
 	std::vector<std::string> argv = {"claude", "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio"};
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--permission-mode", ClaudeStructuredPermissionMode(chat));
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--model", chat.model_id);
-	AppendClaudeEffort(argv, chat);
+	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", ClaudeEffortToSend(chat));
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, SavedSessionWasNeverCreated(chat) ? "--session-id" : "--resume", chat.native_session_id);
 	uam::computer_use::AppendClaudeMcpLaunchArguments(argv, chat);
 	// User, project and local settings (allow rules, hooks, plugins) and unlisted MCP servers can pre-approve
@@ -326,6 +330,8 @@ bool ClaudeCliProviderRuntime::PrepareStructuredLaunch(uam::AcpSessionState&, co
 nlohmann::json ClaudeCliProviderRuntime::OnAcpBuildInitialize(uam::AcpSessionState& session, int request_id) const
 {
 	session.initialized = false;
+	session.claude_settings_request_id = 0;
+	session.claude_reported_effort = nullptr;
 	session.claude_manual_compaction_supported = false;
 	session.claude_manual_compaction_boundary_seen = false;
 	session.load_session_supported = true;
@@ -394,6 +400,27 @@ void ClaudeCliProviderRuntime::OnAcpInitializeResult(uam::AcpSessionState& sessi
 	session.agent_title = "Claude Code";
 }
 
+AcpRequestPreflight ClaudeCliProviderRuntime::OnAcpPrepareSetup(uam::AppState& app, uam::AcpSessionState& session, const ChatSession& chat,
+    const std::string&, std::string&) const
+{
+	const auto ultracode = chat.provider_option_choices.find(uam::provider_chat_defaults::kUltracodeOption);
+	if (ultracode == chat.provider_option_choices.end() || session.model_discovery_only || session.goal_internal_session || session.goal_review_turn ||
+	    uam::UltracodeNeedsNewerCli(app, chat)) return AcpRequestPreflight::Ready;
+	const uam::AcpModelState* model = uam::acp_detail::ClaudeModelState(session, uam::strings::NonEmptyOrFallback(session.goal_turn_model_id, chat.model_id));
+	// Kept for a model that can use it.
+	if (model != nullptr && !uam::ranges::Contains(model->supported_reasoning_efforts, "xhigh")) return AcpRequestPreflight::Ready;
+	nlohmann::json settings = {{"ultracode", ultracode->second == "on"}};
+	// A changed level sent on its own would switch Ultracode off, so the two always travel together.
+	if (const std::string effort = ClaudeEffortToSend(chat); !effort.empty()) settings["effortLevel"] = effort;
+	uam::acp_detail::SendClaudeSettingsRequest(session, uam::ClaudeSettingsStep::SetUltracode, {{"subtype", "apply_flag_settings"}, {"settings", std::move(settings)}});
+	return AcpRequestPreflight::Ready;
+}
+
+bool ClaudeCliProviderRuntime::OnAcpPollNativeModelOptions(uam::AppState& app, uam::AcpSessionState& session, ChatSession& chat) const
+{
+	return uam::acp_detail::SaveTypedClaudeEffort(app, session, chat);
+}
+
 nlohmann::json ClaudeCliProviderRuntime::OnAcpBuildSetupRequest(int request_id, const ChatSession& chat,
     const std::string& cwd, bool can_load, std::string& out_method) const
 {
@@ -417,12 +444,8 @@ bool ClaudeCliProviderRuntime::OnAcpHandleResult(uam::AppState& app, uam::AcpSes
 	session.session_setup_request_id = 0;
 	if (chat.service_tier == "fast")
 	{
-		const std::string selected = chat.model_id.empty() ? "default" : chat.model_id;
-		const auto advertised = std::ranges::find_if(session.available_models, [&](const uam::AcpModelState& model)
-		{
-			return model.id == selected && uam::ranges::Contains(model.additional_speed_tiers, std::string("fast"));
-		});
-		if (advertised == session.available_models.end())
+		const uam::AcpModelState* model = uam::acp_detail::ClaudeModelState(session, chat.model_id);
+		if (model == nullptr || !uam::ranges::Contains(model->additional_speed_tiers, std::string("fast")))
 		{
 			session.initialized = false;
 			session.session_ready = false;

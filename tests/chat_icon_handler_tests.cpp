@@ -2321,6 +2321,55 @@ UAM_TEST(GeminiModelChangeClearsUnsupportedEffortToDefaultAndStopsIdleRuntime)
 	UAM_ASSERT(!app.acp_sessions.front()->running);
 }
 
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+UAM_TEST(UltracodeHandlerSavesTheSwitchOnlyWhereItCanWork)
+{
+	TempDir temp("uam-ultracode-handler");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat = HandlerChat("claude-ultracode");
+	chat.provider_id = "claude-cli"; chat.model_id = "haiku"; chat.reasoning_effort = "high"; chat.service_tier = "fast"; chat.service_tier_explicit = true;
+	app.chats.push_back(chat);
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = chat.id; session->provider_id = chat.provider_id; session->lifecycle_state = "ready";
+	uam::AcpModelState haiku, opus;
+	haiku.id = "haiku"; haiku.supported_reasoning_efforts = {"high"}; haiku.additional_speed_tiers = {"fast"};
+	opus = haiku; opus.id = "opus"; opus.supported_reasoning_efforts = {"high", "xhigh"};
+	session->available_models = {haiku, opus};
+	app.acp_sessions.push_back(std::move(session));
+	auto handler_owner = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	auto& handler = *handler_owner;
+	const auto set = [&](nlohmann::json payload)
+	{
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		payload["chatId"] = chat.id;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(handler, "setChatCodexOptions", payload, callback));
+		return callback;
+	};
+	const auto saved = [&] { return ChatRepository::LoadLocalChat(temp.root, chat.id)->provider_option_choices.at("ultracode"); };
+	UAM_ASSERT_EQ(set({{"ultracode", true}})->failure_message, std::string("The selected model does not offer Ultracode. It needs a model with Extra High reasoning."));
+	app.chats.front().model_id = "opus";
+	auto& version = app.runtime_cli_versions_by_provider_id["claude-cli"];
+	version.checked = version.supported = true;
+	version.installed_version = "2.1.283";
+	version.execution_host = uam::execution_hosts::LocalHost();
+	UAM_ASSERT_EQ(set({{"ultracode", true}})->failure_message, std::string("Ultracode needs Claude Code 2.1.284 or newer."));
+	UAM_ASSERT(app.chats.front().provider_option_choices.empty());
+	version.installed_version = "2.1.284";
+	UAM_ASSERT_EQ(set({{"ultracode", true}})->successes, 1);
+	UAM_ASSERT_EQ(saved(), std::string("on"));
+	// The level and speed are not touched by the switch, nor the switch by a new level.
+	UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string("high"));
+	UAM_ASSERT_EQ(app.chats.front().service_tier, std::string("fast"));
+	UAM_ASSERT_EQ(set({{"reasoningEffort", "xhigh"}})->successes, 1);
+	UAM_ASSERT_EQ(saved(), std::string("on"));
+	UAM_ASSERT_EQ(set({{"ultracode", false}})->successes, 1);
+	UAM_ASSERT_EQ(saved(), std::string("off"));
+	UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string("xhigh"));
+}
+#endif
+
 UAM_TEST(ReasoningHandlerRefusesALevelTheModelDoesNotOffer)
 {
 	TempDir temp("uam-reasoning-handler-refusal");

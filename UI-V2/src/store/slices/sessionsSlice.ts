@@ -119,7 +119,8 @@ const initialSessions: Session[] = [
 
 let sessionCounter = 10
 
-function codexOptionsTitle(options: { reasoningEffort?: string; serviceTier?: string }) {
+function codexOptionsTitle(options: { reasoningEffort?: string; serviceTier?: string; ultracode?: boolean }) {
+  if (options.ultracode !== undefined) return 'Ultracode was not changed'
   if (options.reasoningEffort !== undefined && options.serviceTier !== undefined) return 'Reasoning and speed were not changed'
   return options.reasoningEffort !== undefined ? 'Reasoning was not changed' : 'Speed was not changed'
 }
@@ -2242,7 +2243,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return true
     },
 
-    setSessionCodexOptions: async (id: string, options: { reasoningEffort?: string; serviceTier?: string; serviceTierExplicit?: boolean }, onFailure?: (reason: string) => void): Promise<boolean> => {
+    setSessionCodexOptions: async (id: string, options: { reasoningEffort?: string; serviceTier?: string; serviceTierExplicit?: boolean; ultracode?: boolean }, onFailure?: (reason: string) => void): Promise<boolean> => {
       const previousSession = get().sessions.find((s) => s.id === id)
 	  if (!previousSession) {
         return false
@@ -2271,25 +2272,31 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 	  const normalizedServiceTier = options.serviceTier === undefined ? previousSession.serviceTier ?? '' : hasServiceTier ? normalizeCodexServiceTier(options.serviceTier) : ''
 	  const requestedServiceTier = runtimeModel && normalizedServiceTier && !supportedServiceTiers.includes(normalizedServiceTier) ? '' : normalizedServiceTier
 	  const requestedServiceTierExplicit = hasServiceTier && (options.serviceTierExplicit ?? (options.serviceTier === undefined ? previousSession.serviceTierExplicit ?? normalizedServiceTier !== '' : true))
-      if ((previousSession.reasoningEffort ?? '') === requestedReasoningEffort && (previousSession.serviceTier ?? '') === requestedServiceTier && (previousSession.serviceTierExplicit ?? (previousSession.serviceTier ?? '') !== '') === requestedServiceTierExplicit) {
+      if ((previousSession.reasoningEffort ?? '') === requestedReasoningEffort && (previousSession.serviceTier ?? '') === requestedServiceTier && (previousSession.serviceTierExplicit ?? (previousSession.serviceTier ?? '') !== '') === requestedServiceTierExplicit &&
+		(options.ultracode === undefined || options.ultracode === (previousSession.providerOptionChoices?.ultracode === 'on'))) {
         return true
       }
 
+      const withUltracode = (session: Session): Session => options.ultracode === undefined ? session
+        : { ...session, providerOptionChoices: { ...session.providerOptionChoices, ultracode: options.ultracode ? 'on' : 'off' } }
       const applyOptions = () => {
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit, updatedAt: new Date() } : s
+            s.id === id ? { ...withUltracode(s), reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit, updatedAt: new Date() } : s
           ),
         }))
       }
 
       if (isCefContext()) {
+        const ultracodeOnly = options.ultracode !== undefined && options.reasoningEffort === undefined && options.serviceTier === undefined && options.serviceTierExplicit === undefined
         const requestKey = `setSessionCodexOptions:${id}`
         const requestId = createRequestId('setSessionCodexOptions')
         rememberPendingRequest(requestKey, requestId)
         const response = await sendToCEF<{ reasoningEffort?: string; serviceTier?: string; serviceTierExplicit?: boolean }>({
           action: 'setChatCodexOptions',
-          payload: { chatId: id, reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit },
+          // The switch alone keeps the saved level and speed, which an earlier change may still be setting.
+          payload: ultracodeOnly ? { chatId: id, ultracode: options.ultracode }
+            : { chatId: id, reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit, ...(options.ultracode === undefined ? {} : { ultracode: options.ultracode }) },
           requestId,
         })
 
@@ -2300,7 +2307,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 			const canonicalServiceTierExplicit = typeof response.data?.serviceTierExplicit === 'boolean' ? response.data.serviceTierExplicit : requestedServiceTierExplicit
 			set((state) => ({
 			  sessions: state.sessions.map((session) => session.id === id
-				? { ...session, reasoningEffort: canonicalReasoningEffort, serviceTier: canonicalServiceTier, serviceTierExplicit: canonicalServiceTierExplicit }
+				? { ...withUltracode(session), reasoningEffort: canonicalReasoningEffort, serviceTier: canonicalServiceTier, serviceTierExplicit: canonicalServiceTierExplicit }
 				: session),
 			}))
             clearPendingRequest(requestKey, response.requestId)

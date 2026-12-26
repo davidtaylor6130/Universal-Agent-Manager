@@ -1628,7 +1628,7 @@ std::optional<ChatSession> uam::BuildTemporarySideChatCandidate(AppState& app, c
 	side.approval_mode = parent->approval_mode;
 	side.command_safety_tier = parent->command_safety_tier;
 	side.reasoning_effort = uam::provider_chat_defaults::ReasoningEffortForStartedChat(parent->reasoning_effort);
-	side.provider_option_choices = parent->provider_option_choices;
+	side.provider_option_choices = uam::provider_chat_defaults::OptionChoicesForStartedChat(parent->provider_option_choices);
 	side.service_tier = parent->service_tier;
 	side.service_tier_explicit = parent->service_tier_explicit;
 	side.small_model_mode = parent->small_model_mode;

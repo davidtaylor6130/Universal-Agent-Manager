@@ -1815,7 +1815,7 @@ namespace uam
 			if (same_provider && chat.model_id == caller->model_id)
 			{
 				chat.reasoning_effort = caller->reasoning_effort;
-				chat.provider_option_choices = caller->provider_option_choices;
+				chat.provider_option_choices = provider_chat_defaults::OptionChoicesForStartedChat(caller->provider_option_choices);
 				chat.service_tier = caller->service_tier;
 				chat.service_tier_explicit = caller->service_tier_explicit;
 			}

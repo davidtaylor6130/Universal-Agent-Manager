@@ -10,6 +10,7 @@ import {
   DEFAULT_PROVIDER_ID,
   GEMINI_CLI_PROVIDER_ID,
   OPENCODE_CLI_PROVIDER_ID,
+  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
   CUSTOM_ACP_PROVIDER_ID,
@@ -20,6 +21,7 @@ import {
   CODEX_REASONING_LABELS,
   CODEX_SPEED_LABELS,
 } from '../../utils/providerMetadata'
+import { compareVersions } from '../../services/updateCatalog'
 
 export interface ModelOption extends Pick<AcpModel, 'contextWindowTokens' | 'maxOutputTokens'> {
   id: string
@@ -99,6 +101,12 @@ export function selectedRuntimeModel(acp: ModelCatalogSource | undefined, modelI
   const current = models.find((model) => model.id === acp?.currentModelId)
   if (current) return current
   return models[0]
+}
+
+/** The model whose levels and speeds count. On its default model Claude reports a full name that its own list does not hold, so
+ *  the default stays the default there; `pickedModelId` is empty while none is picked. */
+export function optionsModelId(providerId: string, pickedModelId: string, shownModelId: string): string {
+  return !pickedModelId && normalizeCliProviderIdAlias(providerId) === CLAUDE_CLI_PROVIDER_ID ? '' : shownModelId
 }
 
 /** Keep a live chat's selected model out of provider-wide defaults. */
@@ -231,6 +239,14 @@ export function buildProviderReasoningOptions(providerId: string, acp: ModelCata
   const saved = labeledOption(savedEffort, CODEX_REASONING_LABELS)
   const unavailable = { ...saved, label: `${saved.label} (unavailable)`, shortLabel: `${saved.shortLabel} (unavailable)`, detail: 'This saved level is unavailable for the selected model or checked CLI version. Select Default to clear it.', disabled: true }
   return [unavailable, ...(options.some(option => !option.id) ? [] : [labeledOption('', CODEX_REASONING_LABELS)]), ...options]
+}
+
+/** Whether Claude's Ultracode switch is on; undefined where it cannot work, so no switch is offered. */
+export function claudeUltracodeState(providerId: string, acp: ModelCatalogSource | undefined, modelId: string, saved: string | undefined, installedVersion: string): boolean | undefined {
+  if (normalizeCliProviderIdAlias(providerId) !== CLAUDE_CLI_PROVIDER_ID || !selectedRuntimeModel(acp, modelId)?.supportedReasoningEfforts?.includes('xhigh')) return undefined
+  // An unchecked version proves nothing; a saved choice does, because Claude Code reported or accepted it here.
+  if (installedVersion ? compareVersions(installedVersion, '2.1.284') < 0 : saved === undefined) return undefined
+  return saved === 'on'
 }
 
 /** The level a reasoning menu shows as current: the saved one, else what the model uses by default. */
