@@ -8,6 +8,7 @@ positive history checks are exercised too.
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -43,6 +44,18 @@ class Faulty(sample.FolderAdapter):
         if MODE == "slow-handshake":
             time.sleep(30)
         result = super().initialize(params)
+        if MODE == "null-context":
+            result["actions"][0]["context"] = None
+        if MODE == "repeated-context":
+            result["actions"][1]["context"] = ["path", "path"]
+        if MODE == "control-in-name":
+            result["adapter"]["name"] = "Folder\tsample"
+        if MODE == "control-in-label":
+            result["actions"][0]["label"] = "Show\x7ffolder"
+        if MODE == "backslash-url":
+            result["actions"].append({"id": "web", "label": "Open in browser", "kind": "openUrl", "target": "https://host\\x"})
+        if MODE == "empty-user-url":
+            result["actions"].append({"id": "web", "label": "Open in browser", "kind": "openUrl", "target": "https://@host/x"})
         if MODE == "bad-url-action":
             result["actions"].append({"id": "web", "label": "Open in browser", "kind": "openUrl", "target": "javascript:alert(1)"})
         if MODE == "escaping-file-action":
@@ -74,8 +87,13 @@ class Faulty(sample.FolderAdapter):
                 os._exit(3)  # The child is now an orphan whose parent has gone.
             time.sleep(30)
         if MODE == "deep-nesting":
-            # No closing brace: Python 3.15's json reads 100,000 levels, so the message stays unreadable on every version.
-            sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":2,"result":' + b"[" * 100000 + b"]" * 100000 + b"\n")
+            # A complete, valid message 100,000 levels deep: a client whose parser reads it must still refuse it, because
+            # copying or comparing such a value recurses (UAM limits replies to 64 levels).
+            sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":2,"result":' + b"[" * 100000 + b"]" * 100000 + b"}\n")
+            sys.stdout.buffer.flush()
+        if MODE == "cut-off-string":
+            # A diff with an unescaped line break: half a message, whose text is full of brackets and escaped quotes.
+            sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":2,"result":{"patch":"' + b"[" * 65 + b'\\"' * 250000 + b"\n")
             sys.stdout.buffer.flush()
         if MODE == "oversize-status":
             sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":0,"result":"' + b"x" * (2 * 1024 * 1024) + b'"}\n')
@@ -88,6 +106,14 @@ class Faulty(sample.FolderAdapter):
         if MODE == "empty-status":
             return {"branchOrRevision": "baseline", "files": []}
         result = super().status(params)
+        if MODE in ("nesting-64", "nesting-65"):
+            # The message and its result are two levels; the brackets in the text are none.
+            levels = int(MODE.removeprefix("nesting-")) - 2
+            result["extra"] = json.loads("[" * levels + '"[[{{ \\" ]"' + "]" * levels)
+        if MODE == "lone-surrogate":
+            result["branchOrRevision"] = "\udcff"
+        if MODE == "not-a-number":
+            result["extra"] = float("nan")
         if MODE == "bad-status-path" and result["files"]:
             result["files"][0]["path"] = "../escape.txt"
         if MODE == "status-wrong-type" and result["files"]:
@@ -96,6 +122,13 @@ class Faulty(sample.FolderAdapter):
             sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":999,"result":{"branchOrRevision":"x","files":[]}}\n')
             sys.stdout.buffer.flush()
         return result
+
+    def changes(self) -> list[dict]:
+        # Only a letter and a colon name a Windows drive; any other name with a colon is an ordinary relative path.
+        return super().changes() + ([{"path": "1:notes.txt", "status": "added"}] if MODE == "colon-in-name" else [])
+
+    def contents(self, entry: dict) -> tuple[bytes | None, bytes | None]:
+        return (b"", b"note\n") if entry["path"] == "1:notes.txt" else super().contents(entry)
 
     def diff(self, params: dict) -> dict:
         unchanged = params.get("path") not in {f["path"] for f in self.changes()}

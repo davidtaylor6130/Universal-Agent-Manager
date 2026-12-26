@@ -59,6 +59,7 @@ DEFAULT_TIMEOUT_MS = 10000
 DEFAULT_HANDSHAKE_TIMEOUT_MS = 5000
 SHUTDOWN_TIMEOUT_S = 2.0
 DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
+MAX_NESTING = 64
 STDERR_KEEP_BYTES = 64 * 1024
 MAX_ERROR_MESSAGE = 200
 MAX_STATUS_FILES = 10000
@@ -82,7 +83,22 @@ def minimal_environment() -> dict[str, str]:
     if os.name == "nt":
         # Without this, Windows looks for a program the adapter runs by bare name in its current folder first.
         env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    # Python would write `__pycache__` into the adapter's folder, whose every file the approval covers.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
+
+
+def nesting(message: bytes) -> int:
+    """How many arrays and objects are open at once at the deepest point, brackets inside strings aside."""
+    depth = deepest = 0
+    # The closing quote is optional, so a string that is cut off is read once and its brackets do not count.
+    for token in re.findall(rb'"(?:[^"\\]+|\\.)*"?|[\[\]{}]', message, re.DOTALL):
+        if token in b"[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif token in b"]}":
+            depth -= 1
+    return deepest
 
 
 def one_line(text, limit: int = 160) -> str:
@@ -220,11 +236,19 @@ class Session:
                 raise self.fail(f"exited (code {code}) while answering {method}")
             if kind == "oversize":
                 raise self.fail(f"sent a message of more than {self.max_bytes} bytes while answering {method}")
+            # Counted here, because how deep a value json.loads refuses depends on the Python version.
+            if nesting(value) > MAX_NESTING:
+                raise self.fail(f"sent a message nested more than {MAX_NESTING} levels deep while answering {method}")
             try:
                 reply = json.loads(value.decode("utf-8"))
             except (UnicodeDecodeError, ValueError, RecursionError):
                 raise self.fail(f"wrote something other than a JSON-RPC message to standard output while answering {method}: "
                                 f"{one_line(value.decode('utf-8', 'replace'), 60)!r}")
+            try:
+                # Python reads NaN, Infinity, numbers too large for a double and halves of surrogate pairs; UAM's parser refuses them.
+                json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except ValueError:
+                raise self.fail(f"sent a number or text that JSON in UTF-8 cannot hold while answering {method}")
             problem = self.reply_problem(reply, request_id)
             if problem:
                 raise self.fail(f"{problem} while answering {method}")
@@ -294,6 +318,10 @@ def workspace_digest(root: Path, excluded: set[str]) -> str:
     return digest.hexdigest()
 
 
+def has_control(text: str) -> bool:
+    return any(ord(c) < 32 or ord(c) == 127 for c in text)
+
+
 def relative_path_problem(path) -> str | None:
     if not isinstance(path, str) or not path:
         return "a path is not a non-empty string"
@@ -305,19 +333,19 @@ def relative_path_problem(path) -> str | None:
 
 
 def url_problem(url) -> str | None:
-    if not isinstance(url, str) or len(url) > 2048 or any(c.isspace() or ord(c) < 32 for c in url):
+    if not isinstance(url, str) or len(url) > 2048 or any(c.isspace() or c == "\\" for c in url) or has_control(url):
         return "the URL is not a single absolute URL"
     parts = urlsplit(url)
     if parts.scheme not in ("http", "https") or not parts.hostname:
         return f"{one_line(url, 60)!r} is not an http or https URL"
-    if parts.username or parts.password:
+    if "@" in parts.netloc:
         return "the URL contains a user name or password"
     return None
 
 
 def file_problem(target, workspace: Path) -> str | None:
     """An openFile target must name an existing item inside the workspace: first by its text alone, then after links."""
-    if not isinstance(target, str) or not target or "\0" in target:
+    if not isinstance(target, str) or not target or has_control(target):
         return "the file target is not a path"
     if target.startswith(("\\\\", "//")):
         return f"{one_line(target, 60)!r} is a network path"
@@ -333,7 +361,7 @@ def file_problem(target, workspace: Path) -> str | None:
             return f"{one_line(target, 60)!r} leads outside the workspace through a link"
     except ValueError:  # Different drives on Windows.
         return f"{one_line(target, 60)!r} is outside the workspace"
-    if not os.path.lexists(candidate):
+    if not os.path.exists(candidate):
         return f"{one_line(target, 60)!r} does not exist"
     return None
 
@@ -434,7 +462,7 @@ class Runner:
             if not isinstance(adapter.get("id"), str) or not ID_PATTERN.fullmatch(adapter["id"]) or adapter["id"] in ("git", "svn"):
                 problems.append(f"adapter.id {adapter.get('id')!r} must be 2-32 lowercase letters, digits or hyphens and not git or svn")
             name = adapter.get("name")
-            if not isinstance(name, str) or not 1 <= len(name) <= 40 or any(c in name for c in "\r\n"):
+            if not isinstance(name, str) or not 1 <= len(name) <= 40 or has_control(name):
                 problems.append("adapter.name must be one line of 1-40 characters")
             if not isinstance(adapter.get("version"), str) or not adapter["version"]:
                 problems.append("adapter.version must be a string")
@@ -638,8 +666,8 @@ class Runner:
         problems = []
         branches = result["branches"]
         names = [b.get("name") if isinstance(b, dict) else None for b in branches]
-        if not all(isinstance(n, str) and n for n in names):
-            return ["every branch needs a name"]
+        if not all(isinstance(n, str) and 1 <= len(n) <= 255 and not has_control(n) for n in names):
+            return ["every branch needs a name of one line and 1-255 characters"]
         if len(set(names)) != len(names):
             problems.append("a branch name is listed twice")
         if sum(1 for b in branches if b.get("current") is True) > 1:
@@ -672,14 +700,15 @@ class Runner:
                 continue
             ids.add(action_id)
             label = action.get("label")
-            if not isinstance(label, str) or not 1 <= len(label) <= 32 or any(c in label for c in "\r\n"):
+            if not isinstance(label, str) or not 1 <= len(label) <= 32 or has_control(label):
                 problems.append(f"{action_id}: label must be one line of 1-32 characters")
             kind = action.get("kind")
             if kind not in ("openUrl", "openFile"):
                 problems.append(f"{action_id}: kind {one_line(kind, 30)!r} is not openUrl or openFile")
                 continue
             has_target, context = "target" in action, action.get("context")
-            if has_target == (context is not None):
+            # A key whose value is null still counts as given.
+            if has_target == ("context" in action):
                 problems.append(f"{action_id}: give either a target or a context, not both or neither")
                 continue
             if has_target:
@@ -687,8 +716,8 @@ class Runner:
                 if problem:
                     problems.append(f"{action_id}: {problem}")
                 continue
-            if not isinstance(context, list) or not context or not all(isinstance(c, str) for c in context) or not set(context) <= ACTION_CONTEXT:
-                problems.append(f"{action_id}: context must list path and/or revision")
+            if not isinstance(context, list) or not context or not all(isinstance(c, str) for c in context) or not set(context) <= ACTION_CONTEXT or len(set(context)) != len(context):
+                problems.append(f"{action_id}: context must list path and/or revision, each once")
                 continue
             if "path" in context and not self.status_paths:
                 message = f"{action_id} could not be checked: there is no changed file to pass as its path"

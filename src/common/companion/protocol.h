@@ -316,6 +316,11 @@ namespace uam::companion
 			return {403, "Action unavailable to the companion."};
 		if (!payload.is_object())
 			return {400, "Companion payload must be an object."};
+#if UAM_ENABLE_VCS_ADAPTERS
+		// An external VCS adapter is a program on the desktop that reads the whole working copy, so a phone may not start one.
+		if (payload.contains("adapterId"))
+			return {403, "External version-control systems are available only on the computer."};
+#endif
 		if (IsSettingsAction(action))
 		{
 			const auto validation = ValidateSettingsRequest(action, payload);

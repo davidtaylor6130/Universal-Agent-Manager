@@ -402,6 +402,14 @@ class UamQueryHandler : public CefMessageRouterBrowserSide::Handler
 	void HandleAddVcsAdapter(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleApproveVcsAdapter(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleRemoveVcsAdapter(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleTurnOnVcsAdapter(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleRunVcsAdapterAction(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	/// <summary>The commit panel's reads for a registered adapter, chosen by `adapterId` in a VCS request (see vcs_handlers.cpp).</summary>
+	void HandleAdapterVcsStatus(const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleAdapterVcsDiff(const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleAdapterVcsHistory(const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleAdapterVcsRevisionDiff(const nlohmann::json& payload, CefRefPtr<Callback> cb);
+	void HandleAdapterVcsOpenIn(const nlohmann::json& payload, CefRefPtr<Callback> cb);
 #endif
 	void HandleReadCentralInstructionFile(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);
 	void HandleSaveCentralInstructionFile(CefRefPtr<CefBrowser> browser, const nlohmann::json& payload, CefRefPtr<Callback> cb);

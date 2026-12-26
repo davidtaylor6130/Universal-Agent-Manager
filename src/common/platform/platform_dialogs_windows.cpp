@@ -157,6 +157,22 @@ class WindowsFileDialogService final : public IPlatformFileDialogService
 		return true;
 	}
 
+	bool SelectPathInFileManager(const std::filesystem::path& path, std::string* error_out = nullptr) const override
+	{
+		// No fallback: a missing item is refused, never answered by opening its parent. Explorer's /select only selects.
+		std::error_code exists_error;
+		if (path.empty() || !std::filesystem::exists(std::filesystem::symlink_status(path, exists_error)) || exists_error)
+		{
+			if (error_out != nullptr) *error_out = "The item is no longer there.";
+			return false;
+		}
+		const std::wstring params = L"/select,\"" + path.wstring() + L"\"";
+		const HINSTANCE result = ShellExecuteW(nullptr, L"open", L"explorer.exe", params.c_str(), nullptr, SW_SHOWNORMAL);
+		if (reinterpret_cast<INT_PTR>(result) > 32) return true;
+		if (error_out != nullptr) *error_out = "Failed to reveal file in file manager.";
+		return false;
+	}
+
 	bool RevealPathInFileManager(const std::filesystem::path& file_path, std::string* error_out = nullptr) const override
 	{
 		if (file_path.empty())

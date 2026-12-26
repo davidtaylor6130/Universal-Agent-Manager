@@ -19,7 +19,7 @@ These pages preserve useful source-level details from the trial base, outside th
 | [Chat/workspace services](architecture/chats-imports-workspaces.md) | Imports, ownership, worktrees and deletion |
 | [SVN through a Git mirror](svn-git-mirror-design.md) | Design, spike results and current state of the UAM-owned Git mirror of an SVN checkout (#521); implemented and awaiting acceptance, without SSH workspaces or publishing a chat's branch as a new SVN branch |
 | [SVN branch merge](svn-merge-design.md) | Design for merging SVN branches in the commit panel (#520), approved by David 2026-12-13 |
-| [VCS adapter protocol](vcs-adapter-protocol.md) | Version 1 of the JSON-RPC protocol for external version-control adapters, its conformance runner and sample (#522); not wired into UAM |
+| [VCS adapter protocol](vcs-adapter-protocol.md) | Version 1 of the JSON-RPC protocol for external version-control adapters, its conformance runner and sample (#522); used read-only by the commit panel in builds with the opt-in `UAM_ENABLE_VCS_ADAPTERS` flag |
 | [Persistence](architecture/app-state-persistence.md) | Storage/cache relationships |
 | [Data-folder transition](data-folder-transition.md) | Preference and stopped handoff/rollback implemented in source; live activation gated |
 | [React/CEF](architecture/react-cef-transport.md) | Bridge and history transport |
