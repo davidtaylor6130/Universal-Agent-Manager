@@ -1,6 +1,7 @@
 #include "test_harness.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/config/provider_chat_defaults.h"
+#include "app/managed_agent_model_options.h"
 
 using namespace uam_test;
 
@@ -145,15 +146,15 @@ UAM_TEST(ClaudeRemoteCompactionBoundaryIsDurableBeforeFinalResult)
 	UAM_ASSERT_EQ(after->messages.back().blocks.front().type, std::string("context_compaction"));
 }
 
-UAM_TEST(ClaudeDiscoveryPreservesOnlyAdvertisedReasoningEffortChoices)
+UAM_TEST(ClaudeDiscoveryKeepsEveryAdvertisedReasoningLevelName)
 {
 	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById("claude-cli");
 	uam::AcpSessionState session;
 	runtime.OnAcpInitializeResult(session, {{"models", {
-	    {{"value", "supported"}, {"supportsEffort", true}, {"supportedEffortLevels", {"low", "high", "high", "future"}}},
+	    {{"value", "supported"}, {"supportsEffort", true}, {"supportedEffortLevels", {"low", "high", "high", "Future", "--flag", "a b"}}},
 	    {{"value", "unsupported"}, {"supportsEffort", false}, {"supportedEffortLevels", {"high"}}},
 	    {{"value", "unknown"}}}}});
-	UAM_ASSERT_EQ(session.available_models[0].supported_reasoning_efforts, (std::vector<std::string>{"low", "high"}));
+	UAM_ASSERT_EQ(session.available_models[0].supported_reasoning_efforts, (std::vector<std::string>{"low", "high", "future"}));
 	UAM_ASSERT(session.available_models[0].default_reasoning_effort.empty());
 	UAM_ASSERT(session.available_models[1].supported_reasoning_efforts.empty());
 	UAM_ASSERT(session.available_models[2].supported_reasoning_efforts.empty());
@@ -182,6 +183,38 @@ UAM_TEST(ClaudeSavedEffortReachesBothNativeLaunchPaths)
 			UAM_ASSERT_EQ(*std::next(flag), effort);
 		}
 	}
+}
+
+UAM_TEST(ClaudeEffortFlagTakesAnUnlistedLevelOnlyWhenTheCliAdvertisedIt)
+{
+	TempDir temp("uam-claude-advertised-effort");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = {ProviderProfileStore::DefaultClaudeProfile()};
+	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
+	app.provider_model_catalog->Initialize(temp.root, app.provider_profiles);
+	ChatSession chat;
+	chat.id = "future-effort"; chat.provider_id = "claude-cli"; chat.model_id = "opus"; chat.reasoning_effort = "future";
+	chat.workspace_directory = temp.root.string();
+	const auto launch_args = [&]
+	{
+		ChatSession structured = chat;
+		structured.launch_effort_advertised = uam::SavedReasoningEffortAdvertised(app, chat);
+		return std::vector{uam::BuildProviderInteractiveArgv(app, chat),
+		    ProviderRuntimeRegistry::ResolveById("claude-cli").BuildStructuredLaunchArgv(app.provider_profiles.front(), structured)};
+	};
+	for (const auto& argv : launch_args()) UAM_ASSERT(!uam::ranges::Contains(argv, "--effort"));
+	UAM_ASSERT(app.provider_model_catalog->RememberSuccessfulModels("claude-cli",
+	    nlohmann::json::array({{{"id", "opus"}, {"supportedReasoningEfforts", {"high", "future"}}}, {{"id", "haiku"}, {"supportedReasoningEfforts", {"high"}}}}),
+	    chat.workspace_directory));
+	for (const auto& argv : launch_args())
+	{
+		const auto flag = std::ranges::find(argv, "--effort");
+		UAM_ASSERT(flag != argv.end() && std::next(flag) != argv.end());
+		UAM_ASSERT_EQ(*std::next(flag), std::string("future"));
+	}
+	chat.model_id = "haiku";
+	for (const auto& argv : launch_args()) UAM_ASSERT(!uam::ranges::Contains(argv, "--effort"));
 }
 
 UAM_TEST(ClaudeFastModeWaitsForNativeSettingsAndAdvertisedModel)

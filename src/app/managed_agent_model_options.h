@@ -38,4 +38,13 @@ namespace uam
 		}
 		return result;
 	}
+
+	/// <summary>Whether the provider's last model list for this chat's workspace and host offers its saved reasoning level.</summary>
+	inline bool SavedReasoningEffortAdvertised(const AppState& app, const ChatSession& chat)
+	{
+		const std::string effort = codex::NormalizeReasoningEffort(chat.reasoning_effort);
+		// A provider that lists its default choice names it "default".
+		return !effort.empty() && ranges::Contains(ManagedAgentModelOptions(app, chat, chat.provider_id,
+		    strings::NonEmptyOrFallback(chat.model_id, "default")).supported_reasoning_efforts, effort);
+	}
 }

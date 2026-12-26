@@ -1819,6 +1819,7 @@ namespace uam
 				chat.service_tier = caller->service_tier;
 				chat.service_tier_explicit = caller->service_tier_explicit;
 			}
+			chat.reasoning_effort = provider_chat_defaults::ReasoningEffortForStartedChat(chat.reasoning_effort); // The Settings default counts too.
 			// Exact copies: the new chat can never be more permissive than its caller.
 			chat.approval_mode = caller->approval_mode;
 			chat.command_safety_tier = caller->command_safety_tier;

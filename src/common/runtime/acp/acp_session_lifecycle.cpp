@@ -23,6 +23,7 @@
 #include "common/runtime/acp/claude_quota_continuation.h"
 #include "app/execution_routing_integration.h"
 #include "app/provider_configuration_service.h"
+#include "app/managed_agent_model_options.h"
 #include "app/worktree_launch_preparation_service.h"
 #include "app/opencode_compaction_sync_service.h"
 #include "app/opencode_native_activity_service.h"
@@ -2696,6 +2697,7 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 	if (!session.goal_turn_model_id.empty()) launch_chat.model_id = session.goal_turn_model_id;
 	if (runtime.ModelOptionsRequireRestart() && launch_chat.model_id != chat.model_id)
 		launch_chat.reasoning_effort.clear();
+	launch_chat.launch_effort_advertised = SavedReasoningEffortAdvertised(app, launch_chat);
 	const bool defer_configuration = ShouldDeferLocalAcpConfiguration(app, session, chat);
 	std::vector<std::string> launch_argv = defer_configuration ? std::vector<std::string>{} : BuildAcpLaunchArgv(provider, launch_chat);
 	std::vector<std::pair<std::string, std::string>> launch_environment =
@@ -3214,6 +3216,8 @@ bool StartAcpProcessForChat(AppState& app, AcpSessionState& session, ChatSession
 				return false;
 			}
 			RestoreRemoteAcpRequests(session, chat);
+			// No setup reply tells which effort the running process still uses, so the chat's saved one counts.
+			if (session.codex_kept_effort.empty()) session.codex_kept_effort = chat.reasoning_effort;
 			session.initialized = true;
 			session.session_ready = true;
 			session.lifecycle_state = session.processing ? kAcpLifecycleProcessing : kAcpLifecycleReady;

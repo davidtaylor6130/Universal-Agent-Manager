@@ -2826,6 +2826,73 @@ UAM_TEST(AcpJsonRpcBuildersUseProtocolMethods)
 	UAM_ASSERT_EQ(set_model["params"].value("modelId", ""), std::string("auto-gemini-3"));
 }
 
+UAM_TEST(CodexDefaultAfterPersistentSendsAnOrdinaryEffort)
+{
+	TempDir temp("uam-codex-persistent-off");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession chat;
+	chat.id = "persistent"; chat.provider_id = "codex-cli"; chat.model_id = "adjustable";
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(chat.provider_id);
+	uam::AcpModelState model;
+	model.id = chat.model_id; model.default_reasoning_effort = "low"; model.supported_reasoning_efforts = {"low", "persistent"};
+	uam::AcpSessionState session;
+	session.chat_id = chat.id; session.provider_id = chat.provider_id; session.available_models = {model};
+	std::string method;
+	const auto turn = [&](const std::string& effort)
+	{
+		chat.reasoning_effort = effort;
+		const nlohmann::json params = runtime.OnAcpBuildPrompt(session, 1, "hello", chat, method)["params"];
+		UAM_ASSERT(params["collaborationMode"]["settings"]["reasoning_effort"] == params.value("effort", nlohmann::json()));
+		return params.value("effort", std::string());
+	};
+	UAM_ASSERT_EQ(turn(""), std::string());
+	UAM_ASSERT_EQ(turn("persistent"), std::string("persistent"));
+	UAM_ASSERT_EQ(turn(""), std::string("low"));
+
+	// A thread resumed after UAM restarted reports the mode it kept; a new thread keeps nothing.
+	for (const auto& [setup, expected] : std::vector<std::pair<std::string, std::string>>{{"thread/resume", "low"}, {"thread/start", ""}})
+	{
+		session.codex_kept_effort = expected.empty() ? "persistent" : "";
+		UAM_ASSERT(runtime.OnAcpHandleResult(app, session, chat, setup, "2",
+		    {{"thread", {{"id", "6a6f0f3b-1a0b-4a9c-8a01-111111111111"}}}, {"model", "adjustable"}, {"reasoningEffort", expected.empty() ? "low" : "persistent"}}));
+		UAM_ASSERT_EQ(turn(""), expected);
+	}
+
+	// Another level is resumed the same way: it stays in force until the chat's Default replaces it.
+	session.codex_kept_effort.clear();
+	chat.reasoning_effort = "high";
+	UAM_ASSERT(runtime.OnAcpHandleResult(app, session, chat, "thread/resume", "3",
+	    {{"thread", {{"id", "6a6f0f3b-1a0b-4a9c-8a01-111111111111"}}}, {"model", "adjustable"}, {"reasoningEffort", "high"}}));
+	UAM_ASSERT_EQ(turn(""), std::string("low"));
+}
+
+UAM_TEST(CodexGoalTurnsSendOnlyALevelTheirModelOffersAndReviewsNeverRunPersistent)
+{
+	ChatSession chat;
+	chat.id = "goal-effort"; chat.provider_id = "codex-cli";
+	const IProviderRuntime& runtime = ProviderRuntimeRegistry::ResolveById(chat.provider_id);
+	uam::AcpModelState persistent, small;
+	persistent.id = "persistent-model"; persistent.supported_reasoning_efforts = {"high", "persistent"};
+	small.id = "small-model"; small.supported_reasoning_efforts = {"low", "medium"};
+	struct Case { std::string model, saved, expected; bool review; };
+	for (const Case& test : std::vector<Case>{
+	         {"persistent-model", "persistent", "", true}, {"small-model", "persistent", "", true}, {"unlisted-model", "persistent", "", true},
+	         {"persistent-model", "high", "high", true}, {"small-model", "high", "", true}, {"unlisted-model", "high", "high", true},
+	         {"persistent-model", "persistent", "persistent", false}, {"small-model", "persistent", "", false}})
+	{
+		uam::AcpSessionState session;
+		session.chat_id = chat.id; session.provider_id = chat.provider_id; session.available_models = {persistent, small};
+		session.goal_review_turn = session.goal_internal_session = test.review;
+		chat.model_id = test.model;
+		chat.reasoning_effort = test.saved;
+		std::string method;
+		const nlohmann::json params = runtime.OnAcpBuildPrompt(session, 1, "goal", chat, method)["params"];
+		UAM_ASSERT_EQ(params.value("effort", std::string()), test.expected);
+		UAM_ASSERT(params["collaborationMode"]["settings"]["reasoning_effort"] == params.value("effort", nlohmann::json()));
+	}
+}
+
 UAM_TEST(CodexAppServerRequestBuildersUseCodexProtocolMethods)
 {
 	ChatSession chat;

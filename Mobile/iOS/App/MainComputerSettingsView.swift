@@ -331,6 +331,13 @@ private struct ComputerProviderDefaultsView: View
     @State private var yoloConfirmation = false
     @State private var advanced = false
     private var id: String { provider.text("id") }
+    /// The usual levels, and the saved one when only its provider names it.
+    private var reasoningLevels: [String]
+    {
+        let levels = ["none", "minimal", "low", "medium", "high", "xhigh", "max"] + (id.contains("codex") ? ["ultra"] : [])
+        let saved = draft.original["reasoningEffort", default: ""]
+        return saved.isEmpty || levels.contains(saved) ? levels : levels + [saved]
+    }
     static func values(_ settings: WireObject, _ id: String) -> [String: String]
     {
         let values = settings.object("providerChatDefaults").object(id)
@@ -368,7 +375,7 @@ private struct ComputerProviderDefaultsView: View
                     Picker("Reasoning", selection: draft.string("reasoningEffort"))
                     {
                         Text("Provider default").tag("")
-                        ForEach(["none", "minimal", "low", "medium", "high", "xhigh", "max"] + (id.contains("codex") ? ["ultra"] : []), id: \.self) { Text($0.capitalized).tag($0) }
+                        ForEach(reasoningLevels, id: \.self) { Text($0.capitalized).tag($0) }
                     }
                     if id.contains("codex")
                     {

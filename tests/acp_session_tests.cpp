@@ -4385,6 +4385,7 @@ UAM_TEST(RemoteReattachLaunchKeepsTheControlRelayItIssued)
 		chat.remote_uam_control_channel_id = "11111111-1111-4111-8111-111111111111";
 		chat.remote_process_exists = true;
 		chat.remote_process_control_token = "reattach-launch-token";
+		chat.reasoning_effort = "persistent";
 		app.chats.push_back(std::move(chat));
 		std::string error;
 		UAM_ASSERT(uam::UamControlService::Initialize(app, &error));
@@ -4395,6 +4396,9 @@ UAM_TEST(RemoteReattachLaunchKeepsTheControlRelayItIssued)
 		session.process_execution_host_id = host.id;
 		session.recovering_remote_process = true;
 		UAM_ASSERT(uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error));
+		// A Default chosen from here on must replace the effort the running process still uses.
+		UAM_ASSERT(session.session_ready);
+		UAM_ASSERT_EQ(session.codex_kept_effort, std::string("persistent"));
 		UAM_ASSERT(session.uam_control_relay != nullptr);
 		UAM_ASSERT(!session.uam_control_capability_id.empty());
 		UAM_ASSERT_EQ(app.uam_control_capabilities.size(), std::size_t{1});

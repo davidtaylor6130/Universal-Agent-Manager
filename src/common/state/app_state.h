@@ -887,6 +887,8 @@ namespace uam
 		std::string session_id;
 		std::string codex_thread_id;
 		std::string codex_turn_id;
+		/// Codex keeps a turn's effort for later turns; the one a Default turn must replace, or empty.
+		std::string codex_kept_effort;
 		/// Runtime-only exact original prompt RPC witness; notifications never create it.
 		std::string codex_origin_rpc_turn_id;
 		int codex_origin_rpc_turn_serial = 0;

@@ -1151,7 +1151,7 @@ namespace uam
 		}
 		custom_acp::InheritChatAgent(transcript, *root, *root);
 		transcript.model_id = root->model_id;
-		transcript.reasoning_effort = root->reasoning_effort;
+		transcript.reasoning_effort = provider_chat_defaults::ReasoningEffortForStartedChat(root->reasoning_effort);
 		transcript.provider_option_choices = root->provider_option_choices;
 		transcript.service_tier = root->service_tier;
 		transcript.service_tier_explicit = root->service_tier_explicit;
@@ -3727,7 +3727,7 @@ namespace uam
 		{
 			// Launch-only model options belong to the concrete model they were selected for.
 			if (!ProviderRuntimeRegistry::ResolveById(selected_provider).ModelOptionsRequireRestart() || transcript.model_id == root_chat->model_id)
-				transcript.reasoning_effort = root_chat->reasoning_effort;
+				transcript.reasoning_effort = provider_chat_defaults::ReasoningEffortForStartedChat(root_chat->reasoning_effort);
 			if (transcript.model_id == root_chat->model_id)
 				transcript.provider_option_choices = root_chat->provider_option_choices;
 			transcript.service_tier = root_chat->service_tier;

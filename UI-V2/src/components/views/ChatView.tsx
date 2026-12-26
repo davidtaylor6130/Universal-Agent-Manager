@@ -43,8 +43,8 @@ import type { Provider } from '../../types/provider'
 import type { Goal } from '../../types/goal'
 import { RemoteDirectoryBrowser } from '../sidebar/RemoteDirectoryBrowser'
 import { GoalBanner } from '../shared/GoalBanner'
-import { CODEX_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, normalizeCliProviderIdAlias, fallbackProviderForId, isClaudeProvider, isCodexProvider, isCopilotProvider, isOpenCodeProvider, missingCliMessage, permissionTierForProvider, providerCapabilities, providerDisabledOn, providerMetadataForId, providerShortName } from '../../utils/providerMetadata'
-import { buildCodexReasoningOptions, buildCodexSpeedOptions, CODEX_SPEED_INHERIT_ID, buildModelOptions, modelOptionFor, providerModeOptions, providerRuntimeLabel, selectedRuntimeModel } from '../chat/modelOptions'
+import { CODEX_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, GEMINI_CLI_PROVIDER_ID, normalizeCliProviderIdAlias, fallbackProviderForId, isClaudeProvider, isCodexProvider, isOpenCodeProvider, missingCliMessage, permissionTierForProvider, providerCapabilities, providerDisabledOn, providerMetadataForId, providerShortName } from '../../utils/providerMetadata'
+import { buildProviderReasoningOptions, buildCodexSpeedOptions, CODEX_SPEED_INHERIT_ID, buildModelOptions, modelOptionFor, providerModeOptions, providerRuntimeLabel } from '../chat/modelOptions'
 import { CompactingScene, RefreshingScene, SleepingScene } from '../chat/StatusScenes'
 import { buildAcpErrorCopyText, ChatAnnouncer, ChatStatusStrip, CopyTextButton, ReplyAnnouncement, statusColor, statusLabel } from '../chat/StatusHelpers'
 import { restartWithRaisedTimeout, TIMEOUT_RESTART_STEP_SECONDS, TimeoutStopNotice, type TimeoutRestartOutcome } from '../chat/TimeoutStopNotice'
@@ -54,7 +54,7 @@ import type { QuestionSubmitState } from '../chat/QuestionInput'
 import { questionKeyFor, useQuestionMemory } from '../chat/questionMemoryStore'
 import { RepositoryDiffDialog } from '../shared/RepositoryDiffDialog'
 import { attachmentChipKind, AttachmentList, PersistedMessageContent, TurnTimelineContent, formatWorkedDuration, stoppedResponseLabel, attachmentLabel, goalReviewForMessage, type WorkingDisplayMode } from '../chat/MessageBlocks'
-import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, permissionModeForTier, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
+import { acpRuntimeBlocksControlChanges, PERMISSION_MODES, ComposerIcon, ComposerSendButton, ComposerToolbar, ComposerAgentSelector, permissionModeIcon, reasoningIcon, permissionModeForTier, providerConfigVariantOptions, type DictationState } from '../chat/Composer'
 import { MenuItem, Notice, ViewportMenu, type NoticeTone } from '../ui'
 import { CustomIcon } from '../shared/CustomIcon'
 import { ChatBranchPicker } from '../chat/ChatBranchPicker'
@@ -2864,17 +2864,9 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     () => providerCapabilities(currentProviderId, currentProvider),
     [currentProvider, currentProviderId]
   )
-  const runtimeSupportsReasoning = (selectedRuntimeModel(providerAcp, currentModel.id)?.supportedReasoningEfforts?.length ?? 0) > 0
-  const reasoningOptions = useMemo(() => currentProviderCapabilities.hasReasoningEffort || runtimeSupportsReasoning
-    ? buildCodexReasoningOptions(
-        providerAcp,
-        currentModel.id,
-        session.reasoningEffort ?? '',
-        isCopilotProvider(currentProvider, currentProviderId)
-          ? currentProviderCapabilities.reasoningOptions.map((option) => option.id)
-          : currentProviderId === CODEX_CLI_PROVIDER_ID ? undefined : []
-      )
-    : [], [currentModel.id, currentProvider, currentProviderId, currentProviderCapabilities, providerAcp, runtimeSupportsReasoning, session.reasoningEffort])
+  // The commands offer what can be chosen; a saved level the model lacks shows only in the composer's menu.
+  const reasoningOptions = useMemo(() => buildProviderReasoningOptions(currentProviderId, providerAcp, currentModel.id, session.reasoningEffort ?? '').filter((option) => !option.disabled),
+    [currentModel.id, currentProviderId, providerAcp, session.reasoningEffort])
   const serviceTierExplicit = session.serviceTierExplicit ?? (session.serviceTier ?? '') !== ''
   const speedOptions = useMemo(() => currentProviderCapabilities.hasServiceTier
     ? buildCodexSpeedOptions(providerAcp, currentModel.id, session.serviceTier ?? '', currentProviderId === CODEX_CLI_PROVIDER_ID)
@@ -3354,7 +3346,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             id: `${codexOptionKind}:${option.id || 'default'}`,
             label: option.label,
             hint: `${option.id === (codexOptionKind === 'reasoning' ? session.reasoningEffort ?? '' : serviceTierExplicit ? session.serviceTier ?? '' : CODEX_SPEED_INHERIT_ID) ? 'Current · ' : ''}${option.detail}`,
-            icon: <Cpu size={15} />,
+            icon: reasoningIcon(option.id, 15),
             run: () => void runCodexOptionCommand(codexOptionKind, option.id || 'default'),
           }))
     : variantQuery !== undefined

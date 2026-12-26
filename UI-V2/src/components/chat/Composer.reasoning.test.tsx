@@ -52,6 +52,37 @@ describe('Composer unavailable Gemini thinking', () => {
   })
 })
 
+describe('Composer reasoning levels', () => {
+  const render = (reasoningEffort: string, check: (host: HTMLElement, trigger: HTMLButtonElement) => void) => {
+    window.cefQuery = undefined
+    useAppStore.setState({ providerChatDefaults: {}, providerModelCatalogs: [] })
+    const host = document.createElement('div'); document.body.append(host)
+    const root = createRoot(host)
+    const acp = { lifecycleState: 'ready', availableModels: [{ id: 'model', name: 'Model', description: '', supportedReasoningEfforts: ['low', 'persistent'], defaultReasoningEffort: 'low' }] } as never
+    try {
+      act(() => root.render(<ComposerToolbar {...toolbarProps('codex-cli')} modelId="model" acp={acp} reasoningEffort={reasoningEffort} />))
+      check(host, host.querySelector<HTMLButtonElement>('[role="combobox"][aria-label="Reasoning"]')!)
+    } finally { act(() => root.unmount()); host.remove() }
+  }
+
+  it('marks the levels that change how the agent works with one shared icon', () => {
+    render('persistent', (_host, trigger) => {
+      expect(trigger.textContent).toContain('Persistent')
+      expect(trigger.querySelector('.lucide-sparkles')).not.toBeNull()
+      act(() => trigger.click())
+      const marked = [...document.body.querySelectorAll('[role="listbox"][aria-label="Reasoning"] [role="option"]')].filter((option) => option.querySelector('.lucide-sparkles'))
+      expect(marked.map((option) => option.textContent)).toEqual([expect.stringContaining('Persistent')])
+    })
+  })
+
+  it('shows a saved level the model does not list instead of the default', () => {
+    render('retired', (_host, trigger) => {
+      expect(trigger.textContent).toContain('Retired (unavailable)')
+      expect(trigger.querySelector('.lucide-sparkles')).toBeNull()
+    })
+  })
+})
+
 describe('Composer provider mode', () => {
   const mode = (id: string, name: string) => ({ id, name })
   it.each([

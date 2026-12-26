@@ -149,6 +149,26 @@ namespace
 	};
 }
 
+UAM_TEST(UamControlChatCreateNeverCopiesPersistent)
+{
+	for (const std::string effort : {"persistent", "ultra"})
+	{
+		ChatCreateFixture fixture;
+		fixture.app.chats.front().reasoning_effort = effort;
+		const nlohmann::json created = fixture.Call("create-1", {{"task", "Implement the parser."}});
+		const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
+		UAM_ASSERT(chat != nullptr);
+		UAM_ASSERT_EQ(chat->reasoning_effort, effort == "ultra" ? effort : std::string());
+	}
+	// Nor does it take Persistent from Settings, which counts when the new chat uses another model or provider.
+	ChatCreateFixture fixture;
+	fixture.app.settings.provider_chat_defaults["codex-cli"].reasoning_effort = "persistent";
+	const nlohmann::json created = fixture.Call("create-1", {{"task", "Implement the parser."}, {"modelId", "other-model"}});
+	const ChatSession* chat = fixture.Find(created["result"].value("chatId", ""));
+	UAM_ASSERT(chat != nullptr && chat->model_id == "other-model");
+	UAM_ASSERT_EQ(chat->reasoning_effort, std::string());
+}
+
 UAM_TEST(UamControlChatCreateInheritsCallerDefaultsAndRecordsProvenance)
 {
 	ChatCreateFixture fixture;

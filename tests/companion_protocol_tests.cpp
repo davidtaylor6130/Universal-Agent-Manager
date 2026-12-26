@@ -424,6 +424,12 @@ namespace
 			const auto original = payload;
 			Require(PrepareSettingsDispatch("setProviderChatDefaults", payload, state).Ok() && payload == original, "A model-only default patch must leave every omitted default to its native fallback");
 		}
+		// A level name only its provider knows is editable; one that is unsafe as a command argument is not.
+		for (const auto& [effort, accepted] : {std::pair{"persistent", true}, {"future-level", true}, {"--flag", false}, {"a b", false}})
+		{
+			Json level = {{"defaults", {{"codex-cli", {{"reasoningEffort", effort}}}}}};
+			Require(PrepareRequest("setProviderChatDefaults", level).Ok() == accepted, "Default reasoning levels are checked by shape");
+		}
 		Json payload = {{"defaults", {{"codex-cli", {{"memoryLevel", "balanced"}}}}}};
 		Require(PrepareSettingsDispatch("setProviderChatDefaults", payload, state).Ok() && payload["defaults"]["codex-cli"]["memoryEnabled"] == true, "Level-only defaults can enable memory from off");
 		payload = {{"scopeExecutionHostId", "remote"}, {"defaults", {{"codex-cli", {{"memoryEnabled", true}}}}}};

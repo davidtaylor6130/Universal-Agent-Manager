@@ -11,6 +11,7 @@
 #include "computer_use/computer_use_mcp_config.h"
 #include "common/config/approval_modes.h"
 #include "common/security/command_safety.h"
+#include "common/provider/codex/codex_options.h"
 #include "common/provider/provider_ids.h"
 #include "common/state/app_state.h"
 #include "common/provider/runtime/provider_runtime_internal.h"
@@ -55,12 +56,20 @@ namespace
 		return uam::approval_modes::kDefaultApprovalMode;
 	}
 
+	/// <summary>Claude's --effort flag names five levels. Any other one, such as a level a newer CLI added, is passed only
+	/// when that CLI advertised it for this model: an unknown value is ignored there with nothing but a stderr warning.</summary>
+	void AppendClaudeEffort(std::vector<std::string>& argv, const ChatSession& chat)
+	{
+		constexpr auto flag_levels = std::to_array<std::string_view>({"low", "medium", "high", "xhigh", "max"});
+		const std::string effort = uam::codex::NormalizeReasoningEffort(chat.reasoning_effort);
+		if (chat.launch_effort_advertised || uam::ranges::Contains(flag_levels, effort))
+			uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", effort);
+	}
+
 	void AppendClaudeModeArgs(std::vector<std::string>& argv, const ChatSession& chat, const AppSettings& settings)
 	{
 		uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--model", chat.model_id);
-		const std::string effort = uam::strings::ToLowerAscii(uam::strings::Trim(chat.reasoning_effort));
-		if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max")
-			uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", effort);
+		AppendClaudeEffort(argv, chat);
 
 		const std::string approval_mode = uam::approval_modes::EffectiveProviderMode(chat.approval_mode, "off");
 		if (ShouldPassClaudePermissionMode(approval_mode))
@@ -291,9 +300,7 @@ std::vector<std::string> ClaudeCliProviderRuntime::BuildStructuredLaunchArgv(con
 	std::vector<std::string> argv = {"claude", "-p", "--output-format", "stream-json", "--input-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio"};
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--permission-mode", ClaudeStructuredPermissionMode(chat));
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--model", chat.model_id);
-	const std::string effort = uam::strings::ToLowerAscii(uam::strings::Trim(chat.reasoning_effort));
-	if (effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max")
-		uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, "--effort", effort);
+	AppendClaudeEffort(argv, chat);
 	uam::provider_runtime_internal::AppendTrimmedOptionValue(argv, SavedSessionWasNeverCreated(chat) ? "--session-id" : "--resume", chat.native_session_id);
 	uam::computer_use::AppendClaudeMcpLaunchArguments(argv, chat);
 	// User, project and local settings (allow rules, hooks, plugins) and unlisted MCP servers can pre-approve
@@ -374,13 +381,7 @@ void ClaudeCliProviderRuntime::OnAcpInitializeResult(uam::AcpSessionState& sessi
 		if (uam::acp_detail::JsonBooleanValueOr(model, "supportsFastMode", false)) parsed.additional_speed_tiers = {"fast"};
 		if (!model.contains("supportsEffort") || uam::acp_detail::JsonBooleanValueOr(model, "supportsEffort", false))
 		{
-			for (const auto& level : uam::acp_detail::JsonArrayValue(model, "supportedEffortLevels"))
-			{
-				if (!level.is_string()) continue;
-				const std::string effort = level.get<std::string>();
-				if ((effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh" || effort == "max") &&
-				    !uam::ranges::Contains(parsed.supported_reasoning_efforts, effort)) parsed.supported_reasoning_efforts.push_back(effort);
-			}
+			parsed.supported_reasoning_efforts = uam::acp_models::UniqueStringArrayValue(model, "supportedEffortLevels", uam::codex::NormalizeReasoningEffort);
 		}
 		session.available_models.push_back(std::move(parsed));
 	}

@@ -6,6 +6,7 @@ import { Folder, Pencil, SquarePen, GitBranch, ArrowUp, SquareTerminal, Plus, Ta
 import { useAppStore, type AcpBinding, type AcpConfigOption } from '../../store/useAppStore'
 import type { Provider } from '../../types/provider'
 import {
+  AGENT_MODE_REASONING_EFFORTS,
   COPILOT_CLI_PROVIDER_ID,
   CUSTOM_ACP_PROVIDER_ID,
   GEMINI_CLI_PROVIDER_ID,
@@ -20,8 +21,8 @@ import {
   buildCodexSpeedOptions,
   CODEX_SPEED_INHERIT_ID,
   buildModelOptions,
+  currentReasoningOption,
   modelOptionFor,
-  reasoningEffortForModel,
 } from './modelOptions'
 import { Button, IconButton, MenuSelect, Switch, Tooltip, ViewportMenu } from '../ui'
 import { ProviderAllowanceIndicator } from './ProviderAllowanceIndicator'
@@ -95,6 +96,13 @@ export function permissionModeIcon(id: string, size = 14) {
   if (id === 'acceptEdits') return <SquarePen size={size} />
   if (id === 'plan') return <ClipboardList size={size} />
   return <ShieldCheck size={size} />
+}
+
+/** The levels that change how the agent works share one accented icon; every other level keeps the plain one. */
+export function reasoningIcon(id: string, size = 14) {
+  return AGENT_MODE_REASONING_EFFORTS.includes(id)
+    ? <Sparkles size={size} aria-hidden style={{ color: 'var(--purple)' }} />
+    : <Cpu size={size} aria-hidden />
 }
 
 /** Compact composer controls reuse the shared keyboard-accessible option menu. */
@@ -337,15 +345,12 @@ export function ComposerToolbar({
   const reviewerModelOptions = buildModelOptions(acp, reviewerModelId ?? modelId ?? '', provider, providerId, includeDefaultModel, modelVisibility)
   const currentReviewerModel = modelOptionFor(reviewerModelOptions, reviewerModelId || modelId)
   const canonicalProviderId = normalizeCliProviderIdAlias(providerId)
-  const reasoningOptions = buildProviderReasoningOptions(providerId, acp,
-    canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? modelId ?? '' : currentModel.id, reasoningEffort ?? '')
+  const reasoningModelId = canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? modelId ?? '' : currentModel.id
+  const reasoningOptions = buildProviderReasoningOptions(providerId, acp, reasoningModelId, reasoningEffort ?? '')
   const hasReasoningEffort = reasoningOptions.length > 0
   const speedExplicit = serviceTierExplicit ?? (serviceTier ?? '') !== ''
   const speedOptions = caps.hasServiceTier ? buildCodexSpeedOptions(acp, currentModel.id, serviceTier ?? '', providerId === CODEX_CLI_PROVIDER_ID) : []
-  const currentReasoning = modelOptionFor(
-    reasoningOptions,
-    canonicalProviderId === GEMINI_CLI_PROVIDER_ID ? reasoningEffort : reasoningEffortForModel(acp, currentModel.id, reasoningEffort, canonicalProviderId === COPILOT_CLI_PROVIDER_ID)
-  )
+  const currentReasoning = currentReasoningOption(reasoningOptions, acp, reasoningModelId, reasoningEffort)
   const currentSpeed = modelOptionFor(speedOptions, speedExplicit ? serviceTier : CODEX_SPEED_INHERIT_ID)
   const variantOptions = providerConfigVariantOptions(acp, providerId, optionChoices)
   const variantMenuProps = (option: AcpConfigOption) => ({
@@ -357,6 +362,13 @@ export function ComposerToolbar({
   })
   const goalPairLocked = featurePreference === 'uam' && smallModelMode && goalActive
   const modelDisabled = acpRuntimeBlocksControlChanges(acp) || goalPairLocked
+  const reasoningMenuProps = {
+    label: 'Reasoning',
+    value: currentReasoning.id,
+    options: reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled, icon: reasoningIcon(option.id, 12) })),
+    onChange: onSelectReasoning,
+    disabled: modelDisabled,
+  }
   // Nothing to choose then, so the mode is shown as text.
   const onlyDefaultMode = providerModes.length === 1 && providerModes[0].id === 'default' && (providerModeId ?? 'default') === 'default'
   const architectModelsInOptions = featurePreference === 'uam' && smallModelMode
@@ -560,13 +572,7 @@ export function ComposerToolbar({
             {hasReasoningEffort && (
               <div className="uam-cmenu__setting">
                 <span>Reasoning</span>
-                <MenuSelect
-                  label="Reasoning"
-                  value={currentReasoning.id}
-                  options={reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled }))}
-                  onChange={onSelectReasoning}
-                  disabled={modelDisabled}
-                />
+                <MenuSelect {...reasoningMenuProps} />
               </div>
             )}
             {caps.hasServiceTier && speedOptions.length > 0 && (
@@ -709,7 +715,7 @@ export function ComposerToolbar({
         </Button></Tooltip>
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label="Architect + worker" compactLabel="Architect" icon={<Cpu size={12} aria-hidden style={{ color: 'var(--accent)' }} />} onClear={modelDisabled ? undefined : onToggleSmallModelMode} />}
         {featurePreference === 'uam' && smallModelMode && <ActiveModeChip label={`Reviewer: ${currentReviewerModel.label}`} compactLabel={`Review: ${currentReviewerModel.shortLabel}`} icon={<Sparkles size={12} aria-hidden style={{ color: 'var(--purple)' }} />} />}
-        {hasReasoningEffort && <ComposerChoice label="Reasoning" chipLabel={`Reasoning: ${currentReasoning.label}`} value={currentReasoning.id} icon={<Cpu size={12} aria-hidden />} options={reasoningOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail, disabled: option.disabled }))} onChange={onSelectReasoning} disabled={modelDisabled} />}
+        {hasReasoningEffort && <ComposerChoice {...reasoningMenuProps} chipLabel={`Reasoning: ${currentReasoning.label}`} icon={reasoningIcon(currentReasoning.id, 12)} />}
         {variantOptions.map((option) => <ComposerChoice key={option.id} {...variantMenuProps(option)} icon={<Cpu size={12} aria-hidden />} />)}
         {speedExplicit && <ComposerChoice label="Speed" chipLabel={`Speed: ${currentSpeed.label}`} value={currentSpeed.id} icon={<Sparkles size={12} aria-hidden />} options={speedOptions.map((option) => ({ value: option.id, label: option.label, description: option.detail }))} onChange={onSelectSpeed} disabled={modelDisabled} />}
 
