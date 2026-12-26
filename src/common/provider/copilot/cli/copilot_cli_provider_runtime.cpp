@@ -11,6 +11,7 @@
 #include "common/runtime/acp/acp_protocol_methods.h"
 #include "common/runtime/acp/acp_session_runtime.h"
 #include "common/config/approval_modes.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/chat/chat_ids.h"
 #include "common/paths/app_paths.h"
 #include "common/paths/path_utils.h"
@@ -36,9 +37,7 @@ namespace
 {
 	std::string NormalizeCopilotReasoningEffort(std::string_view value)
 	{
-		constexpr auto efforts = std::to_array<std::string_view>({"none", "minimal", "low", "medium", "high", "xhigh", "max"});
-		const auto found = uam::strings::FindEqualIgnoreCase(efforts, uam::strings::TrimAsciiView(value));
-		return found ? std::string(*found) : std::string{};
+		return uam::provider_chat_defaults::NormalizeReasoningEffort(uam::provider_ids::kCopilotCli, value);
 	}
 
 	void AppendCopilotModeArgs(std::vector<std::string>& argv, const ChatSession& chat)

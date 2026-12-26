@@ -897,6 +897,8 @@ struct ChatSession
 	/// <summary>Launch-only: the launched agent has command limits, so provider settings that run commands without
 	/// asking UAM are left out and Computer Use is not attached. Never persisted.</summary>
 	bool launch_command_ceiling = false;
+	/// <summary>Launch-only: the provider's last model list offers this chat's saved reasoning level for its model. Never persisted.</summary>
+	bool launch_effort_advertised = false;
 	bool computer_use_enabled = false;
 	std::string computer_use_backend = "auto";
 	std::string computer_use_target_kind = "window";

@@ -23,6 +23,7 @@ export function MenuSelect({
   onChange,
   disabled = false,
   placeholder,
+  triggerValue,
   matchTriggerWidth = false,
   listMaxHeight = 240,
   fitWithinDialog = false,
@@ -40,6 +41,8 @@ export function MenuSelect({
   disabled?: boolean
   /** Trigger text when no option matches value (for action pickers). */
   placeholder?: string
+  /** What the closed control shows when it says more than the selected option, such as a setting that belongs to it. */
+  triggerValue?: Pick<MenuSelectOption, 'label' | 'icon'>
   /** Keep long labels wrapped within the trigger's width instead of widening the menu. */
   matchTriggerWidth?: boolean
   /** Height cap of the option list, which scrolls beyond it; lower it for a picker near the bottom of a dialog. */
@@ -62,7 +65,7 @@ export function MenuSelect({
   const listId = useId()
   const matchIndex = options.findIndex((option) => option.value === value)
   const selectedIndex = Math.max(0, matchIndex)
-  const selected = matchIndex < 0 && placeholder !== undefined ? undefined : options[selectedIndex]
+  const selected = triggerValue ?? (matchIndex < 0 && placeholder !== undefined ? undefined : options[selectedIndex])
 
   const onOpenChangeRef = useRef(onOpenChange)
   onOpenChangeRef.current = onOpenChange

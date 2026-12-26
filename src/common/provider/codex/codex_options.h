@@ -21,17 +21,6 @@ namespace uam::codex
 		return trimmed == "user" || trimmed == "auto_review" ? std::string(trimmed) : std::string{};
 	}
 
-	inline constexpr auto kReasoningEfforts = std::to_array<std::string_view>({
-	    "none",
-	    "minimal",
-	    "low",
-	    "medium",
-	    "high",
-	    "xhigh",
-	    "max",
-	    "ultra",
-	});
-
 	inline constexpr auto kServiceTiers = std::to_array<std::string_view>({
 	    "fast",
 	    "flex",
@@ -49,14 +38,18 @@ namespace uam::codex
 		return allowed_value ? std::string(*allowed_value) : std::string();
 	}
 
-	inline bool IsReasoningEffort(std::string_view value)
-	{
-		return IsAllowedOption(value, kReasoningEfforts);
-	}
-
+	/// <summary>Any provider's level name in canonical form, or empty when its shape is not safe for command arguments and
+	/// a quoted Codex configuration value. Which levels a model offers is the provider's advertised list, not this check.</summary>
 	inline std::string NormalizeReasoningEffort(std::string_view value)
 	{
-		return NormalizeAllowedOption(value, kReasoningEfforts);
+		const std::string_view trimmed = uam::strings::TrimAsciiView(value);
+		const std::string effort = uam::strings::ToLowerAscii(trimmed);
+		return effort.size() > 32 || effort.starts_with('-') || effort.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789._-") != std::string::npos ? std::string{} : effort;
+	}
+
+	inline bool IsReasoningEffort(std::string_view value)
+	{
+		return !value.empty() && NormalizeReasoningEffort(value) == value;
 	}
 
 	inline bool IsServiceTier(std::string_view value)

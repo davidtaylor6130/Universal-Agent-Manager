@@ -48,3 +48,9 @@ describe('provider model metadata transport', () =>
 		expect(acpBindingFromCppChat(metadataChat(undefined, undefined), cleared)).toBe(cleared)
 	})
 })
+
+it('keeps any safely shaped reasoning level name and drops the rest', () => {
+	const model = sanitizeAcpModel({ id: 'model', defaultReasoningEffort: ' Persistent ', supportedReasoningEfforts: ['low', 'Persistent', 'future.level_2', '--flag', 'a b', 'x"y', 'x'.repeat(33)] })
+	expect(model).toMatchObject({ defaultReasoningEffort: 'persistent', supportedReasoningEfforts: ['low', 'persistent', 'future.level_2'] })
+	expect(sanitizeCppChat({ id: 'chat', title: '', folderId: '', providerId: 'codex-cli', createdAt: '', updatedAt: '', reasoningEffort: 'Persistent' })?.reasoningEffort).toBe('persistent')
+})

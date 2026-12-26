@@ -6,6 +6,7 @@
 #include "common/memory/memory_policy.h"
 #include "app/uam_control_service.h"
 #include "app/provider_configuration_service.h"
+#include "app/managed_agent_model_options.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/runtime/terminal/terminal_provider_cli.h"
 
@@ -309,6 +310,8 @@ std::vector<std::string> BuildProviderInteractiveArgv(const AppState& app, const
 	ChatSession effective_chat = chat;
 	effective_chat.native_session_id = ResolveProviderInteractiveResumeId(app, chat, provider);
 	if (InteractiveChatHasReadCeiling(app, chat)) effective_chat.approval_mode = uam::approval_modes::kPlanApprovalMode;
+	effective_chat.launch_effort_advertised = SavedReasoningEffortAdvertised(app, chat);
+	if (UltracodeNeedsNewerCli(app, chat)) effective_chat.provider_option_choices.erase(provider_chat_defaults::kUltracodeOption);
 
 	std::vector<std::string> argv = ProviderRuntime::BuildInteractiveArgv(provider, effective_chat, app.settings);
 	// A custom agent's skills and delegates lists switch off the provider's own skill and subagent tools; a route

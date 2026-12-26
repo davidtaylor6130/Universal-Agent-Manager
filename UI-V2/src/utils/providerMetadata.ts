@@ -70,7 +70,11 @@ export const CODEX_REASONING_LABELS: Record<string, { label: string; shortLabel:
   xhigh: { label: 'Extra High', shortLabel: 'XHigh', detail: 'Very deep reasoning' },
   max: { label: 'Max', shortLabel: 'Max', detail: 'Maximum available reasoning' },
   ultra: { label: 'Ultra', shortLabel: 'Ultra', detail: 'Maximum reasoning with automatic delegation' },
+  persistent: { label: 'Persistent', shortLabel: 'Persistent', detail: 'Keep working on long-running tasks' },
 }
+
+/** Levels, and Claude's Ultracode switch beside them, that change how the agent works rather than only how long it thinks; one shared icon marks them. */
+export const AGENT_MODE_REASONING_EFFORTS: readonly string[] = ['ultra', 'persistent', 'ultracode']
 
 export const CODEX_SPEED_LABELS: Record<string, { label: string; shortLabel: string; detail: string }> = {
   __uam_inherit__: { label: 'Inherit', shortLabel: 'Inherit', detail: 'Do not send a speed override' },

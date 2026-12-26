@@ -3890,7 +3890,7 @@ UAM_TEST(SettingsStorePersistsProviderChatDefaults)
 	UAM_ASSERT_EQ(loaded.provider_chat_defaults["gemini-cli"].feature_preference, std::string("uam"));
 
 	// Provider aliases and canonical effort values must agree with chat-option input.
-	for (const std::string effort : {" MAX ", " ULTRA ", "unknown"})
+	for (const std::string effort : {" MAX ", " ULTRA ", "Future-Level", "--flag"})
 	{
 		settings.provider_chat_defaults[" CoPiLoT "].reasoning_effort = effort;
 		settings.provider_chat_defaults[" CoDeX "].reasoning_effort = effort;
@@ -3899,7 +3899,7 @@ UAM_TEST(SettingsStorePersistsProviderChatDefaults)
 		UAM_ASSERT_EQ(loaded.provider_chat_defaults["copilot-cli"].reasoning_effort,
 		    effort == " MAX " ? std::string("max") : std::string{});
 		UAM_ASSERT_EQ(loaded.provider_chat_defaults["codex-cli"].reasoning_effort,
-		    effort == " MAX " ? std::string("max") : effort == " ULTRA " ? std::string("ultra") : std::string{});
+		    effort == " MAX " ? std::string("max") : effort == " ULTRA " ? std::string("ultra") : effort == "--flag" ? std::string{} : std::string("future-level"));
 	}
 }
 
@@ -4920,7 +4920,7 @@ UAM_TEST(ProviderRuntimeParsesCodexModelAliasesAndVisibility)
 	model["description"] = "Frontier model";
 	model["visibility"] = "list";
 	model["default_reasoning_effort"] = " MEDIUM ";
-	model["supportedReasoningEfforts"] = nlohmann::json::array({{{"reasoningEffort", "low"}}, {{"id", " HIGH "}}, "high", " ULTRA ", "unknown"});
+	model["supportedReasoningEfforts"] = nlohmann::json::array({{{"reasoningEffort", "low"}}, {{"id", " HIGH "}}, "high", " ULTRA ", "Persistent", "--flag", "a b", std::string(33, 'x')});
 	model["additionalSpeedTiers"] = nlohmann::json::array({" FAST ", "fast", "unknown"});
 	model["serviceTiers"] = nlohmann::json::array({{{"id", "flex"}}});
 
@@ -4929,7 +4929,8 @@ UAM_TEST(ProviderRuntimeParsesCodexModelAliasesAndVisibility)
 	UAM_ASSERT_EQ(parsed[0].id, std::string("gpt-5.4"));
 	UAM_ASSERT_EQ(parsed[0].name, std::string("GPT-5.4"));
 	UAM_ASSERT_EQ(parsed[0].default_reasoning_effort, std::string("medium"));
-	UAM_ASSERT_EQ(parsed[0].supported_reasoning_efforts.size(), static_cast<std::size_t>(3));
+	UAM_ASSERT_EQ(parsed[0].supported_reasoning_efforts.size(), static_cast<std::size_t>(4));
+	UAM_ASSERT_EQ(parsed[0].supported_reasoning_efforts[3], std::string("persistent"));
 	UAM_ASSERT_EQ(parsed[0].supported_reasoning_efforts[1], std::string("high"));
 	UAM_ASSERT_EQ(parsed[0].supported_reasoning_efforts[2], std::string("ultra"));
 	UAM_ASSERT_EQ(parsed[0].additional_speed_tiers.size(), static_cast<std::size_t>(2));
@@ -4957,7 +4958,7 @@ UAM_TEST(ProviderRuntimeParsesCodexModelAliasesAndVisibility)
 	const std::optional<uam::AcpModelState> generic = uam::acp_models::ParseAcpModelState(model);
 	UAM_ASSERT(generic.has_value());
 	UAM_ASSERT_EQ(generic->default_reasoning_effort, std::string("medium"));
-	UAM_ASSERT_EQ(generic->supported_reasoning_efforts.size(), static_cast<std::size_t>(3));
+	UAM_ASSERT_EQ(generic->supported_reasoning_efforts.size(), static_cast<std::size_t>(4));
 
 	model["visibility"] = "hidden";
 	UAM_ASSERT(parse(model).empty());
@@ -5020,7 +5021,7 @@ UAM_TEST(CodexInteractiveOptionsNormalizeSupportedValues)
 	const ProviderProfile profile = ProviderProfileStore::DefaultCodexProfile();
 	ChatSession chat;
 	for (const std::pair<std::string, std::string>& effort : std::vector<std::pair<std::string, std::string>>{
-	         {" HIGH ", "high"}, {" minimal ", "minimal"}, {" XHIGH ", "xhigh"}, {" MAX ", "max"}, {" ultra ", "ultra"}, {"unknown", ""}})
+	         {" HIGH ", "high"}, {" minimal ", "minimal"}, {" XHIGH ", "xhigh"}, {" MAX ", "max"}, {" ultra ", "ultra"}, {"Persistent", "persistent"}, {"high\"x", ""}, {"--flag", ""}})
 	{
 		chat.reasoning_effort = effort.first;
 		const std::vector<std::string> argv = ProviderRuntime::BuildInteractiveArgv(profile, chat, AppSettings{});
