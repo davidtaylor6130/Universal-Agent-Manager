@@ -875,16 +875,6 @@ namespace uam::vcs_adapter
 			error = "This chat has no workspace folder.";
 			return {};
 		}
-		Registry registry;
-		if (!Load(data_root, registry, &error)) return {};
-		const AdapterRegistration* adapter = Find(registry, adapter_id);
-		if (adapter == nullptr)
-		{
-			// Removed in Settings while a panel still named it: stop whatever still runs for it.
-			ForgetAdapter(adapter_id);
-			error = "This version-control adapter is no longer registered.";
-			return {};
-		}
 		const fs::path sessions_root = data_root / "vcs-adapter-sessions";
 		Host& host = TheHost();
 		std::shared_ptr<AdapterVcsProvider> stale;
@@ -896,22 +886,36 @@ namespace uam::vcs_adapter
 				error = "UAM is closing.";
 				return {};
 			}
-			// Folders an earlier run left behind (an adapter still busy at exit, or a crash) belong to no process now.
-			if (host.cleaned_session_roots.insert(uam::paths::Utf8PathString(sessions_root)).second)
+			// Read under the lock ForgetAdapter takes once a removal is saved, so a request that overlaps the removal either
+			// no longer finds the adapter or creates a provider ForgetAdapter then finds and stops.
+			Registry registry;
+			if (!Load(data_root, registry, &error)) return {};
+			if (const AdapterRegistration* adapter = Find(registry, adapter_id); adapter != nullptr)
 			{
-				// Under the lock, so no adapter starting at the same moment has its new folder removed.
-				std::error_code clean_error;
-				fs::remove_all(sessions_root, clean_error);
+				// Folders an earlier run left behind (an adapter still busy at exit, or a crash) belong to no process now.
+				if (host.cleaned_session_roots.insert(uam::paths::Utf8PathString(sessions_root)).second)
+				{
+					// Under the lock, so no adapter starting at the same moment has its new folder removed.
+					std::error_code clean_error;
+					fs::remove_all(sessions_root, clean_error);
+				}
+				std::shared_ptr<AdapterVcsProvider>& slot = host.providers[AdapterKey(adapter_id, workspace)];
+				// A registration changed in Settings (command or approval) starts a fresh process on its next use.
+				if (slot && !(slot->Registration() == *adapter))
+				{
+					stale = std::exchange(slot, {});
+					host.stopping.push_back(stale);
+				}
+				if (!slot) slot = std::make_shared<AdapterVcsProvider>(*adapter, workspace, sessions_root, false);
+				provider = slot;
 			}
-			std::shared_ptr<AdapterVcsProvider>& slot = host.providers[AdapterKey(adapter_id, workspace)];
-			// A registration changed in Settings (command or approval) starts a fresh process on its next use.
-			if (slot && !(slot->Registration() == *adapter))
-			{
-				stale = std::exchange(slot, {});
-				host.stopping.push_back(stale);
-			}
-			if (!slot) slot = std::make_shared<AdapterVcsProvider>(*adapter, workspace, sessions_root, false);
-			provider = slot;
+		}
+		if (!provider)
+		{
+			// Removed in Settings while a panel still named it: stop whatever still runs for it.
+			ForgetAdapter(adapter_id);
+			error = "This version-control adapter is no longer registered.";
+			return {};
 		}
 		if (stale) Retire(stale);
 		provider->SetWorkspaces(std::move(workspaces));
