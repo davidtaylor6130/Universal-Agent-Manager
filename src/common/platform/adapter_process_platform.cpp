@@ -3,6 +3,8 @@
 #include "common/platform/platform_state_fields.h"
 #include "common/utils/env_utils.h"
 
+#include <string_view>
+
 #if !defined(_WIN32)
 #include <signal.h>
 #include <sys/types.h>
@@ -155,15 +157,26 @@ namespace uam::platform
 	}
 #endif
 
-	std::vector<std::pair<std::string, std::string>> MinimalEnvironment()
+	std::vector<std::pair<std::string, std::string>> MinimalEnvironment(const std::vector<std::string>& search_directories)
 	{
-		std::vector<std::pair<std::string, std::string>> environment;
+#if defined(_WIN32)
+		constexpr char kPathSeparator = ';';
+#else
+		constexpr char kPathSeparator = ':';
+#endif
+		std::string search_path;
+		for (const std::string& directory : search_directories) search_path += (search_path.empty() ? std::string{} : std::string(1, kPathSeparator)) + directory;
+		std::vector<std::pair<std::string, std::string>> environment{{"PYTHONDONTWRITEBYTECODE", "1"}};
+		if (!search_path.empty()) environment.emplace_back("PATH", search_path);
 #if defined(_WIN32)
 		for (const char* name : {"PATH", "USERPROFILE", "LANG", "LC_ALL", "LC_CTYPE", "TEMP", "TMP", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"})
 #else
 		for (const char* name : {"PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TMP", "TEMP"})
 #endif
+		{
+			if (!search_path.empty() && std::string_view(name) == "PATH") continue;
 			if (const std::optional<std::string> value = uam::env::GetNonEmptyString(name)) environment.emplace_back(name, *value);
+		}
 #if defined(_WIN32)
 		environment.emplace_back("NoDefaultCurrentDirectoryInExePath", "1");
 #endif

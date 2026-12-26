@@ -3,8 +3,11 @@
 #include "app/vcs_adapter_provider.h"
 
 #include "app/vcs_adapter_registry.h"
+#include "common/paths/path_utils.h"
+#include "common/platform/adapter_process_platform.h"
 #include "common/platform/platform_services.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -66,7 +69,7 @@ namespace
 	{
 		fs::create_directories(folder);
 		const fs::path script = folder / "fake_adapter.py";
-		std::ofstream(script) << R"PY(import json, sys, time
+		std::ofstream(script) << R"PY(import json, os, sys, time
 mode = sys.argv[1] if len(sys.argv) > 1 else ""
 if len(sys.argv) > 2:
     with open(sys.argv[2], "a") as starts:
@@ -77,7 +80,10 @@ def send(message):
 for line in sys.stdin:
     message = json.loads(line)
     method, ident = message.get("method"), message.get("id")
-    if method == "initialize":
+    if method == "initialize" and mode.startswith("init-error-once:") and not os.path.exists(mode.split(":", 1)[1]):
+        open(mode.split(":", 1)[1], "w").close()
+        send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32603, "message": "The server is not reachable."}})
+    elif method == "initialize":
         count = 9 if mode == "nine-actions" else 1
         actions = [{"id": "web-%d" % index, "label": "Web %d" % index, "kind": "openUrl", "target": "https://example.com/%d" % index} for index in range(count)]
         send({"jsonrpc": "2.0", "id": ident, "result": {"protocolVersion": 1, "adapter": {"id": "fake", "name": "Fake"}, "capabilities": ["status"], "actions": actions}})
@@ -455,6 +461,113 @@ UAM_TEST(AdapterFileActionsAreOnlyRevealed)
 	}
 }
 
+UAM_TEST(AdapterStartsAgainAfterAnInitializeError)
+{
+	TempDir temp("uam-vcs-adapter-init-error");
+	const fs::path workspace = MakeSampleWorkspace(temp.root);
+	const fs::path script = WriteFakeAdapter(temp.root / "fake");
+	const fs::path starts = temp.root / "starts.txt";
+	auto provider = Provider(temp, workspace, {script.string(), "init-error-once:" + (temp.root / "failed-once").string(), starts.string()});
+
+	// It answered, so nothing is counted or notified, and no process that never handshook is left behind.
+	uam::VcsCommitStatus first;
+	provider->Status(false, first);
+	UAM_ASSERT(!first.available);
+	UAM_ASSERT(first.error.find("The server is not reachable.") != std::string::npos);
+	UAM_ASSERT(provider->TakeNotices().empty());
+	UAM_ASSERT(fs::is_empty(temp.root / "sessions"));
+
+	uam::VcsCommitStatus second;
+	provider->Status(false, second);
+	UAM_ASSERT_EQ(second.error, std::string{});
+	UAM_ASSERT(second.available);
+	UAM_ASSERT_EQ(CountLines(starts), std::size_t{2});
+}
+
+UAM_TEST(AdapterRemovedDuringARequestReturnsAtOnce)
+{
+	TempDir temp("uam-vcs-adapter-removed");
+	const fs::path workspace = MakeSampleWorkspace(temp.root);
+	auto provider = Provider(temp, workspace, Misbehaving("hang-on-status"));
+	uam::VcsCommitStatus status;
+	const auto start = std::chrono::steady_clock::now();
+	std::thread request([&] { provider->Status(false, status); });
+	std::this_thread::sleep_for(std::chrono::milliseconds(800));
+	// Removed in Settings while the adapter hangs: the request does not hold it for the full 10 s, and it is not a stop.
+	provider->Shutdown(true);
+	request.join();
+	UAM_ASSERT(SecondsSince(start) < 8.0);
+	UAM_ASSERT(status.error.find("changed in Settings") != std::string::npos);
+	UAM_ASSERT(provider->TakeNotices().empty());
+	UAM_ASSERT(fs::is_empty(temp.root / "sessions"));
+}
+
+UAM_TEST(AdapterStopEndsEarlyWhenUamCloses)
+{
+	TempDir temp("uam-vcs-adapter-closing");
+	const fs::path workspace = MakeSampleWorkspace(temp.root);
+	auto provider = Provider(temp, workspace, Misbehaving("ignores-shutdown"));
+	uam::VcsCommitStatus status;
+	provider->Status(false, status);
+	UAM_ASSERT(status.available);
+	const auto start = std::chrono::steady_clock::now();
+	std::thread closing([&]
+	{
+		std::this_thread::sleep_for(std::chrono::milliseconds(200));
+		provider->Abort();
+	});
+	provider->Shutdown(true);
+	closing.join();
+	// It would otherwise wait the full 2 s for the adapter to exit by itself.
+	UAM_ASSERT(SecondsSince(start) < 1.8);
+}
+
+UAM_TEST(AdapterPathsMayHoldAColonThatIsNoDrive)
+{
+	TempDir temp("uam-vcs-adapter-colon");
+	auto provider = Provider(temp, MakeSampleWorkspace(temp.root), Misbehaving("colon-in-name"));
+	uam::VcsCommitStatus status;
+	provider->Status(false, status);
+	UAM_ASSERT_EQ(status.error, std::string{});
+	UAM_ASSERT(std::ranges::find(status.changed_files, "1:notes.txt", &uam::VcsChangedFile::path) != status.changed_files.end());
+}
+
+UAM_TEST(AdapterFileActionsAcceptAWorkspaceWithATrailingSeparator)
+{
+	TempDir temp("uam-vcs-adapter-separator");
+	const fs::path workspace = MakeSampleWorkspace(temp.root);
+	fs::path resolved;
+	for (const char* target : {".", "a.txt"})
+	{
+		UAM_ASSERT_EQ(uam::vcs_adapter::CheckFileTarget(workspace / "", target, resolved), std::string{});
+		UAM_ASSERT(uam::paths::IsSameOrInsideRoot(workspace, resolved));
+	}
+	UAM_ASSERT(!uam::vcs_adapter::CheckFileTarget(workspace / "", "../outside.txt", resolved).empty());
+	UAM_ASSERT(!uam::vcs_adapter::CheckFileTarget(workspace / "", (temp.root / "workspace-other").string(), resolved).empty());
+}
+
+UAM_TEST(AdapterEnvironmentUsesTheLaunchersSearchFolders)
+{
+	const auto value = [](const std::vector<std::pair<std::string, std::string>>& environment, std::string_view name)
+	{
+		std::string found;
+		for (const auto& [key, text] : environment)
+			if (key == name) found += "[" + text + "]";
+		return found;
+	};
+#if defined(_WIN32)
+	const std::string joined = "[/first folder;/second]";
+#else
+	const std::string joined = "[/first folder:/second]";
+#endif
+	// The platform's search folders replace PATH: an app opened from the macOS Dock has only the system ones in it.
+	const auto given = uam::platform::MinimalEnvironment({"/first folder", "/second"});
+	UAM_ASSERT_EQ(value(given, "PATH"), joined);
+	UAM_ASSERT_EQ(value(given, "PYTHONDONTWRITEBYTECODE"), std::string{"[1]"});
+	const std::string own_path = value(uam::platform::MinimalEnvironment(), "PATH");
+	UAM_ASSERT(!own_path.empty() && own_path != joined);
+}
+
 UAM_TEST(AdapterTurnOnNeverWaitsForARequest)
 {
 	TempDir temp("uam-vcs-adapter-turn-on");
@@ -559,6 +672,64 @@ UAM_TEST(ApprovedAdapterRefusedAfterCoveredFileChanges)
 	UAM_ASSERT(!status.available);
 	UAM_ASSERT(status.error.find("Review and allow") != std::string::npos);
 	UAM_ASSERT(!fs::exists(temp.root / "sessions"));
+}
+
+UAM_TEST(AdapterKeepsItsApprovalAfterLoadingItsOwnModule)
+{
+	TempDir temp("uam-vcs-adapter-module");
+	const fs::path workspace = MakeSampleWorkspace(temp.root);
+	uam::vcs_adapter::AdapterRegistration registration = RealRegistration(temp.root / "probe");
+	std::ofstream(temp.root / "probe" / "probe_helper.py") << "LOADED = True\n";
+	{
+		std::ifstream input(temp.root / "probe" / "env_probe.py");
+		const std::string source{std::istreambuf_iterator<char>(input), {}};
+		input.close();
+		std::ofstream(temp.root / "probe" / "env_probe.py") << "import probe_helper\n" << source;
+	}
+	uam::vcs_adapter::Registry registry;
+	UAM_ASSERT_EQ(uam::vcs_adapter::Add(registry, registration, {workspace}), std::string{});
+	std::string error;
+	UAM_ASSERT_EQ(uam::vcs_adapter::Approve(registry, registry.adapters.front().id, uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error), {workspace}), std::string{});
+	const uam::vcs_adapter::AdapterRegistration approved = registry.adapters.front();
+
+	// Python would write `__pycache__` beside the module, which changes the approved folder and asks for approval again.
+	for (int run = 0; run < 2; ++run)
+	{
+		uam::vcs_adapter::AdapterVcsProvider provider(approved, workspace, temp.root / "sessions", false);
+		uam::VcsCommitStatus status;
+		provider.Status(false, status);
+		UAM_ASSERT_EQ(status.error, std::string{});
+		UAM_ASSERT(status.available);
+	}
+	UAM_ASSERT(!fs::exists(temp.root / "probe" / "__pycache__"));
+}
+
+UAM_TEST(ApprovedAdapterRefusedInsideAnotherRegisteredWorkspace)
+{
+	TempDir temp("uam-vcs-adapter-other-workspace");
+	const fs::path workspace = MakeSampleWorkspace(temp.root);
+	uam::vcs_adapter::Registry registry;
+	UAM_ASSERT_EQ(uam::vcs_adapter::Add(registry, RealRegistration(temp.root / "other" / "probe"), {workspace}), std::string{});
+	std::string error;
+	UAM_ASSERT_EQ(uam::vcs_adapter::Approve(registry, registry.adapters.front().id, uam::vcs_adapter::ComputeFingerprint(registry.adapters.front(), error), {workspace}), std::string{});
+	UAM_ASSERT(uam::vcs_adapter::Save(temp.root / "data", registry, &error));
+	const std::string id = registry.adapters.front().id;
+
+	// The folder above the adapter became a workspace after it was allowed: Settings says so, and it is not started either.
+	const auto refused = uam::vcs_adapter::AdapterFor(temp.root / "data", id, workspace, false, error, {workspace, temp.root / "other"});
+	UAM_ASSERT(refused != nullptr);
+	uam::VcsCommitStatus status;
+	refused->Status(false, status);
+	UAM_ASSERT(!status.available);
+	UAM_ASSERT(status.error.find("Review and allow") != std::string::npos);
+
+	// Without that workspace the same approval stands.
+	const auto allowed = uam::vcs_adapter::AdapterFor(temp.root / "data", id, workspace, false, error, {workspace});
+	UAM_ASSERT(allowed != nullptr);
+	uam::VcsCommitStatus after;
+	allowed->Status(false, after);
+	UAM_ASSERT_EQ(after.error, std::string{});
+	uam::vcs_adapter::ForgetAdapter(id);
 }
 
 UAM_TEST(AdapterStopAlsoStopsDescendantsThatLeftItsGroup)

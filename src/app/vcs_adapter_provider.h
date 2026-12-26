@@ -115,6 +115,11 @@ namespace uam::vcs_adapter
 		AdapterHandshake Declaration() const;
 		bool Declares(vcs::VcsCapability capability) const;
 
+		/// <summary>Every registered workspace folder. An adapter inside one is not started, as Settings already says.</summary>
+		void SetWorkspaces(std::vector<std::filesystem::path> workspaces);
+		/// <summary>Starts the adapter when it is not running; empty on success.</summary>
+		std::string Start();
+
 		/// <summary>Fills the status for the workspace; on failure `status.error` holds one plain line.</summary>
 		void Status(bool include_line_stats, VcsCommitStatus& status);
 		std::string Diff(const std::string& path, std::string* error_out);
@@ -131,7 +136,8 @@ namespace uam::vcs_adapter
 		/// request. Never waits for a request in flight.</summary>
 		void TurnOn();
 		/// <summary>Sends `shutdown` and stops the process tree. Not counted as a stop. `retire` (registration changed or
-		/// removed) also keeps this object from ever starting the adapter again.</summary>
+		/// removed) also ends a request in flight, uncounted, and keeps this object from ever starting the adapter
+		/// again.</summary>
 		void Shutdown(bool retire = false);
 		/// <summary>UAM is quitting: a request in flight returns at once, and nothing starts again. Never waits.</summary>
 		void Abort();
@@ -171,6 +177,8 @@ namespace uam::vcs_adapter
 			std::string error;
 		};
 
+		/// One plain line once UAM is closing or the adapter was changed or removed; empty while it may be used.
+		std::string EndedReason() const;
 		std::string EnsureStartedLocked();
 		Reply CallLocked(std::string_view method, nlohmann::json params, int timeout_ms);
 		void RecordStopLocked(std::string_view reason);
@@ -179,6 +187,7 @@ namespace uam::vcs_adapter
 		mutable std::mutex m_mutex;
 		AdapterRegistration m_adapter;
 		std::filesystem::path m_workspace;
+		std::vector<std::filesystem::path> m_workspaces;
 		std::filesystem::path m_sessions_root;
 		bool m_remote = false;
 		std::function<void(const std::string&)> m_notice;
@@ -209,9 +218,10 @@ namespace uam::vcs_adapter
 	std::vector<AdapterChoice> AdapterChoices(const std::filesystem::path& data_root);
 
 	/// <summary>The one adapter process for this adapter and workspace, kept for the app's lifetime and started on first
-	/// use. A registration changed or removed in Settings replaces or refuses it. Empty with `error` when not registered.</summary>
+	/// use. A registration changed or removed in Settings replaces or refuses it. `workspaces` are the registered workspace
+	/// folders the launch check covers beside `workspace`. Empty with `error` when not registered.</summary>
 	std::shared_ptr<AdapterVcsProvider> AdapterFor(const std::filesystem::path& data_root, std::string_view adapter_id, const std::filesystem::path& workspace,
-	    bool remote, std::string& error);
+	    bool remote, std::string& error, std::vector<std::filesystem::path> workspaces = {});
 	/// <summary>How many workspaces have this adapter turned off after repeated stops.</summary>
 	std::size_t TurnedOffWorkspaceCount(std::string_view adapter_id);
 	/// <summary>The key of one adapter process: the adapter and its workspace, normalised.</summary>
@@ -219,7 +229,8 @@ namespace uam::vcs_adapter
 	/// <summary>UAM is quitting: every request in flight returns at once and nothing starts again. Never waits; call it
 	/// before CEF shuts down.</summary>
 	void AbortAll();
-	/// <summary>Settings removed the adapter: every process for it stops, and nothing starts it again.</summary>
+	/// <summary>Settings removed the adapter: every process for it stops, and nothing starts it again. Waits up to a few
+	/// seconds per workspace for an adapter that ignores `shutdown`, or until AbortAll.</summary>
 	void ForgetAdapter(std::string_view adapter_id);
 	/// <summary>Settings turns the adapter back on in every workspace where it was turned off.</summary>
 	void TurnOnAdapter(std::string_view adapter_id);

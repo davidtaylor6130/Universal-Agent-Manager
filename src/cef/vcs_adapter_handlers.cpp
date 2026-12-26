@@ -22,7 +22,7 @@
 #include <vector>
 
 // Settings for external VCS adapters (#522). These desktop bridge actions are the only writers of the registry;
-// nothing a repository, chat, agent or phone sends reaches them. Version 1 registers and approves only; it never launches.
+// nothing a repository, chat, agent or phone sends reaches them. None of them launches an adapter.
 // Hashing reads every covered file, so each action runs on a worker with a copy of the data folder and workspace list.
 namespace
 {
@@ -155,8 +155,9 @@ void UamQueryHandler::HandleRemoveVcsAdapter(CefRefPtr<CefBrowser>, const nlohma
 		{
 			return uam::vcs_adapter::Remove(registry, id) ? std::pair<int, std::string>{200, {}} : std::pair<int, std::string>{404, "This adapter is no longer registered."};
 		});
-		// A removed adapter stops everywhere it runs; this may wait for a request in flight, so it runs here on the worker.
-		if (result.ok) uam::vcs_adapter::ForgetAdapter(id);
+		// A removed adapter stops everywhere it runs. An adapter that ignores `shutdown` takes a few seconds per workspace,
+		// so it stops on its own thread, never on this worker, which other file work shares; quitting still reaches it.
+		if (result.ok) std::thread([id] { uam::vcs_adapter::ForgetAdapter(id); }).detach();
 		return result;
 	});
 }
@@ -180,6 +181,8 @@ namespace
 		std::filesystem::path data_root;
 		std::string adapter_id;
 		std::filesystem::path workspace;
+		/// Every registered workspace folder, for the launch check.
+		std::vector<std::filesystem::path> workspaces;
 		bool remote = false;
 	};
 
@@ -201,6 +204,7 @@ namespace
 			return false;
 		}
 		out.data_root = app.data_root;
+		out.workspaces = WorkspaceFolders(app);
 		out.workspace = uam::paths::ResolveWorkspaceRootPath(app, *chat);
 		if (out.workspace.empty())
 		{
@@ -211,13 +215,17 @@ namespace
 		return true;
 	}
 
+	/// The status of a request during which the adapter stopped. The panel then shows its changes as unknown and the
+	/// message as a notification; every other failure keeps its own status.
+	constexpr int kAdapterStoppedStatus = 502;
+
 	/// Runs `read` with the adapter for this request, attaching any notice lines it raised and the request id.
 	template <typename Read>
 	AsyncCefResult WithAdapter(const AdapterRequest& request, const std::string& request_id, Read read)
 	{
 		std::string error;
 		const std::shared_ptr<uam::vcs_adapter::AdapterVcsProvider> provider =
-		    uam::vcs_adapter::AdapterFor(request.data_root, request.adapter_id, request.workspace, request.remote, error);
+		    uam::vcs_adapter::AdapterFor(request.data_root, request.adapter_id, request.workspace, request.remote, error, request.workspaces);
 		if (!provider) return AsyncFailure(404, error);
 		AsyncCefResult result = read(*provider);
 		const std::vector<std::string> notices = provider->TakeNotices();
@@ -228,7 +236,11 @@ namespace
 			if (!request_id.empty()) body["requestId"] = request_id;
 			result.body = body.dump();
 		}
-		else if (!notices.empty()) result.error = notices.back();
+		else if (!notices.empty())
+		{
+			result.error = notices.back();
+			result.status = kAdapterStoppedStatus;
+		}
 		return result;
 	}
 
@@ -363,7 +375,7 @@ void UamQueryHandler::HandleAdapterVcsStatus(const nlohmann::json& payload, CefR
 			    return AsyncSuccess({{"available", status.available}, {"vcsTypes", nlohmann::json::array()}, {"activeVcsType", "git"},
 			        {"adapter", {{"id", request.adapter_id}, {"name", provider.Registration().name}}}, {"adapters", ChoicesJson(request.data_root, request.remote)},
 			        {"workspaceDirectory", uam::paths::Utf8PathString(request.workspace)}, {"branchOrRevision", status.branch_or_revision},
-			        {"changedFiles", std::move(files)}, {"lineStatsReady", true}, {"warning", status.warning}, {"error", status.error},
+			        {"changedFiles", std::move(files)}, {"lineStatsReady", status.line_stats_ready || !status.available}, {"warning", status.warning}, {"error", status.error},
 			        {"capabilities", status.available ? capabilities : nlohmann::json::array()}});
 		    });
 	    });
@@ -438,6 +450,7 @@ void UamQueryHandler::HandleAdapterVcsOpenIn(const nlohmann::json& payload, CefR
 		{
 			// Fixed actions only: one that depends on a selected file or revision has nothing to act on from this menu.
 			nlohmann::json actions = nlohmann::json::array();
+			if (const std::string problem = provider.Start(); !problem.empty()) return AsyncFailure(400, problem);
 			for (const uam::vcs_adapter::AdapterAction& action : provider.Declaration().actions)
 			{
 				if (!action.context.empty()) continue;
