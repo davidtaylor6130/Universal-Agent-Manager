@@ -535,6 +535,11 @@ export function VcsCommitPanel() {
   const adapterName = activeAdapter?.name ?? ''
   // Until the chosen system answers, the last answer is another system's: nothing in it may be shown, opened or written.
   const switchingSystem = VCS_ADAPTERS_ENABLED && adapterId !== (readStatus.adapter?.id ?? '')
+  // An adapter that gave no answer is started again only when the person asks, so nothing re-reads it by itself.
+  const adapterUnknownRef = useRef(false)
+  adapterUnknownRef.current = Boolean(activeAdapter) && !switchingSystem && !readStatus.available
+  const adapterUnansweredRef = useRef(false)
+  adapterUnansweredRef.current = Boolean(activeAdapter) && (switchingSystem || !readStatus.available)
   const status = useMemo(() => switchingSystem ? { ...emptyStatus(readStatus.workspaceDirectory), warning: '', adapters: readStatus.adapters } : readStatus, [readStatus, switchingSystem])
   // Git and SVN as last detected, so the selector can switch back from an external system.
   const [systemTypes, setSystemTypes] = useState<VcsType[]>([])
@@ -601,12 +606,13 @@ export function VcsCommitPanel() {
   }, [activeSessionId, session?.workspaceDirectory, session?.workspaceWorktreeDirectory, session?.executionHostId])
 
   useEffect(() => {
-    latestStatusRequestRef.current = ''
     latestGenerateRequestRef.current += 1
+    setGenerating(false)
+    if (adapterUnknownRef.current) return
+    latestStatusRequestRef.current = ''
     setStatus((previous) => ({ ...emptyStatus(session?.workspaceDirectory ?? ''), ...(VCS_ADAPTERS_ENABLED ? { adapters: previous.adapters } : {}) }))
     setDiffSelection(null)
     setLoading(false)
-    setGenerating(false)
   }, [gitEnabled, svnEnabled])
 
   /** Reads the chat's SVN-through-Git state. A failed read (native refuses a second read in flight, or SVN is unreachable)
@@ -676,8 +682,9 @@ export function VcsCommitPanel() {
   // An action that outlives its chat refreshes whichever chat is shown when it ends.
   const refreshRef = useRef(refresh)
   useEffect(() => {
-    refreshRef.current = refresh
-    void refresh()
+    // The action ran on Git or SVN, so an adapter chosen since is read again only while it answers.
+    refreshRef.current = async (...options) => { if (!adapterUnansweredRef.current) await refresh(...options) }
+    if (!adapterUnknownRef.current) void refresh()
   }, [refresh])
 
   /** An adapter that stopped during a diff, history or Open in request is told once, and its changes and revision are unknown from
