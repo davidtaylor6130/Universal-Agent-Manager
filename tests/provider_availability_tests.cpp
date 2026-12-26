@@ -1,4 +1,5 @@
 #include "test_harness.h"
+#include "app/host_admission_integration.h"
 #include "app/model_discovery_service.h"
 #include "common/config/line_value_codec.h"
 #include "common/config/settings_frontend_json.h"
@@ -246,6 +247,73 @@ UAM_TEST(DisabledProviderIsNeitherVersionCheckedNorAutomaticallyUpdated)
 	UAM_ASSERT(fixture.app.runtime_cli_version_check_queue.front() == std::make_pair(std::string("codex-cli"), std::string("local")));
 	UAM_ASSERT(fixture.app.runtime_cli_versions_by_provider_id.contains(CliProviderVersionStateKey("codex-cli", "local")));
 	fixture.app.runtime_cli_version_check_task.running = false;
+}
+
+UAM_TEST(HelperInstallRechecksTheCliVersionsItDropped)
+{
+	AvailabilityFixture fixture;
+	ExecutionHost& lab = fixture.app.settings.execution_hosts.back();
+	lab.runner_status = "ready";
+	lab.runner_version = "fixture-old";
+	lab.runner_protocol_version = 3;
+	// Gemini has been disabled there since its last check.
+	for (const char* id : {"codex-cli", "gemini-cli"})
+	{
+		uam::CliProviderVersionState& known = fixture.app.runtime_cli_versions_by_provider_id[CliProviderVersionStateKey(id, "lab")];
+		known.provider_id = id;
+		known.execution_host = lab;
+		known.checked = true;
+		known.installed_version = "0.148.0";
+	}
+	const ProviderCliCompatibilityService service;
+	UAM_ASSERT(service.CheckedProvidersOnHost(fixture.app, "local").empty());
+	const std::vector<std::string> known = service.CheckedProvidersOnHost(fixture.app, "lab");
+	UAM_ASSERT(known.size() == 2);
+	// Another probe is running, so nothing here starts a command.
+	fixture.app.runtime_cli_version_check_task.running = true;
+
+	// An install that did not finish leaves a helper UAM may not contact.
+	uam::execution_hosts::RequireInstallReconciliation(lab);
+	service.RecheckProvidersOnHost(fixture.app, known, "lab");
+	UAM_ASSERT(fixture.app.runtime_cli_version_check_queue.empty());
+
+	lab.runner_version = "fixture-new";
+	uam::execution_hosts::ApplyInstallCommit(lab, true);
+	service.RecheckProvidersOnHost(fixture.app, known, "lab");
+	UAM_ASSERT(fixture.app.runtime_cli_version_check_queue.size() == 1);
+	UAM_ASSERT(fixture.app.runtime_cli_version_check_queue.front() == std::make_pair(std::string("codex-cli"), std::string("lab")));
+	// The old version is not offered for update until the new check has answered.
+	UAM_ASSERT(!fixture.app.runtime_cli_versions_by_provider_id.at(CliProviderVersionStateKey("codex-cli", "lab")).checked);
+	fixture.app.runtime_cli_version_check_task.running = false;
+}
+
+UAM_TEST(UnreachableComputerDoesNotHoldUpVersionChecksElsewhere)
+{
+	AvailabilityFixture fixture;
+	ExecutionHost& lab = fixture.app.settings.execution_hosts.back();
+	lab.runner_status = "error";
+	lab.runner_version = "fixture";
+	lab.runner_protocol_version = 3;
+	fixture.app.host_admission = std::make_shared<uam::host_admission::HostAdmission>();
+	const auto queued = [&fixture](const char* list, std::string_view provider_id)
+	{
+		const nlohmann::json providers = uam_test::SerializeStateInline(fixture.app)["cliVersionManager"][list];
+		const auto entry = std::ranges::find_if(providers, [provider_id](const nlohmann::json& provider) { return provider["providerId"] == provider_id; });
+		return entry != providers.end() && (*entry)["checkQueued"].get<bool>();
+	};
+	UAM_ASSERT(!queued("providers", "claude-cli"));
+	fixture.app.runtime_cli_version_check_queue = {{"codex-cli", "lab"}, {"claude-cli", "local"}};
+	// The page can tell a finished install whose verification still waits from a verified one.
+	UAM_ASSERT(queued("providers", "claude-cli"));
+	UAM_ASSERT(queued("remoteProviders", "codex-cli"));
+
+	ProviderCliCompatibilityService().Poll(fixture.app);
+	UAM_ASSERT(fixture.app.runtime_cli_version_check_task.running);
+	UAM_ASSERT_EQ(fixture.app.runtime_cli_version_provider_id, std::string("claude-cli"));
+	UAM_ASSERT(fixture.app.runtime_cli_version_check_queue.size() == 1);
+	UAM_ASSERT(queued("remoteProviders", "codex-cli"));
+	UAM_ASSERT(!queued("providers", "claude-cli"));
+	uam::ResetAsyncCommandTask(fixture.app.runtime_cli_version_check_task);
 }
 
 UAM_TEST(RefusedProviderInstallCountsEachAttempt)
