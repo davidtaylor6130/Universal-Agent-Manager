@@ -410,7 +410,8 @@ export interface AppState extends VoiceInputSettings, VcsStorageSettings {
   getVcsOrigin: (id: string, vcsType: VcsType, view: VcsOriginView, options?: { before?: string; limit?: number; revisions?: string[]; requestId?: string }) => Promise<VcsOriginReply>
   /** The system's "open in" actions for the chat's workspace. Throws with the system's own error. */
   getVcsOpenIn: (id: string, vcsType: VcsType, systemId?: string) => Promise<VcsOpenInAction[]>
-  /** Runs one of a registered adapter's own actions: reveals its workspace item natively, or returns the checked web address to open. */
+  /** Runs one of a registered adapter's own actions: reveals its workspace item natively, or returns the checked web address to open.
+   * Like the reads above that take a `systemId`, it throws VcsSystemStoppedError when that system stopped during the request. */
   openVcsSystemAction: (id: string, systemId: string, actionId: string) => Promise<{ ok: boolean; url: string; error: string }>
   /** `requestId` lets cancelVcsRequest stop it; a stopped update may leave the working copy needing cleanup. */
   updateVcsWorkspace: (id: string, vcsType: VcsType, requestId?: string) => Promise<VcsUpdateResult>
