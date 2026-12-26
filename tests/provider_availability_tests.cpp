@@ -295,10 +295,10 @@ UAM_TEST(UnreachableComputerDoesNotHoldUpVersionChecksElsewhere)
 	lab.runner_version = "fixture";
 	lab.runner_protocol_version = 3;
 	fixture.app.host_admission = std::make_shared<uam::host_admission::HostAdmission>();
-	const auto queued = [&fixture](const char* list, std::string_view provider_id)
+	const auto queued = [&fixture](const char* list, const std::string& provider_id)
 	{
 		const nlohmann::json providers = uam_test::SerializeStateInline(fixture.app)["cliVersionManager"][list];
-		const auto entry = std::ranges::find_if(providers, [provider_id](const nlohmann::json& provider) { return provider["providerId"] == provider_id; });
+		const auto entry = std::ranges::find_if(providers, [&provider_id](const nlohmann::json& provider) { return provider["providerId"] == provider_id; });
 		return entry != providers.end() && (*entry)["checkQueued"].get<bool>();
 	};
 	UAM_ASSERT(!queued("providers", "claude-cli"));
