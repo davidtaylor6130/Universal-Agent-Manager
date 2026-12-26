@@ -1006,6 +1006,55 @@ UAM_TEST(CopilotNativeUnansweredPermissionsSurviveResetAndSavedAnswersReplay)
 	UAM_ASSERT(session.last_error.empty());
 }
 
+UAM_TEST(CopilotGoalTurnStartsWithALevelItsModelOffers)
+{
+	struct Case { std::string saved, fallback, expected; };
+	for (const Case& test : std::vector<Case>{{"max", "medium", "medium"}, {"max", "", ""}, {"high", "medium", "high"}})
+	{
+		TempDir temp("uam-copilot-goal-level");
+#if defined(_WIN32)
+		UAM_ASSERT(uam::io::WriteTextFile(temp.root / "copilot.cmd", "@echo off\r\nmore > NUL\r\n"));
+		ScopedEnvVar path("PATH", temp.root.string() + ";" + std::getenv("PATH"));
+#else
+		UAM_ASSERT(uam::io::WriteTextFile(temp.root / "copilot", "#!/bin/sh\ncat >/dev/null\n"));
+		std::filesystem::permissions(temp.root / "copilot", std::filesystem::perms::owner_all);
+		ScopedEnvVar path("PATH", temp.root.string() + ":" + std::getenv("PATH"));
+#endif
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		ChatSession chat;
+		chat.id = "copilot-goal-level"; chat.provider_id = "copilot-cli"; chat.workspace_directory = temp.root.string();
+		chat.model_id = "large-model"; chat.reasoning_effort = test.saved;
+		app.chats.push_back(chat);
+		uam::AcpModelState small;
+		small.id = "small-model"; small.supported_reasoning_efforts = {"low", "medium", "high"}; small.default_reasoning_effort = test.fallback;
+		app.acp_sessions.push_back(std::make_unique<uam::AcpSessionState>());
+		uam::AcpSessionState& session = *app.acp_sessions.back();
+		session.chat_id = chat.id; session.provider_id = chat.provider_id; session.protocol_kind = "copilot-sdk";
+		session.available_models = {small};
+		session.goal_turn_model_id = small.id;
+		std::string error;
+		(void)uam::acp_detail::StartAcpProcessForChat(app, session, app.chats.front(), &error);
+		const auto launch = std::ranges::find(session.diagnostics, std::string("process_launch"), &uam::AcpDiagnosticEntryState::event);
+		UAM_ASSERT(launch != session.diagnostics.end());
+		UAM_ASSERT_EQ(launch->detail.find("--effort") != std::string::npos, !test.expected.empty());
+		if (!test.expected.empty()) UAM_ASSERT(launch->detail.find("--effort " + test.expected) != std::string::npos);
+		(void)uam::StopAcpSession(app, chat.id);
+
+		uam::AcpSessionState setup;
+		setup.chat_id = chat.id; setup.provider_id = chat.provider_id; setup.protocol_kind = "copilot-sdk";
+		setup.available_models = {small}; setup.goal_turn_model_id = small.id;
+		setup.running = setup.initialized = true;
+		CopilotPrivateWriter writer(setup);
+		UAM_ASSERT(uam::acp_detail::SendSessionSetupIfReady(app, setup, app.chats.front()));
+		const nlohmann::json request = writer.Sent().back();
+		UAM_ASSERT_EQ(request["params"].value("model", ""), std::string("small-model"));
+		UAM_ASSERT_EQ(request["params"].value("reasoningEffort", ""), test.expected);
+		UAM_ASSERT_EQ(app.chats.front().reasoning_effort, test.saved);
+	}
+}
+
 UAM_TEST(CopilotNativeSavedOldPermissionKindReplaysAsCurrentDecision)
 {
 	TempDir root("uam-copilot-old-permission-replay");

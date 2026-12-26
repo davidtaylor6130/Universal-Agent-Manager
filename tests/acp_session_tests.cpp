@@ -16261,6 +16261,90 @@ UAM_TEST(AcpQueuedTurnAppliesDeferredCodexModeAndModelBeforeNextPrompt)
 	}
 }
 
+UAM_TEST(AcpGoalTurnOnAnotherModelKeepsTheChatsReasoningLevel)
+{
+	TempDir temp("uam-acp-goal-turn-level");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.active_provider_id = "codex-cli";
+	// Keep this native-setting control on its inert sink rather than preparing a new agent adapter.
+	app.settings.central_provider_configuration.enabled = false;
+	app.settings.provider_chat_defaults["codex-cli"].feature_preference = "provider";
+	ChatSession chat;
+	chat.id = "chat-goal-turn-level";
+	chat.provider_id = "codex-cli";
+	chat.workspace_directory = temp.root.string();
+	chat.model_id = "gpt-5.4";
+	chat.reviewer_model_id = "gpt-5.4-mini";
+	chat.small_model_mode = true;
+	chat.reasoning_effort = "persistent";
+	app.chats.push_back(std::move(chat));
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = "chat-goal-turn-level";
+	session->provider_id = "codex-cli";
+	session->protocol_kind = "codex-app-server";
+	session->session_id = "thread-1";
+	session->running = true;
+	session->processing = false;
+	session->session_ready = true;
+	session->current_mode_id = "default";
+	session->current_model_id = "gpt-5.4";
+	uam::AcpModelState model;
+	model.id = "gpt-5.4-mini";
+	model.default_reasoning_effort = "high";
+	model.supported_reasoning_efforts = {"low", "high"};
+	session->available_models.push_back(std::move(model));
+	uam::AcpSessionState* raw_session = session.get();
+	const std::vector<std::string> sink_argv = StdioCatArgv();
+	std::string process_error;
+	IPlatformProcessService& process = PlatformServicesFactory::Instance().process_service;
+	UAM_ASSERT(process.StartStdioProcess(*raw_session, temp.root, sink_argv, &process_error));
+	raw_session->process_execution_host_id = app.chats.front().execution_host_id;
+	raw_session->last_process_id = uam::acp_detail::AcpProcessHandleLabel(*raw_session);
+	app.acp_sessions.push_back(std::move(session));
+	std::string error;
+	std::string goal_id;
+	UAM_ASSERT(uam::GoalService::CreateGoal(app, "chat-goal-turn-level", "Finish the work.", 0, &goal_id));
+	UAM_ASSERT(uam::acp_detail::ValidateAcpRestartOwnership(app, *raw_session, app.chats.front(), &error));
+	UAM_ASSERT(uam::SendAcpPrompt(app, "chat-goal-turn-level", "Plan the goal", {}, {}, false, &error));
+	AwaitPromptAdmission(app, *raw_session, app.chats.front());
+	// The first turn runs on the reviewer model, which has no such level. The turns after it run on the chat's own model.
+	UAM_ASSERT_EQ(raw_session->goal_turn_model_id, std::string("gpt-5.4-mini"));
+	UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string("persistent"));
+	std::string wire;
+	char buffer[4096];
+	std::optional<nlohmann::json> turn_start_request;
+	for (int attempt = 0; attempt < 100; ++attempt)
+	{
+		const std::ptrdiff_t read = process.ReadStdioProcessStdout(*raw_session, buffer, sizeof(buffer), &process_error);
+		if (read > 0) wire.append(buffer, static_cast<std::size_t>(read));
+		std::size_t newline = std::string::npos;
+		while ((newline = wire.find('\n')) != std::string::npos)
+		{
+			const std::string line = wire.substr(0, newline);
+			wire.erase(0, newline + 1);
+			const nlohmann::json request = nlohmann::json::parse(line, nullptr, false);
+			if (!request.is_discarded() && request.value("method", "") == "turn/start")
+			{
+				turn_start_request = request;
+				break;
+			}
+		}
+		if (turn_start_request.has_value()) break;
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	}
+	process.StopStdioProcess(*raw_session, true);
+	process.CloseStdioProcessHandles(*raw_session);
+	UAM_ASSERT(turn_start_request.has_value());
+	if (turn_start_request.has_value())
+	{
+		const nlohmann::json& request = *turn_start_request;
+		UAM_ASSERT_EQ(request["params"].value("model", ""), std::string("gpt-5.4-mini"));
+		UAM_ASSERT(!request["params"].contains("effort"));
+	}
+}
+
 UAM_TEST(NativeIdleSettingChangeUpdatesTheLiveSelectorStateWithoutAnAcpRequest)
 {
 	for (const std::string provider_id : {uam::provider_ids::kCodexCli, uam::provider_ids::kClaudeCli})

@@ -406,12 +406,15 @@ UAM_TEST(ClaudeTypedEffortCommandUpdatesTheSavedLevelAndUltracode)
 	struct Case { std::string typed; nlohmann::json applied; std::string level, ultracode; };
 	for (const Case& test : std::vector<Case>{
 	         {"/effort ultracode", {{"effort", "xhigh"}, {"ultracode", true}}, "high", "on"},
-	         {"/effort xhigh", {{"effort", "xhigh"}, {"ultracode", false}}, "xhigh", "off"},
-	         {" /effort Med", {{"effort", "medium"}, {"ultracode", false}}, "medium", "off"},
-	         {"/effort auto", {{"effort", "medium"}, {"ultracode", true}}, "", "on"},
-	         {"/effort nonsense", {{"effort", "medium"}, {"ultracode", false}}, "high", "off"}})
+	         {"/effort ultracode off", {{"effort", "high"}, {"ultracode", false}}, "high", "off"},
+	         // A level says nothing about the switch, which Claude also reports as off on a model that cannot use it.
+	         {"/effort xhigh", {{"effort", "xhigh"}, {"ultracode", false}}, "xhigh", "kept"},
+	         {" /effort Med", {{"effort", "medium"}, {"ultracode", false}}, "medium", "kept"},
+	         {"/effort auto", {{"effort", "medium"}, {"ultracode", true}}, "", "kept"},
+	         {"/effort nonsense", {{"effort", "medium"}, {"ultracode", false}}, "high", "kept"}})
 	{
 		ClaudeUltracodeFixture fixture("");
+		if (test.ultracode == "kept") fixture.app.chats.front().provider_option_choices["ultracode"] = "kept";
 		fixture.Type(test.typed, "effort");
 		UAM_ASSERT(!fixture.session.processing);
 		const nlohmann::json read = fixture.Request(1);

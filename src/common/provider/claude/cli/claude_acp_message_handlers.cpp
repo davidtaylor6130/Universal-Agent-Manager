@@ -570,7 +570,8 @@ bool SaveTypedClaudeEffort(AppState& app, AcpSessionState& session, ChatSession&
 	if (typed == "auto" || typed == "unset") chat.reasoning_effort.clear();
 	else if (!level.empty() && (typed == level || typed == "med" || (model != nullptr && uam::ranges::Contains(model->supported_reasoning_efforts, typed))))
 		chat.reasoning_effort = level;
-	if (applied.contains("ultracode"))
+	// Claude reports whether Ultracode is in effect, which is never so on a model without Extra High; only a typed switch is a choice.
+	if (typed == "ultracode" && applied.contains("ultracode"))
 		chat.provider_option_choices[uam::provider_chat_defaults::kUltracodeOption] = JsonBooleanValueOr(applied, "ultracode", false) ? "on" : "off";
 	(void)SaveChatQuietly(app, chat);
 	return true;

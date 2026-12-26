@@ -23,6 +23,7 @@ import { startSvnSwitch } from '../svnSwitches'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import {
+  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
   BUILT_IN_PROVIDERS,
@@ -2256,9 +2257,10 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 	  const providerId = previousSession.providerId ?? DEFAULT_PROVIDER_ID
 	  const codexProvider = providerId === CODEX_CLI_PROVIDER_ID
 	  const copilotProvider = providerId === COPILOT_CLI_PROVIDER_ID
-	  // With no model picked, the menu offers the running model's levels, else those of the provider's first, default entry.
+	  // With no model picked, the menu offers the running model's levels, else those of the provider's first, default entry. Only Claude
+	  // reports its running default under a name its list does not hold; elsewhere such a model has no list to check against.
 	  const runtimeModels = acp?.availableModels ?? []
-	  const runtimeModel = runtimeModels.find((model) => model.id === (previousSession.modelId || acp?.currentModelId)) ?? (previousSession.modelId ? undefined : runtimeModels[0])
+	  const runtimeModel = runtimeModels.find((model) => model.id === (previousSession.modelId || acp?.currentModelId)) ?? (previousSession.modelId || (acp?.currentModelId && providerId !== CLAUDE_CLI_PROVIDER_ID) ? undefined : runtimeModels[0])
 	  const supportedEfforts = runtimeModel?.supportedReasoningEfforts ?? []
 	  const supportedServiceTiers = runtimeModel?.additionalSpeedTiers ?? []
 	  const requestedReasoningEffort = options.reasoningEffort === undefined ? previousSession.reasoningEffort ?? '' : normalizeCodexReasoningEffort(options.reasoningEffort)

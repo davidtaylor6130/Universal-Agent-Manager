@@ -5309,6 +5309,17 @@ describe('useAppStore Gemini CLI slice', () => {
       expect(await choose({ reasoningEffort: '' })).toMatchObject({ changed: true, session: { reasoningEffort: '' } })
     })
 
+    it.each([
+      ['codex-cli', 'xhigh', true],
+      ['copilot-cli', 'xhigh', true],
+      ['claude-cli', 'xhigh', false],
+    ])('checks a running %s model that is not in the list as its menu does', async (providerId, reasoningEffort, changed) => {
+      seed({ providerId, modelId: '', serviceTier: providerId === 'codex-cli' ? 'flex' : '', serviceTierExplicit: providerId === 'codex-cli' })
+      const binding = useAppStore.getState().acpBindingBySessionId['chat-levels']
+      useAppStore.setState({ acpBindingBySessionId: { 'chat-levels': { ...binding, currentModelId: 'unlisted-model' } } })
+      expect(await choose({ reasoningEffort })).toMatchObject({ changed, session: { reasoningEffort: changed ? reasoningEffort : 'high', serviceTier: providerId === 'codex-cli' ? 'flex' : '' } })
+    })
+
     it('goes to Default, not the lowest level, on a model without the saved level or a default', async () => {
       seed({ reasoningEffort: 'max' }, [{ id: 'opus', name: 'Opus', description: '', supportedReasoningEfforts: levels }, { id: 'haiku', name: 'Haiku', description: '', supportedReasoningEfforts: ['low'] }])
       await expect(useAppStore.getState().setSessionModel('chat-levels', 'haiku')).resolves.toBe(true)

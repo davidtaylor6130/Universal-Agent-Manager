@@ -39,6 +39,27 @@ namespace uam
 		return result;
 	}
 
+	/// <summary>Moves a launch or setup copy of the chat to its goal turn's model. A level that model does not list becomes the
+	/// model's own default there; the chat keeps its level.</summary>
+	inline void UseGoalTurnModel(const AcpSessionState& session, ChatSession& turn_chat)
+	{
+		if (session.goal_turn_model_id.empty() || session.goal_turn_model_id == turn_chat.model_id) return;
+		turn_chat.model_id = session.goal_turn_model_id;
+		const auto model = std::ranges::find(session.available_models, turn_chat.model_id, &AcpModelState::id);
+		if (model == session.available_models.end() || model->supported_reasoning_efforts.empty() || turn_chat.reasoning_effort.empty() ||
+		    ranges::Contains(model->supported_reasoning_efforts, turn_chat.reasoning_effort)) return;
+		turn_chat.reasoning_effort = ranges::Contains(model->supported_reasoning_efforts, model->default_reasoning_effort) ? model->default_reasoning_effort : std::string{};
+	}
+
+	/// <summary>Gives a session that never asked its provider for models the last list for the chat's workspace and host.</summary>
+	inline void SeedSessionModels(const AppState& app, const ChatSession& chat, AcpSessionState& session)
+	{
+		if (!session.available_models.empty() || !app.provider_model_catalog) return;
+		for (const auto& entry : app.provider_model_catalog->GetCachedProviderModels(chat.provider_id,
+		         paths::PortablePathString(paths::ResolveWorkspaceRootPath(app, chat)), chat.execution_host_id))
+			if (auto model = acp_models::ParseAcpModelState(entry)) session.available_models.push_back(std::move(*model));
+	}
+
 	/// <summary>Whether the provider's last model list for this chat's workspace and host offers its saved reasoning level.</summary>
 	inline bool SavedReasoningEffortAdvertised(const AppState& app, const ChatSession& chat)
 	{

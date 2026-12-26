@@ -1,4 +1,5 @@
 #include "common/companion/protocol.h"
+#include "app/managed_agent_model_options.h"
 #include "common/provider/copilot_native_history.h"
 #include "core/chat_import_utils.h"
 #include "cef/uam_bridge_request.h"
@@ -2891,6 +2892,29 @@ UAM_TEST(CodexGoalTurnsSendOnlyALevelTheirModelOffersAndReviewsNeverRunPersisten
 		UAM_ASSERT_EQ(params.value("effort", std::string()), test.expected);
 		UAM_ASSERT(params["collaborationMode"]["settings"]["reasoning_effort"] == params.value("effort", nlohmann::json()));
 	}
+}
+
+UAM_TEST(ReattachedCodexSessionKnowsTheModelsOfItsLastList)
+{
+	TempDir temp("uam-reattach-models");
+	uam::AppState app;
+	app.data_root = temp.root;
+	ChatSession chat;
+	chat.id = "reattached"; chat.provider_id = "codex-cli"; chat.workspace_directory = temp.root.string(); chat.model_id = "small-model"; chat.reasoning_effort = "persistent";
+	uam::AcpSessionState session;
+	session.chat_id = chat.id; session.provider_id = chat.provider_id;
+	uam::SeedSessionModels(app, chat, session);
+	UAM_ASSERT(session.available_models.empty());
+	app.provider_model_catalog = std::make_unique<uam::ProviderModelCatalogService>();
+	app.provider_model_catalog->Initialize(app.data_root);
+	UAM_ASSERT(app.provider_model_catalog->RememberSuccessfulModels(chat.provider_id, nlohmann::json::array({{{"id", "small-model"}, {"name", "Small"},
+	    {"supportedReasoningEfforts", {"low", "high"}}, {"defaultReasoningEffort", "low"}}}), uam::paths::PortablePathString(uam::paths::ResolveWorkspaceRootPath(app, chat))));
+	uam::SeedSessionModels(app, chat, session);
+	UAM_ASSERT_EQ(session.available_models.size(), std::size_t{1});
+	// The running process still uses Persistent, which this model lacks: its own default replaces it.
+	session.codex_kept_effort = chat.reasoning_effort;
+	std::string method;
+	UAM_ASSERT_EQ(ProviderRuntimeRegistry::ResolveById(chat.provider_id).OnAcpBuildPrompt(session, 1, "go on", chat, method)["params"].value("effort", ""), std::string("low"));
 }
 
 UAM_TEST(CodexAppServerRequestBuildersUseCodexProtocolMethods)
