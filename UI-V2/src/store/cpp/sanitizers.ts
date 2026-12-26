@@ -279,9 +279,10 @@ export function isAllowedAcpModelId(modelId: string): boolean {
   return /^[A-Za-z0-9._:/-]+$/.test(modelId)
 }
 
+/** Any provider's level name in canonical form, or '' when its shape is unsafe (the same rule as native `uam::codex::NormalizeReasoningEffort`). */
 export function normalizeCodexReasoningEffort(value: unknown): string {
-  const effort = stringOr(value).trim().toLowerCase()
-  return ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'].includes(effort) ? effort : ''
+  const effort = stringOr(value).trim()
+  return /^[A-Za-z0-9._][A-Za-z0-9._-]{0,31}$/.test(effort) ? effort.toLowerCase() : ''
 }
 
 export function normalizeCodexServiceTier(value: unknown): string {

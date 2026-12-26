@@ -14,6 +14,7 @@
 #include "common/runtime/terminal/terminal_lifecycle.h"
 #include "common/provider/codex/cli/codex_thread_id.h"
 #include "common/provider/codex/cli/codex_native_children.h"
+#include "common/config/provider_chat_defaults.h"
 #include "common/provider/codex/codex_options.h"
 #include "common/provider/provider_ids.h"
 #include "common/provider/runtime/provider_runtime_internal.h"
@@ -743,6 +744,10 @@ bool CodexCliProviderRuntime::OnAcpHandleResult(uam::AppState& app, uam::AcpSess
 			}
 			session.current_model_id = uam::nlohmann_json::TrimmedStringValueOr(result, "model", session.current_model_id);
 		}
+		if (method == uam::acp_methods::kThreadStart) session.codex_kept_effort.clear();
+		else if (session.codex_kept_effort.empty()) session.codex_kept_effort = chat.reasoning_effort;
+		// A resumed thread can still be in Persistent mode from an earlier run of UAM.
+		if (JsonDiagnosticStringValue(result, "reasoningEffort") == uam::provider_chat_defaults::kPersistentReasoningEffort) session.codex_kept_effort = uam::provider_chat_defaults::kPersistentReasoningEffort;
 		if (uam::codex::IsValidThreadId(returned_thread_id))
 		{
 			if (session.codex_thread_id != returned_thread_id)
@@ -928,6 +933,16 @@ std::string CodexCliProviderRuntime::OnAcpValidateResumeId(const ChatSession& ch
 
 namespace
 {
+	/// <summary>The effort for a turn whose chat is on Default. Codex keeps the last effort it was sent, so leaving it out
+	/// would keep Persistent, or any other earlier choice, running; the model's own default is sent instead.</summary>
+	std::string CodexDefaultTurnEffort(const uam::AcpSessionState& session, const std::string& model_id)
+	{
+		if (session.codex_kept_effort.empty()) return {};
+		const auto model = std::ranges::find(session.available_models, model_id, &uam::AcpModelState::id);
+		return model == session.available_models.end() || model->default_reasoning_effort.empty() ||
+		        model->default_reasoning_effort == uam::provider_chat_defaults::kPersistentReasoningEffort ? "medium" : model->default_reasoning_effort;
+	}
+
 	nlohmann::json BuildCodexPrompt(const uam::AcpSessionState& session, int request_id, const std::string& prompt, const ChatSession& chat)
 	{
 		const bool read_only = uam::strings::TrimAsciiView(chat.approval_mode) == uam::approval_modes::kPlanApprovalMode || session.goal_review_turn || session.active_uam_agent_workspace_access != "write";
@@ -940,7 +955,13 @@ namespace
 
 		const std::string model_id = uam::strings::Trim(chat.model_id);
 		const std::string collaboration_model_id = model_id.empty() ? uam::strings::Trim(session.current_model_id) : model_id;
-		const std::string reasoning_effort = uam::codex::NormalizeReasoningEffort(chat.reasoning_effort);
+		std::string reasoning_effort = uam::codex::NormalizeReasoningEffort(chat.reasoning_effort);
+		// A goal review answers once, so it never runs in Persistent mode.
+		if (session.goal_review_turn || session.goal_internal_session) reasoning_effort = uam::provider_chat_defaults::ReasoningEffortForStartedChat(reasoning_effort);
+		// A goal's reviewer or worker can be another model than the chat's, with other levels.
+		const auto model = std::ranges::find(session.available_models, collaboration_model_id, &uam::AcpModelState::id);
+		if (model != session.available_models.end() && !model->supported_reasoning_efforts.empty() && !uam::ranges::Contains(model->supported_reasoning_efforts, reasoning_effort)) reasoning_effort.clear();
+		if (reasoning_effort.empty()) reasoning_effort = CodexDefaultTurnEffort(session, collaboration_model_id);
 		const std::string service_tier = uam::codex::NormalizeServiceTier(chat.service_tier);
 		if (!model_id.empty())
 		{
@@ -975,7 +996,9 @@ namespace
 nlohmann::json CodexCliProviderRuntime::OnAcpBuildPrompt(uam::AcpSessionState& session, int request_id, const std::string& prompt, const ChatSession& chat, std::string& out_method) const
 {
 	out_method = uam::acp_methods::kTurnStart;
-	return BuildCodexPrompt(session, request_id, prompt, chat);
+	nlohmann::json request = BuildCodexPrompt(session, request_id, prompt, chat);
+	session.codex_kept_effort = request["params"].value("effort", session.codex_kept_effort);
+	return request;
 }
 
 bool CodexCliProviderRuntime::SupportsSavedImageRetry(const uam::AcpSessionState& session) const

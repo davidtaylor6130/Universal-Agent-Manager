@@ -23,6 +23,7 @@ import { startSvnSwitch } from '../svnSwitches'
 import { sendWhenRemoteStopSettles, sendToCEF, isCefContext, createRequestId } from '../../ipc/cefBridge'
 import { COMPUTER_USE_ENABLED, SSH_ENABLED } from '../../config/buildFeatures'
 import {
+  CLAUDE_CLI_PROVIDER_ID,
   CODEX_CLI_PROVIDER_ID,
   COPILOT_CLI_PROVIDER_ID,
   BUILT_IN_PROVIDERS,
@@ -119,7 +120,8 @@ const initialSessions: Session[] = [
 
 let sessionCounter = 10
 
-function codexOptionsTitle(options: { reasoningEffort?: string; serviceTier?: string }) {
+function codexOptionsTitle(options: { reasoningEffort?: string; serviceTier?: string; ultracode?: boolean }) {
+  if (options.ultracode !== undefined) return 'Ultracode was not changed'
   if (options.reasoningEffort !== undefined && options.serviceTier !== undefined) return 'Reasoning and speed were not changed'
   return options.reasoningEffort !== undefined ? 'Reasoning was not changed' : 'Speed was not changed'
 }
@@ -2114,7 +2116,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const requestedReasoningEffort = targetModel && currentReasoningEffort && !targetReasoningEfforts.includes(currentReasoningEffort)
         ? targetReasoningEfforts.includes(targetDefaultReasoningEffort)
           ? targetDefaultReasoningEffort
-          : targetReasoningEfforts[0] ?? ''
+          : ''
         : currentReasoningEffort
       const currentServiceTier = previousSession.serviceTier ?? ''
       const requestedServiceTier = targetModel && currentServiceTier && !targetSpeedTiers.includes(currentServiceTier)
@@ -2242,7 +2244,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       return true
     },
 
-    setSessionCodexOptions: async (id: string, options: { reasoningEffort?: string; serviceTier?: string; serviceTierExplicit?: boolean }, onFailure?: (reason: string) => void): Promise<boolean> => {
+    setSessionCodexOptions: async (id: string, options: { reasoningEffort?: string; serviceTier?: string; serviceTierExplicit?: boolean; ultracode?: boolean }, onFailure?: (reason: string) => void): Promise<boolean> => {
       const previousSession = get().sessions.find((s) => s.id === id)
 	  if (!previousSession) {
         return false
@@ -2255,38 +2257,48 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 	  const providerId = previousSession.providerId ?? DEFAULT_PROVIDER_ID
 	  const codexProvider = providerId === CODEX_CLI_PROVIDER_ID
 	  const copilotProvider = providerId === COPILOT_CLI_PROVIDER_ID
-	  const runtimeModel = get().acpBindingBySessionId[id]?.availableModels.find((model) => model.id === (previousSession.modelId ?? ''))
+	  // With no model picked, the menu offers the running model's levels, else those of the provider's first, default entry. Only Claude
+	  // reports its running default under a name its list does not hold; elsewhere such a model has no list to check against.
+	  const runtimeModels = acp?.availableModels ?? []
+	  const runtimeModel = runtimeModels.find((model) => model.id === (previousSession.modelId || acp?.currentModelId)) ?? (previousSession.modelId || (acp?.currentModelId && providerId !== CLAUDE_CLI_PROVIDER_ID) ? undefined : runtimeModels[0])
 	  const supportedEfforts = runtimeModel?.supportedReasoningEfforts ?? []
 	  const supportedServiceTiers = runtimeModel?.additionalSpeedTiers ?? []
-	  if (!codexProvider && !copilotProvider && supportedEfforts.length === 0) return false
-	  const normalizedEffort = options.reasoningEffort === undefined ? previousSession.reasoningEffort ?? '' : normalizeCodexReasoningEffort(options.reasoningEffort)
-	  const requestedReasoningEffort = options.reasoningEffort === undefined
-	    ? normalizedEffort
-	    : supportedEfforts.length > 0
-	    ? supportedEfforts.includes(normalizedEffort) ? normalizedEffort : supportedEfforts[supportedEfforts.length - 1]
-	    : normalizedEffort
-	  const normalizedServiceTier = options.serviceTier === undefined ? previousSession.serviceTier ?? '' : codexProvider ? normalizeCodexServiceTier(options.serviceTier) : ''
+	  const requestedReasoningEffort = options.reasoningEffort === undefined ? previousSession.reasoningEffort ?? '' : normalizeCodexReasoningEffort(options.reasoningEffort)
+	  // Default ('') needs no list; any other level has to be one the model offers, or a known one while the list is unknown.
+	  const levelRefused = supportedEfforts.length > 0 ? !supportedEfforts.includes(requestedReasoningEffort) : !codexProvider && !copilotProvider
+	  if (options.reasoningEffort?.trim() && (!requestedReasoningEffort || levelRefused)) {
+	    reportRefusal(codexOptionsTitle(options), 'The selected model does not offer that reasoning level.', onFailure)
+	    return false
+	  }
+	  const hasServiceTier = providerCapabilities(providerId).hasServiceTier
+	  const normalizedServiceTier = options.serviceTier === undefined ? previousSession.serviceTier ?? '' : hasServiceTier ? normalizeCodexServiceTier(options.serviceTier) : ''
 	  const requestedServiceTier = runtimeModel && normalizedServiceTier && !supportedServiceTiers.includes(normalizedServiceTier) ? '' : normalizedServiceTier
-	  const requestedServiceTierExplicit = codexProvider && (options.serviceTierExplicit ?? (options.serviceTier === undefined ? previousSession.serviceTierExplicit ?? normalizedServiceTier !== '' : true))
-      if ((previousSession.reasoningEffort ?? '') === requestedReasoningEffort && (previousSession.serviceTier ?? '') === requestedServiceTier && (previousSession.serviceTierExplicit ?? (previousSession.serviceTier ?? '') !== '') === requestedServiceTierExplicit) {
+	  const requestedServiceTierExplicit = hasServiceTier && (options.serviceTierExplicit ?? (options.serviceTier === undefined ? previousSession.serviceTierExplicit ?? normalizedServiceTier !== '' : true))
+      if ((previousSession.reasoningEffort ?? '') === requestedReasoningEffort && (previousSession.serviceTier ?? '') === requestedServiceTier && (previousSession.serviceTierExplicit ?? (previousSession.serviceTier ?? '') !== '') === requestedServiceTierExplicit &&
+		(options.ultracode === undefined || options.ultracode === (previousSession.providerOptionChoices?.ultracode === 'on'))) {
         return true
       }
 
+      const withUltracode = (session: Session): Session => options.ultracode === undefined ? session
+        : { ...session, providerOptionChoices: { ...session.providerOptionChoices, ultracode: options.ultracode ? 'on' : 'off' } }
       const applyOptions = () => {
         set((state) => ({
           sessions: state.sessions.map((s) =>
-            s.id === id ? { ...s, reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit, updatedAt: new Date() } : s
+            s.id === id ? { ...withUltracode(s), reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit, updatedAt: new Date() } : s
           ),
         }))
       }
 
       if (isCefContext()) {
+        const ultracodeOnly = options.ultracode !== undefined && options.reasoningEffort === undefined && options.serviceTier === undefined && options.serviceTierExplicit === undefined
         const requestKey = `setSessionCodexOptions:${id}`
         const requestId = createRequestId('setSessionCodexOptions')
         rememberPendingRequest(requestKey, requestId)
         const response = await sendToCEF<{ reasoningEffort?: string; serviceTier?: string; serviceTierExplicit?: boolean }>({
           action: 'setChatCodexOptions',
-          payload: { chatId: id, reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit },
+          // The switch alone keeps the saved level and speed, which an earlier change may still be setting.
+          payload: ultracodeOnly ? { chatId: id, ultracode: options.ultracode }
+            : { chatId: id, reasoningEffort: requestedReasoningEffort, serviceTier: requestedServiceTier, serviceTierExplicit: requestedServiceTierExplicit, ...(options.ultracode === undefined ? {} : { ultracode: options.ultracode }) },
           requestId,
         })
 
@@ -2297,7 +2309,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 			const canonicalServiceTierExplicit = typeof response.data?.serviceTierExplicit === 'boolean' ? response.data.serviceTierExplicit : requestedServiceTierExplicit
 			set((state) => ({
 			  sessions: state.sessions.map((session) => session.id === id
-				? { ...session, reasoningEffort: canonicalReasoningEffort, serviceTier: canonicalServiceTier, serviceTierExplicit: canonicalServiceTierExplicit }
+				? { ...withUltracode(session), reasoningEffort: canonicalReasoningEffort, serviceTier: canonicalServiceTier, serviceTierExplicit: canonicalServiceTierExplicit }
 				: session),
 			}))
             clearPendingRequest(requestKey, response.requestId)

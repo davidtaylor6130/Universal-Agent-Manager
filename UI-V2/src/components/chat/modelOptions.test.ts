@@ -206,6 +206,29 @@ describe('explicit launch-configured model reasoning', () => {
 })
 
 
+describe('levels only the provider knows', () => {
+  const catalog = (supportedReasoningEfforts: string[]) => ({ availableModels: [{ id: 'model', name: 'Model', supportedReasoningEfforts }] })
+
+  it('offers every advertised level and names Persistent', () => {
+    expect(buildProviderReasoningOptions('codex-cli', catalog(['low', 'persistent', 'future-level', 'constructor']), 'model', '').slice(1)).toMatchObject([
+      { id: 'low' },
+      { id: 'persistent', label: 'Persistent', detail: 'Keep working on long-running tasks' },
+      { id: 'future-level', label: 'Future Level' },
+      { id: 'constructor', label: 'Constructor' },
+    ])
+  })
+
+  it.each(['codex-cli', 'claude-cli', 'copilot-cli'])('shows a saved level %s no longer lists as unavailable, with Default beside it', (providerId) => {
+    const options = buildProviderReasoningOptions(providerId, catalog(['low', 'high']), 'model', 'retired')
+    expect(options.map(({ id, disabled }) => [id, Boolean(disabled)])).toEqual([['retired', true], ['', false], ['low', false], ['high', false]])
+    expect(options[0].label).toBe('Retired (unavailable)')
+  })
+
+  it('offers Copilot only the levels its CLI takes', () => {
+    expect(buildProviderReasoningOptions('copilot-cli', catalog(['low', 'persistent']), 'model', '').map((option) => option.id)).toEqual(['', 'low'])
+  })
+})
+
 describe('provider reasoning recovery', () => {
   it('provides a selectable Default for unavailable saved Gemini effort and normalized aliases', () => {
     for (const provider of ['gemini-cli', 'gemini', ' GEMINI ']) {
