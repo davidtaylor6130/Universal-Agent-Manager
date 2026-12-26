@@ -44,6 +44,18 @@ class Faulty(sample.FolderAdapter):
         if MODE == "slow-handshake":
             time.sleep(30)
         result = super().initialize(params)
+        if MODE == "null-context":
+            result["actions"][0]["context"] = None
+        if MODE == "repeated-context":
+            result["actions"][1]["context"] = ["path", "path"]
+        if MODE == "control-in-name":
+            result["adapter"]["name"] = "Folder\tsample"
+        if MODE == "control-in-label":
+            result["actions"][0]["label"] = "Show\x7ffolder"
+        if MODE == "backslash-url":
+            result["actions"].append({"id": "web", "label": "Open in browser", "kind": "openUrl", "target": "https://host\\x"})
+        if MODE == "empty-user-url":
+            result["actions"].append({"id": "web", "label": "Open in browser", "kind": "openUrl", "target": "https://@host/x"})
         if MODE == "bad-url-action":
             result["actions"].append({"id": "web", "label": "Open in browser", "kind": "openUrl", "target": "javascript:alert(1)"})
         if MODE == "escaping-file-action":

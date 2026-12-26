@@ -60,6 +60,12 @@ CASES = [
     ("lone-surrogate", "capability:status", "JSON in UTF-8 cannot hold"),
     ("not-a-number", "capability:status", "JSON in UTF-8 cannot hold"),
     ("colon-in-name", None, ""),
+    ("null-context", "actions", "not both or neither"),
+    ("repeated-context", "actions", "each once"),
+    ("control-in-name", "handshake", "name"),
+    ("control-in-label", "actions", "label must be one line"),
+    ("backslash-url", "actions", "not a single absolute URL"),
+    ("empty-user-url", "actions", "user name or password"),
     ("non-ascii-error", None, ""),
     ("stderr-flood", None, ""),
 ]
