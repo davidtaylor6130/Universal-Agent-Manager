@@ -98,6 +98,10 @@ class Faulty(sample.FolderAdapter):
             # The message and its result are two levels; the brackets in the text are none.
             levels = int(MODE.removeprefix("nesting-")) - 2
             result["extra"] = json.loads("[" * levels + '"[[{{ \\" ]"' + "]" * levels)
+        if MODE == "lone-surrogate":
+            result["branchOrRevision"] = "\udcff"
+        if MODE == "not-a-number":
+            result["extra"] = float("nan")
         if MODE == "bad-status-path" and result["files"]:
             result["files"][0]["path"] = "../escape.txt"
         if MODE == "status-wrong-type" and result["files"]:
@@ -106,6 +110,13 @@ class Faulty(sample.FolderAdapter):
             sys.stdout.buffer.write(b'{"jsonrpc":"2.0","id":999,"result":{"branchOrRevision":"x","files":[]}}\n')
             sys.stdout.buffer.flush()
         return result
+
+    def changes(self) -> list[dict]:
+        # Only a letter and a colon name a Windows drive; any other name with a colon is an ordinary relative path.
+        return super().changes() + ([{"path": "1:notes.txt", "status": "added"}] if MODE == "colon-in-name" else [])
+
+    def contents(self, entry: dict) -> tuple[bytes | None, bytes | None]:
+        return (b"", b"note\n") if entry["path"] == "1:notes.txt" else super().contents(entry)
 
     def diff(self, params: dict) -> dict:
         unchanged = params.get("path") not in {f["path"] for f in self.changes()}

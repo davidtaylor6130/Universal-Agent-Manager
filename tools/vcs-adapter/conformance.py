@@ -83,6 +83,8 @@ def minimal_environment() -> dict[str, str]:
     if os.name == "nt":
         # Without this, Windows looks for a program the adapter runs by bare name in its current folder first.
         env["NoDefaultCurrentDirectoryInExePath"] = "1"
+    # Python would write `__pycache__` into the adapter's folder, whose every file the approval covers.
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
     return env
 
 
@@ -242,6 +244,11 @@ class Session:
             except (UnicodeDecodeError, ValueError, RecursionError):
                 raise self.fail(f"wrote something other than a JSON-RPC message to standard output while answering {method}: "
                                 f"{one_line(value.decode('utf-8', 'replace'), 60)!r}")
+            try:
+                # Python reads NaN, Infinity, numbers too large for a double and halves of surrogate pairs; UAM's parser refuses them.
+                json.dumps(reply, ensure_ascii=False, allow_nan=False).encode("utf-8")
+            except ValueError:
+                raise self.fail(f"sent a number or text that JSON in UTF-8 cannot hold while answering {method}")
             problem = self.reply_problem(reply, request_id)
             if problem:
                 raise self.fail(f"{problem} while answering {method}")
