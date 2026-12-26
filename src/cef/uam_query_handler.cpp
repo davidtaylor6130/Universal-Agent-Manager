@@ -235,14 +235,7 @@ bool UamQueryHandler::StartCompanion(CefRefPtr<CefBrowser> browser)
 		nlohmann::json payload = request.value("payload", nlohmann::json::object());
 		if (action == "getProviderAllowances") uam::companion::ApplyKeychainPromptPolicy(action, payload, CompanionAllowsKeychainPrompts());
 		if (action == "resolveCompanionConfirmation") { callback->Failure(403, "Phone requests are confirmed on the desktop."); return; }
-#if UAM_ENABLE_COMPUTER_USE
-		if (uam::companion::AnswersComputerUse(action, payload)) { callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
-#endif
-		if (const std::string chat_id = payload.is_object() && payload.contains("chatId") && payload["chatId"].is_string() ? payload["chatId"].get<std::string>() : std::string{}; !chat_id.empty())
-			if (const uam::AcpSessionState* session = uam::FindAcpSessionForChat(m_app, chat_id); session != nullptr && uam::companion::AnswersDesktopOnlyRequest(action, payload,
-			        session->pending_permission.desktop_only ? std::string_view(session->pending_permission.request_id_json) : std::string_view{},
-			        session->pending_user_input.desktop_only ? std::string_view(session->pending_user_input.request_id_json) : std::string_view{}))
-			{ callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
+		if (uam::ManagedSubagentControlService::AnswersComputerUse(m_app, action, payload)) { callback->Failure(403, "Computer Use is allowed or denied only on the computer."); return; }
 		if (HoldCompanionLoosening(browser, action, payload, callback)) return;
 		m_dispatchingCompanion = true;
 		struct CompanionDispatchReset { bool& flag; ~CompanionDispatchReset() { flag = false; } } reset{m_dispatchingCompanion};

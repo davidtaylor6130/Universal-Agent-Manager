@@ -7,6 +7,7 @@
 
 #include "app/agent_definition_service.h"
 #include "app/agent_run_ledger.h"
+#include "app/uam_control_service.h"
 #include "app/provider_resolution_service.h"
 #include "common/config/execution_host_config.h"
 #include "common/config/host_scoped_settings.h"
@@ -4192,6 +4193,18 @@ namespace uam
 	static bool PollAt(AppState& app, int64_t now_epoch_ms, int64_t now_steady_ms)
 	{
 		g_poll_steady_ms = now_steady_ms;
+		// A run blocked in agent_wait on a child that waits for a person waits for that person too.
+		const auto waits_for_person = [&app](const AgentRun& run)
+		{
+			if (!ManagedSubagentControlService::WaitingFor(app, run).empty()) return true;
+			const std::string_view awaited_id = UamControlService::AwaitedRunId(app, run.transcript_chat_id);
+			const AgentRun* awaited = awaited_id.empty() ? nullptr : FindRun(app, awaited_id);
+			return awaited != nullptr && !ManagedSubagentControlService::WaitingFor(app, *awaited).empty();
+		};
+		if (const int64_t elapsed_ms = now_steady_ms - std::exchange(app.agent_run_last_poll_steady_ms, now_steady_ms); elapsed_ms > 0 && elapsed_ms != now_steady_ms)
+			for (const AgentRun& run : app.agent_runs)
+				if (const auto deadline = app.agent_run_deadline_steady_ms.find(run.id); deadline != app.agent_run_deadline_steady_ms.end() && waits_for_person(run))
+					deadline->second += elapsed_ms;
 		app.agent_routing_held_this_poll.clear();
 		PruneFollowupWitnesses(app);
 		bool changed = TightenManagedChildren(app);

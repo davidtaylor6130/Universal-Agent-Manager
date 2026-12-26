@@ -16,6 +16,7 @@ import { COPILOT_ENABLED } from '../../config/buildFeatures'
 import { COPILOT_CLI_PROVIDER_ID, DEFAULT_PROVIDER_ID, providerMetadataForId } from '../../utils/providerMetadata'
 import { resolveDocumentTheme } from '../../utils/themeStorage'
 import { UserInputInlineCard } from '../chat/QuestionInput'
+import { PermissionInlineCard } from '../chat/ToolCallViews'
 import { useQuestionMemory } from '../chat/questionMemoryStore'
 import { useResolvedTheme } from '../../hooks/useTheme'
 
@@ -96,6 +97,9 @@ export function CLIView({ session }: CLIViewProps) {
   const pendingUserInput = useAppStore(s => s.acpBindingBySessionId[session.id]?.pendingUserInput)
   const questionMemory = useQuestionMemory(session, pendingUserInput)
   const resolveAcpUserInput = useAppStore(s => s.resolveAcpUserInput)
+  // The terminal shows its own provider's requests; a sub-agent's have no other place in this view.
+  const pendingPermission = useAppStore(s => s.acpBindingBySessionId[session.id]?.pendingPermission)
+  const resolveAcpPermission = useAppStore(s => s.resolveAcpPermission)
   const setCliBinding = useAppStore((s) => s.setCliBinding)
   const refreshCliProviderVersion = useAppStore((s) => s.refreshCliProviderVersion)
   const setSettingsOpen = useAppStore((s) => s.setSettingsOpen)
@@ -458,7 +462,11 @@ export function CLIView({ session }: CLIViewProps) {
         </div>
       )}
 
-      {pendingUserInput?.requestId.startsWith('uam-control:') && <UserInputInlineCard
+      {pendingPermission?.requestId.startsWith('subagent:') && <PermissionInlineCard
+        permission={pendingPermission}
+        onResolve={(requestId, optionId) => resolveAcpPermission(session.id, requestId, optionId)}
+      />}
+      {pendingUserInput && /^(uam-control|subagent):/.test(pendingUserInput.requestId) && <UserInputInlineCard
         memory={questionMemory}
         input={pendingUserInput}
         sessionId={session.id}

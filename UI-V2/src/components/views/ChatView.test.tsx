@@ -5554,6 +5554,31 @@ describe('ChatView', () => {
     host.remove()
   })
 
+  it('shows a sub-agent approval that arrives after a collapsed turn and a later result card', () => {
+    const createdAt = new Date('2026-01-01T00:00:00Z')
+    useAppStore.setState((state) => ({
+      expandWorkTraces: false,
+      messages: { ...state.messages, 'chat-1': [
+        { id: 'user', sessionId: 'chat-1', role: 'user', content: 'Original request', createdAt },
+        { id: 'answer', sessionId: 'chat-1', role: 'assistant', content: 'Started a sub-agent.', createdAt },
+        { id: 'result', sessionId: 'chat-1', role: 'assistant', content: 'Another agent finished.', createdAt },
+      ] },
+      acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], processing: false, lifecycleState: 'ready', toolCalls: [],
+        turnEvents: [{ type: 'assistant_text', text: 'Started a sub-agent.' }], turnUserMessageIndex: 0, turnAssistantMessageIndex: 1,
+        pendingPermission: { ...state.acpBindingBySessionId['chat-1']!.pendingPermission!, requestId: 'subagent:child:7', toolCallId: '', title: 'Sub-agent Review is asking: Run git status' } } },
+    }))
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<ChatView session={useAppStore.getState().sessions[0]} />))
+    expect(host.textContent).toContain('Sub-agent Review is asking: Run git status')
+    expect(host.textContent).toContain('Allow once')
+    act(() => useAppStore.setState((state) => ({ acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], pendingPermission: null } } })))
+    expect(host.textContent).not.toContain('Started a sub-agent.')
+    act(() => root.unmount())
+    host.remove()
+  })
+
   it('keeps steering and earlier output visible while a turn is still running', () => {
     const createdAt = new Date('2026-01-01T00:00:00Z')
     useAppStore.setState((state) => ({
