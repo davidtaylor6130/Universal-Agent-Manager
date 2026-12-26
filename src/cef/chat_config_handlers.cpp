@@ -1274,7 +1274,7 @@ void UamQueryHandler::HandleSetChatModel(CefRefPtr<CefBrowser> browser, const nl
 	if (selected_model != nullptr && !reasoning_effort.empty() && !selected_model->supported_reasoning_efforts.empty() &&
 	    !uam::ranges::Contains(selected_model->supported_reasoning_efforts, reasoning_effort))
 	{
-		reasoning_effort = launch_only_options ? std::string{} : uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort) ? selected_model->default_reasoning_effort : selected_model->supported_reasoning_efforts.front();
+		reasoning_effort = launch_only_options ? std::string{} : uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort) ? selected_model->default_reasoning_effort : std::string{};
 	}
 	if (selected_model != nullptr && !service_tier.empty() && !uam::ranges::Contains(selected_model->additional_speed_tiers, service_tier))
 	{
@@ -1452,15 +1452,14 @@ void UamQueryHandler::HandleSetChatCodexOptions(CefRefPtr<CefBrowser> browser, c
 		cb->Failure(409, "This provider model does not expose reasoning-effort options.");
 		return;
 	}
-	if (selected_model != nullptr && !reasoning_effort.empty() && !selected_model->supported_reasoning_efforts.empty())
+	// Keeping an unavailable saved level while changing speed is not a new choice of it.
+	const bool unusable_name = !uam::strings::Trim(requested_reasoning_effort).empty() && reasoning_effort.empty();
+	const bool unsupported_level = selected_model != nullptr && !reasoning_effort.empty() && reasoning_effort != chat->reasoning_effort &&
+	    !selected_model->supported_reasoning_efforts.empty() && !uam::ranges::Contains(selected_model->supported_reasoning_efforts, reasoning_effort);
+	if (unusable_name || unsupported_level)
 	{
-		const auto requested = std::ranges::find(selected_model->supported_reasoning_efforts, reasoning_effort);
-		if (requested == selected_model->supported_reasoning_efforts.end())
-		{
-			reasoning_effort = uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort)
-			                       ? selected_model->default_reasoning_effort
-			                       : selected_model->supported_reasoning_efforts.front();
-		}
+		cb->Failure(409, "The selected model does not offer that reasoning level.");
+		return;
 	}
 	if (!is_codex && !is_claude)
 	{

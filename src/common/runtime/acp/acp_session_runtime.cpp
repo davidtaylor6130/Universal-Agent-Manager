@@ -3070,7 +3070,7 @@ For desktop observation and input, use only the provider's built-in controller; 
 			{
 				chat.reasoning_effort = uam::ranges::Contains(selected_model->supported_reasoning_efforts, selected_model->default_reasoning_effort)
 				                            ? selected_model->default_reasoning_effort
-				                            : selected_model->supported_reasoning_efforts.front();
+				                            : std::string{};
 			}
 			if (selected_model != session.available_models.end() && !chat.service_tier.empty() && !uam::ranges::Contains(selected_model->additional_speed_tiers, chat.service_tier))
 			{

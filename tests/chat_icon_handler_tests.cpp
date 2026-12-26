@@ -2321,6 +2321,50 @@ UAM_TEST(GeminiModelChangeClearsUnsupportedEffortToDefaultAndStopsIdleRuntime)
 	UAM_ASSERT(!app.acp_sessions.front()->running);
 }
 
+UAM_TEST(ReasoningHandlerRefusesALevelTheModelDoesNotOffer)
+{
+	TempDir temp("uam-reasoning-handler-refusal");
+	uam::AppState app;
+	app.data_root = temp.root;
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	ChatSession chat = HandlerChat("codex-levels");
+	chat.model_id = "adjustable"; chat.reasoning_effort = "retired";
+	app.chats.push_back(chat);
+	auto session = std::make_unique<uam::AcpSessionState>();
+	session->chat_id = chat.id; session->provider_id = chat.provider_id; session->lifecycle_state = "ready";
+	uam::AcpModelState model;
+	model.id = chat.model_id; model.supported_reasoning_efforts = {"low", "high", "persistent"}; model.additional_speed_tiers = {"fast"};
+	uam::AcpModelState other = model;
+	other.id = "other";
+	session->available_models = {model, other};
+	app.acp_sessions.push_back(std::move(session));
+	auto handler_owner = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	auto& handler = *handler_owner;
+	const auto choose = [&](const char* action, nlohmann::json payload)
+	{
+		CefRefPtr<RecordingIconCallback> callback = new RecordingIconCallback;
+		payload["chatId"] = chat.id;
+		UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(handler, action, payload, callback));
+		return callback;
+	};
+	for (const std::string effort : {"max", "--flag"})
+	{
+		const auto refused = choose("setChatCodexOptions", {{"reasoningEffort", effort}});
+		UAM_ASSERT_EQ(refused->last_failure, 409);
+		UAM_ASSERT_EQ(refused->failure_message, std::string("The selected model does not offer that reasoning level."));
+		UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string("retired"));
+	}
+	// Changing speed keeps the saved level although the model no longer lists it.
+	UAM_ASSERT_EQ(choose("setChatCodexOptions", {{"reasoningEffort", "retired"}, {"serviceTier", "fast"}})->successes, 1);
+	UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string("retired"));
+	UAM_ASSERT_EQ(app.chats.front().service_tier, std::string("fast"));
+	// A model change falls back to Default, not to the lowest level.
+	UAM_ASSERT_EQ(choose("setChatModel", {{"modelId", "other"}})->successes, 1);
+	UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string());
+	UAM_ASSERT_EQ(choose("setChatCodexOptions", {{"reasoningEffort", "persistent"}})->successes, 1);
+	UAM_ASSERT_EQ(app.chats.front().reasoning_effort, std::string("persistent"));
+}
+
 UAM_TEST(ChoosingAModelThatNamesItsEffortForgetsTheSavedEffort)
 {
 	TempDir temp("uam-model-names-effort");

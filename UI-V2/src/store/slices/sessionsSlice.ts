@@ -2114,7 +2114,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       const requestedReasoningEffort = targetModel && currentReasoningEffort && !targetReasoningEfforts.includes(currentReasoningEffort)
         ? targetReasoningEfforts.includes(targetDefaultReasoningEffort)
           ? targetDefaultReasoningEffort
-          : targetReasoningEfforts[0] ?? ''
+          : ''
         : currentReasoningEffort
       const currentServiceTier = previousSession.serviceTier ?? ''
       const requestedServiceTier = targetModel && currentServiceTier && !targetSpeedTiers.includes(currentServiceTier)
@@ -2255,19 +2255,22 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
 	  const providerId = previousSession.providerId ?? DEFAULT_PROVIDER_ID
 	  const codexProvider = providerId === CODEX_CLI_PROVIDER_ID
 	  const copilotProvider = providerId === COPILOT_CLI_PROVIDER_ID
-	  const runtimeModel = get().acpBindingBySessionId[id]?.availableModels.find((model) => model.id === (previousSession.modelId ?? ''))
+	  // With no model picked, the menu offers the running model's levels, else those of the provider's first, default entry.
+	  const runtimeModels = acp?.availableModels ?? []
+	  const runtimeModel = runtimeModels.find((model) => model.id === (previousSession.modelId || acp?.currentModelId)) ?? (previousSession.modelId ? undefined : runtimeModels[0])
 	  const supportedEfforts = runtimeModel?.supportedReasoningEfforts ?? []
 	  const supportedServiceTiers = runtimeModel?.additionalSpeedTiers ?? []
-	  if (!codexProvider && !copilotProvider && supportedEfforts.length === 0) return false
-	  const normalizedEffort = options.reasoningEffort === undefined ? previousSession.reasoningEffort ?? '' : normalizeCodexReasoningEffort(options.reasoningEffort)
-	  const requestedReasoningEffort = options.reasoningEffort === undefined
-	    ? normalizedEffort
-	    : supportedEfforts.length > 0
-	    ? supportedEfforts.includes(normalizedEffort) ? normalizedEffort : supportedEfforts[supportedEfforts.length - 1]
-	    : normalizedEffort
-	  const normalizedServiceTier = options.serviceTier === undefined ? previousSession.serviceTier ?? '' : codexProvider ? normalizeCodexServiceTier(options.serviceTier) : ''
+	  const requestedReasoningEffort = options.reasoningEffort === undefined ? previousSession.reasoningEffort ?? '' : normalizeCodexReasoningEffort(options.reasoningEffort)
+	  // Default ('') needs no list; any other level has to be one the model offers, or a known one while the list is unknown.
+	  const levelRefused = supportedEfforts.length > 0 ? !supportedEfforts.includes(requestedReasoningEffort) : !codexProvider && !copilotProvider
+	  if (options.reasoningEffort?.trim() && (!requestedReasoningEffort || levelRefused)) {
+	    reportRefusal(codexOptionsTitle(options), 'The selected model does not offer that reasoning level.', onFailure)
+	    return false
+	  }
+	  const hasServiceTier = providerCapabilities(providerId).hasServiceTier
+	  const normalizedServiceTier = options.serviceTier === undefined ? previousSession.serviceTier ?? '' : hasServiceTier ? normalizeCodexServiceTier(options.serviceTier) : ''
 	  const requestedServiceTier = runtimeModel && normalizedServiceTier && !supportedServiceTiers.includes(normalizedServiceTier) ? '' : normalizedServiceTier
-	  const requestedServiceTierExplicit = codexProvider && (options.serviceTierExplicit ?? (options.serviceTier === undefined ? previousSession.serviceTierExplicit ?? normalizedServiceTier !== '' : true))
+	  const requestedServiceTierExplicit = hasServiceTier && (options.serviceTierExplicit ?? (options.serviceTier === undefined ? previousSession.serviceTierExplicit ?? normalizedServiceTier !== '' : true))
       if ((previousSession.reasoningEffort ?? '') === requestedReasoningEffort && (previousSession.serviceTier ?? '') === requestedServiceTier && (previousSession.serviceTierExplicit ?? (previousSession.serviceTier ?? '') !== '') === requestedServiceTierExplicit) {
         return true
       }
