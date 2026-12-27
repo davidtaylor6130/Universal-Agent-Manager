@@ -1064,7 +1064,7 @@ UAM_TEST(RecentPathProbeRefreshesASlowDriveInTheBackground)
 	std::promise<void> answer;
 	const std::shared_future<void> answered = answer.get_future().share();
 	const auto refreshes = std::make_shared<std::atomic<int>>(0);
-	const auto slow = [answered, refreshes](std::string value) { return [answered, refreshes, value] { ++*refreshes; answered.wait(); return value; }; };
+	const auto slow = [answered, refreshes](std::string value) { return [answered, refreshes, value] { ++*refreshes; (void)answered.wait_for(std::chrono::seconds(5)); return value; }; };
 	for (int read = 0; read < 3; ++read)
 	{
 		UAM_ASSERT_EQ(RecentPathProbe(kind, path, slow("second")), std::string("first"));
@@ -1075,6 +1075,8 @@ UAM_TEST(RecentPathProbeRefreshesASlowDriveInTheBackground)
 	for (int wait = 0; wait < 500 && !settled(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
 	UAM_ASSERT(settled());
 	UAM_ASSERT_EQ(refreshes->load(), 2);
+	// The answers arrived between two pushes, so an idle app must look at its state once more to show them.
+	UAM_ASSERT(uam::StateReconciliationDue());
 }
 
 // Guarded by assertions that fail without the change: the per-push path memo on both display readers (probe

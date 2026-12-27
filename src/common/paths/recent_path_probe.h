@@ -101,7 +101,7 @@ namespace uam::paths
 			++RecentPathProbeCount(probe_kind);
 			const std::lock_guard<std::mutex> lock(memo.mutex);
 			if (const auto previous = memo.cache.find(key); previous != memo.cache.end() && previous->second.value != value) ++RecentPathProbeChangeCount();
-			if (memo.cache.size() >= 4096) memo.cache.clear(); // ponytail: wholesale reset bounds the map; LRU only if scope counts grow.
+			if (memo.cache.size() >= 4096 && !memo.cache.contains(key)) memo.cache.clear(); // ponytail: wholesale reset bounds the map; LRU only if scope counts grow.
 			memo.cache[key] = Entry{finished, value};
 			return value;
 		};

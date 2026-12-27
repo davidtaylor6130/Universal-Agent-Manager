@@ -6,6 +6,7 @@
 #include "common/runtime/acp/acp_session_runtime.h"
 
 #include "common/config/custom_icon.h"
+#include "common/paths/recent_path_probe.h"
 #include "include/cef_browser.h"
 #include "include/cef_frame.h"
 #include "include/wrapper/cef_helpers.h"
@@ -136,6 +137,8 @@ namespace
 	bool g_state_reconciliation_unfinished = false;
 	// A push since then trusted a stamp; the poll loop runs one more push when the interval ends even if nothing reports a change.
 	bool g_state_reconciliation_pending = false;
+	// RecentPathProbeChangeCount when the last verifying push began: a slow drive's answer can arrive after that push.
+	std::size_t g_reconciled_path_changes = 0;
 	// Tests: after every push, recompute everything the stamps vouch for and count differences.
 	bool g_verify_state_caches_after_every_push = false;
 
@@ -174,7 +177,7 @@ namespace
 		ReconciledPush()
 		    : m_now(g_state_push_clock()), m_verify(ReconciliationIntervalElapsed(m_now)),
 		      m_mode(m_verify ? uam::StateSerializer::StampedCacheMode::Verify : uam::StateSerializer::StampedCacheMode::Trust),
-		      m_trusted_before(uam::StateSerializer::TrustedCacheReadCount())
+		      m_trusted_before(uam::StateSerializer::TrustedCacheReadCount()), m_path_changes(uam::paths::RecentPathProbeChangeCount())
 		{
 		}
 		~ReconciledPush()
@@ -184,6 +187,7 @@ namespace
 				g_last_state_reconciliation_at = m_now;
 				g_state_reconciliation_unfinished = m_unfinished;
 				g_state_reconciliation_pending = m_unfinished;
+				g_reconciled_path_changes = m_path_changes;
 				uam::StateSerializer::FlushCacheDivergenceReport();
 			}
 			else if (uam::StateSerializer::TrustedCacheReadCount() != m_trusted_before) g_state_reconciliation_pending = true;
@@ -203,6 +207,7 @@ namespace
 		bool m_unfinished = false;
 		uam::StateSerializer::ScopedStampedCacheMode m_mode;
 		std::size_t m_trusted_before;
+		const std::size_t m_path_changes;
 	};
 
 	void VerifyStateCachesForTests(const uam::AppState& app)
@@ -751,7 +756,8 @@ namespace uam
 
 	bool StateReconciliationDue()
 	{
-		return g_state_reconciliation_pending && ReconciliationIntervalElapsed(g_state_push_clock());
+		return (g_state_reconciliation_pending || uam::paths::RecentPathProbeChangeCount() != g_reconciled_path_changes) &&
+		    ReconciliationIntervalElapsed(g_state_push_clock());
 	}
 
 	void SetStateCacheVerificationAfterEveryPushForTests(bool verify)
