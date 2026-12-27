@@ -2169,6 +2169,122 @@ UAM_TEST(AcpGoalWorkersResumeOwnerConversationWhileReviewsStayPrivate)
 	(void)uam::StopAcpSession(app, root.id);
 }
 
+// A message sent after a stopped review, or queued while one runs, belongs to the chat's own conversation (#1334).
+UAM_TEST(AcpMessageAfterAGoalReviewReturnsToTheChatsOwnConversation)
+{
+	for (const std::string provider : {"gemini-cli", "opencode-cli", "codex-cli", "copilot-cli", "claude-cli"})
+	for (const bool stopped : {true, false})
+	{
+		if (!ProviderRuntimeRegistry::IsEnabledRuntimeId(provider)) continue;
+		TempDir temp("uam-goal-review-message");
+		ScopedEnvVar scoped_path("PATH", InstallSilentGoalProviderShims(temp));
+		for (const std::string name : {"copilot", "claude"})
+		{
+#if defined(_WIN32)
+			fs::copy_file(temp.root / "gemini.cmd", temp.root / (name + ".cmd"));
+#else
+			fs::copy_file(temp.root / "gemini", temp.root / name);
+#endif
+		}
+		uam::AppState app;
+		app.data_root = temp.root;
+		app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+		const bool codex = provider == "codex-cli";
+		const bool acp = provider == "gemini-cli" || provider == "opencode-cli";
+		const std::string own = acp ? "ses_own-conversation" : "11111111-1111-4111-8111-111111111111";
+		const std::string reviewer = acp ? "ses_private-review" : "22222222-2222-4222-8222-222222222222";
+		ChatSession root = ChatDomainService().CreateNewChat("", provider, false);
+		root.workspace_directory = temp.root.string();
+		root.id = "goal-root";
+		root.native_session_id = own;
+		app.chats.push_back(root);
+		std::string goal_id;
+		UAM_ASSERT(uam::GoalService::CreateGoal(app, root.id, "Finish the bounded work.", 0, &goal_id));
+		app.chats.front().goals.front().status = GoalStatus::Paused;
+		app.chats.front().goals.front().last_next_prompt = "Implement one bounded step.";
+		std::string error;
+		UAM_ASSERT(uam::acp_detail::ResumeGoal(app, root.id, goal_id, &error));
+		uam::AcpSessionState* session = FindTestAcpSession(app, root.id);
+		UAM_ASSERT(session != nullptr);
+		const auto wait_until_running = [&]
+		{
+			// A real review outlasts the exit of the worker process it replaced; Codex waits for that exit before it reopens the thread.
+			const auto settled = [&]
+			{
+				return session->running && std::ranges::all_of(app.acp_process_stop_tasks, [](const auto& task) { return task.finished == nullptr || task.finished->load(); });
+			};
+			for (int i = 0; i < 1000 && !settled(); ++i)
+			{
+				(void)uam::FlushPendingChatSaves(app);
+				(void)uam::PollAllAcpSessions(app);
+				std::this_thread::sleep_for(std::chrono::milliseconds(10));
+			}
+			UAM_ASSERT(settled());
+		};
+		const auto begin_turn = [&](int request_id)
+		{
+			wait_until_running();
+			session->pending_request_methods.clear(); // The silent provider never answers its startup requests.
+			session->initialize_request_id = session->session_setup_request_id = 0;
+			session->initialized = true;
+			session->session_ready = true;
+			session->processing = true;
+			session->queued_prompt.clear();
+			session->prompt_request_id = request_id;
+			session->pending_request_methods[request_id] = acp ? uam::acp_methods::kSessionPrompt : uam::acp_methods::kTurnStart;
+			session->codex_turn_id = codex ? "turn-" + std::to_string(request_id) : "";
+		};
+		const auto receive = [&](const nlohmann::json& line)
+		{
+			UAM_ASSERT(uam::ProcessAcpLineForTests(app, *session, app.chats.front(), line.dump()));
+		};
+		const auto complete_turn = [&]
+		{
+			uam::acp_detail::CompletePromptTurnAndHandleGoalLoop(app, *session, app.chats.front(), uam::acp_detail::kAcpLifecycleReady, nullptr);
+		};
+		const auto answer = [&](const std::string& text)
+		{
+			app.chats.front().messages.push_back({MessageRole::Assistant, text});
+			session->turn_assistant_message_index = static_cast<int>(app.chats.front().messages.size()) - 1;
+		};
+
+		begin_turn(100);
+		answer("Implemented the bounded step.");
+		complete_turn();
+		UAM_ASSERT(session->goal_review_turn && session->goal_internal_session);
+		begin_turn(101);
+		session->session_id = session->codex_thread_id = reviewer;
+
+		if (stopped)
+		{
+			UAM_ASSERT(uam::CancelAcpTurn(app, root.id, &error));
+			// The provider confirms the stop and its process stays open.
+			if (codex) receive({{"jsonrpc", "2.0"}, {"method", "turn/completed"}, {"params", {{"threadId", reviewer}, {"turn", {{"id", "turn-101"}, {"status", "interrupted"}}}}}});
+			else if (provider == "claude-cli") receive({{"type", "result"}, {"subtype", "error_during_execution"}, {"is_error", true}, {"session_id", reviewer}});
+			else receive({{"jsonrpc", "2.0"}, {"id", acp ? 101 : session->cancel_request_id}, {"result", nlohmann::json::object()}});
+			UAM_ASSERT(session->running && !session->processing && !uam::AcpSessionHasPendingCancel(*session));
+		}
+		const bool sent = uam::SendAcpPrompt(app, root.id, "What did we agree on earlier?", &error);
+		UAM_ASSERT_EQ(error, std::string{});
+		UAM_ASSERT(sent);
+		if (!stopped)
+		{
+			UAM_ASSERT_EQ(session->queued_user_prompts.size(), std::size_t{1});
+			answer(R"({"decision":"continue","reason":"One step remains.","nextPrompt":"Implement the final step.","progressUpdate":{"remaining":["Implement the final step."]}})");
+			complete_turn();
+			UAM_ASSERT_EQ(app.chats.front().goals.front().status, GoalStatus::Paused);
+		}
+
+		UAM_ASSERT_EQ(app.chats.front().native_session_id, own);
+		UAM_ASSERT(!session->goal_internal_session);
+		UAM_ASSERT(session->queued_user_prompts.empty());
+		UAM_ASSERT(session->queued_prompt.find("What did we agree on earlier?") != std::string::npos);
+		wait_until_running();
+		UAM_ASSERT_EQ(session->session_id, own);
+		(void)uam::StopAcpSession(app, root.id);
+	}
+}
+
 UAM_TEST(AcpGoalWorkerTurnChargesProviderReportedUsageAndLabelsTheEstimateFallback)
 {
 	// Worker turns were charged only as visible text / 4 while reviews used provider usage, so budgets stopped ~3x late.

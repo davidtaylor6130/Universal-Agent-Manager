@@ -123,14 +123,8 @@ UAM_TEST(GeminiChatHostInstructionsAppearOnceForEachNativeSessionAndTextVersion)
 	chat.workspace_directory = "/srv/app";
 	chat.messages.clear();
 	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
-	const auto deliver = [&](const std::string& prompt)
+	const auto await_delivery = [&](const std::string& prompt)
 	{
-		session.processing = false;
-		session.prompt_request_id = 0;
-		session.turn_first_user_message_index = -1;
-		session.turn_user_message_index = -1;
-		std::string send_error;
-		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, prompt, &send_error));
 		const std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
 		while (std::chrono::steady_clock::now() < deadline)
 		{
@@ -140,6 +134,16 @@ UAM_TEST(GeminiChatHostInstructionsAppearOnceForEachNativeSessionAndTextVersion)
 			std::this_thread::sleep_for(std::chrono::milliseconds(5));
 		}
 		throw TestFailure("The prompt never reached the provider: " + session.last_error);
+	};
+	const auto deliver = [&](const std::string& prompt)
+	{
+		session.processing = false;
+		session.prompt_request_id = 0;
+		session.turn_first_user_message_index = -1;
+		session.turn_user_message_index = -1;
+		std::string send_error;
+		UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, prompt, &send_error));
+		await_delivery(prompt);
 	};
 	const auto occurrences = [&](const std::string& needle)
 	{
@@ -175,9 +179,20 @@ UAM_TEST(GeminiChatHostInstructionsAppearOnceForEachNativeSessionAndTextVersion)
 	const std::string main_session = session.session_id;
 	session.goal_internal_session = true;
 	session.session_id = "private-goal-session";
-	deliver("Goal review");
+	const auto review = [&](const std::string& prompt)
+	{
+		// A review is queued by the goal loop; a user's own message would first reopen the chat's conversation.
+		session.processing = false;
+		session.prompt_request_id = 0;
+		session.pending_request_methods.clear();
+		const std::string mode = std::exchange(session.current_mode_id, "plan"); // Reviews run read-only.
+		UAM_ASSERT(uam::acp_detail::QueueGoalInternalPrompt(app, session, chat, prompt, true, "", false));
+		await_delivery(prompt);
+		session.current_mode_id = mode;
+	};
+	review("Goal review");
 	UAM_ASSERT_EQ(occurrences("Edited marker"), std::size_t{2});
-	deliver("Goal repair");
+	review("Goal repair");
 	UAM_ASSERT_EQ(occurrences("Edited marker"), std::size_t{2});
 	UAM_ASSERT_EQ(chat.host_instructions_delivery, main_delivery);
 	session.goal_internal_session = false;
