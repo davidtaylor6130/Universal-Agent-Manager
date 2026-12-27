@@ -953,7 +953,7 @@ namespace uam
 		/// that removal, so on their own they are not a claim.
 		bool ChildWorkSettled(const ChatSession& chat, bool idle_process_observed = false)
 		{
-			return !chat.imported_read_only && !chat.side_cleanup_requested && !chat.managed_followup_input_unavailable &&
+			return !chat.side_cleanup_requested && !chat.managed_followup_input_unavailable &&
 			    !chat.routing_reservation_pending && !chat.native_session_reset_pending && !chat.acp_queue_storage_error &&
 			    !chat.acp_queue_held && chat.acp_queued_prompts.empty() && chat.acp_unsent_prompt_recoveries.empty() &&
 			    !chat.passive_queued_prompt_archive && chat.acp_dispatched_queued_prompt_count == 0 && !chat.AwaitsAutomationApproval() &&
@@ -967,7 +967,7 @@ namespace uam
 		}
 		bool CleanupSettled(const ChatSession& chat)
 		{
-			return ChildWorkSettled(chat) && !chat.remote_recovery_enabled;
+			return !chat.imported_read_only && ChildWorkSettled(chat) && !chat.remote_recovery_enabled;
 		}
 		std::string CleanupIdentity(const ChatSession& chat)
 		{
