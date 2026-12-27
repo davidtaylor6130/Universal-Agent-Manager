@@ -13212,7 +13212,8 @@ UAM_TEST(AcpMessageReturnedAfterAFailedStartCanBeEditedAndRetried)
 		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Describe the photo.", &fixture.error));
 		if (test.stopped)
 		{
-			UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().initialize_request_id != 0; }));
+			// Stop must not end the stand-in before it has counted this launch, or its next one fails as well.
+			UAM_ASSERT(fixture.PollUntil([&] { return fixture.Session().initialize_request_id != 0 && fixture.Launches() == 1; }));
 			(void)uam::StopAcpSession(fixture.app, fixture.Chat().id);
 		}
 		UAM_ASSERT(fixture.PollUntil([&] { return !fixture.Session().processing && !fixture.Session().reconnect_pending && !fixture.Session().running &&
