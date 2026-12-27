@@ -68,6 +68,12 @@ namespace uam::paths
 		return trimmed.empty() ? std::filesystem::path{} : PlatformServicesFactory::Instance().path_service.ExpandLeadingTildePath(std::string(trimmed));
 	}
 
+	inline std::string LocalWorkspaceOwnershipKey(std::string_view directory)
+	{
+		return std::string(uam::execution_hosts::kLocalHostId) + "\n" +
+		       uam::paths::Utf8PathString(uam::paths::NormalizeExistingOrAbsolutePath(ExpandTrimmedWorkspacePath(directory)));
+	}
+
 	inline std::string WorkspaceOwnershipKey(const uam::AppState& app,
 	                                         std::string_view host_id,
 	                                         std::string_view directory)
@@ -76,8 +82,7 @@ namespace uam::paths
 		    uam::strings::Trim(host_id), std::string(uam::execution_hosts::kLocalHostId));
 		if (host == uam::execution_hosts::kLocalHostId)
 		{
-			return host + "\n" + uam::paths::Utf8PathString(uam::paths::NormalizeExistingOrAbsolutePath(
-			                          ExpandTrimmedWorkspacePath(directory)));
+			return LocalWorkspaceOwnershipKey(directory);
 		}
 		const ExecutionHost* execution_host = uam::execution_hosts::Find(
 		    app.settings.execution_hosts, host);

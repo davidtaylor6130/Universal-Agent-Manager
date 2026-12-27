@@ -15,7 +15,10 @@
 #include "common/secrets/secret_redactor.h"
 
 #include <algorithm>
+#include <atomic>
 #include <array>
+#include <future>
+#include <memory>
 #include <numeric>
 #include <set>
 #include <thread>
@@ -1035,6 +1038,43 @@ namespace
 		FakePathProbeClock() { uam::paths::SetRecentPathProbeClockForTests([] { return g_fake_push_now; }); }
 		~FakePathProbeClock() { uam::paths::SetRecentPathProbeClockForTests(nullptr); }
 	};
+}
+
+// A drive that answers slowly, or not at all, must not hold up the window each time a remembered path expires.
+UAM_TEST(RecentPathProbeRefreshesASlowDriveInTheBackground)
+{
+	using uam::paths::RecentPathProbe;
+	constexpr auto kind = uam::paths::RecentPathProbeKind::CatalogWorkspace;
+	FakeStatePushClock clock;
+	FakePathProbeClock probe_clock;
+	const std::string path = "slow-drive-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+	const std::string other = path + "-other";
+
+	// Fast probes stay on the calling thread.
+	const std::thread::id caller = std::this_thread::get_id();
+	UAM_ASSERT_EQ(RecentPathProbe(kind, other, [] { return std::string("other-1"); }), std::string("other-1"));
+	clock.Advance(std::chrono::seconds(10));
+	UAM_ASSERT_EQ(RecentPathProbe(kind, other, [caller] { return std::string(std::this_thread::get_id() == caller ? "other-2" : "wrong thread"); }), std::string("other-2"));
+
+	// The first answer for a path has to be waited for. It took 200 ms, so the drive is slow.
+	UAM_ASSERT_EQ(RecentPathProbe(kind, path, [&clock] { clock.Advance(std::chrono::milliseconds(200)); return std::string("first"); }), std::string("first"));
+	clock.Advance(std::chrono::seconds(10));
+
+	// The drive stops answering: every path keeps its last answer, and one refresh per path is waiting.
+	std::promise<void> answer;
+	const std::shared_future<void> answered = answer.get_future().share();
+	const auto refreshes = std::make_shared<std::atomic<int>>(0);
+	const auto slow = [answered, refreshes](std::string value) { return [answered, refreshes, value] { ++*refreshes; answered.wait(); return value; }; };
+	for (int read = 0; read < 3; ++read)
+	{
+		UAM_ASSERT_EQ(RecentPathProbe(kind, path, slow("second")), std::string("first"));
+		UAM_ASSERT_EQ(RecentPathProbe(kind, other, slow("other-3")), std::string("other-2"));
+	}
+	answer.set_value();
+	const auto settled = [&] { return RecentPathProbe(kind, path, slow("late")) == "second" && RecentPathProbe(kind, other, slow("late")) == "other-3"; };
+	for (int wait = 0; wait < 500 && !settled(); ++wait) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	UAM_ASSERT(settled());
+	UAM_ASSERT_EQ(refreshes->load(), 2);
 }
 
 // Guarded by assertions that fail without the change: the per-push path memo on both display readers (probe

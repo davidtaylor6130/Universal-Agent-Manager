@@ -629,7 +629,7 @@ namespace uam
 				{
 					// Local keys canonicalise on disk; RecentPathProbe keeps that off the per-push path. Remote keys depend on the host's platform.
 					scope_key_it = scope_keys.emplace(std::pair{host, workspace}, remote ? uam::paths::WorkspaceOwnershipKey(app, host, workspace)
-					    : uam::paths::RecentPathProbe(uam::paths::RecentPathProbeKind::WorkspaceOwnership, workspace, [&] { return uam::paths::WorkspaceOwnershipKey(app, host, workspace); })).first;
+					    : uam::paths::RecentPathProbe(uam::paths::RecentPathProbeKind::WorkspaceOwnership, workspace, [workspace] { return uam::paths::LocalWorkspaceOwnershipKey(workspace); })).first;
 				}
 				const std::string& scope_key = scope_key_it->second;
 				if (!seen.insert(provider_id + "\n" + scope_key).second) return;
