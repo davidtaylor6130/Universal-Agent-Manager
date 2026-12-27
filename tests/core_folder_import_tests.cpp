@@ -1550,6 +1550,18 @@ UAM_TEST(AppPathsResolveGeminiProjectTmpDirUsesProjectsJsonMappings)
 
 	UAM_ASSERT(resolved.has_value());
 	UAM_ASSERT(FolderDirectoryMatches(resolved.value(), source_root));
+
+	// A list read once answers every workspace as reading it each time does: the exact one, a subfolder, and an unrelated one.
+	const fs::path nested_source = gemini_home / ".gemini" / "tmp" / "nested-source";
+	fs::create_directories(workspace_root / "nested" / "deep");
+	fs::create_directories(nested_source);
+	UAM_ASSERT(uam::io::WriteTextFile(nested_source / ".project_root", (workspace_root / "nested").string()));
+	const std::vector<AppPaths::GeminiProject> listed = AppPaths::ReadGeminiProjects();
+	UAM_ASSERT_EQ(listed.size(), std::size_t{2});
+	for (const fs::path& directory : {workspace_root, workspace_root / "nested", workspace_root / "nested" / "deep", temp.root / "elsewhere"})
+		UAM_ASSERT(AppPaths::ResolveGeminiProjectTmpDir(directory, listed) == AppPaths::ResolveGeminiProjectTmpDir(directory));
+	UAM_ASSERT(FolderDirectoryMatches(AppPaths::ResolveGeminiProjectTmpDir(workspace_root / "nested" / "deep", listed).value(), nested_source));
+	UAM_ASSERT(!AppPaths::ResolveGeminiProjectTmpDir(temp.root / "elsewhere", listed).has_value());
 }
 
 UAM_TEST(ResolveResumeSessionIdForChatPrefersResolvedRuntimeSessionId)

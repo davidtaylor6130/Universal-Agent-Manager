@@ -14,6 +14,7 @@
 #include "common/provider/provider_runtime.h"
 #include "common/provider/provider_ids.h"
 #include "common/platform/platform_services.h"
+#include "common/utils/diagnostic_log.h"
 #include "common/utils/time_utils.h"
 #include "remote/runner_client.h"
 
@@ -426,6 +427,7 @@ void UamQueryHandler::EndDeletion(const std::shared_ptr<DeletionRun>& run, int s
 		uam::PushStateUpdateIfChanged(run->browser, m_app);
 	}
 	run->lease.reset();
+	if (status >= 400 && !run->reply) uam::diagnostics::Write("[deletion] A deletion in the background stopped: " + error);
 	run->Fail(status, error);
 	// The first of these starts now and takes the lock; the others wait behind it again.
 	for (QueuedDeletion& queued : std::exchange(m_queuedDeletions, {}))
