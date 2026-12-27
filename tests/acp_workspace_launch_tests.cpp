@@ -1019,6 +1019,9 @@ UAM_TEST(RemoteWorkspaceReferenceAdmissionSkipsOnlySettledChats)
 		// An idle chat of its own, such as an imported session, only names the folder.
 		app.chats.push_back(child("private-settled-idle", ""));
 		prepared.references.push_back(child("private-settled-idle-saved", ""));
+		// An imported sub-agent chat is read-only, so it can never have anything to stop.
+		app.chats.push_back(child("private-settled-read-only", ""));
+		app.chats.back().imported_read_only = true;
 		std::string expected;
 		switch (blocker)
 		{
