@@ -1935,6 +1935,8 @@ namespace uam
 		std::shared_ptr<const std::uint8_t> managed_subagent_control_incarnation = std::make_shared<const std::uint8_t>(0);
 		std::unordered_map<std::string, std::shared_ptr<const ManagedSubagentCancellationReceipt>> managed_subagent_cancellation_receipts;
 		std::unordered_map<std::string, int64_t> agent_run_deadline_steady_ms;
+		/// The previous scheduler poll, so a run's time limit stands still while a person has to answer it.
+		int64_t agent_run_last_poll_steady_ms = 0;
 		/// A run's result card found its saved parent out of step with memory: when to compare again, and the
 		/// parent state seen then, so a save or reload of the parent retries at once.
 		struct AgentResultRetry
@@ -1991,6 +1993,8 @@ namespace uam
 		std::function<void()> poll_after_action;
 		/// Starts removing one stopped side chat off the UI thread; false tries again later. Unset without a bridge.
 		std::function<bool(const std::string& chat_id)> delete_side_chat_in_background;
+		/// How often each side chat's deletion was tried since it was asked for, so one that keeps failing is tried less and less.
+		std::unordered_map<std::string, int> side_cleanup_attempts;
 		std::vector<std::unique_ptr<PendingAcpRemoteStop>> pending_acp_remote_stops;
 		std::vector<AsyncAcpProcessStopTask> acp_process_stop_tasks;
 		std::vector<CliContextPreparationTask> cli_context_preparation_tasks;

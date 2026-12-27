@@ -107,6 +107,17 @@ namespace uam
 		std::optional<ChatSession> history_transcript;
 	};
 
+	/// A request a sub-agent waits on, as its parent chat shows it: the sub-agent's own chat is never listed.
+	struct WaitingSubagentRequest
+	{
+		/// The session its provider asks in, or null when one of UAM's own tools asks.
+		const AcpSessionState* session = nullptr;
+		std::optional<AcpPendingUserInputState> uam_request;
+		/// Names the sub-agent's chat too, so an answer can never reach a request of the parent or of another child.
+		std::string request_id;
+		std::string asker;
+	};
+
 	/// Server-only cleanup authority; never serialized to or supplied by the renderer.
 	class ManagedWorktreeFamily
 	{
@@ -156,6 +167,14 @@ namespace uam
 		static void LoadRestartInspection(AppState& app);
 		/// Pure display hints; does not inspect disk or create controls/owners.
 		static void AddRestartInspectionCounts(const AppState&, std::unordered_map<std::string, std::size_t>&);
+		/// The oldest waiting sub-agent request of each root chat, by root chat ID.
+		static std::unordered_map<std::string, WaitingSubagentRequest> WaitingRequests(const AppState& app);
+		/// Points an answer given in the root chat at the sub-agent that asked. False when that chat owns no such sub-agent.
+		static bool ResolveRequestOwner(const AppState& app, std::string& chat_id, std::string& request_id);
+		/// Whether a companion action answers a Computer Use request, the chat's own or one of its sub-agents': only the computer may.
+		static bool AnswersComputerUse(const AppState& app, std::string_view action, nlohmann::json payload);
+		/// What a run waits for a person to answer: "approval", "answer" or nothing.
+		static std::string_view WaitingFor(const AppState& app, const AgentRun& run);
 		/// Pure exact-row capture for the existing detached transcript API.
 		static bool CaptureRestartTranscript(const AppState&, std::string_view root_id, std::string_view transcript_id, ManagedAgentTranscriptReadIdentity&);
 		static constexpr std::size_t MaxLedgerRuns = 10000;

@@ -17,6 +17,7 @@
 #include "app/transcript_retention_service.h"
 #include "app/startup_native_import_service.h"
 #include "app/runtime_orchestration_internal.h"
+#include "app/managed_subagent_control_service.h"
 #include "app/uam_control_service.h"
 #include "cef/state_serializer.h"
 #include "cef/uam_cef_client.h"
@@ -2544,6 +2545,15 @@ UAM_TEST(UamControlUserQuestionRoutesThroughTheExistingGuiInput)
 	UAM_ASSERT(!uam::UamControlService::PendingApprovalForChat(app, root_id).has_value());
 	const auto child_pending = uam::UamControlService::PendingApprovalForChat(app, child_id);
 	UAM_ASSERT(child_pending.has_value());
+	// The child's own chat is never listed, so its root chat asks, and the answer finds the child again.
+	const nlohmann::json asked_in_root = uam::StateSerializer::Serialize(app, true)["chats"][0]["acpSession"];
+	UAM_ASSERT_EQ(asked_in_root["pendingUserInput"]["requestId"], nlohmann::json("subagent:" + child_id + ":" + child_pending->request_id_json));
+	UAM_ASSERT_EQ(asked_in_root["pendingUserInput"]["questions"][0]["question"], nlohmann::json("What should I inspect next?"));
+	UAM_ASSERT_EQ(asked_in_root["attentionKind"], nlohmann::json("question"));
+	std::string owner = root_id, owned_request = asked_in_root["pendingUserInput"]["requestId"];
+	UAM_ASSERT(uam::ManagedSubagentControlService::ResolveRequestOwner(app, owner, owned_request));
+	UAM_ASSERT(owner == child_id && owned_request == child_pending->request_id_json);
+	UAM_ASSERT_EQ(uam::ManagedSubagentControlService::WaitingFor(app, app.agent_runs.back()), std::string_view("answer"));
 	const nlohmann::json concurrent_root_request = {
 	    {"requestId", "question-concurrent-root"}, {"method", "user_question"},
 	    {"arguments", {{"question", "Can the root chat proceed?"}}},
@@ -2559,6 +2569,8 @@ UAM_TEST(UamControlUserQuestionRoutesThroughTheExistingGuiInput)
 	UAM_ASSERT(uam::UamControlService::ResolveApproval(
 	    app, child_id, child_pending->request_id_json,
 	    {{"userQuestion", {"Review the SSH runtime"}}}, &error));
+	UAM_ASSERT(uam::ManagedSubagentControlService::WaitingRequests(app).empty());
+	UAM_ASSERT(uam::ManagedSubagentControlService::WaitingFor(app, app.agent_runs.back()).empty());
 
 	// A question has no deadline. Only its caller leaving ends it: the provider cancelling the call, or its tool
 	// connection closing or being replaced.
@@ -4353,7 +4365,18 @@ UAM_TEST(AgentRunSchedulerEnforcesWallClockDeadlineAndReturnsOneDurableBoundedRe
 	transcript.messages.push_back(std::move(partial));
 	app.chats.push_back(std::move(transcript));
 
-	UAM_ASSERT(uam::AgentRunScheduler::PollAtForTests(app, 2000));
+	// Time a person takes to answer the child is not the child's: the limit moves by as long as it waited.
+	uam::AcpSessionState& child = uam::acp_detail::EnsureAcpSessionForChat(app, app.chats.back());
+	child.running = true;
+	child.pending_permission.request_id_json = "1";
+	app.agent_run_deadline_steady_ms[run.id] = 2000;
+	(void)uam::AgentRunScheduler::PollAtForTests(app, 1900);
+	(void)uam::AgentRunScheduler::PollAtForTests(app, 9000);
+	UAM_ASSERT_EQ(app.agent_run_deadline_steady_ms.at(run.id), std::int64_t{9100});
+	UAM_ASSERT_EQ(app.agent_runs.front().status, std::string("running"));
+	app.acp_sessions.clear();
+
+	UAM_ASSERT(uam::AgentRunScheduler::PollAtForTests(app, 9100));
 	UAM_ASSERT_EQ(app.agent_runs.front().status, std::string("failed"));
 	UAM_ASSERT_EQ(app.agent_runs.front().diagnostic_code,
 	              std::string("wall_clock_deadline_exceeded"));

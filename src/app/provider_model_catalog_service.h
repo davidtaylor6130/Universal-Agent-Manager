@@ -293,7 +293,7 @@ class ProviderModelCatalogService
 	void WriteOpenCodeZenFreeModelsCache(const nlohmann::json& models) const;
 	std::optional<nlohmann::json> FetchOpenCodeZenModels(std::stop_token stop_token);
 	void RefreshConfiguredOpenCodeModels();
-	/// recent_workspace reuses a two-second-old canonical workspace; only the per-push display readers pass it.
+	/// recent_workspace reuses a remembered canonical workspace (RecentPathProbe); only the per-push display readers pass it.
 	std::string CatalogKey(const std::string& provider_id, std::string_view workspace_directory = {}, std::string_view execution_host_id = "local", bool recent_workspace = false) const;
 	void LoadPersistentCatalogs();
 	// Caller holds m_mutex.

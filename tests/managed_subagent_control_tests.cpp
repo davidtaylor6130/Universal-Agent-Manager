@@ -2350,3 +2350,94 @@ UAM_TEST(AgentRunSchedulerCapsOneParentAtHalfTheRunningSlotsAndKeepsItsQueueOrde
 	UAM_ASSERT(std::ranges::find(fixture.app.queued_agent_run_ids, held_first) == fixture.app.queued_agent_run_ids.end());
 	uam::FastStopAcpSessionsForExit(fixture.app);
 }
+
+UAM_TEST(ManagedSubagentRequestShowsInItsRootChatAndOnlyThatChatCanAnswerIt)
+{
+	ManagedControlFixture fixture;
+	const std::string run_id = fixture.Add("root", {}, "running");
+	const std::string child_id = "transcript-" + run_id;
+	const auto chat = [&](const std::string& id) -> ChatSession& { return fixture.app.chats[static_cast<std::size_t>(std::ranges::find(fixture.app.chats, id, &ChatSession::id) - fixture.app.chats.begin())]; };
+	const auto summary = [&](const std::string& id) { return uam::StateSerializer::SerializeChatSummary(fixture.app, chat(id)).at("acpSession"); };
+	const auto status = [&] { return uam::ManagedSubagentControlService::WaitingFor(fixture.app, *std::ranges::find(fixture.app.agent_runs, run_id, &AgentRun::id)); };
+
+	uam::AcpSessionState& child = uam::acp_detail::EnsureAcpSessionForChat(fixture.app, chat(child_id));
+	child.running = true;
+	UAM_ASSERT(uam::ManagedSubagentControlService::WaitingRequests(fixture.app).empty());
+	UAM_ASSERT(status().empty());
+
+	child.waiting_for_permission = true;
+	child.pending_permission.request_id_json = "7";
+	child.pending_permission.tool_call_id = "child-tool";
+	child.pending_permission.title = "Run git status";
+	const std::string forwarded = "subagent:" + child_id + ":7";
+	// The root chat has no session of its own at first, then a stopped one, then a running one.
+	for (int state = 0; state < 3; ++state)
+	{
+		if (state > 0) uam::acp_detail::EnsureAcpSessionForChat(fixture.app, chat("root")).running = state == 2;
+		const nlohmann::json asked = summary("root");
+		UAM_ASSERT_EQ(asked.at("pendingPermission").at("requestId"), nlohmann::json(forwarded));
+		UAM_ASSERT_EQ(asked.at("pendingPermission").at("title"), nlohmann::json("Sub-agent Review the sidebar diff. is asking: Run git status"));
+		UAM_ASSERT_EQ(asked.at("pendingPermission").at("toolCallId"), nlohmann::json(""));
+		UAM_ASSERT(!asked.at("attentionKind").get<std::string>().empty());
+		UAM_ASSERT(summary("other-root").value("pendingPermission", nlohmann::json()).is_null());
+	}
+	UAM_ASSERT(status() == "approval");
+
+	std::string owner = "root", request = forwarded;
+	UAM_ASSERT(uam::ManagedSubagentControlService::ResolveRequestOwner(fixture.app, owner, request));
+	UAM_ASSERT_EQ(owner, child_id);
+	UAM_ASSERT_EQ(request, std::string("7"));
+	owner = "other-root";
+	request = forwarded;
+	UAM_ASSERT(!uam::ManagedSubagentControlService::ResolveRequestOwner(fixture.app, owner, request));
+	owner = "root";
+	request = "7";
+	UAM_ASSERT(uam::ManagedSubagentControlService::ResolveRequestOwner(fixture.app, owner, request));
+	UAM_ASSERT_EQ(owner, std::string("root"));
+
+	// The chat's own request keeps its place; the sub-agent's returns once that is answered.
+	uam::AcpSessionState& root = *uam::FindAcpSessionForChat(fixture.app, "root");
+	root.waiting_for_permission = true;
+	root.pending_permission.request_id_json = "1";
+	UAM_ASSERT_EQ(summary("root").at("pendingPermission").at("requestId"), nlohmann::json("1"));
+	root.pending_permission = {};
+	root.waiting_for_permission = false;
+
+	child.pending_permission = {};
+	child.waiting_for_permission = false;
+	child.waiting_for_user_input = true;
+	child.pending_user_input.request_id_json = "8";
+	child.pending_user_input.questions.push_back({});
+	child.pending_user_input.questions.back().id = "branch";
+	child.pending_user_input.questions.back().header = "Branch";
+	child.pending_user_input.questions.back().question = "Which branch?";
+	const nlohmann::json question = summary("root");
+	UAM_ASSERT(question.at("pendingPermission").is_null());
+	UAM_ASSERT_EQ(question.at("pendingUserInput").at("requestId"), nlohmann::json("subagent:" + child_id + ":8"));
+	UAM_ASSERT_EQ(question.at("pendingUserInput").at("questions").at(0).at("header"), nlohmann::json("Sub-agent Review the sidebar diff. is asking: Branch"));
+	UAM_ASSERT(status() == "answer");
+
+	child.running = false;
+	UAM_ASSERT(summary("root").at("pendingUserInput").is_null());
+}
+
+UAM_TEST(ManagedSubagentComputerUseIsAnsweredOnlyOnTheComputer)
+{
+	ManagedControlFixture fixture;
+	const std::string child_id = "transcript-" + fixture.Add("root", {}, "running");
+	uam::AcpSessionState& child = uam::acp_detail::EnsureAcpSessionForChat(fixture.app, *std::ranges::find(fixture.app.chats, child_id, &ChatSession::id));
+	child.running = true;
+	child.pending_permission.request_id_json = "7";
+	const auto refused = [&](const char* action, const std::string& chat_id, const std::string& request, nlohmann::json answers = nlohmann::json::object())
+	{ return uam::ManagedSubagentControlService::AnswersComputerUse(fixture.app, action, {{"chatId", chat_id}, {"requestId", request}, {"answers", std::move(answers)}}); };
+	const std::string forwarded = "subagent:" + child_id + ":";
+	UAM_ASSERT(!refused("resolveAcpPermission", "root", forwarded + "7"));
+	child.pending_permission.desktop_only = true;
+	UAM_ASSERT(refused("resolveAcpPermission", "root", forwarded + "7"));
+	UAM_ASSERT(refused("resolveAcpPermission", child_id, "7"));
+	UAM_ASSERT(!refused("cancelAcpTurn", "root", forwarded + "7"));
+	UAM_ASSERT(refused("resolveAcpUserInput", "root", forwarded + "uam-control:cap:req", {{"computerUse", {"Allow"}}}));
+	UAM_ASSERT(refused("resolveAcpUserInput", "root", forwarded + "uam-control:app-access:17"));
+	UAM_ASSERT(refused("resolveAcpUserInput", "root", "uam-control:app-access:17"));
+	UAM_ASSERT(!refused("resolveAcpUserInput", "root", forwarded + "uam-control:cap:req", {{"userQuestion", {"Yes"}}}));
+}
