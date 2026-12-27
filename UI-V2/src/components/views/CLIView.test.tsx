@@ -128,6 +128,23 @@ describe('CLIView', () => {
     host.remove()
   })
 
+  it('shows and answers a sub-agent approval above the terminal, but leaves the chat\'s own to the terminal', async () => {
+    const resolveAcpPermission = vi.fn().mockResolvedValue(true)
+    const permission = { requestId: 'subagent:child:7', toolCallId: '', title: 'Sub-agent Review the diff is asking: Run git status', kind: 'execute', status: 'pending', content: '', options: [{ id: 'yes', name: 'Allow', kind: 'allow_once' }] }
+    useAppStore.setState({ resolveAcpPermission, providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }], acpBindingBySessionId: { 'native-chat': { pendingPermission: permission } } } as never)
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    await act(async () => root.render(<CLIView session={{ id: 'native-chat', name: 'Native', providerId: 'gemini-cli', folderId: null, createdAt: new Date(), updatedAt: new Date(), viewMode: 'cli' }} />))
+    expect(host.textContent).toContain('Sub-agent Review the diff is asking: Run git status')
+    await act(async () => Array.from(host.querySelectorAll('button')).find((button) => button.textContent?.includes('Allow'))!.click())
+    expect(resolveAcpPermission).toHaveBeenCalledWith('native-chat', 'subagent:child:7', 'yes')
+    await act(async () => useAppStore.setState({ acpBindingBySessionId: { 'native-chat': { pendingPermission: { ...permission, requestId: '7' } } } } as never))
+    expect(host.textContent).not.toContain('is asking')
+    await act(async () => root.unmount())
+    host.remove()
+  })
+
   it('keeps a typed answer when CLI View is left and opened again', async () => {
     const session = { id: 'native-chat', name: 'Native', providerId: 'gemini-cli', folderId: null, createdAt: new Date(0), updatedAt: new Date(0), viewMode: 'cli' as const }
     useAppStore.setState({ sessions: [session], providers: [{ id: 'gemini-cli', name: 'Gemini CLI', shortName: 'Gemini', color: '#8ab4ff', description: '', outputMode: 'cli', supportsCli: true, supportsStructured: true, structuredProtocol: 'gemini-acp' }], acpBindingBySessionId: { 'native-chat': {
