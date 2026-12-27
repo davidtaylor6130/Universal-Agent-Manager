@@ -427,7 +427,7 @@ void UamQueryHandler::EndDeletion(const std::shared_ptr<DeletionRun>& run, int s
 		uam::PushStateUpdateIfChanged(run->browser, m_app);
 	}
 	run->lease.reset();
-	if (status >= 400 && !run->reply) uam::diagnostics::Write("[deletion] A deletion in the background stopped: " + error);
+	if (!error.empty() && !run->reply) uam::diagnostics::Write("[deletion] A deletion in the background stopped: " + error);
 	run->Fail(status, error);
 	// The first of these starts now and takes the lock; the others wait behind it again.
 	for (QueuedDeletion& queued : std::exchange(m_queuedDeletions, {}))
