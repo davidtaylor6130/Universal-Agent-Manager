@@ -11617,6 +11617,39 @@ UAM_TEST(AcpRemoteNativeMarkerFailurePreservesUnrelatedRpcRequest)
 }
 #endif
 
+#if UAM_ENABLE_RUNTIME_CODEX_CLI && (defined(__APPLE__) || defined(__linux__))
+UAM_TEST(AcpRemoteMessageAfterAStoppedGoalReviewLeavesThePrivateSessionBeforeTheRelaunch)
+{
+	// The relaunch must take the launch checks of the chat's own thread, so the private mark ends with the old process (#1334).
+	RemoteAdmissionFixture fixture;
+	auto& app = fixture.app;
+	auto& session = *fixture.session;
+	auto& chat = app.chats.front();
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	chat.provider_id = session.provider_id = "codex-cli";
+	session.protocol_kind = "codex-app-server";
+	chat.native_session_id = "11111111-1111-4111-8111-111111111111";
+	session.session_id = session.codex_thread_id = "22222222-2222-4222-8222-222222222222";
+	session.goal_internal_session = true;
+	chat.remote_process_exists = true;
+	chat.remote_process_control_token = fixture.token;
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, chat));
+	std::string error;
+	UAM_ASSERT(uam::SendAcpPrompt(app, chat.id, "What did we agree on earlier?", &error));
+	UAM_ASSERT(chat.remote_restart_pending && session.remote_stop_pending);
+	UAM_ASSERT_EQ(chat.acp_queued_prompts.size(), std::size_t{1});
+	for (int i = 0; i < 1000 && session.remote_stop_pending; ++i)
+	{
+		(void)uam::PollAllAcpSessions(app);
+		std::this_thread::sleep_for(std::chrono::milliseconds(10));
+	}
+	UAM_ASSERT(!session.remote_stop_pending && !session.remote_stop_unconfirmed);
+	UAM_ASSERT(!session.goal_internal_session);
+	UAM_ASSERT_EQ(chat.native_session_id, std::string("11111111-1111-4111-8111-111111111111"));
+	UAM_ASSERT_EQ(chat.acp_queued_prompts.size(), std::size_t{1});
+}
+#endif
+
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI && (defined(__APPLE__) || defined(__linux__))
 UAM_TEST(AcpRemoteClaudeResolvedModelReportDoesNotRestartAliasLaunch)
 {

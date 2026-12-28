@@ -2588,7 +2588,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			    session.manual_compaction_pending || session.pending_compaction || session.local_stop_pending ||
 			    session.remote_stop_pending || session.remote_stop_unconfirmed || session.recovering_remote_turn || session.recovering_remote_process ||
 			    blocking_background > 0 || session.claude_self_started_turn ||
-			    (session.turn_serial > session.last_settled_turn_serial &&
+			    // A stopped private review is never replayed, so its unsettled turn does not hold back the user's message.
+			    (!session.goal_internal_session && session.turn_serial > session.last_settled_turn_serial &&
 			     !ProviderRuntimeRegistry::ResolveById(session.provider_id).AcpTurnIdentity(session).empty())) return false;
 			if (!queued_dispatch && session.queued_user_prompts.empty() && chat.acp_queued_prompts.empty()) return true;
 			// A claimed quota instruction is a separate control, never a replacement for future user input.
@@ -2936,7 +2937,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 			const bool turn_timeout_changed = session.launch_turn_timeout_setting_seconds > 0 &&
 			    opencode_receives(session.launch_turn_timeout_setting_seconds) != opencode_receives(app.settings.active_turn_inactivity_timeout_seconds) &&
 			    !session.processing && session.prompt_request_id == 0;
-			const bool settings_require_restart = session.running && session.session_ready && (model_requires_restart || turn_timeout_changed || (!chat.reasoning_effort.empty() && runtime.AcpLaunchOptionsNeedModelRestart(session, turn_model_id)) || (first.uam_agent_execution_capability != "opencode-native-agent-config" && (first.uam_agent_workspace_access != "write" || !uam::strings::IsBlank(chat.approval_mode) || must_leave_hidden_autopilot) && !AcpSessionMatchesPermissionMode(session, desired_mode, chat.command_safety_tier) && runtime.AcpModeChangeAction(session) == ProviderAcpSettingChangeAction::RestartSession));
+			// A review's process holds the reviewer's private conversation, so a user's message must first reopen the chat's own (#1334).
+			const bool settings_require_restart = session.running && session.session_ready && (session.goal_internal_session || model_requires_restart || turn_timeout_changed || (!chat.reasoning_effort.empty() && runtime.AcpLaunchOptionsNeedModelRestart(session, turn_model_id)) || (first.uam_agent_execution_capability != "opencode-native-agent-config" && (first.uam_agent_workspace_access != "write" || !uam::strings::IsBlank(chat.approval_mode) || must_leave_hidden_autopilot) && !AcpSessionMatchesPermissionMode(session, desired_mode, chat.command_safety_tier) && runtime.AcpModeChangeAction(session) == ProviderAcpSettingChangeAction::RestartSession));
 			const auto provider_native = [](std::string_view capability)
 			{
 				return capability == "uam-central-native-setup" ||
@@ -7733,6 +7735,9 @@ For desktop observation and input, use only the provider's built-in controller; 
 				acp_detail::ScheduleChatSave(app, *chat, 0.0);
 		}
 		session.restart_after_remote_stop_cleanup = !cleanup_marker_saved;
+		// A user's message replaced a stopped private review: the relaunch opens the chat's own conversation and
+		// takes its launch checks, such as Codex's single writer per thread. A deferred review still has its prompt.
+		if (chat->remote_restart_pending && session.queued_prompt.empty()) session.goal_internal_session = false;
 		ScheduleAcpReconnect(session, GetAppTimeSeconds());
 		return cleanup_marker_saved;
 	}
