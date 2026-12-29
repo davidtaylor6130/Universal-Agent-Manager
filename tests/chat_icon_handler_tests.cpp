@@ -18,6 +18,7 @@
 #include "common/config/vcs_workspace_choices.h"
 #include "common/config/central_provider_configuration.h"
 #include "common/provider/native_agent_history.h"
+#include "common/chat/acp_prompt_recovery.h"
 #include "common/chat/chat_branching.h"
 #include "common/runtime/provider_cli_compatibility_service.h"
 #include "computer_use_terminal_runtime_fixture.h"
@@ -759,6 +760,45 @@ UAM_TEST(DisabledProviderNewAndSideChatsRejectWithoutPersisting)
 	UAM_ASSERT(side->failure_message.find("disabled") != std::string::npos);
 	UAM_ASSERT_EQ(app.chats.size(), std::size_t{1});
 	UAM_ASSERT(!fs::exists(AppPaths::UamChatsRootPath(app.data_root)) || fs::is_empty(AppPaths::UamChatsRootPath(app.data_root)));
+}
+
+UAM_TEST(ChatCreateSideChatFromUnloadedParentWithUnsentPromptRecovery)
+{
+	TempDir temp("uam-side-chat-unsent-parent");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	fs::create_directories(app.data_root);
+	app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+	app.settings.execution_hosts = {uam::execution_hosts::LocalHost()};
+	app.folders.push_back({.id = "folder", .title = "Folder", .directory = temp.root.string()});
+	ChatSession parent = HandlerChat("parent");
+	parent.folder_id = "folder";
+	parent.workspace_directory = temp.root.string();
+	parent.git_base_branch_override = "release/2";
+	parent.messages.push_back({.role = MessageRole::User, .content = "Never delivered", .created_at = "2026-10-13T00:00:01Z"});
+	parent.messages.back().acp_prompt_not_sent = true;
+	uam::AcpQueuedUserPromptState prompt;
+	prompt.id = "queued-1"; prompt.text = "Never delivered"; prompt.uam_agent_id = "build";
+	parent.acp_unsent_prompt_recoveries = {uam::prompt_recovery::Capture(parent, 1, prompt)};
+	UAM_ASSERT(ChatRepository::SaveChat(app.data_root, parent));
+	const std::optional<ChatSession> metadata = ChatRepository::LoadLocalChat(app.data_root, "parent", false);
+	UAM_ASSERT(metadata.has_value());
+	UAM_ASSERT(!metadata->messages_loaded);
+	UAM_ASSERT_EQ(metadata->acp_unsent_prompt_recoveries.size(), std::size_t{1});
+	app.chats.push_back(*metadata);
+
+	auto handler_owner = UamQueryHandlerTestAccess::Create(app, "file:///private/index.html");
+	CefRefPtr<RecordingIconCallback> side = new RecordingIconCallback;
+	UAM_ASSERT(ChatIconHandlerTestAccess::InstructionInvoke(*handler_owner, "createSideChat", {{"chatId", "parent"}}, side));
+	RunCreationLoopUntil([side]() { return side->successes + side->failures != 0; }, std::chrono::seconds(20));
+	UAM_ASSERT_EQ(side->failure_message, std::string{});
+	UAM_ASSERT_EQ(side->successes, 1);
+	UAM_ASSERT_EQ(app.chats.size(), std::size_t{2});
+	UAM_ASSERT_EQ(app.chats.back().temporary_parent_chat_id, std::string("parent"));
+	UAM_ASSERT(app.chats.back().provider_handoff_context.find("Retained") != std::string::npos);
+	UAM_ASSERT(app.chats.back().acp_unsent_prompt_recoveries.empty());
+	UAM_ASSERT(!app.chats.front().messages_loaded);
+	UAM_ASSERT_EQ(app.chats.front().acp_unsent_prompt_recoveries.size(), std::size_t{1});
 }
 
 UAM_TEST(DisabledProviderAllowancesAreNeverRead)

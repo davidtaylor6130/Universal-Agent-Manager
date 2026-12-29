@@ -2918,25 +2918,12 @@ void UamQueryHandler::HandleCreateSideChat(CefRefPtr<CefBrowser> browser, const 
 		cb->Failure(409, uam::query_handler_internal::FailureDetailOrFallback(m_app.status_line, "Could not create a side chat."));
 		return;
 	}
+	// The page reader compares the whole saved owner, unsent-prompt recoveries included, so an unhydrated parent is
+	// copied whole. A loaded parent never reaches that reader and its transcript is not copied.
 	ChatSession snapshot;
+	if (!context_loaded) snapshot = *parent;
 	snapshot.metadata_incarnation = parent->metadata_incarnation;
-	snapshot.id = parent->id;
-	snapshot.created_at = parent->created_at;
-	snapshot.updated_at = parent->updated_at;
-	snapshot.provider_id = parent->provider_id;
-	snapshot.native_session_id = parent->native_session_id;
-	snapshot.execution_host_id = parent->execution_host_id;
 	snapshot.folder_id = parent->folder_id;
-	snapshot.workspace_directory = parent->workspace_directory;
-	snapshot.workspace_isolation_kind = parent->workspace_isolation_kind;
-	snapshot.workspace_source_directory = parent->workspace_source_directory;
-	snapshot.workspace_base_ref = parent->workspace_base_ref;
-	snapshot.workspace_branch_name = parent->workspace_branch_name;
-	snapshot.workspace_worktree_directory = parent->workspace_worktree_directory;
-	snapshot.imported_read_only = parent->imported_read_only;
-	snapshot.messages_loaded = false;
-	snapshot.persisted_message_count = parent->persisted_message_count;
-	snapshot.persisted_messages_digest = parent->persisted_messages_digest;
 	const ChatDomainService::BranchHistoryIdentity identity = ChatDomainService().CaptureBranchHistoryIdentity(*parent);
 	const std::string workspace = uam::paths::Utf8PathString(uam::paths::ResolveWorkspaceRootPath(m_app, *parent));
 	const std::filesystem::path data_root = m_app.data_root;
