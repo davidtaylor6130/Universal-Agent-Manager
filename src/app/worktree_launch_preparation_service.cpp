@@ -1037,7 +1037,7 @@ namespace uam
 		std::vector<ChatSession> live_chats;
 		live_chats.reserve(app.chats.size());
 		for (const ChatSession& other : app.chats) live_chats.push_back(CaptureVcsChatContext(other));
-		std::packaged_task<PreparedLaunchWorktree()> worker([task, live_chats = std::move(live_chats), root = task->data_root, settings = std::move(settings), metadata = std::move(metadata), cancellation = task->cancellation, lease = lease]() mutable
+		std::packaged_task<PreparedLaunchWorktree()> worker([task, explicit_create, live_chats = std::move(live_chats), root = task->data_root, settings = std::move(settings), metadata = std::move(metadata), cancellation = task->cancellation, lease = lease]() mutable
 		{
 			// The packaged_task keeps its captures until thread exit, after the future is ready; release the lease when the body returns (#647).
 			const std::shared_ptr<WorkspaceLeaseGate::Lease> held_lease = std::move(lease);
@@ -1082,6 +1082,13 @@ namespace uam
 			{
 				recovery.ok = true;
 				return PreparedLaunchWorktree{std::move(recovery), std::move(metadata)};
+			}
+			if (!explicit_create && !resumed_intent && !metadata.git_base_branch_override && PlainFolderHoldsGitRepositories(snapshot, metadata))
+			{
+				metadata.workspace_isolation_kind.clear();
+				GitWorktreeOperationResult original{.ok = true};
+				original.status.warning = "This folder contains Git repositories, so the chat works in the original folder instead of a copy.";
+				return PreparedLaunchWorktree{std::move(original), std::move(metadata)};
 			}
 			const GitWorktreeIntentRecorder record = [root, receipt = task->receipt_file, policy, id = metadata.id, created = metadata.created_at, witness = std::move(resumed_intent)](const GitWorktreeCreationIntent& intent, std::string& error) mutable
 			{

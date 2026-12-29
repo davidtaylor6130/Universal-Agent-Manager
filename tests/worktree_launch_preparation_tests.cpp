@@ -2,6 +2,7 @@
 #include "app/worktree_launch_preparation_service.h"
 #include "app/svn_git_mirror_service.h"
 #include "app/svn_history.h"
+#include "app/uam_control_service.h"
 #include "app/vcs_commit_service.h"
 #include "common/runtime/acp/acp_session_internal.h"
 #include "common/platform/background_thread_priority.h"
@@ -1125,6 +1126,61 @@ UAM_TEST(StoppedFirstSvnThroughGitImportLeavesNothingBehindAndCanBeRetried)
 	UAM_ASSERT(metadata.workspace_worktree_directory.empty());
 	fixture.LaunchReady(fixture.app.chats.front());
 	UAM_ASSERT_EQ(ReadFile(fs::path(fixture.app.chats.front().workspace_worktree_directory) / "source.txt"), std::string("from svn\n"));
+}
+
+UAM_TEST(AutomaticLaunchInAFolderOfRepositoriesUsesTheOriginalFolder)
+{
+	if (!GitAvailableForTests()) return;
+	LaunchFixture fixture;
+	// The fixture's root holds a repository beside ordinary folders and is not one itself.
+	const fs::path sites = fixture.temporary.root / "sites";
+	fs::create_directories(sites / "notes");
+	fs::rename(fixture.repository, sites / "site");
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_directory = sites.string();
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
+	UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Pending);
+	const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = fixture.app.worktree_launch_preparations.at(chat.id);
+	fixture.WaitForWorker(task);
+	fixture.WaitForSave(task);
+	UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Ready);
+	UAM_ASSERT(chat.workspace_isolation_kind.empty() && chat.workspace_worktree_directory.empty());
+	UAM_ASSERT_EQ(chat.workspace_directory, sites.string());
+	UAM_ASSERT(fixture.app.status_line.find("contains Git repositories") != std::string::npos);
+	UAM_ASSERT(!fs::exists(fixture.app.data_root / "worktrees") && !fs::exists(fixture.app.data_root / ".worktree-launch"));
+
+	// An agent starting another chat here would share these files, so that is refused; an ordinary folder still gets a copy.
+	ChatSession other = ChatDomainService().CreateNewChat("", "codex-cli");
+	other.workspace_directory = sites.string();
+	UAM_ASSERT(uam::PlainFolderHoldsGitRepositories(fixture.app, other));
+	UAM_ASSERT(!uam::UamControlService::ChatWorktreeIsolationRefusal(fixture.app, other).empty());
+	other.workspace_directory = (sites / "notes").string();
+	UAM_ASSERT(!uam::PlainFolderHoldsGitRepositories(fixture.app, other));
+	UAM_ASSERT(uam::UamControlService::ChatWorktreeIsolationRefusal(fixture.app, other).empty());
+}
+
+UAM_TEST(StoppedPlainFolderCopyLeavesNothingBehindAndCanBeRetried)
+{
+	if (!GitAvailableForTests()) return;
+	TempDir temp("uam-stopped-folder-copy");
+	uam::AppState app;
+	app.data_root = temp.root / "data";
+	const fs::path source = temp.root / "source";
+	fs::create_directories(source);
+	UAM_ASSERT(uam::io::WriteTextFile(source / "keep.txt", "original"));
+	ChatSession chat = ChatDomainService().CreateNewChat("", "codex-cli");
+	chat.workspace_directory = source.string();
+	std::stop_source stopping;
+	fs::path repository;
+	const uam::GitWorktreeOperationResult stopped = uam::GitWorktreeService().PrepareForChat(app, chat,
+	    [&](const uam::GitWorktreeCreationIntent& intent, std::string&) { repository = intent.repository; stopping.request_stop(); return true; }, stopping.get_token());
+	UAM_ASSERT(!stopped.ok);
+	UAM_ASSERT(!repository.empty() && !fs::exists(repository));
+	UAM_ASSERT(chat.workspace_worktree_directory.empty());
+	const uam::GitWorktreeOperationResult retried = uam::GitWorktreeService().PrepareForChat(app, chat,
+	    [](const uam::GitWorktreeCreationIntent&, std::string&) { return true; }, {});
+	UAM_ASSERT(retried.ok);
+	UAM_ASSERT_EQ(ReadFile(fs::path(chat.workspace_worktree_directory) / "keep.txt"), std::string("original"));
 }
 
 UAM_TEST(ManagedSnapshotDisabledAutomaticLaunchUsesOriginalFolder)

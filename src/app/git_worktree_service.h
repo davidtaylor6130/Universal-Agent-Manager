@@ -16,6 +16,11 @@ namespace uam
 	std::string ManagedSnapshotDisabledReason(const AppState& app, const ChatSession& chat);
 	/// <summary>Refuses original-workspace fallback while prior snapshot ownership is unresolved.</summary>
 	std::string ManagedSnapshotBypassError(const AppState& app, const ChatSession& chat);
+	/// <summary>
+	/// A plain folder with Git repositories directly inside it. A snapshot would drop their history and remotes and copy
+	/// every one of them, so an automatic launch works in the original folder. Reads the disk: keep it off per-poll paths.
+	/// </summary>
+	bool PlainFolderHoldsGitRepositories(const AppState& app, const ChatSession& chat);
 	void CancelGitPortRequest(AppState& app, const std::string& chat_id);
 	void PollGitPortRequests(AppState& app);
 	/// Settles only this request's acknowledged workspace fields, including after query withdrawal.
