@@ -182,6 +182,11 @@ UAM_TEST(AutomationApiRefusesWithoutAnIsolatedWorktree)
 	fixture.app.settings.git_auto_worktree = false;
 	UAM_ASSERT_EQ(fixture.Post(token.secret, AutomationFixture::Body()).status, 409);
 	fixture.RequireNoChat();
+	// A folder of repositories gets no copy, so chats there would share its files (#1438).
+	fixture.app.settings.git_auto_worktree = true;
+	fs::create_directories(fixture.workspace / "site" / ".git" / "objects");
+	UAM_ASSERT_EQ(fixture.Post(token.secret, AutomationFixture::Body()).status, 409);
+	fixture.RequireNoChat();
 }
 
 UAM_TEST(AutomationApiRevocationTakesEffectImmediately)
@@ -497,6 +502,12 @@ UAM_TEST(AutomationApiLaunchRefusedWhenIsolationIsLaterDisabled)
 	fixture.app.settings.git_auto_worktree = false;
 	std::string error;
 	UAM_ASSERT(!AutomationApiService::BeginLaunch(fixture.app, chat_id, &error).has_value());
+	UAM_ASSERT(fixture.Chat(chat_id)->AwaitsAutomationApproval());
+	// So does a repository added to the folder while the chat waits for approval (#1438).
+	fixture.app.settings.git_auto_worktree = true;
+	fs::create_directories(fixture.workspace / "site" / ".git" / "objects");
+	UAM_ASSERT(!AutomationApiService::BeginLaunch(fixture.app, chat_id, &error).has_value());
+	UAM_ASSERT(error.find("contains Git repositories") != std::string::npos);
 	UAM_ASSERT(fixture.Chat(chat_id)->AwaitsAutomationApproval());
 }
 

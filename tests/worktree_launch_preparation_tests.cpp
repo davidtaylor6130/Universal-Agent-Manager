@@ -1159,6 +1159,123 @@ UAM_TEST(AutomaticLaunchInAFolderOfRepositoriesUsesTheOriginalFolder)
 	UAM_ASSERT(uam::UamControlService::ChatWorktreeIsolationRefusal(fixture.app, other).empty());
 }
 
+namespace
+{
+	// Runs one launch in a folder of ordinary files up to a saved intent, then drops UAM's memory of it as a restart does.
+	std::shared_ptr<uam::WorktreeLaunchPreparationTask> InterruptPlainFolderLaunch(LaunchFixture& fixture, const fs::path& folder)
+	{
+		fs::create_directories(folder);
+		UAM_ASSERT(uam::io::WriteTextFile(folder / "notes.txt", "original"));
+		ChatSession& chat = fixture.app.chats.front();
+		chat.workspace_directory = folder.string();
+		UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
+		UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Pending);
+		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = fixture.app.worktree_launch_preparations.at(chat.id);
+		fixture.WaitForWorker(task);
+		task->prepared = task->worker.get();
+		UAM_ASSERT(task->prepared->operation.ok);
+		fixture.app.worktree_launch_preparations.clear();
+		fixture.app.worktree_operation_chat_ids.clear();
+		task->lease.reset();
+		return task;
+	}
+
+	void LaunchPlainFolder(LaunchFixture& fixture)
+	{
+		ChatSession& chat = fixture.app.chats.front();
+		UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Pending);
+		const std::shared_ptr<uam::WorktreeLaunchPreparationTask> task = fixture.app.worktree_launch_preparations.at(chat.id);
+		fixture.WaitForWorker(task);
+		(void)uam::PollWorktreeLaunchPreparations(fixture.app);
+		UAM_ASSERT_EQ(task->error, std::string());
+		fixture.WaitForSave(task);
+		UAM_ASSERT(*task->saved);
+		UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Ready);
+	}
+}
+
+UAM_TEST(UnfinishedCopyOfAFolderOfRepositoriesDoesNotCopyAgainOrBlockTheChat)
+{
+	if (!GitAvailableForTests()) return;
+	// A stopped copy leaves only its record; a closed app also leaves part of the copy, or of its final checkout.
+	for (const std::string_view left : {"record", "files", "checkout"})
+	{
+		const bool files_left = left != "record", in_checkout = left == "checkout";
+		LaunchFixture fixture;
+		const fs::path sites = fixture.temporary.root / "sites";
+		const auto interrupted = InterruptPlainFolderLaunch(fixture, sites);
+		nlohmann::json receipt = nlohmann::json::parse(ReadFile(interrupted->receipt_file));
+		if (!in_checkout) receipt["branch"] = receipt["baseSha"] = "";
+		UAM_ASSERT(uam::io::WriteTextFile(interrupted->receipt_file, receipt.dump()));
+		const fs::path copy = uam::paths::PathFromUtf8(receipt.at("repository").get<std::string>());
+		const fs::path worktree = uam::paths::PathFromUtf8(receipt.at("worktree").get<std::string>());
+		// Git holds this lock until a new worktree's checkout completes.
+		if (in_checkout) UAM_ASSERT(uam::io::WriteTextFile(copy / ".git" / "worktrees" / worktree.filename() / "locked", "initializing"));
+		else fs::remove_all(worktree);
+		if (!files_left) fs::remove_all(copy);
+		fs::rename(fixture.repository, sites / "site");
+
+		LaunchPlainFolder(fixture);
+		ChatSession& chat = fixture.app.chats.front();
+		UAM_ASSERT(chat.workspace_isolation_kind.empty() && chat.workspace_worktree_directory.empty());
+		UAM_ASSERT(!fs::exists(copy) && !fs::exists(worktree));
+		int kept = 0;
+		for (const fs::directory_entry& entry : fs::recursive_directory_iterator(fixture.app.data_root / "worktrees"))
+			if (entry.path().filename().string().find(".interrupted-") != std::string::npos) ++kept;
+		UAM_ASSERT_EQ(kept, in_checkout ? 2 : files_left ? 1 : 0);
+		UAM_ASSERT(fixture.app.status_line.find("contains Git repositories") != std::string::npos);
+		UAM_ASSERT_EQ(fixture.app.status_line.find(uam::paths::Utf8PathString(copy) + ".interrupted-") != std::string::npos, files_left);
+		// The choice is saved, so a restart and later sends prepare nothing.
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, chat.id);
+		UAM_ASSERT(saved && saved->workspace_isolation_kind.empty() && saved->workspace_worktree_directory.empty());
+		UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Ready);
+		UAM_ASSERT(fixture.app.worktree_launch_preparations.empty());
+		// What was set aside does not block a copy asked for explicitly.
+		UAM_ASSERT(uam::GitWorktreeService().CreateForChat(fixture.app, chat).ok);
+	}
+}
+
+UAM_TEST(FinishedAndExplicitCopiesOfAFolderOfRepositoriesAreKept)
+{
+	if (!GitAvailableForTests()) return;
+	LaunchFixture fixture;
+	const fs::path sites = fixture.temporary.root / "sites";
+	const auto interrupted = InterruptPlainFolderLaunch(fixture, sites);
+	fs::rename(fixture.repository, sites / "site");
+	// A restart adopts the copy that was finished before it.
+	LaunchPlainFolder(fixture);
+	ChatSession& chat = fixture.app.chats.front();
+	UAM_ASSERT_EQ(chat.workspace_isolation_kind, std::string(uam::paths::kGitWorktreeIsolationKind));
+	UAM_ASSERT_EQ(chat.workspace_worktree_directory, interrupted->prepared->metadata.workspace_worktree_directory);
+	UAM_ASSERT_EQ(uam::PrepareWorktreeForLaunch(fixture.app, chat).state, uam::WorktreeLaunchPreparationState::Ready);
+	UAM_ASSERT_EQ(ReadFile(fs::path(chat.workspace_worktree_directory) / "notes.txt"), std::string("original"));
+	// The workspace panel's own request still copies such a folder.
+	ChatSession explicit_chat = ChatDomainService().CreateNewChat("", "codex-cli");
+	explicit_chat.workspace_directory = sites.string();
+	UAM_ASSERT(uam::PlainFolderHoldsGitRepositories(fixture.app, explicit_chat));
+	const uam::GitWorktreeOperationResult created = uam::GitWorktreeService().CreateForChat(fixture.app, explicit_chat);
+	UAM_ASSERT(created.ok);
+	UAM_ASSERT_EQ(ReadFile(fs::path(explicit_chat.workspace_worktree_directory) / "site" / "source.txt"), std::string("source survivor\n"));
+}
+
+UAM_TEST(AutomaticLaunchCopiesAFolderWithoutDirectRepositories)
+{
+	if (!GitAvailableForTests()) return;
+	LaunchFixture fixture;
+	const fs::path folder = fixture.temporary.root / "projects";
+	fs::create_directories(folder / "group");
+	UAM_ASSERT(uam::io::WriteTextFile(folder / "notes.txt", "original"));
+	// Only direct child folders count, so a repository one level deeper changes nothing.
+	fs::rename(fixture.repository, folder / "group" / "site");
+	ChatSession& chat = fixture.app.chats.front();
+	chat.workspace_directory = folder.string();
+	UAM_ASSERT(ChatRepository::SaveChat(fixture.app.data_root, chat));
+	LaunchPlainFolder(fixture);
+	UAM_ASSERT_EQ(chat.workspace_isolation_kind, std::string(uam::paths::kGitWorktreeIsolationKind));
+	UAM_ASSERT_EQ(ReadFile(fs::path(chat.workspace_worktree_directory) / "notes.txt"), std::string("original"));
+	UAM_ASSERT(fixture.app.status_line.find("contains Git repositories") == std::string::npos);
+}
+
 UAM_TEST(StoppedPlainFolderCopyLeavesNothingBehindAndCanBeRetried)
 {
 	if (!GitAvailableForTests()) return;
@@ -1177,6 +1294,13 @@ UAM_TEST(StoppedPlainFolderCopyLeavesNothingBehindAndCanBeRetried)
 	UAM_ASSERT(!stopped.ok);
 	UAM_ASSERT(!repository.empty() && !fs::exists(repository));
 	UAM_ASSERT(chat.workspace_worktree_directory.empty());
+	// The final checkout, recorded with its branch, writes every file again and stops the same way.
+	std::stop_source stopping_checkout;
+	fs::path worktree;
+	const uam::GitWorktreeOperationResult stopped_checkout = uam::GitWorktreeService().PrepareForChat(app, chat,
+	    [&](const uam::GitWorktreeCreationIntent& intent, std::string&) { worktree = intent.worktree; if (!intent.branch.empty()) stopping_checkout.request_stop(); return true; }, stopping_checkout.get_token());
+	UAM_ASSERT(!stopped_checkout.ok && stopping_checkout.stop_requested());
+	UAM_ASSERT(!fs::exists(repository) && !fs::exists(worktree));
 	const uam::GitWorktreeOperationResult retried = uam::GitWorktreeService().PrepareForChat(app, chat,
 	    [](const uam::GitWorktreeCreationIntent&, std::string&) { return true; }, {});
 	UAM_ASSERT(retried.ok);

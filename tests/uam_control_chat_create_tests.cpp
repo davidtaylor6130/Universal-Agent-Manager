@@ -443,6 +443,14 @@ UAM_TEST(UamControlChatCreateRequiresAnIsolatedWorktree)
 	UAM_ASSERT(plain.value("error", "").find("share") != std::string::npos);
 	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{0});
 	fixture.app.settings.git_snapshot_plain_folders = true;
+	// A folder of repositories gets no copy, so a chat started there would share the caller's files (#1438).
+	fs::create_directories(fixture.workspace / "site" / ".git" / "objects");
+	const nlohmann::json repositories = fixture.Call("repositories", {{"task", "Do work."}});
+	UAM_ASSERT(!repositories.value("ok", true));
+	UAM_ASSERT(repositories.value("error", "").find("contains Git repositories") != std::string::npos);
+	UAM_ASSERT_EQ(fixture.CreatedCount(), std::size_t{0});
+	UAM_ASSERT(fixture.sent.empty());
+	fs::remove_all(fixture.workspace / "site");
 	UAM_ASSERT(fixture.Call("allowed", {{"task", "Do work."}}).value("ok", false));
 }
 

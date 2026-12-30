@@ -232,6 +232,200 @@ UAM_TEST(AcpPreparedSendToIdleWorktreeChatWaitsForItsOwnSave)
 }
 
 
+#if UAM_ENABLE_RUNTIME_CLAUDE_CLI
+namespace
+{
+	// A new chat in an ordinary folder, sent to through the real Send and prepared by the real worker. Tests stop before the
+	// provider would start.
+	struct PlainFolderSendFixture
+	{
+		TempDir temp{"uam-plain-folder-send"};
+		uam::AppState app;
+		fs::path source = temp.root / "source";
+		std::string error;
+		PlainFolderSendFixture(int files)
+		{
+			app.data_root = temp.root / "data";
+			app.provider_profiles = ProviderProfileStore::BuiltInProfiles();
+			const ExecutionHost host = uam::execution_hosts::LocalHost();
+			app.settings.execution_hosts = {host};
+			auto& version = app.runtime_cli_versions_by_provider_id[CliProviderVersionStateKey("claude-cli", host.id)];
+			version.checked = version.supported = true;
+			version.installed_version = "2.1.31";
+			version.execution_host = host;
+			fs::create_directories(source);
+			for (int index = 0; index < files; ++index)
+				UAM_ASSERT(uam::io::WriteTextFile(source / ("file-" + std::to_string(index) + ".txt"), "original " + std::to_string(index)));
+			ChatSession chat = ChatDomainService().CreateNewChat("", "claude-cli", true);
+			chat.workspace_directory = source.string();
+			chat.approval_mode.clear();
+			chat.memory_enabled = false; chat.memory_level = "off";
+			app.chats.push_back(std::move(chat));
+			UAM_ASSERT(ChatRepository::SaveChat(app.data_root, Chat()));
+		}
+		~PlainFolderSendFixture()
+		{
+			for (const auto& entry : app.worktree_launch_preparations)
+			{
+				entry.second->cancellation->request_stop();
+				if (entry.second->worker.valid()) entry.second->worker.wait();
+			}
+			while (uam::acp_detail::HasActiveChatSaveWorker(app, Chat().id))
+			{
+				(void)uam::FlushPendingChatSaves(app);
+				std::this_thread::yield();
+			}
+			uam::FastStopAcpSessionsForExit(app);
+		}
+		ChatSession& Chat() { return app.chats.front(); }
+		uam::AcpSessionState& Session() { return *uam::FindAcpSessionForChat(app, Chat().id); }
+		std::shared_ptr<uam::WorktreeLaunchPreparationTask> Task()
+		{
+			const auto found = app.worktree_launch_preparations.find(Chat().id);
+			return found == app.worktree_launch_preparations.end() ? nullptr : found->second;
+		}
+		void Tick()
+		{
+			(void)uam::FlushPendingChatSaves(app);
+			(void)uam::PollWorktreeLaunchPreparations(app);
+			(void)uam::PollAllAcpSessions(app);
+		}
+		template <typename Ready> void Wait(Ready ready)
+		{
+			const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+			while (!ready())
+			{
+				UAM_ASSERT(std::chrono::steady_clock::now() < deadline);
+				std::this_thread::sleep_for(std::chrono::milliseconds(1));
+			}
+		}
+		// The folder UAM copies into, once the worker has recorded and made it.
+		fs::path WaitForCopy()
+		{
+			fs::path copy;
+			Wait([&]()
+			{
+				if (!Task()) { Tick(); return false; }
+				std::string receipt;
+				if (!fs::exists(Task()->receipt_file) || !uam::io::TryReadTextFile(Task()->receipt_file, receipt, 64 * 1024)) return false;
+				copy = uam::paths::PathFromUtf8(nlohmann::json::parse(receipt).at("repository").get<std::string>());
+				return fs::exists(copy / "file-0.txt");
+			});
+			return copy;
+		}
+		// Polls the workspace only, so no provider process starts.
+		void WaitForWorkspace()
+		{
+			Wait([&]()
+			{
+				// A stopped but finished copy is kept until the next send asks for it.
+				if (!Task() || Task()->cancellation->stop_requested()) Tick();
+				(void)uam::PollWorktreeLaunchPreparations(app);
+				UAM_ASSERT(!Session().queue_held);
+				return Chat().workspace_isolation_kind != uam::paths::kPendingGitWorktreeIsolationKind;
+			});
+		}
+	};
+}
+
+UAM_TEST(AcpStopDuringAFolderCopyRemovesItAndLeavesTheMessageReadyToSendAgain)
+{
+	if (!GitAvailableForTests()) return;
+	for (const bool cancel_turn : {true, false})
+	{
+		PlainFolderSendFixture fixture(4000);
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "First message", {}, {}, false, &fixture.error));
+		UAM_ASSERT_EQ(fixture.error, std::string());
+		const fs::path copy = fixture.WaitForCopy();
+		// Cancel turn is the desktop composer's Stop; the other ends the runtime.
+		if (cancel_turn) UAM_ASSERT(uam::CancelAcpTurn(fixture.app, fixture.Chat().id, &fixture.error, true, true, true));
+		else UAM_ASSERT(uam::StopAcpSession(fixture.app, fixture.Chat().id));
+		fixture.Wait([&]() { fixture.Tick(); return !fixture.Task() && fixture.app.pending_chat_save_at_by_chat_id.empty(); });
+		UAM_ASSERT(!fs::exists(copy));
+		UAM_ASSERT(!fixture.app.worktree_operation_chat_ids.contains(fixture.Chat().id));
+		UAM_ASSERT(!fixture.Session().queue_held && !fixture.Chat().acp_queue_held);
+		UAM_ASSERT(!fixture.Session().worktree_launch_pending && !fixture.Session().reconnect_pending && !fixture.Session().running);
+		UAM_ASSERT(fixture.Session().queued_user_prompts.empty() && fixture.Chat().acp_queued_prompts.empty());
+		UAM_ASSERT_EQ(fixture.Chat().messages.size(), std::size_t{1});
+		UAM_ASSERT_EQ(fixture.Chat().messages.front().content, std::string("First message"));
+		UAM_ASSERT(fixture.Chat().messages.front().acp_prompt_not_sent && fixture.Chat().messages.front().interrupted);
+		const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat().id);
+		UAM_ASSERT(saved && saved->messages == fixture.Chat().messages && !saved->acp_queue_held && saved->acp_queued_prompts.empty());
+
+		UAM_ASSERT_EQ(uam::RecoverableUnsentAcpMessageIndices(fixture.app, fixture.Chat()), (std::vector<int>{0}));
+		const bool retried = uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error);
+		UAM_ASSERT_EQ(fixture.error, std::string());
+		UAM_ASSERT(retried);
+		fixture.WaitForWorkspace();
+		UAM_ASSERT(!fixture.Session().queue_held && !fixture.Chat().acp_queue_held);
+		UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), std::size_t{1});
+		UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.front().existing_user_message_index, 0);
+		UAM_ASSERT_EQ(ReadFile(uam::paths::PathFromUtf8(fixture.Chat().workspace_worktree_directory) / "file-0.txt"), std::string("original 0"));
+		UAM_ASSERT_EQ(ReadFile(fixture.source / "file-0.txt"), std::string("original 0"));
+	}
+}
+
+UAM_TEST(AcpCancelDuringAFolderCopyKeepsInputBehindTheMessageInOrder)
+{
+	if (!GitAvailableForTests()) return;
+	PlainFolderSendFixture fixture(400);
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "First message", {}, {}, false, &fixture.error));
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Second message", {}, {}, false, &fixture.error));
+	(void)fixture.WaitForCopy();
+	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), std::size_t{2});
+	UAM_ASSERT(uam::CancelAcpTurn(fixture.app, fixture.Chat().id, &fixture.error, true, true, true));
+	// Sending the second without the first would lose the first's place, so both wait for Resume.
+	UAM_ASSERT(fixture.Session().queue_held && fixture.Chat().acp_queue_held);
+	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), std::size_t{2});
+	UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.front().text, std::string("First message"));
+	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat().id);
+	UAM_ASSERT(saved && saved->acp_queue_held && saved->acp_queued_prompts == fixture.Chat().acp_queued_prompts);
+}
+
+UAM_TEST(AcpPhoneCancelDuringAFolderCopyKeepsTheMessage)
+{
+	if (!GitAvailableForTests()) return;
+	PlainFolderSendFixture fixture(400);
+	UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "First message", {}, {}, false, &fixture.error));
+	(void)fixture.WaitForCopy();
+	// A phone's cancel discards queued input, but this message is the turn it cancels.
+	UAM_ASSERT(uam::CancelAcpTurn(fixture.app, fixture.Chat().id, &fixture.error, true, false, false));
+	UAM_ASSERT(fixture.Chat().messages.size() == 1 && fixture.Chat().messages.front().acp_prompt_not_sent && fixture.Chat().messages.front().interrupted);
+	UAM_ASSERT_EQ(fixture.Chat().messages.front().content, std::string("First message"));
+	UAM_ASSERT(fixture.Session().queued_user_prompts.empty() && !fixture.Session().queue_held && !fixture.Chat().acp_queue_held);
+	const std::optional<ChatSession> saved = ChatRepository::LoadLocalChat(fixture.app.data_root, fixture.Chat().id);
+	UAM_ASSERT(saved && saved->messages == fixture.Chat().messages && saved->acp_queued_prompts.empty());
+}
+
+UAM_TEST(AcpStopJustAfterAFolderWasPreparedLeavesTheMessageReadyToSendAgain)
+{
+	if (!GitAvailableForTests()) return;
+	for (const bool repositories : {false, true})
+	for (const bool retry : {true, false})
+	{
+		PlainFolderSendFixture fixture(1);
+		if (repositories) fs::create_directories(fixture.source / "site" / ".git" / "objects");
+		UAM_ASSERT(uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "First message", {}, {}, false, &fixture.error));
+		fixture.Wait([&]() { if (fixture.Task()) return true; fixture.Tick(); return false; });
+		// The workspace is ready, but no poll has given it to the chat yet.
+		if (fixture.Task()->worker.valid()) fixture.Task()->worker.wait();
+		UAM_ASSERT(uam::CancelAcpTurn(fixture.app, fixture.Chat().id, &fixture.error, true, true, true));
+		fixture.Wait([&]() { fixture.Tick(); return fixture.app.pending_chat_save_at_by_chat_id.empty() && !fixture.app.worktree_operation_chat_ids.contains(fixture.Chat().id); });
+		UAM_ASSERT(!fixture.Session().queue_held && !fixture.Chat().acp_queue_held);
+		UAM_ASSERT(fixture.Chat().messages.size() == 1 && fixture.Chat().messages.front().acp_prompt_not_sent);
+		fixture.error.clear();
+		const bool sent = retry ? uam::RetryFailedAcpMessage(fixture.app, fixture.Chat().id, 0, &fixture.error)
+		                        : uam::SendAcpPrompt(fixture.app, fixture.Chat().id, "Second message", {}, {}, false, &fixture.error);
+		UAM_ASSERT_EQ(fixture.error, std::string());
+		UAM_ASSERT(sent);
+		fixture.WaitForWorkspace();
+		UAM_ASSERT(!fixture.Session().queue_held && !fixture.Chat().acp_queue_held);
+		UAM_ASSERT_EQ(fixture.Session().queued_user_prompts.size(), std::size_t{1});
+		UAM_ASSERT_EQ(uam::paths::IsGitWorktreeIsolated(fixture.Chat()), !repositories);
+	}
+}
+#endif
+
 UAM_TEST(AcpRetryInIdleWorktreeChatWaitsForPendingSave)
 {
 #if UAM_ENABLE_RUNTIME_CLAUDE_CLI
