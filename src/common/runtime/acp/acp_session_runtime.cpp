@@ -4139,8 +4139,14 @@ For desktop observation and input, use only the provider's built-in controller; 
 		}
 
 		const std::unordered_map<std::string, std::shared_ptr<WorktreeLaunchPreparationTask>>::const_iterator workspace_preparation = app.worktree_launch_preparations.find(chat_id);
+		// A local copy that finished as it was stopped is kept for the next send, exactly as Retry reuses it.
+		const auto kept_after_stop = [](const WorktreeLaunchPreparationTask& task)
+		{
+			return !task.remote_host && !task.merged && !task.worker.valid() && task.cancellation->stop_requested() && task.prepared && task.prepared->operation.ok;
+		};
 		if (app.worktree_operation_chat_ids.contains(chat_id) ||
-		    (workspace_preparation != app.worktree_launch_preparations.end() && !(workspace_preparation->second->saved && *workspace_preparation->second->saved)))
+		    (workspace_preparation != app.worktree_launch_preparations.end() && !(workspace_preparation->second->saved && *workspace_preparation->second->saved) &&
+		     !kept_after_stop(*workspace_preparation->second)))
 		{
 			if (error_out != nullptr) *error_out = "Workspace preparation hasn't finished; reopen the chat if it was canceled.";
 			return false;
@@ -5702,6 +5708,27 @@ For desktop observation and input, use only the provider's built-in controller; 
 		return referenced_interrupted || chat.messages.size() != first_message;
 	}
 
+	/// <summary>
+	/// A message whose own local copy is still being made is the turn a cancel ends, not input queued behind one, so it
+	/// becomes Not sent and the chat can send again at once. Input waiting behind it must follow it, so a kept queue is
+	/// then left whole for Resume.
+	/// </summary>
+	static bool ReturnWorkspaceTurnAsUnsent(AcpSessionState& session, ChatSession& chat, bool keeps_queue)
+	{
+		if (!session.worktree_launch_pending || session.running || session.queue_held || session.queued_user_prompts.empty() ||
+		    chat.execution_host_id != uam::execution_hosts::kLocalHostId || chat.workspace_isolation_kind != uam::paths::kPendingGitWorktreeIsolationKind ||
+		    (keeps_queue && session.queued_user_prompts.size() != 1)) return false;
+		const AcpQueuedUserPromptState& turn = session.queued_user_prompts.front();
+		if (!turn.direct_admission || turn.goal_mode || !turn.goal_id.empty() || !turn.claude_quota_continuation_id.empty() ||
+		    (!turn.append_user_message && turn.existing_user_message_index < 0)) return false;
+		if (!CanPersistQueuedAcpPoliciesAsInterrupted(session, chat)) return false;
+		std::deque<AcpQueuedUserPromptState> behind(session.queued_user_prompts.begin() + 1, session.queued_user_prompts.end());
+		session.queued_user_prompts.resize(1);
+		(void)PersistQueuedAcpUserPromptsAsInterrupted(session, chat);
+		session.queued_user_prompts = std::move(behind);
+		return true;
+	}
+
 	bool FinalizeActiveAcpTurnAsInterrupted(ChatSession& chat, AcpSessionState& session)
 	{
 		bool changed = acp_detail::RecordAcpTurnDuration(session, chat);
@@ -7044,13 +7071,15 @@ For desktop observation and input, use only the provider's built-in controller; 
 			return false;
 		}
 		if (!preserve_queued_prompts && !DiscardHeldQueue(app, *session, chat, false, error_out)) return false;
+		const bool workspace_turn_returned = chat != nullptr && (!preserve_queued_prompts || hold_preserved_queue) &&
+		    ReturnWorkspaceTurnAsUnsent(*session, *chat, preserve_queued_prompts);
 		const bool referenced_queue_canceled = !preserve_queued_prompts && chat &&
 		    InterruptReferencedQueuedRows(*chat, session->queued_user_prompts);
 		if (!preserve_queued_prompts) session->queued_user_prompts.clear();
 		session->reconnect_pending = false;
 		session->reconnect_attempts = 0;
 		session->reconnect_not_before_time_s = 0.0;
-		bool chat_changed = staged_delivery_canceled || referenced_queue_canceled;
+		bool chat_changed = staged_delivery_canceled || referenced_queue_canceled || workspace_turn_returned;
 		const bool hold_queue = preserve_queued_prompts && hold_preserved_queue && !session->queued_user_prompts.empty();
 		if (hold_queue) session->queue_held = true;
 		// The cancelled turn's dispatched prefix already owns its transcript rows; only future input stays queued.

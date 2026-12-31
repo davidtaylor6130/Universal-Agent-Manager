@@ -851,7 +851,7 @@ namespace uam
 		/// skipped_links lists links left out because they leave the workspace; unreadable_repositories lists nested
 		/// folders copied whole because Git could not read their ignore rules.
 		bool CollectSnapshotFiles(const AppState& app, const std::filesystem::path& source_root, bool source_is_git, std::vector<SnapshotFile>& files, std::string& error,
-		    const std::set<std::filesystem::path>& svn_ignored, std::vector<std::filesystem::path>& skipped_links, std::vector<std::filesystem::path>& unreadable_repositories)
+		    const std::set<std::filesystem::path>& svn_ignored, std::vector<std::filesystem::path>& skipped_links, std::vector<std::filesystem::path>& unreadable_repositories, std::stop_token stop)
 		{
 			files.clear();
 			skipped_links.clear();
@@ -873,6 +873,7 @@ namespace uam
 			const auto collect = [&](const std::filesystem::path& path, const std::filesystem::path& relative, bool* directory = nullptr)
 			{
 				if (directory) *directory = false;
+				if (stop.stop_requested()) { error = "Workspace preparation was canceled."; return false; }
 				if (HasUnsafeSnapshotName(relative))
 				{ error = "Source workspace contains an unsafe path."; return false; }
 				if (IsExcludedSnapshotPath(relative) || (!app.data_root.empty() && PathIsWithin(path, app.data_root))) return true;
@@ -1010,11 +1011,12 @@ namespace uam
 			return collect_directory(source_root);
 		}
 
-		bool CopySnapshotFiles(const std::vector<SnapshotFile>& files, const std::filesystem::path& repository, std::string& error)
+		bool CopySnapshotFiles(const std::vector<SnapshotFile>& files, const std::filesystem::path& repository, std::string& error, std::stop_token stop)
 		{
 			std::error_code ec;
 			for (const SnapshotFile& file : files)
 			{
+				if (stop.stop_requested()) { error = "Workspace preparation was canceled."; return false; }
 				const std::filesystem::path target = repository / file.relative;
 				if (!file.link_target.empty())
 				{
@@ -2538,6 +2540,18 @@ namespace uam
 		return {};
 	}
 
+	bool PlainFolderHoldsGitRepositories(const AppState& app, const ChatSession& chat)
+	{
+		if (!paths::IsControllerLocalWorkspace(chat) || paths::IsGitWorktreeIsolated(chat)) return false;
+		const std::filesystem::path source = EffectiveSourceWorkspace(app, chat);
+		if (FollowedSnapshotSource(app.settings, source) != LocalSnapshotSource::Plain) return false;
+		// ponytail: direct children only; walk deeper if people keep repositories below grouping folders.
+		std::error_code error;
+		for (std::filesystem::directory_iterator entry(source, error), end; !error && entry != end; entry.increment(error))
+			if (paths::IsDirectoryNoThrow(entry->path()) && ProbeSnapshotSourceMarkers(entry->path()).git) return true;
+		return false;
+	}
+
 	std::string ManagedSnapshotBypassError(const AppState& app, const ChatSession& chat)
 	{
 		if (!chat.workspace_source_directory.empty() || !chat.workspace_worktree_directory.empty() ||
@@ -2943,7 +2957,8 @@ namespace uam
 		GitWorktreeCreationIntent intent{source_root, repository, preferred_worktree, {}, {}, managed_repository};
 		if (record && !record(intent, result.message)) return result;
 		// Once owned mutation begins, finish bookkeeping; cancellation only revokes publication.
-		// Only the first SVN through Git import, which can take long, still stops: its failure path removes what it made.
+		// Only the first SVN through Git import and a new snapshot of a folder, which can take long, still stop: their
+		// failure paths remove what they made.
 		const std::stop_token import_stop = stop;
 		if (record) stop = {};
 		std::string head;
@@ -2984,7 +2999,7 @@ namespace uam
 			std::vector<std::filesystem::path> skipped_links, unreadable_repositories;
 			std::vector<std::string> svn_rules;
 			if (source_kind == LocalSnapshotSource::Svn && (!SvnIgnoredSnapshotPaths(source_root, svn_ignored, result.message, stop) || !SvnIgnoreRules(source_root, svn_rules, result.message, stop))) return result;
-			if (!CollectSnapshotFiles(app, source_root, unborn_source, files, result.message, svn_ignored, skipped_links, unreadable_repositories))
+			if (!CollectSnapshotFiles(app, source_root, unborn_source, files, result.message, svn_ignored, skipped_links, unreadable_repositories, import_stop))
 			{
 				return result;
 			}
@@ -3021,13 +3036,13 @@ namespace uam
 				std::error_code cleanup_error;
 				uam::paths::RemoveAllNoThrow(repository, &cleanup_error);
 			};
-			if (!GitCommand(repository, "init", &result.message, stop) ||
-			    !ConfigureSnapshotRepository(repository, result.message, stop) ||
-			    (source_kind == LocalSnapshotSource::Svn && !MarkSvnSnapshot(repository, result.message, stop)) ||
-			    !CopySnapshotFiles(files, repository, result.message) ||
-			    !GitCommand(repository, "add -A", &result.message, stop) ||
-			    !GitCommand(repository, "-c commit.gpgsign=false commit --allow-empty -m " + uam::shell::EscapeArg("UAM isolation baseline"), &result.message, stop) ||
-			    !WriteSnapshotExcludes(repository, svn_ignored, svn_rules, result.message, stop))
+			if (!GitCommand(repository, "init", &result.message, import_stop) ||
+			    !ConfigureSnapshotRepository(repository, result.message, import_stop) ||
+			    (source_kind == LocalSnapshotSource::Svn && !MarkSvnSnapshot(repository, result.message, import_stop)) ||
+			    !CopySnapshotFiles(files, repository, result.message, import_stop) ||
+			    !GitCommand(repository, "add -A", &result.message, import_stop) ||
+			    !GitCommand(repository, "-c commit.gpgsign=false commit --allow-empty -m " + uam::shell::EscapeArg("UAM isolation baseline"), &result.message, import_stop) ||
+			    !WriteSnapshotExcludes(repository, svn_ignored, svn_rules, result.message, import_stop))
 			{
 				cleanup_managed_repository();
 				return result;
@@ -3102,13 +3117,16 @@ namespace uam
 			return result;
 		}
 
-		const ProcessExecutionResult add_result = RunCommand(BuildGitCommandInDirectory(repository, "worktree add -b " + uam::shell::EscapeArg(branch_name) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(worktree_root)) + " " + uam::shell::EscapeArg(head)), kVcsCommandTimeoutMs, stop);
+		// A snapshot's checkout writes every file a second time, so it still stops too.
+		const ProcessExecutionResult add_result = RunCommand(BuildGitCommandInDirectory(repository, "worktree add -b " + uam::shell::EscapeArg(branch_name) + " " + uam::shell::EscapeArg(uam::paths::Utf8PathString(worktree_root)) + " " + uam::shell::EscapeArg(head)), kVcsCommandTimeoutMs, managed_repository && !svn_mirror ? import_stop : stop);
 		if (!CommandSucceeded(add_result))
 		{
 			result.message = CommandOutputAndErrorOr(add_result, "Failed to create Git worktree.");
 			if (managed_repository)
 			{
 				std::error_code cleanup_error;
+				// This path was free a moment ago, so whatever is there is this checkout's.
+				uam::paths::RemoveAllNoThrow(worktree_root, &cleanup_error);
 				uam::paths::RemoveAllNoThrow(repository, &cleanup_error);
 			}
 			return result;

@@ -1737,6 +1737,8 @@ namespace uam
 			}
 			if (std::string reason = ManagedSnapshotDisabledReason(app, chat); !reason.empty())
 				return reason + " The new chat would otherwise share this chat's files.";
+			if (PlainFolderHoldsGitRepositories(app, chat))
+				return "This folder contains Git repositories, so a chat started here gets no copy of its own and would share this chat's files. Start it in one of the repositories.";
 			return {};
 		}
 

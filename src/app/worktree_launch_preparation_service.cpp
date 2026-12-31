@@ -389,7 +389,7 @@ namespace uam
 		}
 
 		bool RecoverOwnedWorkspace(const std::filesystem::path& root, const std::vector<ChatSession>& live_chats,
-		    ChatSession& metadata, const nlohmann::json& policy, std::filesystem::path& receipt, bool& found, std::shared_ptr<const platform::PublishedFileChangeWitness>& resumed_intent, std::string& error, std::string& notice, std::stop_token stop)
+		    ChatSession& metadata, const nlohmann::json& policy, bool uses_original_folder, std::filesystem::path& receipt, bool& found, std::shared_ptr<const platform::PublishedFileChangeWitness>& resumed_intent, std::string& error, std::string& notice, std::stop_token stop)
 		{
 			const std::filesystem::path directory = root / ".worktree-launch";
 			std::error_code scan_error;
@@ -422,6 +422,31 @@ namespace uam
 					if (!held_bytes || *held_bytes != receipt_text) return false;
 					const nlohmann::json record = nlohmann::json::parse(receipt_text);
 					if (record.at("chatId") != metadata.id || record.at("createdAt") != metadata.created_at) return false;
+					// A folder that now gets no copy does not need one that never finished: no agent ever ran in it. Its record and
+					// files are set aside, never deleted, so the chat can start and a copy can still be asked for later.
+					if (uses_original_folder && record.at("managedRepository").get<bool>() &&
+					    (record.at("branch").get<std::string>().empty() ||
+					     GitWorktreeService().WorkspaceCreationUnfinished(paths::PathFromUtf8(record.at("worktree").get<std::string>()), stop)))
+					{
+						std::string ignored;
+						if (stop.stop_requested() || !witness->Current()) return false;
+						if (!ArchiveFailedReceipt(root, entry.path(), ignored))
+						{
+							error = "The record of an unfinished copy of this folder could not be set aside, so its files were kept.";
+							return false;
+						}
+						for (const char* artifact : {"worktree", "repository"})
+						{
+							const std::filesystem::path unfinished = paths::PathFromUtf8(record.at(artifact).get<std::string>());
+							if (!paths::IsSameOrInsideRoot(root, unfinished) || !paths::PathExistsNoThrow(unfinished)) continue;
+							const std::filesystem::path aside = paths::PathFromUtf8(paths::Utf8PathString(unfinished) + ".interrupted-" + time::SteadyEpochNanosecondsTokenNow());
+							std::error_code move_error;
+							std::filesystem::rename(unfinished, aside, move_error);
+							notice = "An unfinished copy of this folder was kept at " + paths::Utf8PathString(move_error ? unfinished : aside) + ".";
+						}
+						found = false;
+						return true;
+					}
 					const ChatSession requested = metadata;
 					// This chat's own intent whose creation failed protects nothing once its leftovers are settled, so it is
 					// archived and preparation starts again instead of refusing every retry. Anything finished or holding work stays refused.
@@ -663,14 +688,16 @@ namespace uam
 			task->error_reported = false;
 			task->saved.reset();
 			PreparedLaunchWorktree prepared = *task->prepared;
+			// A chat that works in its original folder has no copy to validate.
+			const bool no_copy = task->update_only || !paths::IsGitWorktreeIsolated(prepared.metadata);
 			if (!task->merged) task->prepared.reset();
-			std::packaged_task<PreparedLaunchWorktree()> validation([root = task->data_root, receipt = task->receipt_file, prepared = std::move(prepared), cancellation = task->cancellation, update_only = task->update_only, svn_update = !task->remote_host && UpdatesSvnFirst(app.settings, task->original, paths::PathFromUtf8(task->resolved_source)), lease = lease, host = task->remote_host]() mutable
+			std::packaged_task<PreparedLaunchWorktree()> validation([root = task->data_root, receipt = task->receipt_file, prepared = std::move(prepared), cancellation = task->cancellation, no_copy, svn_update = !task->remote_host && UpdatesSvnFirst(app.settings, task->original, paths::PathFromUtf8(task->resolved_source)), lease = lease, host = task->remote_host]() mutable
 			{
 				// The packaged_task keeps its captures until thread exit, after the future is ready; release the lease when the body returns (#647).
 				const std::shared_ptr<WorkspaceLeaseGate::Lease> held_lease = std::move(lease);
 				prepared.operation.ok = host
 				    ? GitWorktreeService().ValidateRemotePreparedWorkspace(*host, root, receipt, prepared.metadata, prepared.operation.message, cancellation->get_token())
-				    : update_only
+				    : no_copy
 				    ? (!svn_update || PrepareSvnUpdate(root, prepared.metadata, true, prepared.operation.message, cancellation->get_token()))
 				    : GitWorktreeService().ValidatePreparedWorkspace(root, receipt, prepared.metadata, prepared.operation.message, cancellation->get_token());
 				// Keep a specific cause (such as a worktree switched off its branch); it says how to recover.
@@ -1037,7 +1064,7 @@ namespace uam
 		std::vector<ChatSession> live_chats;
 		live_chats.reserve(app.chats.size());
 		for (const ChatSession& other : app.chats) live_chats.push_back(CaptureVcsChatContext(other));
-		std::packaged_task<PreparedLaunchWorktree()> worker([task, live_chats = std::move(live_chats), root = task->data_root, settings = std::move(settings), metadata = std::move(metadata), cancellation = task->cancellation, lease = lease]() mutable
+		std::packaged_task<PreparedLaunchWorktree()> worker([task, explicit_create, live_chats = std::move(live_chats), root = task->data_root, settings = std::move(settings), metadata = std::move(metadata), cancellation = task->cancellation, lease = lease]() mutable
 		{
 			// The packaged_task keeps its captures until thread exit, after the future is ready; release the lease when the body returns (#647).
 			const std::shared_ptr<WorkspaceLeaseGate::Lease> held_lease = std::move(lease);
@@ -1073,7 +1100,8 @@ namespace uam
 			std::shared_ptr<const platform::PublishedFileChangeWitness> resumed_intent;
 			GitWorktreeOperationResult recovery;
 			std::string recovery_notice;
-			if (!RecoverOwnedWorkspace(root, live_chats, metadata, policy, task->receipt_file, recovered, resumed_intent, recovery.message, recovery_notice, cancellation->get_token()))
+			const bool uses_original_folder = !explicit_create && !metadata.git_base_branch_override && PlainFolderHoldsGitRepositories(snapshot, metadata);
+			if (!RecoverOwnedWorkspace(root, live_chats, metadata, policy, uses_original_folder, task->receipt_file, recovered, resumed_intent, recovery.message, recovery_notice, cancellation->get_token()))
 			{
 				if (recovery.message.empty()) recovery.message = "Could not verify who owns the interrupted workspace, so it was kept.";
 				return PreparedLaunchWorktree{std::move(recovery), std::move(metadata)};
@@ -1082,6 +1110,14 @@ namespace uam
 			{
 				recovery.ok = true;
 				return PreparedLaunchWorktree{std::move(recovery), std::move(metadata)};
+			}
+			if (uses_original_folder)
+			{
+				metadata.workspace_isolation_kind.clear();
+				GitWorktreeOperationResult original{.ok = true};
+				original.status.warning = "This folder contains Git repositories, so the chat works in the original folder instead of a copy.";
+				if (!recovery_notice.empty()) original.status.warning += " " + recovery_notice;
+				return PreparedLaunchWorktree{std::move(original), std::move(metadata)};
 			}
 			const GitWorktreeIntentRecorder record = [root, receipt = task->receipt_file, policy, id = metadata.id, created = metadata.created_at, witness = std::move(resumed_intent)](const GitWorktreeCreationIntent& intent, std::string& error) mutable
 			{
