@@ -1,7 +1,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { describe, expect, it, vi } from 'vitest'
-import { MarkdownContent, MarkdownTextBlock, MessageSkillTokensContext } from './Markdown'
+import { MarkdownContent, MarkdownTextBlock, MessageInlineTokensContext } from './Markdown'
 import { replaceInlineLatexSymbols, textParts } from './markdownParsing'
 
 // Every paragraph, heading and list item passes through this once each time it is parsed.
@@ -231,7 +231,7 @@ describe('MarkdownContent skill tokens', () => {
     const host = document.createElement('div')
     document.body.appendChild(host)
     const root = createRoot(host)
-    act(() => root.render(<MessageSkillTokensContext.Provider value={carried}><MarkdownContent content={content} /></MessageSkillTokensContext.Provider>))
+    act(() => root.render(<MessageInlineTokensContext.Provider value={{ skills: carried, images: [] }}><MarkdownContent content={content} /></MessageInlineTokensContext.Provider>))
     const chips = Array.from(host.querySelectorAll<HTMLElement>('.uam-context-chip.is-command'))
     return { host, chips, names: chips.map((chip) => chip.textContent), done: () => { act(() => root.unmount()); host.remove() } }
   }

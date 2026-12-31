@@ -2,46 +2,76 @@ import { FileInspectionContext, KnownBranchesContext } from '../shared/fileInspe
 import { inlineFileReference, parseFileReference, type FileReference } from '../../utils/fileReferences'
 import { createContext, memo, ReactNode, useContext } from 'react'
 import { skillCommandName, skillTextSegments, type SkillTokenEntry } from '../../utils/skillTokens'
+import { imageMarker, placedImages } from '../../utils/imageTokens'
+import type { Attachment } from '../../types/message'
 import { CopyTextButton } from '../chat/StatusHelpers'
 import { ContextChip } from '../chat/ContextChip'
 import { Tooltip } from '../ui'
 import { inlineChipFor, isPotentialTableRow, parseTableSeparator, replaceInlineLatexSymbols, safeHref, splitTableRow, textParts } from './markdownParsing'
 
-/** Skills a sent message carried; their `/command` tokens in its text render as command chips. Empty elsewhere. */
-export const MessageSkillTokensContext = createContext<readonly SkillTokenEntry[]>([])
+/** What a sent message wrote inline: skills as `/command`, images as `[Image: name]`. Both render as chips; null elsewhere. */
+export type MessageInlineTokens = { skills: readonly SkillTokenEntry[]; images: readonly Attachment[] }
+export const MessageInlineTokensContext = createContext<MessageInlineTokens | null>(null)
 
-// Private-use marks around each resolved skill token. Tokens are decided once over the whole message (first token per
-// skill, real text boundaries, authored text only: what the composer drew and native replaced), then the marks ride
-// through whatever slices the Markdown below cuts, so a slice edge never invents or repeats a chip. A mark character
-// the message itself contains is escaped with an opening mark before it, so every character written is shown and copied.
+// Private-use marks around each resolved token. Tokens are decided once over the whole message (first token per skill,
+// one marker per image, real text boundaries, authored text only: what the composer drew and native replaced), then the
+// marks ride through whatever slices the Markdown below cuts, so a slice edge never invents or repeats a chip. An image
+// is marked as `#` and its place in the list, which tells two images of one name apart. A mark character the message
+// itself contains is escaped with an opening mark before it, so every character written is shown and copied.
 const MARK_OPEN = '\uE000'
 const MARK_CLOSE = '\uE001'
 const MARKS = /[\uE000\uE001]/g
-// What follows an opening mark: one escaped mark character, or a skill token up to its closing mark.
+// What follows an opening mark: one escaped mark character, or a token up to its closing mark.
 const MARKED = /\uE000([\uE000\uE001]|[^\uE000\uE001]+\uE001)/g
-const unmarked = (text: string) => text.replace(MARKED, (_match, marked: string) => marked.length === 1 ? marked : marked.slice(0, -1))
+const markedImage = (name: string, images: readonly Attachment[]) => name.startsWith('#') ? images[Number(name.slice(1))] : undefined
+const unmarked = (text: string, { images }: MessageInlineTokens) => text.replace(MARKED, (_match, marked: string) => {
+  if (marked.length === 1) return marked
+  const name = marked.slice(0, -1)
+  const image = markedImage(name, images)
+  return image ? imageMarker(image.name) : name
+})
 
-function markSkillTokens(content: string, skills: readonly SkillTokenEntry[]): string {
-  return skillTextSegments(content, skills).map((segment) => segment.entry ? `${MARK_OPEN}${segment.text}${MARK_CLOSE}` : segment.text.replace(MARKS, `${MARK_OPEN}$&`)).join('')
+function markTokens(content: string, { skills, images }: MessageInlineTokens): string {
+  const written = (text: string) => text.replace(MARKS, `${MARK_OPEN}$&`)
+  // A marker holds no `/`, so it always lies whole inside one plain segment.
+  const places = placedImages(content, images)
+  let offset = 0
+  let result = ''
+  for (const segment of skillTextSegments(content, skills)) {
+    const start = offset
+    offset += segment.text.length
+    if (segment.entry) { result += `${MARK_OPEN}${segment.text}${MARK_CLOSE}`; continue }
+    let cursor = start
+    for (const place of places) {
+      if (place.start < start || place.end > offset) continue
+      result += `${written(content.slice(cursor, place.start))}${MARK_OPEN}#${images.findIndex((image) => image.id === place.id)}${MARK_CLOSE}`
+      cursor = place.end
+    }
+    result += written(content.slice(cursor, offset))
+  }
+  return result
 }
 
-/** Text with any marked skill tokens drawn as command chips; `literal` leaves the rest exactly as written (code). */
-function plainText(text: string, keyPrefix: string, skills: readonly SkillTokenEntry[], literal = false): ReactNode {
+/** Text with any marked tokens drawn as chips; `literal` leaves the rest exactly as written (code). */
+function plainText(text: string, keyPrefix: string, tokens: MessageInlineTokens | null, literal = false): ReactNode {
   const prose = literal ? (part: string) => part : replaceInlineLatexSymbols
-  // Without skills nothing was marked, and these code points are ordinary characters (icon fonts use them).
-  if (skills.length === 0 || !text.includes(MARK_OPEN)) return prose(text)
+  // Without tokens nothing was marked, and these code points are ordinary characters (icon fonts use them).
+  if (!tokens || !text.includes(MARK_OPEN)) return prose(text)
   return text.split(MARKED).map((part, index) => {
     if (index % 2 === 0) return prose(part)
     // An escaped mark character of the message's own.
     if (part.length === 1) return part
     const name = part.slice(0, -1)
-    const entry = skills.find((candidate) => skillCommandName(candidate) === name.slice(1).toLowerCase())
-    return <ContextChip key={`${keyPrefix}-skill-${index}`} kind="skill" command name={name} detail={entry ? `${entry.title ? `${entry.title}\n` : ''}${entry.filePath}` : name} />
+    const image = markedImage(name, tokens.images)
+    if (image) return <ContextChip key={`${keyPrefix}-image-${index}`} kind="image" inline name={image.name} detail={image.path || image.name}
+      path={!image.source || image.source === 'legacy_path' ? image.path : undefined} />
+    const entry = tokens.skills.find((candidate) => skillCommandName(candidate) === name.slice(1).toLowerCase())
+    return <ContextChip key={`${keyPrefix}-skill-${index}`} kind="skill" inline name={name} detail={entry ? `${entry.title ? `${entry.title}\n` : ''}${entry.filePath}` : name} />
   })
 }
 
 /** chipBranches is null when inline code should stay plain (chips disabled for this surface). */
-function renderInlineMarkdown(text: string, keyPrefix: string, inspect: ((reference: FileReference) => void) | null, chipBranches: readonly string[] | null, skills: readonly SkillTokenEntry[] = []): ReactNode[] {
+function renderInlineMarkdown(text: string, keyPrefix: string, inspect: ((reference: FileReference) => void) | null, chipBranches: readonly string[] | null, tokens: MessageInlineTokens | null = null): ReactNode[] {
   const nodes: ReactNode[] = []
   let pattern = /(`[^`]+`|\*\*[^*]+?\*\*|\[[^\[\]]+\]\()/g
   let lastIndex = 0
@@ -65,19 +95,19 @@ function renderInlineMarkdown(text: string, keyPrefix: string, inspect: ((refere
       pattern.lastIndex = end + 1
     }
     if (match.index > lastIndex) {
-      nodes.push(plainText(text.slice(lastIndex, match.index), `${keyPrefix}-${lastIndex}`, skills))
+      nodes.push(plainText(text.slice(lastIndex, match.index), `${keyPrefix}-${lastIndex}`, tokens))
     }
 
     const key = `${keyPrefix}-${match.index}`
-    if (skills.length > 0 && token.includes(MARK_OPEN)) {
-      // Native replaced this skill token even inside code, bold or a link, so it draws as its chip there too.
+    if (tokens && token.includes(MARK_OPEN)) {
+      // A token counts even inside code, bold or a link, so it draws as its chip there too.
       // A token in a link's address has nowhere to show, so that link stays as written with the chip in it.
       const link = token.startsWith('[') ? token.match(/^\[([^\[\]]+)\]\(([^)]+)\)$/) : null
       const href = link && !link[2].includes(MARK_OPEN) ? safeHref(link[2]) : undefined
-      nodes.push(token.startsWith('`') ? <code key={key}>{plainText(token.slice(1, -1), key, skills, true)}</code>
-        : token.startsWith('**') ? <strong key={key}>{plainText(token.slice(2, -2), key, skills)}</strong>
-        : link && href ? <a key={key} href={href} target="_blank" rel="noreferrer">{plainText(link[1], key, skills)}</a>
-        : <span key={key}>{plainText(token, key, skills)}</span>)
+      nodes.push(token.startsWith('`') ? <code key={key}>{plainText(token.slice(1, -1), key, tokens, true)}</code>
+        : token.startsWith('**') ? <strong key={key}>{plainText(token.slice(2, -2), key, tokens)}</strong>
+        : link && href ? <a key={key} href={href} target="_blank" rel="noreferrer">{plainText(link[1], key, tokens)}</a>
+        : <span key={key}>{plainText(token, key, tokens)}</span>)
     } else if (token.startsWith('`')) {
       const value = token.slice(1, -1)
       const chip = chipBranches ? inlineChipFor(value, chipBranches) : null
@@ -113,7 +143,7 @@ function renderInlineMarkdown(text: string, keyPrefix: string, inspect: ((refere
   }
 
   if (lastIndex < text.length) {
-    nodes.push(plainText(text.slice(lastIndex), `${keyPrefix}-${lastIndex}`, skills))
+    nodes.push(plainText(text.slice(lastIndex), `${keyPrefix}-${lastIndex}`, tokens))
   }
 
   return nodes
@@ -155,7 +185,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
   const inspect = useContext(FileInspectionContext)
   const knownBranches = useContext(KnownBranchesContext)
   const chipBranches = chips ? knownBranches : null
-  const skills = useContext(MessageSkillTokensContext)
+  const tokens = useContext(MessageInlineTokensContext)
   const lines = text.replace(/\r\n/g, '\n').split('\n')
   const nodes: ReactNode[] = []
   let paragraph: string[] = []
@@ -164,7 +194,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
   const flushParagraph = () => {
     if (paragraph.length === 0) return
     const content = paragraph.join(' ')
-    nodes.push(<p key={`${blockKey}-p-${nodes.length}`}>{renderInlineMarkdown(content, `${blockKey}-p-${nodes.length}`, inspect, chipBranches, skills)}</p>)
+    nodes.push(<p key={`${blockKey}-p-${nodes.length}`}>{renderInlineMarkdown(content, `${blockKey}-p-${nodes.length}`, inspect, chipBranches, tokens)}</p>)
     paragraph = []
   }
 
@@ -199,7 +229,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
                 <tr>
                   {headerCells.map((cell, cellIndex) => (
                     <th key={`${blockKey}-th-${index}-${cellIndex}`} style={{ textAlign: alignments[cellIndex] }}>
-                      {renderInlineMarkdown(cell, `${blockKey}-th-${index}-${cellIndex}`, inspect, chipBranches, skills)}
+                      {renderInlineMarkdown(cell, `${blockKey}-th-${index}-${cellIndex}`, inspect, chipBranches, tokens)}
                     </th>
                   ))}
                 </tr>
@@ -212,7 +242,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
                         key={`${blockKey}-td-${index}-${rowIndex}-${cellIndex}`}
                         style={{ textAlign: alignments[cellIndex] }}
                       >
-                        {renderInlineMarkdown(cell, `${blockKey}-td-${index}-${rowIndex}-${cellIndex}`, inspect, chipBranches, skills)}
+                        {renderInlineMarkdown(cell, `${blockKey}-td-${index}-${rowIndex}-${cellIndex}`, inspect, chipBranches, tokens)}
                       </td>
                     ))}
                   </tr>
@@ -229,7 +259,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
     if (heading) {
       flushParagraph()
       const level = heading[1].length
-      const content = renderInlineMarkdown(heading[2], `${blockKey}-h-${index}`, inspect, chipBranches, skills)
+      const content = renderInlineMarkdown(heading[2], `${blockKey}-h-${index}`, inspect, chipBranches, tokens)
       if (level === 1) nodes.push(<h1 key={`${blockKey}-h-${index}`}>{content}</h1>)
       else if (level === 2) nodes.push(<h2 key={`${blockKey}-h-${index}`}>{content}</h2>)
       else nodes.push(<h3 key={`${blockKey}-h-${index}`}>{content}</h3>)
@@ -245,7 +275,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
       const list = readListItems(lines, index, ordered ? ORDERED_ITEM : BULLET_ITEM)
       const key = `${blockKey}-${ordered ? 'ol' : 'ul'}-${index}`
       index = list.next
-      const items = list.items.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInlineMarkdown(item, `${key}-${itemIndex}`, inspect, chipBranches, skills)}</li>)
+      const items = list.items.map((item, itemIndex) => <li key={`${key}-${itemIndex}`}>{renderInlineMarkdown(item, `${key}-${itemIndex}`, inspect, chipBranches, tokens)}</li>)
       nodes.push(ordered ? <ol key={key} start={start}>{items}</ol> : <ul key={key}>{items}</ul>)
       continue
     }
@@ -259,7 +289,7 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
       }
       nodes.push(
         <blockquote key={`${blockKey}-quote-${index}`}>
-          {renderInlineMarkdown(quoteLines.join(' '), `${blockKey}-quote-${index}`, inspect, chipBranches, skills)}
+          {renderInlineMarkdown(quoteLines.join(' '), `${blockKey}-quote-${index}`, inspect, chipBranches, tokens)}
         </blockquote>
       )
       continue
@@ -274,9 +304,9 @@ export const MarkdownTextBlock = memo(function MarkdownTextBlock({ text, blockKe
 })
 
 export const MarkdownContent = memo(function MarkdownContent({ content: source, chips = false }: { content: string; chips?: boolean }) {
-  const skills = useContext(MessageSkillTokensContext)
+  const tokens = useContext(MessageInlineTokensContext)
   if (!source.trim()) return null
-  const content = skills.length > 0 ? markSkillTokens(source, skills) : source
+  const content = tokens ? markTokens(source, tokens) : source
   const parts: ReactNode[] = []
   const fencePattern = /```(?:([A-Za-z0-9_-]+)\r?\n|\r?\n)?([\s\S]*?)```/g
   let lastIndex = 0
@@ -298,9 +328,9 @@ export const MarkdownContent = memo(function MarkdownContent({ content: source, 
       <pre key={`code-${match.index}`}>
         <div className="mb-2 flex items-center justify-between gap-2 text-xs" style={{ color: 'var(--text-3)' }}>
           <span className="uppercase">{language}</span>
-          <CopyTextButton text={skills.length > 0 ? unmarked(code) : code} label="Copy code block" title="Copy code block" />
+          <CopyTextButton text={tokens ? unmarked(code, tokens) : code} label="Copy code block" title="Copy code block" />
         </div>
-        <code>{plainText(code, `code-${match.index}`, skills, true)}</code>
+        <code>{plainText(code, `code-${match.index}`, tokens, true)}</code>
       </pre>
     )
     lastIndex = match.index + match[0].length

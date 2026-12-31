@@ -13,6 +13,7 @@
 #include "common/chat/chat_ids.h"
 #include "common/chat/chat_repository.h"
 #include "common/chat/native_chat_identity.h"
+#include "common/chat/retained_attachments.h"
 #include "common/memory/memory_policy.h"
 #include "common/paths/path_utils.h"
 #include "common/paths/workspace_root.h"
@@ -951,19 +952,10 @@ bool ChatDomainService::CreateBranchFromMessage(uam::AppState& app, const std::s
 		return false;
 	}
 	std::vector<MessageAttachment> selected_attachments = selected_message.attachments;
-	if (retained_attachment_ids.has_value())
+	if (retained_attachment_ids.has_value() && !uam::KeepRetainedAttachments(selected_attachments, *retained_attachment_ids))
 	{
-		std::set<std::string> retained;
-		for (const std::string& attachment_id : *retained_attachment_ids)
-		{
-			const std::size_t matches = std::ranges::count((*source_messages)[message_index].attachments, attachment_id, &MessageAttachment::id);
-			if (attachment_id.empty() || !retained.insert(attachment_id).second || matches != 1)
-			{
-				app.status_line = "Attachment selection must contain unique IDs from the source message.";
-				return false;
-			}
-		}
-		std::erase_if(selected_attachments, [&retained](const MessageAttachment& attachment) { return !retained.contains(attachment.id); });
+		app.status_line = "Attachment selection must contain unique IDs from the source message.";
+		return false;
 	}
 	if (!normalized_operation_id.empty())
 	{

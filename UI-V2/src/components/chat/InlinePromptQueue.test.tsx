@@ -14,10 +14,11 @@ let root: Root
 let props: Parameters<typeof InlinePromptQueue>[0]
 const button = (label: string, index = 0) => host.querySelectorAll<HTMLButtonElement>(`button[aria-label="${label}"]`)[index]
 const click = async (target: HTMLButtonElement) => { await act(async () => target.click()) }
-const editText = (value: string) => act(() => {
+const editText = (value: string, caret = value.length, inputType = 'insertText') => act(() => {
   const textarea = host.querySelector('textarea')!
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(textarea, value)
-  textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  textarea.setSelectionRange(caret, caret)
+  textarea.dispatchEvent(new InputEvent('input', { bubbles: true, inputType }))
 })
 beforeEach(() => {
   globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -30,6 +31,65 @@ beforeEach(() => {
 afterEach(() => { act(() => root.unmount()); host.remove() })
 
 describe('inline queued prompts', () => {
+  it('keeps each image with its place while a queued prompt is edited', async () => {
+    const image = (id: string) => ({ id, name: 'image.png', type: 'image', size: 1 })
+    const file = { id: 'file', name: 'notes.txt', type: 'file', size: 1 }
+    props.prompts = [prompt('a', 'Match [Image: image.png] to [Image: image.png]', [file, image('one'), image('two')])]
+    act(() => root.render(<InlinePromptQueue {...props} />))
+    const names = () => Array.from(host.querySelectorAll('[aria-label="Queued prompt attachments"] .uam-queue-chip__name'), (chip) => chip.textContent)
+    const save = async () => { await click(Array.from(host.querySelectorAll('button')).find((candidate) => candidate.textContent === 'Save')!) }
+    await click(button('Edit queued prompt'))
+    editText('Now match [Image: image.png] to [Image: image.png]', 5)
+    await save()
+    expect(props.onEdit).toHaveBeenLastCalledWith('a', 1, 'Now match [Image: image.png] to [Image: image.png]', undefined)
+
+    // Deleting a marker drops its image; removing an image's chip takes its marker out of the text.
+    await click(button('Edit queued prompt'))
+    editText('Match  to [Image: image.png]', 6)
+    expect(names()).toEqual(['notes.txt', 'image.png'])
+    await save()
+    expect(props.onEdit).toHaveBeenLastCalledWith('a', 1, 'Match  to [Image: image.png]', ['file', 'two'])
+    await click(button('Edit queued prompt'))
+    await click(button('Remove image.png attachment', 1))
+    expect(host.querySelector('textarea')!.value).toBe('Match [Image: image.png] to ')
+    await save()
+    expect(props.onEdit).toHaveBeenLastCalledWith('a', 1, 'Match [Image: image.png] to ', ['file', 'one'])
+  })
+
+  it('brings each same-named image back to its own place when two deletions are undone', async () => {
+    const image = (id: string) => ({ id, name: 'image.png', type: 'image', size: 1 })
+    const text = 'a [Image: image.png] b [Image: image.png] c'
+    props.prompts = [prompt('a', text, [image('one'), image('two')])]
+    act(() => root.render(<InlinePromptQueue {...props} />))
+    await click(button('Edit queued prompt'))
+    editText('a  b [Image: image.png] c', 2, 'deleteContentBackward')
+    editText('a  b  c', 5, 'deleteContentBackward')
+    editText('a  b [Image: image.png] c', 23, 'historyUndo')
+    editText(text, 20, 'historyUndo')
+    await click(Array.from(host.querySelectorAll('button')).find((candidate) => candidate.textContent === 'Save')!)
+    expect(props.onEdit).toHaveBeenLastCalledWith('a', 1, text, undefined)
+  })
+
+  it('takes back a move of one of two same-named images when it is undone', async () => {
+    const image = (id: string) => ({ id, name: 'i.png', type: 'image', size: 1 })
+    const line = '[Image: i.png]\n'
+    props.prompts = [prompt('a', line + line, [image('one'), image('two')])]
+    act(() => root.render(<InlinePromptQueue {...props} />))
+    const save = () => click(Array.from(host.querySelectorAll('button')).find((candidate) => candidate.textContent === 'Save')!)
+    await click(button('Edit queued prompt'))
+    editText(line, 0, 'deleteByCut')
+    editText(line + line, 30, 'insertFromPaste')
+    editText(line, 0, 'historyUndo')
+    editText(line + line, 15, 'historyUndo')
+    await save()
+    expect(props.onEdit).toHaveBeenLastCalledWith('a', 1, line + line, undefined)
+    await click(button('Edit queued prompt'))
+    editText(line, 0, 'deleteByCut')
+    editText(line + line, 30, 'insertFromPaste')
+    await save()
+    expect(props.onEdit).toHaveBeenLastCalledWith('a', 1, line + line, ['two', 'one'])
+  })
+
   it('removes a legacy unsent input once and keeps it visible after a rejected save', async () => {
     let finish!: (ok: boolean) => void
     props.prompts = []

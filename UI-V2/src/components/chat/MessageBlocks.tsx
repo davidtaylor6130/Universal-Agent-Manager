@@ -10,8 +10,9 @@ import { SubagentGroup, subagentState } from './SubagentGroup'
 import { isManagedSubagentTool } from './managedSubagents'
 import { ImageAttachmentPreview } from './ImageAttachmentPreview'
 import { ContextChip, type ContextChipKind } from './ContextChip'
-import { MarkdownContent, MessageSkillTokensContext } from '../markdown/Markdown'
+import { MarkdownContent, MessageInlineTokensContext, type MessageInlineTokens } from '../markdown/Markdown'
 import { memo, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { isImageAttachment, placedImages } from '../../utils/imageTokens'
 import { findSkillTokens, sameSkillPath } from '../../utils/skillTokens'
 import type { MarkdownStoreEntry } from '../../types/markdownStore'
 import { useAppStore } from '../../store/useAppStore'
@@ -738,24 +739,25 @@ export function PersistedMessageBlocksContent({
 const NO_MESSAGE_SKILLS: readonly MarkdownStoreEntry[] = []
 const NO_INLINE_SKILL_IDS: ReadonlySet<string> = new Set()
 
-/** The library skills a sent user message carried, and which of its skill attachments it wrote inline as /command. */
-function useInlineMessageSkills(message: Message): { skills: readonly MarkdownStoreEntry[]; inlineSkillAttachmentIds: ReadonlySet<string> } {
+/** The library skills and images a sent user message wrote in its text, and which of its skill attachments those are. */
+function useMessageInlineTokens(message: Message): { tokens: MessageInlineTokens | null; inlineSkillAttachmentIds: ReadonlySet<string> } {
   const catalog = useAppStore((state) => state.markdownStoreEntries)
   const attachments = message.attachments
   const content = message.content
   const isUser = message.role === 'user'
   return useMemo(() => {
-    const skillAttachments = isUser ? (attachments ?? []).filter((attachment) => attachment.type === 'markdown-store') : []
-    if (skillAttachments.length === 0 || catalog.length === 0) return { skills: NO_MESSAGE_SKILLS, inlineSkillAttachmentIds: NO_INLINE_SKILL_IDS }
-    const pairs = skillAttachments.flatMap((attachment) => {
+    const sent = isUser ? attachments ?? [] : []
+    const sentImages = sent.filter(isImageAttachment)
+    const images = placedImages(content, sentImages).length > 0 ? sentImages : []
+    const pairs = catalog.length === 0 ? [] : sent.filter((attachment) => attachment.type === 'markdown-store').flatMap((attachment) => {
       const entry = catalog.find((candidate) => sameSkillPath(candidate.filePath, attachment.path ?? attachment.id))
       return entry ? [{ attachment, entry }] : []
     })
-    const skills = pairs.map(({ entry }) => entry)
-    const written = new Set(findSkillTokens(content, skills).map((token) => token.entry.filePath))
+    const written = new Set(findSkillTokens(content, pairs.map(({ entry }) => entry)).map((token) => token.entry.filePath))
+    const inline = pairs.filter(({ entry }) => written.has(entry.filePath))
     return {
-      skills: skills.filter((entry) => written.has(entry.filePath)),
-      inlineSkillAttachmentIds: new Set(pairs.filter(({ entry }) => written.has(entry.filePath)).map(({ attachment }) => attachment.id)),
+      tokens: inline.length > 0 || images.length > 0 ? { skills: inline.length > 0 ? inline.map(({ entry }) => entry) : NO_MESSAGE_SKILLS, images } : null,
+      inlineSkillAttachmentIds: inline.length > 0 ? new Set(inline.map(({ attachment }) => attachment.id)) : NO_INLINE_SKILL_IDS,
     }
   }, [attachments, catalog, content, isUser])
 }
@@ -815,7 +817,7 @@ export function PersistedMessageContent({
     ...(planSummary || planEntries.length ? [{ type: 'plan' as const }] : []),
   ] : blocks
   const imageAttachments = omitImages ? [] : (message.attachments ?? []).filter(isImageAttachment)
-  const { skills, inlineSkillAttachmentIds } = useInlineMessageSkills(message)
+  const { tokens, inlineSkillAttachmentIds } = useMessageInlineTokens(message)
   // A skill written inline as /command shows as a pill in the text, not again as a chip below it.
   const attachments = (message.attachments ?? []).filter((attachment) => !isImageAttachment(attachment) && !inlineSkillAttachmentIds.has(attachment.id))
   const goalReview = goalReviewForMessage(message)
@@ -850,7 +852,7 @@ export function PersistedMessageContent({
     return (
       <div className="space-y-2">
         <AttachmentList attachments={imageAttachments} chatId={attachmentChatId} nativeMessageIndex={message.nativeMessageIndex} previews={!passive} />
-        {goalReview ? <GoalReviewBlock review={goalReview} /> : <MessageSkillTokensContext.Provider value={skills}><MarkdownContent content={message.content} chips={message.role === 'assistant'} /></MessageSkillTokensContext.Provider>}
+        {goalReview ? <GoalReviewBlock review={goalReview} /> : <MessageInlineTokensContext.Provider value={tokens}><MarkdownContent content={message.content} chips={message.role === 'assistant'} /></MessageInlineTokensContext.Provider>}
         <AttachmentList attachments={attachments} chatId={attachmentChatId} nativeMessageIndex={message.nativeMessageIndex} previews={!passive} />
       </div>
     )
@@ -886,7 +888,7 @@ export function PersistedMessageContent({
           />
         </>
       )}
-      {message.content.trim() && (goalReview ? <GoalReviewBlock review={goalReview} /> : <MessageSkillTokensContext.Provider value={skills}><MarkdownContent content={message.content} chips={message.role === 'assistant'} /></MessageSkillTokensContext.Provider>)}
+      {message.content.trim() && (goalReview ? <GoalReviewBlock review={goalReview} /> : <MessageInlineTokensContext.Provider value={tokens}><MarkdownContent content={message.content} chips={message.role === 'assistant'} /></MessageInlineTokensContext.Provider>)}
       <PlanBlock
         summary={planSummary}
         entries={planEntries}
@@ -899,10 +901,6 @@ export function PersistedMessageContent({
       <AttachmentList attachments={attachments} chatId={attachmentChatId} nativeMessageIndex={message.nativeMessageIndex} previews={!passive} />
     </div>
   )
-}
-
-export function isImageAttachment(attachment: Attachment): boolean {
-  return attachment.type === 'image' || Boolean(attachment.mimeType?.startsWith('image/'))
 }
 
 export function attachmentChipKind(attachment: Attachment): ContextChipKind {

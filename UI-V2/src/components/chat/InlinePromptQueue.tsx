@@ -2,6 +2,7 @@ import { useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { ArrowDown, ArrowUp, CornerUpRight, GripVertical, Pencil, X } from 'lucide-react'
 import type { AcpQueuedPrompt } from '../../store/cpp/types'
 import type { Attachment } from '../../types/message'
+import { breakLookalikes, imagesAfterTextEdit, isImageAttachment, placedImages, withImageOrder, withoutRanges, type ImagePlace } from '../../utils/imageTokens'
 import { Button, IconButton, Notice, StatusDot, motionAllowed } from '../ui'
 import { EXIT_MS, scaledMs } from '../ui/Overlay'
 import { failureDetail, reportAppFailure } from '../../utils/appFailure'
@@ -55,7 +56,9 @@ const REORDER_EASING = 'cubic-bezier(0.22, 1, 0.36, 1)'
 
 /** Edits queue snapshots separately from the composer; native ID/revision guards own admission. */
 export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPrompts = [], unsentActionsDisabled = false, unsentReceiptDeleteDisabled = unsentActionsDisabled, onRetryUnsent, onRemoveUnsent, onEditUnsent, held = false, resumeElsewhere = false, onResume, disabled = false, onEdit, onReorder, onSteer, onRemove }: InlinePromptQueueProps) {
-  const [editing, setEditing] = useState<{ id: string; revision: number; text: string; retainedAttachmentIds?: string[] } | null>(null)
+  const [editing, setEditing] = useState<{ id: string; revision: number; text: string; images: ImagePlace[]; removedIds: string[] } | null>(null)
+  // Every text of this edit with the images its markers stood for, so undo and redo bring back the same ones.
+  const editHistory = useRef<{ steps: { text: string; images: ImagePlace[] }[]; at: number }>({ steps: [], at: 0 })
   const [pending, setPending] = useState(false)
   const pendingRef = useRef(false)
   const blocked = disabled || pending
@@ -133,14 +136,21 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
   const editedPromptIndex = editedPrompt ? prompts.indexOf(editedPrompt) : -1
   const staleEdit = Boolean(editing && (!editedPrompt || editedPrompt.revision !== editing.revision))
   const markdownStoreFiles = editedPrompt?.markdownStoreFiles ?? []
+  // An image the prompt wrote in its text stays only while its marker does, and the images follow the order of their markers.
+  const editedImages = editedPrompt?.attachments.filter(isImageAttachment) ?? []
+  const writtenImageIds = editedPrompt ? placedImages(editedPrompt.text, editedImages).map((place) => place.id) : []
   const retainedAttachments = editing && editedPrompt
-    ? editedPrompt.attachments.filter((attachment) => editing.retainedAttachmentIds === undefined || editing.retainedAttachmentIds.includes(attachment.id))
+    ? withImageOrder(editedPrompt.attachments.filter((attachment) => !editing.removedIds.includes(attachment.id) &&
+      (!writtenImageIds.includes(attachment.id) || editing.images.some((place) => place.id === attachment.id))), editing.images.map((place) => place.id))
     : []
   const hasPromptContent = Boolean(editing?.text.trim() || retainedAttachments.length || editedPrompt?.markdownStoreFiles.length)
   const saveEdit = () => {
     if (!editing || !editedPrompt) return
-    const retainedAttachmentIds = editing.retainedAttachmentIds
-    void run(() => onEdit(editing.id, editing.revision, editing.text, retainedAttachmentIds), 'The queued prompt could not be saved.', 'The queued prompt may have changed. Your edit is kept.', () => setEditing(null))
+    const ids = retainedAttachments.map((attachment) => attachment.id)
+    const unchanged = ids.length === editedPrompt.attachments.length && ids.every((id, index) => id === editedPrompt.attachments[index].id)
+    // Typed text that only reads like a marker names no image.
+    const { text } = breakLookalikes(editing.text, new Set(editedImages.map((image) => image.name)), new Set(editing.images.map((place) => place.start)))
+    void run(() => onEdit(editing.id, editing.revision, text, unchanged ? undefined : ids), 'The queued prompt could not be saved.', 'The queued prompt may have changed. Your edit is kept.', () => setEditing(null))
   }
   return <div className="uam-queue mb-1.5" role="group" aria-label="Queued prompt">
     {prompts.length > 0 && <span className="sr-only" role="status">{prompts.length} queued prompt{prompts.length === 1 ? '' : 's'}</span>}
@@ -200,7 +210,11 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
         <span className="uam-label uam-queue-row__label">Queued{prompts.length > 1 ? ` ${index + 1}` : ''}</span>
         <span className="uam-queue-row__text">{prompt.text}</span>
         <div className="uam-queue-row__actions">
-          <IconButton size="sm" icon={<Pencil size={13} />} label="Edit queued prompt" disabled={blocked || !prompt.id || !prompt.revision || prompt.prepared || Boolean(editing)} onClick={() => { setEditing({ id: prompt.id!, revision: prompt.revision!, text: prompt.text }) }} />
+          <IconButton size="sm" icon={<Pencil size={13} />} label="Edit queued prompt" disabled={blocked || !prompt.id || !prompt.revision || prompt.prepared || Boolean(editing)} onClick={() => {
+            const images = placedImages(prompt.text, prompt.attachments.filter(isImageAttachment))
+            editHistory.current = { steps: [{ text: prompt.text, images }], at: 0 }
+            setEditing({ id: prompt.id!, revision: prompt.revision!, text: prompt.text, images, removedIds: [] })
+          }} />
           <IconButton size="sm" icon={<ArrowUp size={13} />} label="Move queued prompt up" disabled={blocked || !reorderable || index === 0 || Boolean(editing)} onClick={() => move(index, -1)} />
           <IconButton size="sm" icon={<ArrowDown size={13} />} label="Move queued prompt down" disabled={blocked || !reorderable || index === prompts.length - 1 || Boolean(editing)} onClick={() => move(index, 1)} />
           <IconButton size="sm" icon={<CornerUpRight size={14} />} label="Steer with this prompt now" disabled={held || steerUnavailable || blocked || prompt.prepared || Boolean(editing)} onClick={() => void run(() => onSteer(index, prompt.id && prompt.revision ? { id: prompt.id, revision: prompt.revision } : undefined), 'The queued prompt could not be sent.', 'Try again.')} />
@@ -223,17 +237,33 @@ export function InlinePromptQueue({ steerUnavailable = false, prompts, unsentPro
           <IconButton icon={<X size={12} aria-hidden />} label={`Remove ${attachment.name} attachment`} size="sm" className="uam-attachment-remove"
             disabled={blocked || staleEdit || editedPrompt?.prepared} onClick={() => {
             if (blocked || staleEdit || editedPrompt?.prepared || pendingRef.current) return
-            setEditing((current) => current ? {
-              ...current,
-              retainedAttachmentIds: (current.retainedAttachmentIds ?? editedPrompt?.attachments.map((item) => item.id) ?? []).filter((id) => id !== attachment.id),
-            } : current)
+            setEditing((current) => {
+              if (!current) return current
+              const place = current.images.find((image) => image.id === attachment.id)
+              // An image in the text goes with its marker.
+              if (!place) return { ...current, removedIds: [...current.removedIds, attachment.id] }
+              const { text, at } = withoutRanges(current.text, [place])
+              return { ...current, text, images: current.images.filter((image) => image !== place).map((image) => ({ id: image.id, start: at(image.start), end: at(image.end) })) }
+            })
           }} />
         </>} />)}
       </div>}
       {markdownStoreFiles.length > 0 && <div className="uam-queue-row__files" aria-label="Queued Skills context">
         {markdownStoreFiles.map((filePath) => <FileChip key={filePath} name={filePath.split(/[\\/]/).pop() || filePath} title={filePath} />)}
       </div>}
-      <textarea aria-label="Edit queued prompt text" className="uam-queue-edit__input" rows={3} value={editing.text} disabled={pending} onChange={(event) => setEditing({ ...editing, text: event.target.value })} onKeyDown={(event) => {
+      <textarea aria-label="Edit queued prompt text" className="uam-queue-edit__input" rows={3} value={editing.text} disabled={pending} onChange={(event) => {
+        const { value, selectionStart } = event.target
+        const { inputType } = event.nativeEvent as InputEvent
+        const history = editHistory.current
+        const texts = history.steps.map((item) => item.text)
+        // One undo or redo of the browser can cover several edits.
+        const step = inputType === 'historyUndo' ? texts.slice(0, history.at).lastIndexOf(value)
+          : inputType === 'historyRedo' ? texts.indexOf(value, history.at + 1) : -1
+        const images = history.steps[step]?.images ??
+          imagesAfterTextEdit(editing.text, editing.images, value, selectionStart, editedImages.filter((image) => writtenImageIds.includes(image.id)))
+        editHistory.current = step >= 0 ? { ...history, at: step } : { steps: [...history.steps.slice(0, history.at + 1), { text: value, images }], at: history.at + 1 }
+        setEditing({ ...editing, text: value, images })
+      }} onKeyDown={(event) => {
         if (event.key === 'Escape') {
           event.preventDefault()
           event.stopPropagation()

@@ -2998,6 +2998,9 @@ UAM_TEST(MessageBranchAttachmentSelectionPreservesSourceAndRejectsOperationColli
 	const std::size_t before_empty = app.chats.size();
 	UAM_ASSERT(!ChatDomainService().CreateBranchFromMessage(app, source.id, 0, std::string(), std::string("empty-edit"), nullptr, std::vector<std::string>{}));
 	UAM_ASSERT_EQ(app.chats.size(), before_empty);
+	// An edit that moves an image in the text sends the images in the order the text now names them.
+	UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(app, source.id, 0, std::string("Swapped"), std::string("swap"), nullptr, std::vector<std::string>{"second", "first"}));
+	UAM_ASSERT_EQ(ChatDomainService().SelectedChat(app)->messages.back().attachments, (std::vector<MessageAttachment>{message.attachments[1], message.attachments[0]}));
 	const std::vector<std::string> retained{"second"};
 	UAM_ASSERT(ChatDomainService().CreateBranchFromMessage(app, source.id, 0, std::string("Edited"), std::string("keep-second"), nullptr, retained));
 	const std::string branch_id = ChatDomainService().SelectedChatId(app);

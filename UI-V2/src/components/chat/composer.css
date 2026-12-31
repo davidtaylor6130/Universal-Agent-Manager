@@ -43,7 +43,7 @@
   line-height: 1.55;
 }
 
-/* A library skill written inline as /command: an atomic chip that matches a sent message's command chip. */
+/* A library skill (/command) or image written inline: an atomic chip that matches a sent message's inline chip. */
 .uam-composer-chip {
   display: inline-flex;
   align-items: center;
@@ -67,11 +67,28 @@
   margin-block: -2px;
   cursor: default;
 }
+.uam-composer-chip[data-image] { font-family: var(--font-sans); cursor: pointer; }
+.uam-composer-chip[data-image] .uam-composer-chip__name { max-width: 260px; }
+/* The copied part of the image fills the chip from the left; the name stays quiet until it is all there. */
+.uam-composer-chip[data-status="staging"] {
+  cursor: default;
+  color: var(--text-2);
+  border-style: dashed;
+  background: linear-gradient(to right, color-mix(in srgb, var(--accent) 22%, var(--surface-up)) var(--copied, 0%), var(--surface-up) var(--copied, 0%));
+}
+.uam-composer-chip[data-status="staging"] .uam-composer-chip__icon { color: var(--text-3); }
+.uam-composer-chip[data-status="failed"] {
+  cursor: default;
+  border-color: color-mix(in srgb, var(--error) 55%, var(--border));
+  background: var(--error-dim);
+  color: var(--error);
+}
+.uam-composer-chip[data-status="failed"] .uam-composer-chip__icon { color: var(--error); }
 /* A selection that covers the chip selects it whole. */
 .uam-composer-chip[data-selected] { background: color-mix(in srgb, var(--accent) 65%, var(--bg)); border-color: transparent; }
 .uam-composer-chip[data-selected] .uam-composer-chip__icon { color: var(--text); }
 .uam-composer-chip__icon { flex-shrink: 0; color: var(--accent); }
-.uam-composer-chip__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.uam-composer-chip__name { min-width: 0; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
 .uam-composer-chip-tip {
   position: fixed;
   z-index: 2000;

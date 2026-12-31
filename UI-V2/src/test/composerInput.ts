@@ -79,16 +79,23 @@ function clipboardEvent(type: string, text = '', files: File[] = [], html = '') 
   return { event, clipboardData }
 }
 
-/** Pastes clipboard contents (plain text, optional HTML and files) at the selection. */
-export function paste(element: Element, text: string, options: { html?: string; files?: File[] } = {}) {
-  const { event } = clipboardEvent('paste', text, options.files, options.html)
+/** Pastes clipboard contents (plain text, optional HTML, files and what copyWithChips returned) at the selection. */
+export function paste(element: Element, text: string, options: { html?: string; files?: File[]; data?: Record<string, string> } = {}) {
+  const { event, clipboardData } = clipboardEvent('paste', text, options.files, options.html)
+  Object.assign(clipboardData.data, options.data)
   element.dispatchEvent(event)
   return event
 }
 
-/** Copies (or cuts) the selection and returns what the clipboard received as plain text. */
-export function copySelection(element: Element, type: 'copy' | 'cut' = 'copy') {
+/** Copies (or cuts) the selection and returns everything the clipboard received, for `paste` to put back. */
+export function copyWithChips(element: Element, type: 'copy' | 'cut' = 'copy') {
   const { event, clipboardData } = clipboardEvent(type)
   element.dispatchEvent(event)
-  return { text: clipboardData.data['text/plain'], prevented: event.defaultPrevented }
+  return { text: clipboardData.data['text/plain'], data: clipboardData.data, prevented: event.defaultPrevented }
+}
+
+/** Copies (or cuts) the selection and returns what the clipboard received as plain text. */
+export function copySelection(element: Element, type: 'copy' | 'cut' = 'copy') {
+  const { text, prevented } = copyWithChips(element, type)
+  return { text, prevented }
 }

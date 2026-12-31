@@ -49,6 +49,7 @@
 #include "common/platform/published_file_change_witness.h"
 #include "common/chat/chat_message_page_index.h"
 #include "common/chat/native_chat_identity.h"
+#include "common/chat/retained_attachments.h"
 #include "computer_use/computer_use_mcp_config.h"
 #include <cstring>
 #include <future>
@@ -4754,17 +4755,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		if (item->revision == std::numeric_limits<int>::max())
 			return reject("This queued prompt can't be edited again; remove it and queue a new one.");
 		std::vector<MessageAttachment> updated_attachments = item->attachments;
-		if (retained_attachment_ids.has_value())
-		{
-			std::set<std::string> retained;
-			for (const std::string& attachment_id : *retained_attachment_ids)
-			{
-				const std::size_t matches = std::ranges::count(item->attachments, attachment_id, &MessageAttachment::id);
-				if (attachment_id.empty() || !retained.insert(attachment_id).second || matches != 1)
-					return reject("Attachment selection must contain unique IDs from this queued prompt.");
-			}
-			std::erase_if(updated_attachments, [&retained](const MessageAttachment& attachment) { return !retained.contains(attachment.id); });
-		}
+		if (retained_attachment_ids.has_value() && !KeepRetainedAttachments(updated_attachments, *retained_attachment_ids))
+			return reject("Attachment selection must contain unique IDs from this queued prompt.");
 		const std::string updated_text = uam::strings::Trim(text);
 		if (updated_text.empty() && updated_attachments.empty()) return reject("Prompt is empty.");
 		if (updated_text.size() > kAcpUserPromptMaxBytes) return reject("Prompt exceeds the 1 MiB limit.");
@@ -6170,14 +6162,8 @@ For desktop observation and input, use only the provider's built-in controller; 
 		if (!CanEditUnsentAcpMessage(app, *chat, message_index, KnownUnsentAcpMessageIndices(app, *chat), captured, error_out)) return false;
 		const Message& original = chat->messages[static_cast<std::size_t>(message_index)];
 		std::vector<MessageAttachment> attachments = original.attachments;
-		if (retained_attachment_ids)
-		{
-			std::set<std::string> retained;
-			for (const auto& id : *retained_attachment_ids)
-				if (id.empty() || !retained.insert(id).second || std::ranges::count(original.attachments, id, &MessageAttachment::id) != 1)
-					return reject("Select only existing files from this unsent input.");
-			std::erase_if(attachments, [&retained](const MessageAttachment& attachment) { return !retained.contains(attachment.id); });
-		}
+		if (retained_attachment_ids && !KeepRetainedAttachments(attachments, *retained_attachment_ids))
+			return reject("Select only existing files from this unsent input.");
 		std::set<std::string> retained_skills;
 		if (retained_markdown_store_files)
 			for (const auto& file : *retained_markdown_store_files)

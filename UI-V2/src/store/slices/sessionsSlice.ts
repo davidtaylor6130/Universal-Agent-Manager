@@ -1215,7 +1215,9 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
           !originalAttachments.some((original) => key(original) === key(attachment) && attachmentsEquivalent([original], [attachment])))) {
         return { ok: false, error: 'The retained files or skills changed. Your edit is kept.' }
       }
-      const retained = originalAttachments.filter((attachment) => selected.has(key(attachment)))
+      // Skills come first and keep their order, as native lists them; files follow the order the edited text gives its images.
+      const retained = [...originalAttachments.filter((attachment) => attachment.type === 'markdown-store' && selected.has(key(attachment))),
+        ...retainedAttachments.filter((attachment) => attachment.type !== 'markdown-store')]
       // Match native strings::Trim; JavaScript trim would also remove authored non-ASCII edge characters.
       const normalizedText = text.replace(/^[ \t\r\n\f\v]+|[ \t\r\n\f\v]+$/g, '')
       if ((!normalizedText && retained.length === 0) || new TextEncoder().encode(normalizedText).length > 1024 * 1024) {
@@ -1325,10 +1327,11 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
         (new Set(selection).size === selection.length && selection.every((id) => id && attachments.filter((attachment) =>
           (attachment.type === 'markdown-store') === markdownStore && attachment.id === id).length === 1))
       if (!validSelection(nativeSelection, false) || !validSelection(skillSelection, true)) return null
-      const retainedAttachments = attachments.filter((attachment) => {
-        const selection = attachment.type === 'markdown-store' ? skillSelection : nativeSelection
-        return selection === undefined || selection.includes(attachment.id)
-      })
+      const files = attachments.filter((attachment) => attachment.type !== 'markdown-store')
+      const retainedAttachments = [
+        ...attachments.filter((attachment) => attachment.type === 'markdown-store' && (skillSelection === undefined || skillSelection.includes(attachment.id))),
+        ...(nativeSelection === undefined ? files : nativeSelection.map((id) => files.find((attachment) => attachment.id === id)!)),
+      ]
       const hasContext = retainedAttachments.some((attachment) => attachment.type !== 'markdown-store') ||
         (skillSelection !== undefined && retainedAttachments.some((attachment) => attachment.type === 'markdown-store'))
       if (content === undefined) {
@@ -3496,7 +3499,7 @@ export function createSessionsSlice(set: ZustandSet, get: ZustandGet, inCef: boo
       if (original.prepared || (retainedAttachmentIds && retainedAttachmentIds.some((id) => original.attachments.filter((attachment) => attachment.id === id).length !== 1))) return false
       const attachments = retainedAttachmentIds === undefined
         ? original.attachments
-        : original.attachments.filter((attachment) => retainedAttachmentIds.includes(attachment.id))
+        : retainedAttachmentIds.map((id) => original.attachments.find((attachment) => attachment.id === id)!)
       if (!text.trim() && attachments.length === 0) return false
       const next = queue.map((prompt, position) => position === index ? { ...prompt, text, attachments, revision: expectedRevision + 1 } : prompt)
       set((state) => ({ acpBindingBySessionId: { ...state.acpBindingBySessionId, [sessionId]: { ...state.acpBindingBySessionId[sessionId], queuedPrompts: next } } }))

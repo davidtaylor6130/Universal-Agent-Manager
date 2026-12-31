@@ -72,11 +72,12 @@ import { ContextChip } from '../chat/ContextChip'
 import { ComposerReferenceChips, useComposerReferences } from '../chat/ComposerContextReferences'
 import { draftFileMentions } from '../../utils/fileContextReferences'
 import { createComposerDraftStore, useComposerDraftSelector, type ComposerDraftSnapshot } from '../chat/composerDraftStore'
-import { ComposerRichInput, composerInputEditable, setComposerInputSelection, type ComposerInputHandlers } from '../chat/ComposerRichInput'
+import { ComposerRichInput, composerInputEditable, insertComposerImages, setComposerInputSelection, type ComposerInputHandlers } from '../chat/ComposerRichInput'
 import { mentionActionToken, replaceSlashAction, slashActionToken } from '../../utils/slashActionToken'
 import { compactCommandInstructions } from '../../utils/compactCommand'
+import { attachmentsInTextOrder, breakLookalikes, imageFileName, isImageAttachment, placedImages, withImageOrder, withoutImages } from '../../utils/imageTokens'
 import { findSkillTokens, promptSkillEntries, retainedSkillFiles, sameSkillPath, skillCommandName, slashName } from '../../utils/skillTokens'
-import { acknowledgeChatComposerDraft, beginStagingAttachments, composerAttachmentsFor, failStagingAttachments, finishStagingAttachments, readChatComposerDraft, readyAttachments as finishedAttachments, restoreComposerAttachments, subscribeComposerAttachments, subscribeComposerDraftAcknowledgements, updateComposerAttachments, withoutAcknowledgedComposerDraft, writeChatComposerDraft, type LocalAttachment } from '../../utils/composerDraftStorage'
+import { acknowledgeChatComposerDraft, beginStagingAttachments, composerAttachmentsFor, composerImageAvailable, failStagingAttachments, finishStagingAttachments, openChatComposer, placeComposerImages, readChatComposerDraft, readyAttachments as finishedAttachments, removedComposerImageIds, restoreComposerAttachments, stagedFileShared, subscribeComposerAttachments, subscribeComposerDraftAcknowledgements, takeRemovedComposerImages, updateComposerAttachments, withoutAcknowledgedComposerDraft, writeChatComposerDraft, type LocalAttachment } from '../../utils/composerDraftStorage'
 import { getTopmostModal } from '../../utils/modalFocus'
 
 // Confirmed pre-send refusals only; a replaced chat's in-flight outcome is unknown and keeps its own notice.
@@ -133,6 +134,15 @@ const INITIAL_RENDERED_MESSAGES = 200
 const EMPTY_GOALS: Goal[] = []
 const RENDERED_MESSAGE_BATCH_SIZE = 100
 const IDLE_PALETTE_DRAFT: ComposerDraftSnapshot = { text: '', selection: { start: 0, end: 0 } }
+/** Drops a removed attachment's copy in the chat's folder, unless another image of the draft uses the same file. */
+function dropStagedCopy(chatId: string, attachment: LocalAttachment) {
+  if (!isCefContext() || stagedFileShared(chatId, attachment)) return
+  // A copy still running stops between chunks and removes what it wrote.
+  if (attachment.status === 'staging') void sendToCEF({ action: 'cancelChatAttachmentStaging', payload: { attachmentId: attachment.id } }).catch(() => undefined)
+  // A finished copy that was never sent is deleted; the native side keeps anything a message or queue holds.
+  if (attachment.status === 'ready' && attachment.type !== 'directory' && attachment.path) void sendToCEF({ action: 'discardStagedChatAttachment', payload: { chatId, path: attachment.path } }, false).catch(() => undefined)
+}
+
 const draftHasTextSelector = (draft: ComposerDraftSnapshot) => draft.text.trim().length > 0
 /** The draft while the caret is on a `/` or `@` token, which is when a palette can show; otherwise null, so plain typing skips ChatView. */
 function paletteDraftSelector(draft: ComposerDraftSnapshot): ComposerDraftSnapshot | null {
@@ -612,7 +622,32 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const [confirmYolo, setConfirmYolo] = useState(false)
   // Chips live outside ChatView, so a copy still running keeps its chip when this view unmounts and comes back.
   useMemo(() => restoreComposerAttachments(session.id), [session.id])
-  const composerAttachments = useSyncExternalStore(subscribeComposerAttachments, () => composerAttachmentsFor(session.id))
+  const sharedAttachments = useSyncExternalStore(subscribeComposerAttachments, () => composerAttachmentsFor(session.id))
+  // The images of this pane's own text, in its order: panes showing one chat share the images but not the text, and
+  // images of one name pair with their markers by order.
+  const textImageIdsRef = useRef<string[] | null>(null)
+  textImageIdsRef.current ??= readChatComposerDraft(session.id).images?.map((image) => image.id) ?? []
+  const paneAttachments = useCallback((shared = composerAttachmentsFor(session.id)) => withImageOrder(shared, textImageIdsRef.current ?? []), [session.id])
+  const composerAttachments = useMemo(() => paneAttachments(sharedAttachments), [paneAttachments, sharedAttachments])
+  const composerImages = useMemo(() => composerAttachments.filter(isImageAttachment), [composerAttachments])
+  // An image written in the text is its chip there; the row above shows the rest. A string, so typing never re-renders this view.
+  const placedImageKey = useComposerDraftSelector(draftStore, ({ text }) => placedImages(text, composerImages).map((place) => place.id).join('\n'))
+  const rowAttachments = useMemo(() => {
+    const placed = new Set(placedImageKey.split('\n'))
+    return composerAttachments.filter((attachment) => !placed.has(attachment.id))
+  }, [composerAttachments, placedImageKey])
+  // An image that left from outside this text (its message was sent, or another pane removed it) takes its marker along.
+  const textAttachmentsRef = useRef(composerAttachments)
+  const outsideEditRef = useRef(false)
+  useLayoutEffect(() => {
+    const before = textAttachmentsRef.current
+    textAttachmentsRef.current = composerAttachments
+    if (before === composerAttachments) return
+    // Whoever removed the image saves the draft; this pane's text may be older than theirs.
+    outsideEditRef.current = true
+    setDraft((text) => withoutImages(text, before, (id) => !composerAttachments.some((attachment) => attachment.id === id)))
+    outsideEditRef.current = false
+  }, [composerAttachments, setDraft])
   const setComposerAttachments = useCallback((update: (current: readonly LocalAttachment[]) => readonly LocalAttachment[]) => updateComposerAttachments(session.id, update), [session.id])
   const [dismissedAcpErrorKey, setDismissedAcpErrorKey] = useState('')
   const [editingMessageIndex, setEditingMessageIndex] = useState<number | null>(null)
@@ -620,6 +655,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // The text as it was when editing began: a skill it wrote inline is kept only while its token stays.
   const [editingOriginalText, setEditingOriginalText] = useState('')
   const [editingMessageAttachments, setEditingMessageAttachments] = useState<Attachment[]>([])
+  // As the message had them, so undo can bring back an image whose chip was deleted.
+  const [editingOriginalAttachments, setEditingOriginalAttachments] = useState<Attachment[]>([])
   const [editingMessageSource, setEditingMessageSource] = useState<{ kind: 'branch'; hadMarkdownStoreAttachments?: boolean; recovered?: { message: Message; owner: Session; witness: MessageBranchWitness } } | { kind: 'unsent'; message: Message; owner: Session }>({ kind: 'branch' })
   const unsentEditInFlightRef = useRef<number | null>(null)
   const messageBranchGenerationRef = useRef(0)
@@ -657,26 +694,28 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const saveComposerDraft = useCallback(() => {
     if (!useAppStore.getState().sessions.some((candidate) => candidate.id === session.id)) return
     // A copy that finished after the last render is in the chip store but not in the ref yet.
-    writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(composerAttachmentsFor(session.id)) })
-  }, [session.id])
+    const attachments = paneAttachments()
+    writeChatComposerDraft(session.id, { ...composerDraftRef.current, attachments: finishedAttachments(attachments),
+      images: placedImages(composerDraftRef.current.text, attachments.filter(isImageAttachment)).map(({ id, start }) => ({ id, start })) })
+  }, [session.id, paneAttachments])
+  const scheduleComposerDraftSave = useCallback(() => {
+    window.clearTimeout(draftPersistTimerRef.current)
+    draftPersistTimerRef.current = window.setTimeout(saveComposerDraft, 250)
+  }, [saveComposerDraft])
   useEffect(() => {
-    const schedule = () => {
-      window.clearTimeout(draftPersistTimerRef.current)
-      draftPersistTimerRef.current = window.setTimeout(saveComposerDraft, 250)
-    }
     // Only this pane's own typing saves text. Chips are shared with another pane showing the chat and save themselves.
     let text = draftStore.get().text
     const unsubscribe = draftStore.subscribe(() => {
       if (draftStore.get().text === text) return
       text = draftStore.get().text
       composerDraftRef.current = { ...composerDraftRef.current, text }
-      schedule()
+      if (!outsideEditRef.current) scheduleComposerDraftSave()
     })
     return () => {
       unsubscribe()
       window.clearTimeout(draftPersistTimerRef.current)
     }
-  }, [draftStore, saveComposerDraft])
+  }, [draftStore, scheduleComposerDraftSave])
   useEffect(() => {
     window.addEventListener('pagehide', saveComposerDraft)
     return () => {
@@ -1282,6 +1321,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const dictationActiveRef = useRef(false)
   const dictationIdRef = useRef('')
   const dictationBaseDraftRef = useRef('')
+  const removedBeforeSendRef = useRef<string[]>([])
   const dictationFinalTextRef = useRef('')
   const dictationInterimTextRef = useRef('')
   const dictationHadErrorRef = useRef(false)
@@ -1323,6 +1363,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   useEffect(() => subscribeComposerDraftAcknowledgements((chatId, createdAt, submitted) => {
     if (chatId !== session.id || createdAt !== session.createdAt.getTime()) return
+    // Images deleted before the send can no longer come back. Before the sent images leave the list: they may share a file.
+    takeRemovedComposerImages(session.id, removedBeforeSendRef.current).forEach((image) => dropStagedCopy(session.id, image))
     const next = withoutAcknowledgedComposerDraft(composerDraftRef.current, submitted)
     // Timers and pagehide read this same ref, so they cannot restore an acknowledged draft.
     composerDraftRef.current = next
@@ -1330,6 +1372,15 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setComposerAttachments((current) => current.filter((attachment) => !submitted.attachments.some((sent) =>
       attachmentsEquivalent([attachment], [sent]))))
   }), [session.id, session.createdAt])
+  // Undo ends with the last composer of the chat, so the images deleted from its text go too.
+  useEffect(() => {
+    const close = openChatComposer(session.id)
+    return () => {
+      if (!close()) return
+      const sending = submitInFlightRef.current
+      takeRemovedComposerImages(session.id).forEach((image) => { if (!sending || image.status === 'staging') dropStagedCopy(session.id, image) })
+    }
+  }, [session.id])
 
   useEffect(() => {
     mountedRef.current = true
@@ -1756,9 +1807,21 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   // Both staging paths share this prefix.
   const canStageAttachments = () => showComposerRef.current
 
+  /** Images go into the text at the caret. While it takes no edits (dictation, or a sent message being edited) they wait in the row. */
+  const writeImagesInDraft = (images: LocalAttachment[], pasted: boolean) => {
+    if (images.length === 0 || (composerInputRef.current && insertComposerImages(composerInputRef.current, images, pasted))) return
+    // Text already there that reads like one of their markers stays text.
+    const others = paneAttachments().filter((attachment) => isImageAttachment(attachment) && !images.some((image) => image.id === attachment.id))
+    const keepText = (text: string) => breakLookalikes(text, new Set(images.map((image) => image.name)), new Set(placedImages(text, others).map((place) => place.start))).text
+    setDraft(keepText)
+    // Dictation writes the draft anew from this text with every result.
+    dictationBaseDraftRef.current = keepText(dictationBaseDraftRef.current)
+  }
+
   /** The copy may outlive this view, so its result goes to the chat it was added to, wherever the user is now. */
-  const stageInto = async (stagingSessionId: string, pending: LocalAttachment[], items: () => Promise<ChatAttachmentInput[]>, fallback: string) => {
+  const stageInto = async (stagingSessionId: string, pending: LocalAttachment[], items: () => Promise<ChatAttachmentInput[]>, fallback: string, pasted = false) => {
     beginStagingAttachments(stagingSessionId, pending)
+    if (currentSessionIdRef.current === stagingSessionId) writeImagesInDraft(pending.filter(isImageAttachment), pasted)
     const chat = () => useAppStore.getState().sessions.find((candidate) => candidate.id === stagingSessionId)
     try {
       const staged = await stageChatAttachments(stagingSessionId, await items())
@@ -1773,7 +1836,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
   }
 
-  const stageFiles = async (files: File[], nativeEntries: NativeFileEntry[] = []) => {
+  const stageFiles = async (files: File[], nativeEntries: NativeFileEntry[] = [], pasted = false) => {
     if (!canStageAttachments()) return
     const stagingSessionId = session.id
     // A dropped File pairs with the native path of the same name and size; picked files arrive as paths only.
@@ -1790,7 +1853,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
     const pending = sources.map<LocalAttachment>((source) => ({
       id: `${Date.now()}-${Math.random().toString(16).slice(2)}-${source.name}`,
-      name: source.name,
+      // The text names an image, so its chip has the copy's name from the start.
+      name: source.image ? imageFileName(source.name) : source.name,
       type: source.image ? 'image' : 'file',
       size: source.size,
       path: source.path,
@@ -1803,7 +1867,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         if (source.path && source.size > MAX_PATH_ATTACHMENT_BYTES) throw new Error(`${source.name} is larger than the 4 GB limit.`)
         items.push({
           id: pending[index].id,
-          name: source.name,
+          name: pending[index].name,
           kind: source.image ? 'image' : 'file',
           mimeType: source.mimeType,
           size: source.size,
@@ -1812,7 +1876,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
         })
       }
       return items
-    }, 'Failed to stage attachments.')
+    }, 'Failed to stage attachments.', pasted)
   }
 
   const stageDirectoryPaths = async (paths: string[]) => {
@@ -1868,7 +1932,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const onComposerPaste = (event: ClipboardEvent<HTMLElement>) => {
     const files = Array.from(event.clipboardData?.files ?? [])
     if (files.length === 0) return
-    void stageFiles(files)
+    void stageFiles(files, [], true)
   }
 
   const createGoalAndSend = async (request: {
@@ -1889,6 +1953,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const ownsFeedback = () => mountedRef.current && currentSessionIdRef.current === submittedSessionId && goalMutationGenerationRef.current === generation &&
       useAppStore.getState().sessions.find((chat) => chat.id === submittedSessionId)?.createdAt.getTime() === submittedContext.birth
     submitInFlightRef.current = true
+    removedBeforeSendRef.current = removedComposerImageIds(session.id)
     goalMutationInFlightRef.current = true
     setSubmitting(true)
     setGoalSubmitting(true)
@@ -1928,7 +1993,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const providerManaged = featurePreference === 'provider' && Boolean(nativeGoalCommand)
     await createGoalAndSend({ objective, tokenBudget, executionOwner: providerManaged ? 'provider' : 'uam',
       prompt: providerManaged ? `${nativeGoalCommand} ${objective}` : objective,
-      attachments: finishedAttachments(composerAttachments),
+      attachments: attachmentsInTextOrder(prompt, finishedAttachments(composerAttachments)),
       sendFailure: 'Goal was created, but the first prompt failed to send.', steerNow: steerNow || undefined })
     return true
   }
@@ -1971,6 +2036,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
     compactRequestIdRef.current = requestId
     submitInFlightRef.current = true
+    removedBeforeSendRef.current = removedComposerImageIds(session.id)
     setSubmitting(true)
     setCompacting(true)
     setSlashNotice(null)
@@ -2040,7 +2106,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 	  await stopDictation({ steerOverride })
 	  return
 	}
-	const readyAttachments = finishedAttachments(composerAttachments)
+	const readyAttachments = attachmentsInTextOrder(prompt, finishedAttachments(composerAttachments))
 
     if (prompt === '/side' && !session.temporaryParentChatId) { setDraft(''); await navigateSide(); return }
     if ((prompt === '/side-return' || prompt === '/side-dismiss') && session.temporaryParentChatId) { setDraft(''); await navigateSide(prompt === '/side-return' ? 'return' : 'dismiss'); return }
@@ -2073,6 +2139,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const ownsFeedback = () => mountedRef.current && currentSessionIdRef.current === submittedSessionId &&
       useAppStore.getState().sessions.find((chat) => chat.id === submittedSessionId)?.createdAt.getTime() === submittedBirth
     submitInFlightRef.current = true
+    removedBeforeSendRef.current = removedComposerImageIds(session.id)
     setSubmitting(true)
     if (steerNow) setSteering(true)
     // Pressing Send again on the retained, unedited draft retries this submission; an edit or a new chat starts another.
@@ -2209,7 +2276,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
           if (sessionById(state.sessions, id) || state.activeSessionId !== session.id) { stop(); resolve() }
         })
       })
-      const typedMeanwhile = !dismiss && draftWasEmpty && useAppStore.getState().activeSessionId === session.id ? draftStore.get().text : ''
+      const typedMeanwhile = !dismiss && draftWasEmpty && useAppStore.getState().activeSessionId === session.id
+        ? withoutImages(draftStore.get().text, composerAttachmentsFor(session.id), () => true) : ''
       if (id && typedMeanwhile) {
         writeChatComposerDraft(id, { text: typedMeanwhile, attachments: [] })
         setDraft('')
@@ -2501,6 +2569,8 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
   const inlineEditingSkillIds = useMemo(() => new Set(editingMessageAttachments.filter((attachment) => attachment.type === 'markdown-store' &&
     retainedSkillFiles([attachment], markdownStoreEntries, editingOriginalText, '').length === 0).map((attachment) => attachment.id)),
   [editingMessageAttachments, markdownStoreEntries, editingOriginalText])
+  const editingImages = useMemo(() => editingMessageAttachments.filter(isImageAttachment).map((attachment) => ({ ...attachment, status: 'ready' as const })), [editingMessageAttachments])
+  const placedEditingImageIds = useMemo(() => new Set(placedImages(editingMessageText, editingImages).map((place) => place.id)), [editingMessageText, editingImages])
   const canSaveEdit = !staleUnsentEditor && branchingMessageIndex === null && canChangeProvider && (editingMessageText.trim().length > 0 || editingMessageAttachments.length > 0)
   const unsentActionsDisabled = session.importedReadOnly || !canManageUnsent || branchingMessageIndex !== null || editingMessageIndex !== null
   const unsentReceiptDeleteDisabled = session.importedReadOnly || !canDeleteUnsentReceipt || branchingMessageIndex !== null || editingMessageIndex !== null
@@ -2692,6 +2762,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     const message = useAppStore.getState().messages[session.id]?.[messageIndex - historyStartIndex]
     setEditingMessageSource({ kind: 'branch', hadMarkdownStoreAttachments: Boolean(message?.attachments?.some((attachment) => attachment.type === 'markdown-store')) })
     setEditingMessageAttachments([...(message?.attachments ?? [])])
+    setEditingOriginalAttachments([...(message?.attachments ?? [])])
     setMessageBranchError('')
     composerInputRef.current?.focus()
   }, [session.id, historyStartIndex])
@@ -2706,6 +2777,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     setEditingMessageText(content)
     setEditingOriginalText(content)
     setEditingMessageAttachments([...(message.attachments ?? [])])
+    setEditingOriginalAttachments([...(message.attachments ?? [])])
     setMessageBranchError('')
     composerInputRef.current?.focus()
   }, [historyStartIndex, messages, session.id])
@@ -3601,6 +3673,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     }
     claudePlanResolvingRef.current = submission
     submitInFlightRef.current = true
+    removedBeforeSendRef.current = removedComposerImageIds(session.id)
     setSubmitting(true)
     try {
       const modeOk = nextModeId === 'plan' ? true : await setSessionApprovalMode(submittedSessionId, 'default')
@@ -3940,8 +4013,24 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
 
   // The memoized input calls these through a ref, so stream renders keep its props equal and skip it.
   const composerInputHandlers: ComposerInputHandlers = {
-    onChange: (value, selection) => {
-      if (editingMessageIndex !== null) { setEditingMessageText(value); return }
+    onChange: (value, selection, images) => {
+      if (editingMessageIndex !== null) {
+        setEditingMessageText(value)
+        if (images) {
+          const kept = editingMessageAttachments.filter((attachment) => !placedEditingImageIds.has(attachment.id) || !isImageAttachment(attachment))
+          setEditingMessageAttachments(withImageOrder([...kept, ...editingOriginalAttachments.filter((attachment) => isImageAttachment(attachment) &&
+            images.includes(attachment.id) && !kept.some((candidate) => candidate.id === attachment.id && isImageAttachment(candidate)))], images))
+        }
+        return
+      }
+      if (images) {
+        const before = placedImages(draftStore.get().text, paneAttachments().filter(isImageAttachment)).map((place) => place.id)
+        textImageIdsRef.current = images
+        placeComposerImages(session.id, before, images)
+        textAttachmentsRef.current = paneAttachments()
+        // One image can replace another of its name without changing the text, which alone would start the save.
+        scheduleComposerDraftSave()
+      }
       setDraft(value, selection)
       // Plain typing only reaches ChatView when one of these is open.
       if (slashGroup) setSlashGroup('')
@@ -3955,6 +4044,16 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
     // Leaving the input closes the @ list for this word instead of leaving it drawn over the chips.
     onBlur: () => { if (activeMentionToken) setDismissedMention(`${activeMentionToken.start}:${activeMentionToken.query}`) },
     onPaste: (event) => { if (editingMessageIndex === null) onComposerPaste(event) },
+    hasImage: (id) => editingMessageIndex !== null ? editingOriginalAttachments.some((attachment) => attachment.id === id) : composerImageAvailable(session.id, id),
+    pasteImage: (id, elsewhere) => {
+      if (editingMessageIndex !== null) return !elsewhere && editingOriginalAttachments.some((attachment) => attachment.id === id) ? id : null
+      if (!elsewhere) return composerImageAvailable(session.id, id) ? id : null
+      const source = composerAttachmentsFor(session.id).find((attachment) => attachment.id === id && attachment.status === 'ready')
+      if (!source) return null
+      const copy = { ...source, id: `${Date.now()}-${Math.random().toString(16).slice(2)}-${source.name}` }
+      setComposerAttachments((current) => [...current, copy])
+      return copy.id
+    },
   }
   const composerInputHandlersRef = useRef(composerInputHandlers)
   composerInputHandlersRef.current = composerInputHandlers
@@ -4648,7 +4747,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
             {/* The composer body stays mounted under a question so its draft, refs and menus survive; it swaps back in on answer. */}
             <div className={!questionInComposer && questionWasInComposer.current ? 'uam-swap__in' : undefined} hidden={questionInComposer}>
             {editingMessageIndex === null && <ComposerReferenceChips key={`${session.id}:${session.createdAt.getTime()}`} references={composerReferences} />}
-            {editingMessageIndex === null && (markdownStoreAttachments.length > 0 || composerAttachments.length > 0) && (
+            {editingMessageIndex === null && (markdownStoreAttachments.length > 0 || rowAttachments.length > 0) && (
               <div className="flex flex-wrap gap-2 px-3 pt-3">
                 {/* Only a skill the library list has not loaded yet waits here; the rest are inline tokens in the draft. */}
                 {markdownStoreAttachments.map((entry) => (
@@ -4661,7 +4760,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                     removeLabel={`Remove ${entry.title || 'skill'} attachment`}
                   />
                 ))}
-                {composerAttachments.map((attachment) => (
+                {rowAttachments.map((attachment) => (
                   <ContextChip
                     key={attachment.id}
                     kind={attachmentChipKind(attachment)}
@@ -4671,10 +4770,7 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
                     meta={attachment.status === 'staging' ? (attachment.progress === undefined ? 'copying' : `copying ${attachment.progress}%`) : undefined}
                     error={attachment.status === 'failed'}
                     onRemove={() => {
-                      // A copy still running stops between chunks and removes what it wrote.
-                      if (attachment.status === 'staging' && isCefContext()) void sendToCEF({ action: 'cancelChatAttachmentStaging', payload: { attachmentId: attachment.id } }).catch(() => undefined)
-                      // A finished copy that was never sent is deleted with its chip; the native side keeps anything a message or queue holds.
-                      if (attachment.status === 'ready' && attachment.type !== 'directory' && attachment.path && !submitInFlightRef.current && isCefContext()) void sendToCEF({ action: 'discardStagedChatAttachment', payload: { chatId: session.id, path: attachment.path } }, false).catch(() => undefined)
+                      if (attachment.status === 'staging' || !submitInFlightRef.current) dropStagedCopy(session.id, attachment)
                       setComposerAttachments((current) => current.filter((item) => item.id !== attachment.id))
                     }}
                     removeLabel={`Remove ${attachment.name} attachment`}
@@ -4795,11 +4891,12 @@ export const ChatView = memo(function ChatView({ session, accentColor, navigatio
               ariaControls={controlledSlashMenuIds}
               ariaActiveDescendant={activeSlashOptionId}
               skillEntries={editingMessageIndex !== null ? editingSkillEntries : markdownStoreEntries}
+              images={editingMessageIndex !== null ? editingImages : composerImages}
             />
             </div>
             {editingMessageIndex !== null && (
               <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-2">
-                {editingMessageAttachments.filter((attachment) => !inlineEditingSkillIds.has(attachment.id)).map((attachment) => (
+                {editingMessageAttachments.filter((attachment) => isImageAttachment(attachment) ? !placedEditingImageIds.has(attachment.id) : !inlineEditingSkillIds.has(attachment.id)).map((attachment) => (
                   <div key={`${attachment.type === 'markdown-store' ? 'skill' : 'native'}:${attachment.id}`} className="inline-flex items-center gap-1">
                     <AttachmentList attachments={[attachment]} chatId={session.id} nativeMessageIndex={messages[editingMessageIndex - historyStartIndex]?.nativeMessageIndex} />
                     <IconButton icon={<X size={14} />} label={`Remove ${attachment.name} from edited message`} disabled={branchingMessageIndex !== null} onClick={() => removeEditingAttachment(attachment.id, attachment.type === 'markdown-store')} />

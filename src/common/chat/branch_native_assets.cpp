@@ -120,12 +120,14 @@ namespace uam
 		{
 			const auto& attachments = source.messages[static_cast<std::size_t>(row)].attachments;
 			std::size_t branch_part = 0;
+			const bool reordered = row == message_index && retained_attachment_ids.has_value();
 			for (std::size_t part = 0; part < attachments.size(); ++part)
 			{
 				const auto& attachment = attachments[part];
 				if (row == message_index && !Retained(retained_attachment_ids, attachment))
 					continue;
-				const auto target_part = branch_part++;
+				// The branch keeps its retained attachments in the order the edit names them.
+				const auto target_part = reordered ? static_cast<std::size_t>(std::ranges::find(*retained_attachment_ids, attachment.id) - retained_attachment_ids->begin()) : branch_part++;
 				if (attachment.source != AttachmentSource::OwnedNativeAsset)
 					continue;
 				if (cancel.stop_requested() || !attachment_sources::IsPersistable(attachment, source.id) || result->m_parts.size() >= native_assets::kMaxAssetCount)

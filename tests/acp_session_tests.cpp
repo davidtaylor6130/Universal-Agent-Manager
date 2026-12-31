@@ -25734,7 +25734,11 @@ namespace
 			const auto digest = LocalUnsentEditDigest(before);
 			Message expected = before.messages[1];
 			expected.content = text;
-			if (native) std::erase_if(expected.attachments, [&](const auto& item) { return std::ranges::find(*native, item.id) == native->end(); });
+			if (native)
+			{
+				expected.attachments.clear();
+				for (const auto& id : *native) expected.attachments.push_back(*std::ranges::find(before.messages[1].attachments, id, &MessageAttachment::id));
+			}
 			if (skills)
 			{
 				expected.markdown_store_files.clear(); expected.markdown_store_prompt_blocks.clear();
@@ -25799,6 +25803,14 @@ UAM_TEST(AcpLocalUnsentEditRetainsCapturedPolicyResourcesAndReloadIdentity)
 	const std::vector<std::string> native{row.attachments[0].id}, skills{row.markdown_store_files[0]};
 	fixture.Accept("Edited local authored input, retaining original snapshots.", native, skills);
 	UAM_ASSERT_EQ(fixture.Chat().messages[1].markdown_store_prompt_blocks, (std::vector<std::string>{"ORIGINAL_KEEP_SKILL_SNAPSHOT"}));
+}
+
+UAM_TEST(AcpLocalUnsentEditKeepsTheOrderItNamesAttachmentsIn)
+{
+	LocalUnsentEditFixture fixture;
+	const auto attachments = fixture.Chat().messages[1].attachments;
+	fixture.Accept("The second image now comes first in the sentence.", std::vector<std::string>{attachments[1].id, attachments[0].id});
+	UAM_ASSERT_EQ(fixture.Chat().messages[1].attachments, (std::vector<MessageAttachment>{attachments[1], attachments[0]}));
 }
 
 UAM_TEST(AcpLocalUnsentEditRejectsStaleFullDigestBeforeMutation)

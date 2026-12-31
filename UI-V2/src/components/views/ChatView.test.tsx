@@ -13,11 +13,11 @@ import type { Message } from '../../types/message'
 import { acpBindingFromCppChat, reconcileCppMessages } from '../../store/cpp/reconcile'
 import type { AcpBinding, AcpToolCall, AcpTurnEvent, CppChat } from '../../store/cpp/types'
 import { sanitizeCppAcpSession, sanitizeCppSettings } from '../../store/cpp/sanitizers'
-import { readChatComposerDraft, removeComposerDrafts, writeChatComposerDraft } from '../../utils/composerDraftStorage'
+import { readChatComposerDraft, removeComposerDrafts, updateComposerAttachments, writeChatComposerDraft } from '../../utils/composerDraftStorage'
 import { resetOutgoingPresentation } from '../../utils/outgoingMessagePresentation'
 import { ManagedSubagentConversation } from '../chat/ManagedSubagentConversation'
 import { NativeConversation } from '../chat/SubagentPaneContent'
-import { composerInput, inputValue, inputDisabled, inputSelection, setInputSelection, setInputValue } from '../../test/composerInput'
+import { composerInput, copyWithChips, inputValue, inputDisabled, inputSelection, paste, pressKey, setInputSelection, setInputValue, typeText } from '../../test/composerInput'
 
 const realSendAcpPrompt = useAppStore.getState().sendAcpPrompt
 
@@ -3439,7 +3439,7 @@ describe('ChatView', () => {
       await act(async () => finishSend(accepted))
       expect(host.textContent).toContain('new.png')
       expect(host.textContent?.includes('sent.png')).toBe(!accepted)
-      expect(inputValue(textarea)).toBe('New unsent draft')
+      expect(inputValue(textarea)).toBe('New unsent draft [Image: new.png] ')
 
     } finally {
       act(() => root.unmount())
@@ -4393,7 +4393,7 @@ describe('ChatView', () => {
       })
       expect(reportedText()).toContain('New image could not be staged.')
       expect(host.textContent).toContain('Provider rejected the old image.')
-      expect(inputValue(composerInput(host))).toBe('Keep my text')
+      expect(inputValue(composerInput(host))).toBe('Keep my text [Image: new.png] ')
       expect(host.textContent).toContain('old.png')
       expect(host.textContent).toContain('new.png')
     } finally { act(() => root.unmount()); host.remove() }
@@ -11273,6 +11273,7 @@ describe('ChatView', () => {
       root.render(<ChatView session={useAppStore.getState().sessions[0]} />)
     })
 
+    if (prompt) await act(async () => setInputValue(composerInput(host), prompt))
     const input = host.querySelector('input[type="file"]') as HTMLInputElement
     const file = new File(['data'], 'diagram.png', { type: 'image/png' })
     Object.defineProperty(file, 'path', { value: '/tmp/diagram.png', configurable: true })
@@ -11286,18 +11287,12 @@ describe('ChatView', () => {
     ])
     expect(host.textContent).toContain('diagram.png')
 
-    const textarea = composerInput(host)
-    await act(async () => {
-            setInputValue(textarea, prompt)
-      textarea.dispatchEvent(new Event('input', { bubbles: true }))
-    })
-
     const form = host.querySelector('form') as HTMLFormElement
     await act(async () => {
       form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
     })
 
-    expect(sendAcpPrompt).toHaveBeenCalledWith('chat-1', prompt, [stagedAttachment], undefined, expect.any(Function))
+    expect(sendAcpPrompt).toHaveBeenCalledWith('chat-1', `${prompt} [Image: diagram.png]`.trim(), [stagedAttachment], undefined, expect.any(Function))
 
     act(() => {
       root.unmount()
@@ -11386,7 +11381,7 @@ describe('ChatView', () => {
     Object.defineProperty(input, 'files', { value: [file], configurable: true })
     await act(async () => input.dispatchEvent(new Event('change', { bubbles: true })))
     const attachmentId = stageChatAttachments.mock.calls[0][1][0].id
-    act(() => (host.querySelector('button[aria-label="Remove removed.png attachment"]') as HTMLButtonElement).click())
+    act(() => setInputValue(composerInput(host), ''))
     await act(async () => root.render(<ChatView key={second.id} session={second} />))
     await act(async () => finishStaging?.([{ id: attachmentId, name: 'removed.png', type: 'image', size: 4, path: '/tmp/removed.png' }]))
     expect(readChatComposerDraft(first.id).attachments).toEqual([])
@@ -11522,6 +11517,450 @@ describe('ChatView', () => {
       expect([first, second, third].map((pane) => Boolean(pane.host.querySelector('button[aria-label="Remove saved.png attachment"]')))).toEqual([false, false, false])
       expect(readChatComposerDraft('chat-1').attachments.map((item) => item.name)).toEqual(['second.png'])
     } finally { third?.leave(); second.leave(); first.leave(); removeComposerDrafts(['chat-1']); vi.useRealTimers() }
+  })
+
+  describe('images written in the text', () => {
+    type Staged = { id: string; name: string; type: string; size: number; path: string }
+    const localFile = (name: string, type: string) => Object.defineProperty(new File(['data'], name, { type }), 'path', { value: `/tmp/${name}` })
+    const imageFile = (name: string) => localFile(name, 'image/png')
+    const image = (id: string, name: string): Staged => ({ id, name, type: 'image', size: 4, path: `/staged/${id}.png` })
+    const draftImage = (id: string, name: string) => ({ ...image(id, name), status: 'ready' as const })
+    const native = vi.fn()
+    let sendAcpPrompt: ReturnType<typeof vi.fn>
+    let staging: Array<{ items: Array<{ id: string; name: string; kind: string }>; finish: (items?: Staged[]) => Promise<void>; fail: (message: string) => Promise<void> }>
+    let previous: ReturnType<typeof useAppStore.getState>
+    let previousQuery: typeof window.cefQuery
+    beforeEach(() => {
+      previous = useAppStore.getState()
+      previousQuery = window.cefQuery
+      native.mockClear()
+      window.cefQuery = ({ request, onSuccess }) => { native(JSON.parse(request)); onSuccess(JSON.stringify({ ok: true, data: {} })) }
+      staging = []
+      sendAcpPrompt = vi.fn(() => Promise.resolve(true))
+      useAppStore.setState({ sendAcpPrompt, stageChatAttachments: vi.fn((_chatId, items) => new Promise((resolve, reject) => {
+        staging.push({ items, finish: (staged) => act(async () => resolve(staged ?? items.map((item) => ({ id: item.id, name: item.name, type: item.kind, size: 4, path: `/staged/${item.id}` })))),
+          fail: (message) => act(async () => reject(new Error(message))) })
+      })) as typeof previous.stageChatAttachments })
+      readyBinding()
+      removeComposerDrafts(['chat-1'])
+    })
+    afterEach(() => { removeComposerDrafts(['chat-1']); useAppStore.setState(previous, true); window.cefQuery = previousQuery })
+
+    const nativeCalls = (action: string) => native.mock.calls.map(([request]) => request).filter((request) => request.action === action).map((request) => request.payload)
+    const chips = (host: HTMLElement) => Array.from(composerInput(host).querySelectorAll<HTMLElement>('[data-image]'))
+    const chipIds = (host: HTMLElement) => chips(host).map((chip) => chip.dataset.image)
+    const rowNames = (host: HTMLElement) => Array.from(host.querySelectorAll('.uam-composer-surface .uam-context-chip__name'), (chip) => chip.textContent)
+    const caretAt = (host: HTMLElement, offset: number, end = offset) => { composerInput(host).focus(); act(() => setInputSelection(composerInput(host), offset, end)) }
+    const pasteFiles = (host: HTMLElement, ...names: string[]) => act(async () => { paste(composerInput(host), '', { files: names.map(imageFile) }) })
+    const pressSend = (host: HTMLElement) => act(async () => { sendButton(host).click() })
+    const sentCall = (index = 0) => { const call = sendAcpPrompt.mock.calls[index]; return { text: call[1], ids: call[2].map((attachment: Staged) => attachment.id), names: call[2].map((attachment: Staged) => attachment.name) } }
+
+    it('puts each image where the caret is and sends the images in the order the text names them', async () => {
+      const chat = await openChat()
+      try {
+        setDraftText(chat.host, 'Move the button in to match the layout in.')
+        caretAt(chat.host, 'Move the button in to match the layout in'.length)
+        await pasteFiles(chat.host, 'after.png')
+        caretAt(chat.host, 'Move the button in'.length)
+        await pasteFiles(chat.host, 'before.png')
+        const text = 'Move the button in [Image: before.png] to match the layout in [Image: after.png].'
+        expect(inputValue(composerInput(chat.host))).toBe(text)
+        expect(chips(chat.host).map((chip) => chip.querySelector('.uam-composer-chip__name')!.textContent)).toEqual(['before.png', 'after.png'])
+        expect(rowNames(chat.host)).toEqual([])
+        expect(sendButton(chat.host).disabled).toBe(true)
+        await staging[1].finish()
+        await staging[0].finish()
+        await pressSend(chat.host)
+        expect(sentCall()).toEqual({ text, names: ['before.png', 'after.png'], ids: [staging[1].items[0].id, staging[0].items[0].id] })
+        expect(inputValue(composerInput(chat.host))).toBe('')
+      } finally { chat.leave() }
+    })
+
+    it('keeps images that share a name apart when one is removed, and drops only its own copy', async () => {
+      const chat = await openChat()
+      try {
+        await pasteFiles(chat.host, 'image.png')
+        act(() => typeText(composerInput(chat.host), 'then '))
+        await pasteFiles(chat.host, 'image.png')
+        const [first, second] = staging.map((copy) => copy.items[0].id)
+        await staging[0].finish(); await staging[1].finish()
+        expect(chipIds(chat.host)).toEqual([first, second])
+        caretAt(chat.host, '[Image: image.png]'.length)
+        act(() => { pressKey(composerInput(chat.host), 'Backspace') })
+        expect(inputValue(composerInput(chat.host))).toBe(' then [Image: image.png] ')
+        expect(chipIds(chat.host)).toEqual([second])
+        await pressSend(chat.host)
+        expect(sentCall()).toEqual({ text: 'then [Image: image.png]', names: ['image.png'], ids: [second] })
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([{ chatId: 'chat-1', path: `/staged/${first}` }])
+      } finally { chat.leave() }
+    })
+
+    it('brings a deleted image back on undo and takes it away again on redo, never a marker alone', async () => {
+      const chat = await openChat()
+      const input = () => composerInput(chat.host)
+      try {
+        setDraftText(chat.host, 'See ')
+        await pasteFiles(chat.host, 'plan.png')
+        const id = staging[0].items[0].id
+        act(() => { setInputSelection(input(), 4, 4); pressKey(input(), 'Delete') })
+        expect([inputValue(input()), chipIds(chat.host)]).toEqual(['See  ', []])
+        // The copy goes on meanwhile, so undo has a finished image to bring back.
+        await staging[0].finish()
+        act(() => { pressKey(input(), 'z', { ctrlKey: true }) })
+        expect([inputValue(input()), chipIds(chat.host), chips(chat.host)[0].dataset.status]).toEqual(['See [Image: plan.png] ', [id], 'ready'])
+        act(() => { pressKey(input(), 'z', { ctrlKey: true, shiftKey: true }) })
+        expect([inputValue(input()), chipIds(chat.host)]).toEqual(['See  ', []])
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([])
+      } finally { chat.leave() }
+      // Leaving the chat ends the undo history, so the copy goes.
+      expect(nativeCalls('discardStagedChatAttachment')).toHaveLength(1)
+      expect(readChatComposerDraft('chat-1')).toMatchObject({ text: 'See  ', attachments: [] })
+    })
+
+    it('stops a copy still running when its chip was removed and the chat is left', async () => {
+      const chat = await openChat()
+      await pasteFiles(chat.host, 'plan.png')
+      setDraftText(chat.host, 'no image')
+      chat.leave()
+      expect(nativeCalls('cancelChatAttachmentStaging')).toEqual([{ attachmentId: staging[0].items[0].id }])
+    })
+
+    it('moves an image with cut and paste, and pastes a copied one as another image', async () => {
+      const chat = await openChat()
+      const input = () => composerInput(chat.host)
+      try {
+        setDraftText(chat.host, 'A B ')
+        await pasteFiles(chat.host, 'plan.png')
+        await staging[0].finish()
+        const id = staging[0].items[0].id
+        const marker = '[Image: plan.png]'
+        caretAt(chat.host, 4, 4 + marker.length)
+        let clipboard!: ReturnType<typeof copyWithChips>
+        act(() => { clipboard = copyWithChips(input(), 'cut') })
+        expect([clipboard.text, inputValue(input()), chipIds(chat.host)]).toEqual([marker, 'A B  ', []])
+        caretAt(chat.host, 0)
+        act(() => { paste(input(), clipboard.text, { data: clipboard.data }) })
+        expect([inputValue(input()), chipIds(chat.host)]).toEqual([`${marker}A B  `, [id]])
+        act(() => { paste(input(), clipboard.text, { data: clipboard.data }) })
+        const copies = chipIds(chat.host)
+        expect(copies).toHaveLength(2)
+        expect(new Set(copies).size).toBe(2)
+        // The two share one file, which stays while either is there.
+        act(() => { setInputSelection(input(), 0, marker.length); pressKey(input(), 'Backspace') })
+        await pressSend(chat.host)
+        expect(sentCall().ids).toEqual([copies[1]])
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([])
+      } finally { chat.leave() }
+    })
+
+    it('never turns typed, pasted or quoted text that reads like a marker into an image', async () => {
+      const chat = await openChat()
+      const input = () => composerInput(chat.host)
+      try {
+        setDraftText(chat.host, 'the text [Image: plan.png] is typed ')
+        expect(inputValue(input())).toBe('the text [Image: plan.png] is typed ')
+        await pasteFiles(chat.host, 'plan.png')
+        const id = staging[0].items[0].id
+        expect(chipIds(chat.host)).toEqual([id])
+        expect(inputValue(input())).toBe('the text [\u200bImage: plan.png] is typed [Image: plan.png] ')
+        act(() => typeText(input(), '[Image: plan.png]'))
+        act(() => { paste(input(), ' [Image: plan.png]') })
+        expect(chipIds(chat.host)).toEqual([id])
+        expect(inputValue(input()).match(/\[Image: plan\.png\]/g)).toHaveLength(1)
+      } finally { chat.leave() }
+    })
+
+    it('shows the copy progress and a failure on the chip, keeps Send blocked, and opens a finished image on click', async () => {
+      const chat = await openChat()
+      try {
+        setDraftText(chat.host, 'Look at')
+        await pasteFiles(chat.host, 'a.png')
+        await pasteFiles(chat.host, 'b.png')
+        const [a, b] = staging.map((copy) => copy.items[0].id)
+        act(() => { window.dispatchEvent(new CustomEvent('uam-attachment-progress', { detail: { chatId: 'chat-1', attachmentId: a, copiedBytes: 40, totalBytes: 100 } })) })
+        expect(chips(chat.host)[0].dataset.status).toBe('staging')
+        expect(chips(chat.host)[0].style.getPropertyValue('--copied')).toBe('40%')
+        expect(chips(chat.host)[0].textContent).toBe('a.png, image, copying 40%')
+        await staging[1].fail('The disk is full.')
+        expect(chips(chat.host)[1].dataset.status).toBe('failed')
+        expect(chips(chat.host)[1].dataset.detail).toContain('The disk is full.')
+        await staging[0].finish()
+        expect(sendButton(chat.host).disabled).toBe(true)
+        act(() => chips(chat.host)[1].click())
+        expect(document.querySelector('[role="dialog"]')).toBeNull()
+        const before = document.body.textContent
+        act(() => chips(chat.host)[0].click())
+        expect(document.body.textContent).not.toBe(before)
+        act(() => { pressKey(composerInput(chat.host), 'a', { ctrlKey: true }) })
+        const from = inputValue(composerInput(chat.host)).indexOf('[Image: b.png]')
+        act(() => { setInputSelection(composerInput(chat.host), from, from + '[Image: b.png]'.length); pressKey(composerInput(chat.host), 'Backspace') })
+        expect(chipIds(chat.host)).toEqual([a])
+        expect(chipIds(chat.host)).not.toContain(b)
+        expect(sendButton(chat.host).disabled).toBe(false)
+      } finally { chat.leave() }
+    })
+
+    it('restores a saved draft with every image in its place, and drops the marker of a copy that never finished', async () => {
+      vi.useFakeTimers()
+      let chat = await openChat()
+      try {
+        setDraftText(chat.host, 'First ')
+        await pasteFiles(chat.host, 'image.png')
+        act(() => typeText(composerInput(chat.host), 'lost '))
+        await pasteFiles(chat.host, 'lost.png')
+        act(() => typeText(composerInput(chat.host), 'last '))
+        await pasteFiles(chat.host, 'image.png')
+        await staging[2].finish()
+        await staging[0].finish()
+        act(() => { vi.advanceTimersByTime(300) })
+        const order = chipIds(chat.host)
+        chat.leave()
+        // Another chat was opened meanwhile: the copy still runs, so its chip is still there.
+        chat = await openChat()
+        expect(chipIds(chat.host)).toEqual(order)
+        chat.leave()
+        // The app was closed: only what was saved is left.
+        const saved = localStorage.getItem('uam-chat-composer-draft-v1:chat-1')!
+        removeComposerDrafts(['chat-1'])
+        localStorage.setItem('uam-chat-composer-draft-v1:chat-1', saved)
+        chat = await openChat()
+        expect(inputValue(composerInput(chat.host))).toBe('First [Image: image.png] lost last [Image: image.png] ')
+        expect(chipIds(chat.host)).toEqual([order[0], order[2]])
+      } finally { chat.leave(); vi.useRealTimers() }
+    })
+
+    it('shows an older draft with its image in the row, and sends it as before', async () => {
+      writeChatComposerDraft('chat-1', { text: 'Use this', attachments: [image('old', 'old.png')] })
+      const chat = await openChat()
+      try {
+        expect([rowNames(chat.host), chipIds(chat.host)]).toEqual([['old.png'], []])
+        await pressSend(chat.host)
+        expect(sentCall()).toMatchObject({ text: 'Use this', ids: ['old'] })
+      } finally { chat.leave() }
+    })
+
+    it('keeps files and folders in the row and sends an image without text', async () => {
+      const chat = await openChat()
+      try {
+        await act(async () => { paste(composerInput(chat.host), '', { files: [localFile('notes.txt', 'text/plain'), imageFile('Screen shot 1.png')] }) })
+        expect(rowNames(chat.host)).toEqual(['notes.txt'])
+        expect(inputValue(composerInput(chat.host))).toBe('[Image: Screen-shot-1.png] ')
+        await staging[0].finish()
+        act(() => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Remove notes.txt attachment"]')!.click())
+        await pressSend(chat.host)
+        expect(sentCall()).toMatchObject({ text: '[Image: Screen-shot-1.png]', names: ['Screen-shot-1.png'] })
+      } finally { chat.leave() }
+    })
+
+    it('takes the marker out of every pane when another pane removes its image', async () => {
+      updateComposerAttachments('chat-1', () => [draftImage('one', 'image.png'), draftImage('two', 'image.png')])
+      writeChatComposerDraft('chat-1', { text: 'A [Image: image.png] B [Image: image.png] C', attachments: [image('one', 'image.png'), image('two', 'image.png')] })
+      const first = await openChat()
+      const second = await openChat()
+      try {
+        act(() => { setInputSelection(composerInput(first.host), 2, 20); pressKey(composerInput(first.host), 'Backspace') })
+        expect([first, second].map((pane) => chipIds(pane.host))).toEqual([['two'], ['two']])
+        expect(inputValue(composerInput(second.host))).toBe('A B [Image: image.png] C')
+        expect(readChatComposerDraft('chat-1').attachments.map((item) => item.id)).toEqual(['two'])
+      } finally { second.leave(); first.leave() }
+    })
+
+    it('keeps same-named images added in two panes with their own text', async () => {
+      const first = await openChat()
+      const second = await openChat()
+      try {
+        setDraftText(first.host, 'first ')
+        await pasteFiles(first.host, 'image.png')
+        setDraftText(second.host, 'second ')
+        await pasteFiles(second.host, 'image.png')
+        const [one, two] = staging.map((copy) => copy.items[0].id)
+        await staging[1].finish(); await staging[0].finish()
+        expect([first, second].map((pane) => chipIds(pane.host))).toEqual([[one], [two]])
+        await pressSend(first.host)
+        expect(sentCall().text).toBe('first [Image: image.png]')
+        expect(sentCall().ids[0]).toBe(one)
+      } finally { second.leave(); first.leave() }
+    })
+
+    it('does not save an older text from the other pane when a chip is deleted', async () => {
+      vi.useFakeTimers()
+      writeChatComposerDraft('chat-1', { text: 'A [Image: image.png] B', attachments: [image('one', 'image.png')] })
+      const first = await openChat()
+      const second = await openChat()
+      try {
+        caretAt(first.host, 'A [Image: image.png] B'.length)
+        act(() => typeText(composerInput(first.host), ' and a long paragraph'))
+        act(() => { vi.advanceTimersByTime(300) })
+        act(() => { setInputSelection(composerInput(first.host), 2, 20); pressKey(composerInput(first.host), 'Backspace') })
+        act(() => { vi.advanceTimersByTime(300) })
+        expect(chipIds(second.host)).toEqual([])
+        expect(readChatComposerDraft('chat-1').text).toMatch(/^A +B and a long paragraph$/)
+      } finally { second.leave(); first.leave(); vi.useRealTimers() }
+    })
+
+    it('keeps a deleted image for undo until the last pane of the chat closes', async () => {
+      writeChatComposerDraft('chat-1', { text: 'A [Image: image.png] B', attachments: [image('one', 'image.png')] })
+      const first = await openChat()
+      const second = await openChat()
+      try {
+        act(() => { setInputSelection(composerInput(first.host), 2, 20); pressKey(composerInput(first.host), 'Backspace') })
+        second.leave()
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([])
+        act(() => { pressKey(composerInput(first.host), 'z', { ctrlKey: true }) })
+        expect(chipIds(first.host)).toEqual(['one'])
+      } finally { first.leave() }
+    })
+
+    it('keeps a file that a copied image still uses when the other one is removed from the row', async () => {
+      const shared = { ...image('one', 'image.png'), path: '/staged/shared.png' }
+      writeChatComposerDraft('chat-1', { text: '', attachments: [shared, { ...shared, id: 'two' }] })
+      const chat = await openChat()
+      const remove = () => act(() => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Remove image.png attachment"]')!.click())
+      try {
+        remove()
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([])
+        remove()
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([{ chatId: 'chat-1', path: '/staged/shared.png' }])
+      } finally { chat.leave() }
+    })
+
+    it('can still paste an image that was cut while an earlier message was being sent', async () => {
+      let accept!: (sent: boolean) => void
+      sendAcpPrompt.mockImplementationOnce(() => new Promise((resolve) => { accept = resolve }))
+      writeChatComposerDraft('chat-1', { text: 'first', attachments: [] })
+      const chat = await openChat()
+      const input = () => composerInput(chat.host)
+      try {
+        await pressSend(chat.host)
+        setDraftText(chat.host, 'second ')
+        await pasteFiles(chat.host, 'image.png')
+        await staging[0].finish()
+        let clipboard!: ReturnType<typeof copyWithChips>
+        act(() => { setInputSelection(input(), 7, 25); clipboard = copyWithChips(input(), 'cut') })
+        await act(async () => accept(true))
+        act(() => { setInputSelection(input(), 0, 0); paste(input(), clipboard.text, { data: clipboard.data }) })
+        expect(chipIds(chat.host)).toEqual([staging[0].items[0].id])
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([])
+      } finally { chat.leave() }
+    })
+
+    it('keeps typed text that reads like a marker as text while dictation rewrites the draft', async () => {
+      const chat = await openChat()
+      try {
+        setDraftText(chat.host, 'typed [Image: plan.png] text')
+        await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Start dictation"]')!.click())
+        const { dictationId } = nativeCalls('startDictation')[0]
+        await pasteFiles(chat.host, 'plan.png')
+        act(() => { window.dispatchEvent(new CustomEvent('uam-dictation', { detail: { type: 'dictation', dictationId, event: 'interim', text: 'spoken' } })) })
+        expect([rowNames(chat.host), chipIds(chat.host)]).toEqual([['plan.png'], []])
+        expect(inputValue(composerInput(chat.host))).toBe('typed [\u200bImage: plan.png] text spoken')
+        await act(async () => { window.dispatchEvent(new CustomEvent('uam-dictation', { detail: { type: 'dictation', dictationId, event: 'end' } })) })
+      } finally { chat.leave() }
+    })
+
+    it('steers and starts a goal with the images in text order', async () => {
+      const setGoal = vi.fn(async () => ({ ok: true }))
+      useAppStore.setState({ setGoal: setGoal as unknown as typeof previous.setGoal })
+      const attachments = [image('b', 'b.png'), image('a', 'a.png')]
+      writeChatComposerDraft('chat-1', { text: '/goal match [Image: a.png] to [Image: b.png]', attachments })
+      const chat = await openChat()
+      try {
+        await pressSend(chat.host)
+        expect(setGoal.mock.calls[0]).toEqual(expect.arrayContaining(['match [Image: a.png] to [Image: b.png]']))
+        expect(sentCall()).toMatchObject({ text: 'match [Image: a.png] to [Image: b.png]', ids: ['a', 'b'] })
+      } finally { chat.leave() }
+    })
+
+    it('keeps the images in place after a refused send, so sending again repeats the same message', async () => {
+      const text = 'Match [Image: image.png] to [Image: image.png]'
+      writeChatComposerDraft('chat-1', { text, attachments: [image('one', 'image.png'), image('two', 'image.png')] })
+      sendAcpPrompt.mockResolvedValueOnce(false)
+      const chat = await openChat()
+      try {
+        await pressSend(chat.host)
+        expect([inputValue(composerInput(chat.host)), chipIds(chat.host)]).toEqual([text, ['one', 'two']])
+        await pressSend(chat.host)
+        expect(sentCall(1)).toEqual(sentCall(0))
+        expect(sentCall(1)).toMatchObject({ text, ids: ['one', 'two'] })
+        expect(nativeCalls('discardStagedChatAttachment')).toEqual([])
+      } finally { chat.leave() }
+    })
+
+    it('shows an unsent message with its images in place and retries that saved message as it is', async () => {
+      const retryFailedMessage = vi.fn(async () => ({ ok: true }))
+      const message = { ...previous.messages['chat-1'][0], content: 'Match [Image: image.png] to [Image: image.png]', attachments: [image('one', 'image.png'), image('two', 'image.png')],
+        acpPromptNotSent: true, interrupted: true }
+      useAppStore.setState((state) => ({ retryFailedMessage: retryFailedMessage as never, messages: { ...state.messages, 'chat-1': [message] },
+        acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], unsentMessageIndices: [0], editableUnsentMessageIndices: [0], recoverableUnsentMessageIndices: [0] } } }))
+      const chat = await openChat()
+      try {
+        expect(Array.from(chat.host.querySelectorAll('.uam-context-chip.is-inline'), (chip) => chip.getAttribute('data-detail'))).toEqual(['/staged/one.png', '/staged/two.png'])
+        await act(async () => chat.host.querySelector<HTMLButtonElement>('button[aria-label="Retry message"]')!.click())
+        expect(retryFailedMessage).toHaveBeenCalledExactlyOnceWith('chat-1', 0)
+      } finally { chat.leave() }
+    })
+
+    it('keeps the images in text order through the Claude Plan question', async () => {
+      useAppStore.setState((state) => ({ sessions: state.sessions.map((session) => ({ ...session, providerId: 'claude-cli', approvalMode: 'plan' })),
+        setSessionApprovalMode: vi.fn(async () => true) as never, setSessionCommandSafetyTier: vi.fn(async () => ({ ok: true })) as never,
+        acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], providerId: 'claude-cli', protocolKind: 'claude-code-stream-json', currentModeId: 'plan',
+          availableModes: ['default', 'acceptEdits', 'plan'].map((id) => ({ id, name: id, description: '' })) } } }))
+      writeChatComposerDraft('chat-1', { text: 'Match [Image: a.png] to [Image: b.png]', attachments: [image('b', 'b.png'), image('a', 'a.png')] })
+      const chat = await openChat()
+      try {
+        await pressSend(chat.host)
+        expect(sendAcpPrompt).not.toHaveBeenCalled()
+        await act(async () => Array.from(document.body.querySelectorAll('button')).find((button) => button.textContent === 'Accept edits and proceed')!.click())
+        expect(sentCall()).toMatchObject({ text: 'Match [Image: a.png] to [Image: b.png]', ids: ['a', 'b'] })
+      } finally { chat.leave() }
+    })
+
+    it('opens the image beside the caret with Alt+Enter, without sending', async () => {
+      writeChatComposerDraft('chat-1', { text: 'See [Image: a.png] ', attachments: [image('a', 'a.png')] })
+      const chat = await openChat()
+      try {
+        caretAt(chat.host, 4)
+        const before = document.body.textContent
+        await act(async () => { pressKey(composerInput(chat.host), 'Enter', { altKey: true }) })
+        expect(document.body.textContent).not.toBe(before)
+        expect(sendAcpPrompt).not.toHaveBeenCalled()
+      } finally { chat.leave() }
+    })
+
+    it.each(['delivered', 'unsent'] as const)('edits a %s message with its images in place: a removed chip leaves, undo restores it, a moved one changes the order', async (kind) => {
+      const branchFromMessage = vi.fn(async () => null)
+      const editUnsentMessage = vi.fn(async () => ({ ok: false }))
+      const content = 'Match [Image: image.png] to [Image: image.png]'
+      const message = { ...previous.messages['chat-1'][0], content, attachments: [image('one', 'image.png'), image('two', 'image.png')],
+        ...(kind === 'unsent' ? { acpPromptNotSent: true, interrupted: true } : {}) }
+      useAppStore.setState((state) => ({ branchFromMessage: branchFromMessage as never, editUnsentMessage: editUnsentMessage as never, messages: { ...state.messages, 'chat-1': [message] },
+        acpBindingBySessionId: { 'chat-1': { ...state.acpBindingBySessionId['chat-1'], ...(kind === 'unsent' ? { unsentMessageIndices: [0], editableUnsentMessageIndices: [0], recoverableUnsentMessageIndices: [0] } : {}) } } }))
+      const chat = await openChat()
+      const saved = () => kind === 'delivered'
+        ? { text: (branchFromMessage.mock.calls.at(-1) as unknown[])[2], ids: (branchFromMessage.mock.calls.at(-1) as unknown[])[3] }
+        : { text: (editUnsentMessage.mock.calls.at(-1) as unknown[])[3], ids: ((editUnsentMessage.mock.calls.at(-1) as unknown[])[4] as Staged[]).map((item) => item.id) }
+      const save = (editor: HTMLElement) => act(async () => { pressKey(editor, 'Enter') })
+      try {
+        await act(async () => chat.host.querySelector<HTMLButtonElement>(`button[aria-label="${kind === 'delivered' ? 'Edit message in new branch' : 'Edit unsent message'}"]`)!.click())
+        const editor = composerInput(chat.host, 'Edit message')
+        const ids = () => Array.from(editor.querySelectorAll<HTMLElement>('[data-image]'), (chip) => chip.dataset.image)
+        expect(ids()).toEqual(['one', 'two'])
+        expect(chat.host.querySelector('[aria-label$=" from edited message"]')).toBeNull()
+        await save(editor)
+        expect(saved()).toEqual({ text: content, ids: ['one', 'two'] })
+        editor.focus()
+        act(() => { setInputSelection(editor, 6, 24); pressKey(editor, 'Backspace') })
+        await save(editor)
+        expect(saved()).toEqual({ text: 'Match  to [Image: image.png]', ids: ['two'] })
+        act(() => { pressKey(editor, 'z', { ctrlKey: true }) })
+        expect(ids()).toEqual(['one', 'two'])
+        let clipboard!: ReturnType<typeof copyWithChips>
+        act(() => { setInputSelection(editor, 6, 24); clipboard = copyWithChips(editor, 'cut') })
+        act(() => { setInputSelection(editor, inputValue(editor).length); paste(editor, clipboard.text, { data: clipboard.data }) })
+        await save(editor)
+        expect(saved().ids).toEqual(['two', 'one'])
+      } finally { chat.leave() }
+    })
   })
 
   const question = (id: string, extra = {}) => ({ id, header: id, question: `${id}?`, isOther: true, isSecret: false, options: [], ...extra })

@@ -1,17 +1,29 @@
-import { memo, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FocusEvent, type KeyboardEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
+import { memo, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type FocusEvent, type KeyboardEvent, type MutableRefObject, type PointerEvent as ReactPointerEvent, type RefObject } from 'react'
 import { createPortal, flushSync } from 'react-dom'
 import { useComposerDraftText, type ComposerDraftStore, type ComposerSelection } from './composerDraftStore'
-import { skillTextSegments, type SkillTokenEntry } from '../../utils/skillTokens'
+import { authoredText, skillTextSegments, type SkillTokenEntry } from '../../utils/skillTokens'
+import { breakLookalikes, imageMarker, imageMarkers, placedImages, withoutRanges, type ImageName, type ImagePlace } from '../../utils/imageTokens'
+import { FileInspectionContext } from '../shared/fileInspectionContext'
 import { usePresence } from '../ui'
 
 export type ComposerInputHandlers = {
-  /** The text and caret after an edit. Offsets count each chip as its `/command` characters. */
-  onChange: (value: string, selection: ComposerSelection) => void
+  /**
+   * The text and caret after an edit. Offsets count each chip as the characters it stands for. `images` are the ids of
+   * the images now in the text, in text order; it is given only when the edit changed them.
+   */
+  onChange: (value: string, selection: ComposerSelection, images?: string[]) => void
   onSelect: (selection: ComposerSelection) => void
   onKeyDown: (event: KeyboardEvent<HTMLElement>) => void
   onBlur: (event: FocusEvent<HTMLElement>) => void
   onPaste: (event: ClipboardEvent<HTMLElement>) => void
+  /** Whether undo can bring back an image that was removed from the text. */
+  hasImage: (id: string) => boolean
+  /** The image a pasted chip stands for: itself when it has no other place in the text, else a copy; null when it is gone. */
+  pasteImage: (id: string, elsewhere: boolean) => string | null
 }
+
+/** An image the text can hold as a chip. */
+export type ComposerImage = ImageName & { status: 'ready' | 'staging' | 'failed'; path?: string; error?: string; progress?: number }
 
 type Props = {
   draftStore: ComposerDraftStore
@@ -30,6 +42,8 @@ type Props = {
   ariaActiveDescendant?: string
   /** Library skills; a `/command` naming one is drawn as an atomic chip. */
   skillEntries?: readonly SkillTokenEntry[]
+  /** The message's images, in list order; the `[Image: name]` markers of the text are drawn as their chips. */
+  images?: readonly ComposerImage[]
 }
 
 /*
@@ -47,6 +61,13 @@ const BOOK_OPEN = ['M12 7v14', 'M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 
 const BEFORE_TOKEN = /[ \t\r\n([{"']/
 const AFTER_TOKEN = /[ \t\r\n.,;:!?)\]}"']/
 const NO_SKILLS: readonly SkillTokenEntry[] = []
+const NO_IMAGES: readonly ComposerImage[] = []
+// lucide-react's Image (ISC).
+const IMAGE_ICON: readonly [string, Record<string, string>][] = [['rect', { width: '18', height: '18', x: '3', y: '3', rx: '2', ry: '2' }],
+  ['circle', { cx: '9', cy: '9', r: '2' }], ['path', { d: 'm21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21' }]]
+const SKILL_ICON: readonly [string, Record<string, string>][] = BOOK_OPEN.map((d) => ['path', { d }])
+// What a copied chip is, for a paste in the same chat: per marker of the copied text, its image or null for plain text.
+const CLIPBOARD_IMAGES = 'application/x-uam-images'
 const spacers = new WeakSet<Node>()
 
 type Segmenter = { segment: (text: string) => Iterable<{ segment: string; index: number }> }
@@ -66,7 +87,7 @@ function nodeText(node: Node): string {
   return Array.from(element.childNodes, nodeText).join('')
 }
 
-/** The plain text the element shows: chips as their `/command`, spacers as nothing. */
+/** The plain text the element shows: chips as the characters they stand for, spacers as nothing. */
 export function composerInputText(root: HTMLElement): string {
   return Array.from(root.childNodes, nodeText).join('')
 }
@@ -179,55 +200,81 @@ export function composerInputEditable(root: Element) {
   return root.getAttribute('contenteditable') === 'true'
 }
 
-type Piece = { text: string; entry?: SkillTokenEntry; end?: true }
-type Chip = { start: number; end: number }
+type Piece = { text: string; entry?: SkillTokenEntry; image?: ComposerImage; end?: true }
+type Chip = { start: number; end: number; image?: string }
 
 /** `pendingEnd` is where a command still being typed ends (-1 when none is). */
-function pieces(value: string, entries: readonly SkillTokenEntry[], pendingEnd: number): Piece[] {
+function pieces(value: string, entries: readonly SkillTokenEntry[], images: readonly ComposerImage[], pendingEnd: number): Piece[] {
   const result: Piece[] = []
   let text = ''
   let offset = 0
+  const chip = (piece: Piece) => { result.push({ text }, piece); text = '' }
+  // A marker holds no `/`, so it always lies whole inside one plain segment.
+  const places = placedImages(value, images)
   for (const segment of skillTextSegments(value, entries)) {
+    let cursor = offset
     offset += segment.text.length
     // A command still being typed, wherever it is in the draft, stays text until a space, punctuation or a caret
     // move ends it: the text after the caret may already end the token, and more letters can make it another word.
-    if (!segment.entry || offset === pendingEnd) { text += segment.text; continue }
-    result.push({ text }, { text: segment.text, entry: segment.entry })
-    text = ''
+    if (segment.entry && offset !== pendingEnd) { chip({ text: segment.text, entry: segment.entry }); continue }
+    for (const place of places) {
+      if (place.start < cursor || place.end > offset) continue
+      text += value.slice(cursor, place.start)
+      chip({ text: value.slice(place.start, place.end), image: images.find((image) => image.id === place.id) })
+      cursor = place.end
+    }
+    text += value.slice(cursor, offset)
   }
   if (text || result.length > 0) result.push({ text })
   if (value.endsWith('\n')) result.push({ text: '', end: true })
   return result
 }
 
-function bookIcon(doc: Document) {
+function chipIcon(doc: Document, shapes: readonly [string, Record<string, string>][]) {
   const svg = doc.createElementNS(SVG_NS, 'svg')
   const attributes = { class: 'uam-composer-chip__icon', viewBox: '0 0 24 24', width: '13', height: '13', fill: 'none', stroke: 'currentColor',
     'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round', 'aria-hidden': 'true', focusable: 'false' }
   for (const [name, value] of Object.entries(attributes)) svg.setAttribute(name, value)
-  for (const d of BOOK_OPEN) {
-    const path = doc.createElementNS(SVG_NS, 'path')
-    path.setAttribute('d', d)
-    svg.append(path)
+  for (const [tag, shape] of shapes) {
+    const element = doc.createElementNS(SVG_NS, tag)
+    for (const [name, value] of Object.entries(shape)) element.setAttribute(name, value)
+    svg.append(element)
   }
   return svg
 }
 
-function createChip(doc: Document, token: string, entry: SkillTokenEntry) {
+function createChip(doc: Document, token: string, label: string, shapes: readonly [string, Record<string, string>][]) {
   const chip = doc.createElement('span')
   chip.className = 'uam-composer-chip'
   chip.setAttribute('contenteditable', 'false')
   chip.setAttribute('data-token', token)
-  chip.setAttribute('data-skill', entry.filePath)
-  chip.setAttribute('data-title', entry.title)
   const name = doc.createElement('span')
   name.className = 'uam-composer-chip__name'
-  name.textContent = token
-  // Read with the text: "/code-review, skill Code review".
+  name.textContent = label
   const description = doc.createElement('span')
   description.className = 'sr-only'
-  description.textContent = `, skill ${entry.title || token.slice(1)}`
-  chip.append(bookIcon(doc), name, description)
+  chip.append(chipIcon(doc, shapes), name, description)
+  return chip
+}
+
+const imageState = (image: ComposerImage) => image.status === 'failed' ? `not added: ${image.error || 'The copy failed.'}`
+  : image.status === 'staging' ? `copying${image.progress === undefined ? '' : ` ${image.progress}%`}` : ''
+
+/** The chip for this piece: the one already there when it stands for the same thing, brought up to date. */
+function chipFor(doc: Document, existing: ChildNode | undefined, { text, entry, image }: Piece) {
+  const key = image ? 'data-image' : 'data-skill'
+  const id = image ? image.id : entry!.filePath
+  const same = existing && isChip(existing) && existing.getAttribute('data-token') === text && existing.getAttribute(key) === id
+  const chip = same ? existing : image ? createChip(doc, text, image.name, IMAGE_ICON) : createChip(doc, text, text, SKILL_ICON)
+  const state = image ? imageState(image) : ''
+  // Read with the text: "/code-review, skill Code review", "diagram.png, image, copying 40%".
+  const description = image ? `, image${state && `, ${state}`}` : `, skill ${entry!.title || text.slice(1)}`
+  const attributes: Record<string, string> = image
+    ? { [key]: id, 'data-status': image.status, 'data-title': image.name, 'data-detail': state || image.path || '' }
+    : { [key]: id, 'data-title': entry!.title, 'data-detail': entry!.filePath }
+  for (const [name, value] of Object.entries(attributes)) if (chip.getAttribute(name) !== value) chip.setAttribute(name, value)
+  if (chip.lastChild!.textContent !== description) chip.lastChild!.textContent = description
+  if (image) chip.style.setProperty('--copied', `${image.status === 'staging' ? image.progress ?? 0 : 0}%`)
   return chip
 }
 
@@ -241,10 +288,8 @@ function paintPieces(root: HTMLElement, list: Piece[]) {
       node = existing?.nodeName === 'BR' && (existing as Element).hasAttribute('data-end') ? existing : doc.createElement('br')
       // Keeps the empty last line a trailing newline opens; it is no character.
       ;(node as Element).setAttribute('data-end', '')
-    } else if (piece.entry) {
-      const same = existing && isChip(existing) && existing.getAttribute('data-token') === piece.text &&
-        existing.getAttribute('data-skill') === piece.entry.filePath && existing.getAttribute('data-title') === piece.entry.title
-      node = same ? existing : createChip(doc, piece.text, piece.entry)
+    } else if (piece.entry || piece.image) {
+      node = chipFor(doc, existing, piece)
     } else {
       const data = piece.text || ZWSP
       node = existing && isText(existing) ? existing : doc.createTextNode(data)
@@ -259,7 +304,7 @@ function paintPieces(root: HTMLElement, list: Piece[]) {
   while (root.childNodes.length > list.length) root.lastChild!.remove()
 }
 
-type Snapshot = { value: string; selection: ComposerSelection }
+type Snapshot = { value: string; selection: ComposerSelection; images: ImagePlace[] }
 type EditKind = 'insert' | 'delete' | 'other'
 
 type EditorState = {
@@ -270,6 +315,7 @@ type EditorState = {
   /** A value this editor emitted; the layout effect then keeps the editor's own caret. */
   emitted: string | null
   entries: readonly SkillTokenEntry[]
+  images: readonly ComposerImage[]
   chips: Chip[]
   selection: ComposerSelection
   backward: boolean
@@ -312,12 +358,12 @@ function paint(state: EditorState, moved = true, cover = false) {
   const root = state.root
   if (!root || state.composing) return
   const selectionInside = composerInputSelection(root) !== null
-  const list = pieces(state.value, state.entries, state.typingAt)
+  const list = pieces(state.value, state.entries, state.images, state.typingAt)
   paintPieces(root, list)
   let offset = 0
   state.chips = []
   for (const piece of list) {
-    if (piece.entry) state.chips.push({ start: offset, end: offset + piece.text.length })
+    if (piece.entry || piece.image) state.chips.push({ start: offset, end: offset + piece.text.length, image: piece.image?.id })
     offset += piece.text.length
   }
   // A chip that has just formed (a typed command finished under a mouse selection) must not be cut by the selection.
@@ -348,11 +394,30 @@ function markSelectedChips(state: EditorState) {
   }
 }
 
-function emit(state: EditorState, value: string, selection: ComposerSelection) {
+const imagePlaces = (state: EditorState): ImagePlace[] => state.chips.flatMap(({ start, end, image }) => image === undefined ? [] : [{ id: image, start, end }])
+
+const sameImages = (left: readonly ImagePlace[], right: readonly ImagePlace[]) => left.length === right.length && left.every((place, index) => place.id === right[index].id)
+
+/**
+ * Hands an edit to the owner. `places` are the images in the new text: they alone are chips, so any other text that
+ * reads like one of their markers is broken first.
+ */
+function emit(state: EditorState, value: string, selection: ComposerSelection, places: readonly ImagePlace[]) {
+  let images: string[] | undefined
+  if (places.length > 0 || state.images.length > 0) {
+    // An image just added may not be among the drawn ones yet, so its marker names it.
+    const names = new Set([...state.images, ...imageMarkers(value).filter((marker) => places.some((place) => place.start === marker.start))].map(({ name }) => name))
+    const authored = authoredText(value).length
+    const real = places.filter((place) => place.end <= authored)
+    const broken = breakLookalikes(value, names, new Set(real.map((place) => place.start)))
+    value = broken.text
+    selection = { start: broken.at(selection.start), end: broken.at(selection.end) }
+    if (!sameImages(real, imagePlaces(state))) images = real.map((place) => place.id)
+  }
   state.selection = selection
   state.backward = false
   state.emitted = value
-  flushSync(() => state.handlers.current.onChange(value, selection))
+  flushSync(() => images ? state.handlers.current.onChange(value, selection, images) : state.handlers.current.onChange(value, selection))
   state.emitted = null
   if (!state.editing) state.storeSelection = state.store.get().selection
   // The owner kept the old text (nothing changed or it refused the edit): keep a caret that fits it.
@@ -360,12 +425,13 @@ function emit(state: EditorState, value: string, selection: ComposerSelection) {
   paint(state)
 }
 
-function commit(state: EditorState, value: string, selection: ComposerSelection, kind: EditKind, inserted = '') {
+function commit(state: EditorState, value: string, selection: ComposerSelection, kind: EditKind, inserted: string, places: readonly ImagePlace[]) {
   const now = Date.now()
-  if (value !== state.value) {
+  // One image pasted over another of its name changes no text.
+  if (value !== state.value || !sameImages(places, imagePlaces(state))) {
     const coalesce = kind !== 'other' && kind === state.lastKind && now - state.lastAt < COALESCE_MS && !/\s/.test(inserted)
     if (!coalesce) {
-      state.undo.push({ value: state.value, selection: state.selection })
+      state.undo.push({ value: state.value, selection: state.selection, images: imagePlaces(state) })
       if (state.undo.length > HISTORY_LIMIT) state.undo.shift()
     }
     state.redo = []
@@ -375,7 +441,7 @@ function commit(state: EditorState, value: string, selection: ComposerSelection,
   // Backspace in a command being typed keeps editing its letters, as in a textarea. A chip that was already drawn
   // (state.chips is still the list before this edit) stays a chip when the delete brings the caret back to its end.
   state.typingAt = kind === 'insert' || (kind === 'delete' && state.typingAt >= 0 && !state.chips.some((chip) => chip.end === selection.start)) ? selection.start : -1
-  emit(state, value, selection)
+  emit(state, value, selection, places)
 }
 
 /** Widens a range so it never cuts a chip; a caret inside one moves to its end. */
@@ -391,14 +457,16 @@ function coverChips(state: EditorState, start: number, end: number): [number, nu
   return [start, end]
 }
 
-function replaceRange(state: EditorState, start: number, end: number, text: string, kind: EditKind) {
+/** `inserted` are the images of the markers in `text`, by their offsets in it. */
+function replaceRange(state: EditorState, start: number, end: number, text: string, kind: EditKind, inserted: readonly ImagePlace[] = []) {
   if (!state.editable) return
   ;[start, end] = coverChips(state, start, end)
   text = text.replace(/\r\n?/g, '\n')
   let caretOffset = start + text.length
+  let shift = start
   if (text) {
     // Text typed against a chip would make its token a different word, so a space keeps the chip whole.
-    if (state.chips.some((chip) => chip.end === start) && !AFTER_TOKEN.test(text[0])) { text = ` ${text}`; caretOffset += 1 }
+    if (state.chips.some((chip) => chip.end === start) && !AFTER_TOKEN.test(text[0])) { text = ` ${text}`; caretOffset += 1; shift += 1 }
     if (state.chips.some((chip) => chip.start === end) && !BEFORE_TOKEN.test(text[text.length - 1])) text = `${text} `
   }
   if (!text && start === end) {
@@ -408,7 +476,63 @@ function replaceRange(state: EditorState, start: number, end: number, text: stri
     paint(state)
     return
   }
-  commit(state, state.value.slice(0, start) + text + state.value.slice(end), caret(caretOffset), kind, text)
+  const moved = text.length - (end - start)
+  const places = [
+    ...imagePlaces(state).flatMap((place) => place.end <= start ? [place] : place.start >= end ? [{ id: place.id, start: place.start + moved, end: place.end + moved }] : []),
+    ...inserted.map((place) => ({ id: place.id, start: place.start + shift, end: place.end + shift })),
+  ].sort((left, right) => left.start - right.start)
+  commit(state, state.value.slice(0, start) + text + state.value.slice(end), caret(caretOffset), kind, text, places)
+}
+
+const editors = new WeakMap<Element, EditorState>()
+
+/**
+ * Writes these images at the caret as chips, spaced from the words around them; `replace` puts them over the selection
+ * as a paste does. False when they cannot go into the draft, which leaves them in the row above it.
+ */
+export function insertComposerImages(root: Element, images: readonly ImageName[], replace: boolean): boolean {
+  const state = editors.get(root)
+  if (!state || !state.editable || state.editing || state.composing || images.length === 0) return false
+  const selection = currentSelection(state)
+  const [start, end] = coverChips(state, replace ? selection.start : selection.end, selection.end)
+  // Nothing the user adds belongs to the quoted context after their text.
+  if (start > authoredText(state.value).length) return false
+  let text = start > 0 && !BEFORE_TOKEN.test(state.value[start - 1]) ? ' ' : ''
+  const places = images.map(({ id, name }) => {
+    const from = text.length
+    text += imageMarker(name)
+    const place = { id, start: from, end: text.length }
+    text += ' '
+    return place
+  })
+  // The last space is the one already there, or none before punctuation.
+  if (end < state.value.length && AFTER_TOKEN.test(state.value[end])) text = text.slice(0, -1)
+  replaceRange(state, start, end, text, 'other', places)
+  return true
+}
+
+/** What the clipboard says about the chips in this pasted text, as the images to put there. */
+function pastedImages(state: EditorState, clipboard: string, text: string, start: number, end: number): ImagePlace[] {
+  let ids: unknown
+  try { ids = clipboard ? JSON.parse(clipboard) : null } catch { return [] }
+  const markers = imageMarkers(text)
+  if (!Array.isArray(ids) || ids.length !== markers.length) return []
+  const used = new Set(imagePlaces(state).filter((place) => place.end <= start || place.start >= end).map((place) => place.id))
+  return markers.flatMap((marker, index) => {
+    const wanted: unknown = ids[index]
+    const id = typeof wanted === 'string' ? state.handlers.current.pasteImage(wanted, used.has(wanted)) : null
+    if (id === null) return []
+    used.add(id)
+    return [{ id, start: marker.start, end: marker.end }]
+  })
+}
+
+function copyTo(state: EditorState, clipboard: DataTransfer, start: number, end: number) {
+  const text = state.value.slice(start, end)
+  clipboard.setData('text/plain', text)
+  const places = imagePlaces(state)
+  const ids = imageMarkers(text).map((marker) => places.find((place) => place.start === marker.start + start)?.id ?? null)
+  if (ids.some((id) => id !== null)) clipboard.setData(CLIPBOARD_IMAGES, JSON.stringify(ids))
 }
 
 function nextBoundary(text: string, offset: number) {
@@ -520,10 +644,14 @@ function stepHistory(state: EditorState, direction: 'undo' | 'redo') {
   const to = direction === 'undo' ? state.redo : state.undo
   const target = from.pop()
   if (!target) return
-  to.push({ value: state.value, selection: state.selection })
+  to.push({ value: state.value, selection: state.selection, images: imagePlaces(state) })
   state.lastKind = ''
   state.typingAt = -1
-  emit(state, target.value, target.selection)
+  // An image that is gone for good (its copy was dropped after a send, say) takes its marker with it.
+  const gone = target.images.filter((place) => !state.handlers.current.hasImage(place.id))
+  const { text, at } = withoutRanges(target.value, gone)
+  const images = target.images.filter((place) => !gone.includes(place)).map((place) => ({ id: place.id, start: at(place.start), end: at(place.end) }))
+  emit(state, text, { start: at(target.selection.start), end: at(target.selection.end) }, images)
 }
 
 /** Reads a selection change into the model; the input's owner sees it as onSelect. */
@@ -630,14 +758,14 @@ type Tip = { left: number; top: number; title: string; file: string }
  * a streamed transcript update re-renders ChatView without re-rendering it.
  */
 export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, editingText, inputRef, handlersRef, ariaLabel, placeholder,
-  disabled, readOnly = false, ariaDescribedBy, ariaExpanded, ariaControls, ariaActiveDescendant, skillEntries = NO_SKILLS }: Props) {
+  disabled, readOnly = false, ariaDescribedBy, ariaExpanded, ariaControls, ariaActiveDescendant, skillEntries = NO_SKILLS, images = NO_IMAGES }: Props) {
   const draft = useComposerDraftText(draftStore)
   const value = editingText ?? draft
   const editing = editingText !== null
   const editable = !disabled && !readOnly
   const stateRef = useRef<EditorState | null>(null)
   if (!stateRef.current) {
-    stateRef.current = { root: null, handlers: handlersRef, store: draftStore, value, emitted: null, entries: skillEntries, chips: [], selection: caret(value.length),
+    stateRef.current = { root: null, handlers: handlersRef, store: draftStore, value, emitted: null, entries: skillEntries, images, chips: [], selection: caret(value.length),
       backward: false, storeSelection: draftStore.get().selection, editing, editable, typingAt: -1, composing: false, composeBase: null, pointerFocus: false,
       pointerDown: false, settle: 0, undo: [], redo: [], lastKind: '', lastAt: 0 }
   }
@@ -646,11 +774,13 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
 
   const setRoot = useCallback((node: HTMLDivElement | null) => {
     stateRef.current!.root = node
+    if (node) editors.set(node, stateRef.current!)
     ;(inputRef as MutableRefObject<HTMLDivElement | null>).current = node
   }, [inputRef])
 
   useLayoutEffect(() => {
     state.entries = skillEntries
+    state.images = images
     state.editable = editable
     state.store = draftStore
     const changed = state.editing !== editing || value !== state.value
@@ -675,7 +805,7 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
     }
     if (!editing) state.storeSelection = draftStore.get().selection
     paint(state, changed)
-  }, [value, editing, skillEntries, editable, draftStore, state])
+  }, [value, editing, skillEntries, images, editable, draftStore, state])
 
   useLayoutEffect(() => {
     const root = state.root
@@ -727,12 +857,25 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
     }
   }, [state])
 
+  const imageNames = useMemo(() => placedImages(value, images).flatMap((place) => images.find((image) => image.id === place.id)?.name ?? []), [value, images])
   const skillTitles = useMemo(() => skillTextSegments(value, skillEntries).flatMap((segment) => segment.entry ? [segment.entry.title] : []), [value, skillEntries])
-  const skillsDescriptionId = useId()
-  // Tells assistive technology which /commands are skills rather than text for the provider.
-  const describedBy = [ariaDescribedBy, skillTitles.length > 0 ? skillsDescriptionId : ''].filter(Boolean).join(' ') || undefined
+  const chipsDescriptionId = useId()
+  // Tells assistive technology which /commands are skills rather than text for the provider, and which images the text holds.
+  const chipsDescription = [
+    skillTitles.length > 0 && `Skill${skillTitles.length === 1 ? '' : 's'}: ${skillTitles.join(', ')}`,
+    imageNames.length > 0 && `Image${imageNames.length === 1 ? '' : 's'}: ${imageNames.join(', ')}. Alt+Enter beside one opens it`,
+  ].filter(Boolean).join('. ')
+  const describedBy = [ariaDescribedBy, chipsDescription ? chipsDescriptionId : ''].filter(Boolean).join(' ') || undefined
 
-  // Hovering a chip shows its skill's title and file, as a sent chip's tooltip does.
+  const inspect = useContext(FileInspectionContext)
+  const openImage = (id: string | null | undefined) => {
+    const image = images.find((candidate) => candidate.id === id)
+    if (!inspect || image?.status !== 'ready' || !image.path) return false
+    inspect({ path: image.path })
+    return true
+  }
+
+  // Hovering a chip shows its skill's title and file (or its image's name and state), as a sent chip's tooltip does.
   const [tip, setTip] = useState<Tip | null>(null)
   const lastTip = useRef<Tip | null>(null)
   if (tip) lastTip.current = tip
@@ -749,7 +892,7 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
     tipTimer.current = window.setTimeout(() => {
       const rect = chip.getBoundingClientRect()
       // Starts at the chip, kept inside the window (the tooltip is at most 260px wide).
-      setTip({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 268)), top: rect.top, title: chip.getAttribute('data-title') ?? '', file: chip.getAttribute('data-skill') ?? '' })
+      setTip({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 268)), top: rect.top, title: chip.getAttribute('data-title') ?? '', file: chip.getAttribute('data-detail') ?? '' })
     }, 350)
   }
   const onPointerLeave = () => { hoveredChip.current = null; window.clearTimeout(tipTimer.current); setTip(null) }
@@ -781,6 +924,12 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
         if (state.composing || event.nativeEvent.isComposing || event.nativeEvent.keyCode === 229) return
         // A press whose release never arrived (a context menu took it): the key must still find an editable selection.
         if (state.pointerDown) { state.pointerDown = false; syncSelection(state) }
+        // The keyboard's click on an image: the one selected, or beside the caret.
+        if (event.key === 'Enter' && event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+          const { start, end } = state.selection
+          const chip = state.chips.find((candidate) => candidate.image && (start === end ? candidate.end === start || candidate.start === start : candidate.start === start && candidate.end === end))
+          if (openImage(chip?.image)) { event.preventDefault(); return }
+        }
         handlersRef.current.onKeyDown(event)
         if (event.defaultPrevented) return
         const key = event.key.toLowerCase()
@@ -801,20 +950,25 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
         const text = typeof event.clipboardData?.getData === 'function' ? event.clipboardData.getData('text/plain') : ''
         if (!text) return
         const { start, end } = currentSelection(state)
-        replaceRange(state, start, end, text, 'other')
+        const clean = text.replace(/\r\n?/g, '\n')
+        const pasted = state.editable ? pastedImages(state, event.clipboardData.getData(CLIPBOARD_IMAGES), clean, start, end) : []
+        replaceRange(state, start, end, clean, 'other', pasted)
       }}
       onCopy={(event) => {
         const { start, end } = currentSelection(state)
         if (start === end) return
         event.preventDefault()
-        event.clipboardData.setData('text/plain', state.value.slice(start, end))
+        copyTo(state, event.clipboardData, start, end)
       }}
       onCut={(event) => {
         const { start, end } = currentSelection(state)
         if (start === end) return
         event.preventDefault()
-        event.clipboardData.setData('text/plain', state.value.slice(start, end))
+        copyTo(state, event.clipboardData, start, end)
         replaceRange(state, start, end, '', 'other')
+      }}
+      onClick={(event) => {
+        if (!event.shiftKey) openImage((event.target as Element).closest?.('.uam-composer-chip')?.getAttribute('data-image'))
       }}
       onPointerDown={() => {
         state.pointerDown = true
@@ -841,7 +995,7 @@ export const ComposerRichInput = memo(function ComposerRichInput({ draftStore, e
       onPointerOver={onPointerOver}
       onPointerLeave={onPointerLeave}
     />
-    {skillTitles.length > 0 && <span id={skillsDescriptionId} className="sr-only">{`Skill${skillTitles.length === 1 ? '' : 's'}: ${skillTitles.join(', ')}`}</span>}
+    {chipsDescription && <span id={chipsDescriptionId} className="sr-only">{chipsDescription}</span>}
     {tipPresence.mounted && shownTip && createPortal(
       <div className="uam-composer-chip-tip" style={{ left: shownTip.left, top: shownTip.top }}>
         <div role="tooltip" className="uam-tooltip" data-state={tipPresence.closing ? 'closed' : 'open'}>

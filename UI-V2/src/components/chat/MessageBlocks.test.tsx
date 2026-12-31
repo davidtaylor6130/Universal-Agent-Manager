@@ -53,6 +53,49 @@ it.each(['plain', 'blocks', 'legacy'] as const)('keeps images above text and ord
   } finally { act(() => root.unmount()); host.remove() }
 })
 
+describe('images written inline in a sent message', () => {
+  const image = (id: string, name = 'image.png') => ({ id, name, type: 'image', size: 1, path: `/staged/${id}.png` })
+  function renderMessage(content: string, attachments = [image('one'), image('two')], role: 'user' | 'assistant' = 'user') {
+    const inspect = vi.fn()
+    const host = document.createElement('div')
+    document.body.appendChild(host)
+    const root = createRoot(host)
+    act(() => root.render(<FileInspectionContext.Provider value={inspect}><PersistedMessageContent omitImages message={{ id: 'sent', sessionId: 'chat', role, content, createdAt: new Date(0), attachments }} onSelectTool={() => undefined} /></FileInspectionContext.Provider>))
+    return { host, inspect, chips: Array.from(host.querySelectorAll<HTMLElement>('.uam-context-chip.is-inline')), done: () => { act(() => root.unmount()); host.remove() } }
+  }
+
+  it('draws a chip in the place of each marker, opening its own image when two share a name', () => {
+    const sent = renderMessage('Match **[Image: image.png]** to [Image: image.png].')
+    expect(sent.host.textContent).toBe('Match image.png to image.png.')
+    expect(sent.host.querySelector('strong .uam-context-chip.is-inline')).not.toBeNull()
+    act(() => sent.chips[1].querySelector('button')!.click())
+    expect(sent.inspect).toHaveBeenCalledExactlyOnceWith({ path: '/staged/two.png' })
+    sent.done()
+  })
+
+  it('keeps every other marker as text: no image, quoted context, an assistant answer, an older message', () => {
+    for (const [content, attachments, role, chips] of [
+      ['See [Image: other.png]', undefined, 'user', 0],
+      ['See [Image: image.png]\n\nReferenced context (quoted snapshot):\n{"text":"[Image: image.png]"}', undefined, 'user', 1],
+      ['See [Image: image.png]', undefined, 'assistant', 0],
+      ['Look at this', undefined, 'user', 0],
+    ] as const) {
+      const sent = renderMessage(content, attachments, role)
+      expect(sent.chips).toHaveLength(chips)
+      sent.done()
+    }
+  })
+
+  it('gives Copy code the marker the message holds', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    const sent = renderMessage('```\nuse [Image: image.png]\n```')
+    await act(async () => sent.host.querySelector<HTMLButtonElement>('button[aria-label="Copy code block"]')!.click())
+    expect(writeText).toHaveBeenCalledWith('use [Image: image.png]')
+    sent.done()
+  })
+})
+
 describe('skills written inline in a sent message', () => {
   const entry = { id: 'review', title: 'Code review', commandName: 'code-review', maker: '', review: '', dateCreated: '', dateUpdated: '', preview: '', filePath: '/skills/review.md' }
   const skillAttachment = { id: '/skills/review.md', name: 'review.md', type: 'markdown-store' as const, size: 0, path: '/skills/review.md' }
